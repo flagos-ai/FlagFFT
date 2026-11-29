@@ -227,8 +227,8 @@ class _LeafIO:
         if index.isdecimal():
             angle = int(index) * step
             self.lines.extend([
-                f"    _wr = {_fmt_float(math.cos(angle))}",
-                f"    _wi = {_fmt_float(math.sin(angle))}",
+                f"    _wr = tl.full((), {_fmt_float(math.cos(angle))}, {self.spec.real_dtype_str})",
+                f"    _wi = tl.full((), {_fmt_float(math.sin(angle))}, {self.spec.real_dtype_str})",
             ])
             return
         self.lines.extend(emit_trig(
@@ -842,19 +842,7 @@ def _emit_dit_register_power2_leaf(
 
     peer = None
     if cfg.real_boundary == "packed_r2c":
-        peer_index = f"({n} - {dst_idx_expr}) % {n}"
-        if dst_idx_expr != "idx":
-            shift = n.bit_length() - 1
-            pos = 0
-            terms = []
-            for radix in factors:
-                bits = radix.bit_length() - 1
-                shift -= bits
-                terms.append(f"(((_negative_k >> {pos}) & {radix - 1}) << {shift})")
-                pos += bits
-            lines.append(f"    _negative_k = {peer_index}")
-            peer_index = " | ".join(terms)
-        peer = io.gather_pair("real", "imag", peer_index, (pack, n))
+        peer = io.gather_pair("real", "imag", f"({n} - idx) % {n}", (pack, n))
     io.store("idx", "valid", "real", "imag", "_out", peer=peer)
     return name, "\n".join(lines) + "\n", params, ()
 
@@ -1835,6 +1823,9 @@ def generate_kernel(
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     signature = ",".join(arg_signature(p, spec) for p in params)
+    if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
+        # Odd complex64 batch strides can produce an 8-byte-aligned chunk base.
+        signature = signature.replace("*fp32:16", "*fp32:8")
     requires_root_table = "roots_ptr" in params
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
 

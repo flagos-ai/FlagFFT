@@ -301,7 +301,13 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
 
     tl_mod.program_id = lambda axis: _SimScalar(pid_ref[0][axis])
     tl_mod.arange = lambda start, end: _SimTensor(list(range(start, end)), (end - start,), "i64")
-    tl_mod.zeros = lambda shape, dtype="f32": _SimTensor([0.0] * _prod(shape), tuple(shape), dtype)
+    def _full(shape, value, dtype):
+        if dtype == "f32":
+            value = _u32_to_f32(_f32_to_u32(value))
+        return _SimTensor([value] * _prod(shape), tuple(shape), dtype)
+
+    tl_mod.full = _full
+    tl_mod.zeros = lambda shape, dtype="f32": _full(shape, 0.0, dtype)
 
     def _broadcast_to(x: Any, shape: tuple[int, ...]) -> _SimTensor:
         t = _to_tensor(x)
