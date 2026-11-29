@@ -24,6 +24,7 @@ import hashlib
 import json
 import math
 from dataclasses import asdict, dataclass, replace
+from functools import lru_cache
 from typing import Any, Literal, Mapping
 
 from .capabilities import HardwareCapabilities
@@ -55,8 +56,11 @@ KernelKindV2 = Literal[
     "transpose3d",
 ]
 
-AlgorithmMode = Literal["stockham", "dit_register", "dif_register", "wave_dif", "ct2d_register", "direct"]
-ExchangeMode = Literal["global_stage", "register_permute", "wave_gather"]
+AlgorithmMode = Literal[
+    "stockham", "dit_register", "dif_register", "wave_dif", "ct2d_register",
+    "thread_local", "coop_smem", "direct",
+]
+ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
 IoMode = Literal["scalar", "packed_u64"]
 TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table"]
 
@@ -88,6 +92,34 @@ def factorize_radices(length: int) -> tuple[int, ...]:
     if rem != 1:
         return ()
     return tuple(factors)
+
+
+@lru_cache(maxsize=256)
+def cooperative_radices(length: int) -> tuple[int, ...]:
+    """Balance per-thread radix work against shared-memory round trips."""
+    if length <= 1:
+        return ()
+    if is_power_of_two(length):
+        bits = length.bit_length() - 1
+        stages = (bits + 3) // 4  # portable codelets cover up to radix 16
+        per_stage, extra = divmod(bits, stages)
+        return (1 << (per_stage + 1),) * extra + (1 << per_stage,) * (stages - extra)
+
+    candidates = []
+    for radix in SUPPORTED_CODELET_RADICES:
+        if length % radix:
+            continue
+        remainder = length // radix
+        tail = cooperative_radices(remainder)
+        if remainder == 1 or tail:
+            candidates.append(tuple(sorted((radix, *tail), reverse=True)))
+    # The fixed term approximates two component loads/stores and a barrier.
+    return min(candidates, key=lambda rs: (sum(rs) + 5 * len(rs), max(rs), rs), default=())
+
+
+def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: int) -> int:
+    return next_power_of_two(spec.length) * batch_pack * spec.complex_bytes * min(2, stage_count - 1)
+
 
 
 def choose_ct2d_split(length: int) -> tuple[int, int] | None:
@@ -287,8 +319,27 @@ def validate_config(
         if not caps.supports_fast_trig:
             raise ValueError("fast_trig requested on hardware without fast_trig support")
 
+    if cfg.exchange == "tle_smem" and (spec.kind != "leaf_c2c" or cfg.algorithm != "coop_smem"):
+        raise ValueError("tle_smem exchange requires a coop_smem leaf")
     if spec.kind == "leaf_c2c":
-        if cfg.algorithm == "wave_dif":
+        if cfg.algorithm == "thread_local":
+            if cfg.exchange != "thread_local" or cfg.twiddle_mode != "compute":
+                raise ValueError("thread_local requires thread_local exchange and compute twiddles")
+            if spec.length > 16 or spec.length >= caps.warp_size:
+                raise ValueError("thread_local requires length <= 16 and shorter than a wave")
+            if spec.length > 1 and not factorize_radices(spec.length):
+                raise ValueError(f"thread_local cannot factorize length={spec.length}")
+        elif cfg.algorithm == "coop_smem":
+            if cfg.exchange != "tle_smem" or not caps.supports_tle_smem or not caps.is_simt:
+                raise ValueError("coop_smem requires SIMT hardware with tle_smem exchange")
+            factors = cooperative_radices(spec.length)
+            if not factors:
+                raise ValueError(f"coop_smem cannot factorize length={spec.length}")
+            if cfg.twiddle_mode not in ("compute", "fast_trig", "table"):
+                raise ValueError("coop_smem requires compute, fast_trig, or table twiddles")
+            if cooperative_smem_bytes(spec, cfg.batch_pack, len(factors)) > caps.max_shared_memory_bytes:
+                raise ValueError("coop_smem buffers exceed the device shared-memory budget")
+        elif cfg.algorithm == "wave_dif":
             if not caps.is_simt or not caps.supports_wave_gather:
                 raise ValueError("wave_dif requires SIMT hardware with supports_wave_gather=True")
             if cfg.exchange != "wave_gather":
@@ -411,6 +462,55 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
     )
 
     if spec.kind == "leaf_c2c":
+        if caps.is_simt and spec.length <= 16 and spec.length < caps.warp_size:
+            batch_pack = _choose_batch_pack(
+                caps, spec, max_elements_per_block=spec.length * caps.warp_size,
+                max_pack=caps.warp_size,
+            )
+            return OptimizationConfig(
+                algorithm="thread_local",
+                exchange="thread_local",
+                io_mode=io_mode,
+                batch_pack=batch_pack,
+                block_size=batch_pack,
+                num_warps=1,
+                num_stages=caps.preferred_num_stages,
+            )
+
+        register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
+        mixed = not is_power_of_two(spec.length)
+        # Small grids can trade some occupancy for fewer live registers per lane.
+        register_pressure = (
+            spec.dtype == "complex128"
+            and spec.length * spec.complex_bytes >= 4 * register_bytes_per_wave
+            and spec.batch_hint < caps.multiprocessor_count
+        )
+        if caps.is_simt and caps.supports_tle_smem and (mixed or register_pressure):
+            factors = cooperative_radices(spec.length)
+            if factors:
+                per_batch = cooperative_smem_bytes(spec, 1, len(factors))
+                if per_batch <= caps.max_shared_memory_bytes:
+                    max_pack = min(4, caps.max_shared_memory_bytes // max(1, per_batch))
+                    batch_pack = _choose_batch_pack(
+                        caps, spec, max_elements_per_block=spec.length * max_pack,
+                        max_pack=max_pack,
+                    )
+                    work = max(next_power_of_two(spec.length // r) for r in factors) * batch_pack
+                    lanes_per_thread = 1 if spec.batch_hint < caps.multiprocessor_count else 2
+                    num_warps = _clamp_warps(
+                        caps, math.ceil(work / (lanes_per_thread * caps.warp_size)),
+                    )
+                    return OptimizationConfig(
+                        algorithm="coop_smem",
+                        exchange="tle_smem",
+                        io_mode=io_mode,
+                        twiddle_mode="table",
+                        batch_pack=batch_pack,
+                        block_size=work,
+                        num_warps=num_warps,
+                        num_stages=caps.preferred_num_stages,
+                    )
+
         # 1. Wave-local DIF (unifies warp32 and warp64 wave-level register FFTs)
         if (
             caps.is_simt
@@ -449,7 +549,6 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             # Radix-4 DIF reduces twiddle operations and works cleanly for
             # larger transforms and FP64 where register pressure dominates.
             use_dif = spec.length >= 256 or spec.dtype == "complex128"
-            register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
             max_elems = register_bytes_per_wave // spec.complex_bytes
             batch_pack = _choose_batch_pack(
                 caps,
@@ -484,7 +583,6 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             a, b = split
             p_a, p_b = next_power_of_two(a), next_power_of_two(b)
             tile_elements = p_a * p_b
-            register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
             batch_pack = _choose_batch_pack(
                 caps, spec,
                 max_elements_per_block=max(

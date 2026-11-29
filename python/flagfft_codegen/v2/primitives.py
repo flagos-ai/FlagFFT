@@ -69,6 +69,8 @@ def emit_module_header(cfg: OptimizationConfig, radices: Iterable[int] = ()) -> 
     ]
     if cfg.twiddle_mode == "fast_trig":
         lines.append("from triton.language.extra import libdevice as ld")
+    if cfg.exchange == "tle_smem":
+        lines.append("import triton.experimental.tle.language as tle")
     lines.append("")
 
     utils_path = _CODELET_DIR / "utils.py"
@@ -178,6 +180,22 @@ def emit_complex_store(
         f"{indent}tl.store({ptr_expr} + ({idx_expr}) * 2, {r_expr}, mask={mask_expr})",
         f"{indent}tl.store({ptr_expr} + ({idx_expr}) * 2 + 1, {i_expr}, mask={mask_expr})",
     ]
+
+
+def emit_smem_alloc(name: str, size: int, dtype: str) -> str:
+    return (
+        f"    {name} = tle.gpu.alloc([{size}], dtype={dtype}, layout=None, "
+        "scope=tle.gpu.smem, nv_mma_shared_layout=False)"
+    )
+
+
+def smem_ptr(buffer: str, index: str) -> str:
+    return f"tle.gpu.local_ptr({buffer}, ({index},))"
+
+
+def emit_smem_barrier() -> str:
+    return "    tl.debug_barrier()"
+
 
 
 def phase_angle(index_expr: str, step: str, dtype: str) -> str:

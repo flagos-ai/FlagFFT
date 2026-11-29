@@ -38,9 +38,11 @@ from typing import Any
 
 from .capabilities import HardwareCapabilities
 from .config import (
+    SUPPORTED_CODELET_RADICES,
     OptimizationConfig,
     TransformSpec,
     choose_ct2d_split,
+    cooperative_radices,
     factorize_radices,
     is_power_of_two,
     next_power_of_two,
@@ -52,8 +54,11 @@ from .primitives import (
     emit_complex_load,
     emit_complex_store,
     emit_module_header,
+    emit_smem_alloc,
+    emit_smem_barrier,
     emit_trig,
     phase_angle,
+    smem_ptr,
 )
 
 
@@ -809,7 +814,7 @@ def _emit_register_axis(
     return src_prefix
 
 
-def _emit_thread_local_mixed_radix_leaf(
+def _emit_thread_local_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
@@ -819,9 +824,12 @@ def _emit_thread_local_mixed_radix_leaf(
     pack = cfg.batch_pack
     sign = _sign(spec.direction)
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    if cfg.algorithm == "thread_local":
+        factors = (n,) if n in SUPPORTED_CODELET_RADICES else factorize_radices(n)
     ftag = "x".join(str(r) for r in factors)
+    variant = "thread_local" if cfg.algorithm == "thread_local" else "mixed_reg"
     name = (
-        f"v2_mixed_reg_{spec.direction}_n{n}_f{ftag}_p{pack}_"
+        f"v2_{variant}_{spec.direction}_n{n}_f{ftag}_p{pack}_"
         f"{cfg.io_mode}_{spec.dtype_suffix}"
     )
 
@@ -988,6 +996,113 @@ def _emit_ct2d_register_leaf(
 # ---------------------------------------------------------------------------
 
 
+def _emit_stockham_twiddle(
+    lines: list[str], spec: TransformSpec, cfg: OptimizationConfig, radix: int, span: int, d: int,
+) -> None:
+    if cfg.twiddle_mode == "table":
+        stride = spec.length // (radix * span)
+        lines.extend(
+            emit_complex_load(
+                "    ",
+                io_mode=cfg.io_mode,
+                dtype=spec.dtype,
+                ptr_expr="roots_ptr",
+                idx_expr=f"j * {d * stride}",
+                mask_expr="mask",
+                r_var=f"_w{d}r",
+                i_var=f"_w{d}i",
+                pair_var=f"_tw_p_{d}",
+            )
+        )
+    else:
+        step = _fmt_float(_sign(spec.direction) * 2.0 * math.pi * d / (radix * span))
+        lines.extend(
+            emit_trig(
+                "    ",
+                twiddle_mode=cfg.twiddle_mode,
+                dtype=spec.dtype,
+                angle_expr=phase_angle("j", step, spec.dtype),
+                cos_var=f"_w{d}r",
+                sin_var=f"_w{d}i",
+            )
+        )
+    lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _w{d}r, _w{d}i)")
+
+
+def _emit_coop_smem_leaf(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Run each Stockham butterfly on one lane and exchange stages within the CTA."""
+    n, pack = spec.length, cfg.batch_pack
+    factors = cooperative_radices(n)
+    ftag = "x".join(str(r) for r in factors)
+    name = (
+        f"v2_coop_smem_{spec.direction}_n{n}_f{ftag}_p{pack}_"
+        f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    )
+    use_table = cfg.twiddle_mode == "table" and len(factors) > 1
+    params = ["in_ptr", "out_ptr"]
+    if use_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
+
+    pitch = next_power_of_two(n)
+    buffer_count = min(2, len(factors) - 1)
+    lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
+    for buf in range(buffer_count):
+        for component in ("r", "i"):
+            lines.append(emit_smem_alloc(f"smem_{buf}_{component}", pack * pitch, spec.real_dtype_str))
+
+    span = 1
+    for stage, radix in enumerate(factors):
+        first, last = stage == 0, stage == len(factors) - 1
+        m = n // radix
+        lanes = next_power_of_two(m)
+        lines.extend([
+            f"    lane = tl.arange(0, {pack * lanes})",
+            f"    slot = lane // {lanes}",
+            f"    k = lane % {lanes}",
+            f"    j = k % {span}",
+            f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
+            f"    mask = (batch < nbatch) & (k < {m})",
+        ])
+        for d in range(radix):
+            src = f"k + {d * m}"
+            if first:
+                lines.extend(emit_complex_load(
+                    "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+                    idx_expr=f"batch * in_dist + {src}", mask_expr="mask",
+                    r_var=f"r{d}", i_var=f"i{d}", pair_var=f"_in_{d}",
+                ))
+            else:
+                for component in ("r", "i"):
+                    ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", f"slot * {pitch} + {src}")
+                    lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
+            if d > 0 and span > 1:
+                _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
+        lines.extend(emit_codelet_call(
+            "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
+        ))
+        lines.append(f"    dst = {radix} * k - {radix - 1} * j")
+        for d in range(radix):
+            index = f"dst + {d * span}"
+            if last:
+                lines.extend(emit_complex_store(
+                    "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+                    idx_expr=f"batch * out_dist + {index}", mask_expr="mask",
+                    r_expr=f"r{d}", i_expr=f"i{d}", tmp_prefix=f"_out_{d}",
+                ))
+            else:
+                for component in ("r", "i"):
+                    ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", f"slot * {pitch} + {index}")
+                    lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
+        if not last:
+            lines.append(emit_smem_barrier())
+        span *= radix
+    return name, "\n".join(lines) + "\n", params, factors
+
+
 def _emit_stockham_stage(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -998,7 +1113,6 @@ def _emit_stockham_stage(
     span = spec.stage_span
     block = cfg.block_size
     m = n // radix
-    sign = _sign(spec.direction)
     use_table = cfg.twiddle_mode == "table"
 
     params = ["in_ptr", "out_ptr"]
@@ -1037,34 +1151,7 @@ def _emit_stockham_stage(
             )
         )
         if d > 0 and span > 1:
-            if use_table:
-                stride = n // (radix * span)
-                lines.extend(
-                    emit_complex_load(
-                        "    ",
-                        io_mode=cfg.io_mode,
-                        dtype=spec.dtype,
-                        ptr_expr="roots_ptr",
-                        idx_expr=f"j * {d * stride}",
-                        mask_expr="mask",
-                        r_var=f"_w{d}r",
-                        i_var=f"_w{d}i",
-                        pair_var=f"_tw_p_{d}",
-                    )
-                )
-            else:
-                step = _fmt_float(sign * 2.0 * math.pi * d / (radix * span))
-                lines.extend(
-                    emit_trig(
-                        "    ",
-                        twiddle_mode=cfg.twiddle_mode,
-                        dtype=spec.dtype,
-                        angle_expr=phase_angle("j", step, spec.dtype),
-                        cos_var=f"_w{d}r",
-                        sin_var=f"_w{d}i",
-                    )
-                )
-            lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _w{d}r, _w{d}i)")
+            _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
 
     lines.extend(
         emit_codelet_call(
@@ -1578,7 +1665,11 @@ def generate_kernel(
     validate_config(caps, spec, cfg)
 
     if spec.kind == "leaf_c2c":
-        if cfg.algorithm == "wave_dif":
+        if cfg.algorithm == "thread_local":
+            kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
+        elif cfg.algorithm == "coop_smem":
+            kernel_name, body, params, radices = _emit_coop_smem_leaf(spec, cfg)
+        elif cfg.algorithm == "wave_dif":
             kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)
         elif cfg.algorithm == "dif_register":
             kernel_name, body, params, radices = _emit_dif_register_leaf(spec, cfg)
@@ -1586,7 +1677,7 @@ def generate_kernel(
             if is_power_of_two(spec.length):
                 kernel_name, body, params, radices = _emit_dit_register_power2_leaf(spec, cfg)
             else:
-                kernel_name, body, params, radices = _emit_thread_local_mixed_radix_leaf(spec, cfg)
+                kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
         elif cfg.algorithm == "ct2d_register":
             kernel_name, body, params, radices = _emit_ct2d_register_leaf(spec, cfg)
         elif cfg.algorithm == "direct":

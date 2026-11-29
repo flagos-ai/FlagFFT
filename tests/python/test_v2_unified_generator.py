@@ -29,6 +29,7 @@ Includes:
 from __future__ import annotations
 
 import ast
+import itertools
 import json
 import math
 import os
@@ -279,11 +280,14 @@ class _SimScalar(int):
         return _SimScalar(int(self))
 
 
-def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> tuple[Any, Any, Any]:
+def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
     triton_mod = types.ModuleType("triton")
     tl_mod = types.ModuleType("triton.language")
     extra_mod = types.ModuleType("triton.language.extra")
     ld_mod = types.ModuleType("triton.language.extra.libdevice")
+    experimental = types.ModuleType("triton.experimental")
+    tle_package = types.ModuleType("triton.experimental.tle")
+    tle = types.ModuleType("triton.experimental.tle.language")
 
     triton_mod.jit = lambda fn: fn
 
@@ -459,7 +463,26 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> tuple[Any, Any, An
     extra_mod.libdevice = ld_mod
     tl_mod.extra = extra_mod
     triton_mod.language = tl_mod
-    return triton_mod, tl_mod, ld_mod
+    triton_mod.experimental = experimental
+    experimental.tle = tle_package
+    tle_package.language = tle
+    scope = object()
+
+    def alloc(shape, *, dtype, layout, scope, nv_mma_shared_layout):
+        assert layout is None and scope is tle.gpu.smem and not nv_mma_shared_layout
+        # Unwritten entries propagate NaNs if a stage reads an invalid index.
+        return _SimPointer([math.nan] * _prod(shape), dtype)
+
+    def local_ptr(buf, indices):
+        index, = indices
+        return buf + index
+
+    tle.gpu = types.SimpleNamespace(smem=scope, alloc=alloc, local_ptr=local_ptr)
+    tl_mod.debug_barrier = lambda: None  # The simulator executes all lanes per instruction.
+    return {
+        module.__name__: module
+        for module in (triton_mod, tl_mod, extra_mod, ld_mod, experimental, tle_package, tle)
+    }
 
 
 def _run_simulated_kernel(
@@ -470,14 +493,8 @@ def _run_simulated_kernel(
 ) -> None:
     """Compile and execute an emitted V2 @triton.jit module on the CPU simulator."""
     pid_ref = [(0, 0, 0)]
-    triton_mod, tl_mod, ld_mod = _make_fake_triton(pid_ref)
     saved = {}
-    injected = {
-        "triton": triton_mod,
-        "triton.language": tl_mod,
-        "triton.language.extra": tl_mod.extra,
-        "triton.language.extra.libdevice": ld_mod,
-    }
+    injected = _make_fake_triton(pid_ref)
     for k, v in injected.items():
         saved[k] = sys.modules.get(k)
         sys.modules[k] = v
@@ -503,12 +520,11 @@ def _run_simulated_kernel(
 def _naive_dft_1d(vals: list[complex], direction: str) -> list[complex]:
     n = len(vals)
     sign = 1.0 if direction == "inverse" else -1.0
+    angles = [sign * 2.0 * math.pi * j / n for j in range(n)]
+    roots = [complex(math.cos(angle), math.sin(angle)) for angle in angles]
     out = []
     for k in range(n):
-        acc = 0j
-        for j, x in enumerate(vals):
-            angle = sign * 2.0 * math.pi * ((j * k) % n) / n
-            acc += x * complex(math.cos(angle), math.sin(angle))
+        acc = sum(x * roots[(j * k) % n] for j, x in enumerate(vals))
         out.append(acc)
     return out
 
@@ -542,7 +558,7 @@ def _max_rel_error(actual: list[list[complex]], expected: list[list[complex]]) -
     den = 0.0
     for row_a, row_e in zip(actual, expected):
         for a, e in zip(row_a, row_e):
-            num = max(num, abs(a - e))
+            num = max(abs(a - e), num) if math.isfinite(abs(a)) else math.inf
             den = max(den, abs(e))
     return num / max(den, 1e-12)
 
@@ -585,7 +601,10 @@ class TestV2ArchitectureGates(unittest.TestCase):
     def _assert_triton_source_hygiene(self, source: str, cfg: OptimizationConfig) -> None:
         tree = ast.parse(source)
         self.assertNotIn("inline_asm", source)
-        self.assertNotIn("tle.", source)
+        uses_tle = cfg.exchange == "tle_smem"
+        self.assertEqual("import triton.experimental.tle.language as tle" in source, uses_tle)
+        if not uses_tle:
+            self.assertNotIn("tle.", source)
         if cfg.twiddle_mode != "fast_trig":
             self.assertNotIn("libdevice", source)
             self.assertNotIn("ld.", source)
@@ -763,6 +782,24 @@ class TestV2ArchitectureGates(unittest.TestCase):
         cfg = select_config(caps, spec, overrides={"twiddle_mode": "compute", "use_pfa": False})
         self._check_phase_products(generate_kernel(spec, cfg, caps))
 
+    def test_cooperative_exchange_respects_capability_and_budget(self) -> None:
+        caps = HardwareCapabilities(supports_tle_smem=True)
+        spec = TransformSpec(kind="leaf_c2c", length=210, dtype="complex128")
+        cfg = select_config(caps, spec, overrides={"twiddle_mode": "compute"})
+        self.assertEqual((cfg.algorithm, cfg.exchange), ("coop_smem", "tle_smem"))
+        artifact = generate_kernel(spec, cfg, caps)
+        self._assert_triton_source_hygiene(artifact.source, cfg)
+        self._check_phase_products(artifact)
+        self.assertNotIn("tl.gather(", artifact.source)
+        self.assertNotIn("tl.join(", artifact.source)
+        self.assertEqual(select_config(HardwareCapabilities(), spec).algorithm, "ct2d_register")
+        small_smem = HardwareCapabilities(supports_tle_smem=True, max_shared_memory_bytes=1024)
+        self.assertEqual(select_config(small_smem, spec).algorithm, "ct2d_register")
+        with self.assertRaisesRegex(ValueError, "shared-memory budget"):
+            generate_kernel(spec, cfg, small_smem)
+        fallback = select_config(caps, spec, mode="fallback")
+        self._assert_triton_source_hygiene(generate_kernel(spec, fallback, caps).source, fallback)
+
     def test_legality_negative_cases_rejected(self) -> None:
         npu_caps = capabilities_from_device({"backend": "npu", "device_arch": "910b"})
         with self.assertRaises(ValueError):
@@ -787,7 +824,7 @@ class TestV2ArchitectureGates(unittest.TestCase):
             select_config(
                 cuda_caps,
                 TransformSpec(kind="leaf_c2c", length=15),
-                overrides={"algorithm": "dit_register", "twiddle_mode": "table"},
+                overrides={"algorithm": "dit_register", "exchange": "register_permute", "twiddle_mode": "table"},
             )
         # wave_dif illegal when supports_wave_gather=False
         maca_caps = capabilities_from_device({"backend": "maca", "device_arch": "102"})
@@ -847,6 +884,43 @@ class TestV2Slice1Numerical(unittest.TestCase):
             tol,
             f"failed {art.kernel_name} (in_place={in_place}, idist={idist}, odist={odist}): err={err}",
         )
+
+    def test_thread_local_transforms_and_tail_pack(self) -> None:
+        caps = HardwareCapabilities(warp_size=64)
+        for n, dtype, direction, in_place in itertools.product(
+            (1, 7, 14, 16), ("complex64", "complex128"), ("forward", "inverse"), (False, True),
+        ):
+            with self.subTest(n=n, dtype=dtype, direction=direction, in_place=in_place):
+                spec = TransformSpec(kind="leaf_c2c", length=n, dtype=dtype, direction=direction)
+                cfg = select_config(caps, spec, overrides={"batch_pack": 4})
+                self.assertEqual(cfg.algorithm, "thread_local")
+                source = generate_kernel(spec, cfg, caps).source
+                for op in ("gather", "permute", "reshape", "split", "join", "debug_barrier"):
+                    self.assertNotIn(f"tl.{op}(", source)
+                if n == 16:
+                    self.assertIn("= _fwd_rad16_b1(", source)
+                self._verify_leaf(
+                    caps=caps, spec=spec, cfg=cfg, batch=5, in_place=in_place,
+                    in_dist=n + 2, out_dist=n + (2 if in_place else 4),
+                )
+
+    def test_coop_smem_transforms_and_tail_pack(self) -> None:
+        caps = HardwareCapabilities(supports_tle_smem=True, max_shared_memory_bytes=131072)
+        for n, dtype, direction, in_place in itertools.product(
+            (16, 64, 100, 210, 360, 1024, 2048), ("complex64", "complex128"),
+            ("forward", "inverse"), (False, True),
+        ):
+            with self.subTest(n=n, dtype=dtype, direction=direction, in_place=in_place):
+                spec = TransformSpec(kind="leaf_c2c", length=n, dtype=dtype, direction=direction)
+                cfg = OptimizationConfig(
+                    algorithm="coop_smem", exchange="tle_smem",
+                    io_mode="packed_u64" if dtype == "complex64" and in_place else "scalar",
+                    twiddle_mode="table" if in_place else "compute", batch_pack=2,
+                )
+                self._verify_leaf(
+                    caps=caps, spec=spec, cfg=cfg, batch=3, in_place=in_place,
+                    in_dist=n + 2, out_dist=n + (2 if in_place else 4),
+                )
 
     def test_ct2d_register_transforms_and_tail_pack(self) -> None:
         caps = HardwareCapabilities()
