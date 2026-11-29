@@ -48,6 +48,7 @@ def _parse_env_overrides() -> dict[str, Any]:
     }
     int_map = {
         "FLAGFFT_V2_OPT_BATCH_PACK": "batch_pack",
+        "FLAGFFT_V2_OPT_INNER_PACK": "inner_pack",
         "FLAGFFT_V2_OPT_SMEM_BUFFERS": "smem_buffers",
         "FLAGFFT_V2_OPT_BLOCK_SIZE": "block_size",
         "FLAGFFT_V2_OPT_TILE_SIZE": "tile_size",
@@ -141,7 +142,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--spec-json", required=True, help="JSON TransformSpec payload")
     parser.add_argument("--device-json", required=True, help="JSON device capabilities payload")
     parser.add_argument("--out-dir", required=True, help="Output cache directory")
-    parser.add_argument("--mode", choices=("auto", "slice1", "fallback"), default="auto")
+    parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "fallback"), default="auto")
     parser.add_argument("--overrides-json", default="", help="Optional JSON OptimizationConfig overrides")
     parser.add_argument("--compile-script", default="", help="Optional standalone compile script")
     args = parser.parse_args(argv)

@@ -1441,5 +1441,99 @@ class TestV2UniversalFallbackPipelines(unittest.TestCase):
             self.assertEqual(meta["warp_size"], 64)
 
 
+class TestV2Slice2Numerical(unittest.TestCase):
+    @staticmethod
+    def _launch(artifact, spec, src, dst, grid, count, in_dist, out_dist):
+        args = [_SimPointer(src), _SimPointer(dst)]
+        if artifact.requires_root_table:
+            args.append(_SimPointer(_build_roots_flat(spec.length, spec.direction)))
+        _run_simulated_kernel(artifact.source, artifact.kernel_name, grid,
+                              *args, count, in_dist, out_dist)
+
+    def test_fused_fourstep(self):
+        batch = 3
+        for (n1, n2), dtype, direction in itertools.product(
+            ((16, 16), (15, 17)), ("complex64", "complex128"), ("forward", "inverse")
+        ):
+            with self.subTest(n1=n1, n2=n2, dtype=dtype, direction=direction):
+                n = n1 * n2
+                values = _random_complex_batch(batch, n)
+                values[0] = [complex(k == 13) for k in range(n)]
+                values[1] = [complex(math.cos(2 * math.pi * 7 * k / n),
+                                     math.sin(2 * math.pi * 7 * k / n)) for k in range(n)]
+                expected = [_naive_dft_1d(x, direction) for x in values]
+                caps = HardwareCapabilities(supports_packed_u64_io=dtype == "complex64")
+                axes = [
+                    TransformSpec("leaf_c2c", length, direction, dtype,
+                                  n1=n1, n2=n2, io_layout=layout, batch_hint=batch * count)
+                    for length, count, layout in ((n1, n2, "fourstep_row"),
+                                                  (n2, n1, "fourstep_col"))
+                ]
+                kernels = [generate_kernel(spec, select_config(caps, spec), caps) for spec in axes]
+                if dtype == "complex128":
+                    TestV2ArchitectureGates()._check_phase_products(kernels[0])
+                for inplace in (False, True):
+                    src = _pack_complex_flat(values, n)
+                    dst = src if inplace else [0.0] * len(src)
+                    scratch = [0.0] * (batch * 2 * n)
+                    for axis, kernel, a, b, count in zip(
+                        axes, kernels, (src, scratch), (scratch, dst), (n2, n1)
+                    ):
+                        blocks = (count + kernel.batch_per_block - 1) // kernel.batch_per_block
+                        self._launch(kernel, axis, a, b, (blocks, batch, 1), count, n, n)
+                    self.assertLess(_max_rel_error(_unpack_complex_flat(dst, batch, n, n), expected),
+                                    2e-6 if dtype == "complex64" else 2e-12)
+
+    def test_packed_real_independent_oracles_and_padded_inplace(self):
+        batch = 3
+        for n, dtype, shared in itertools.product(
+            (16, 30, 64, 210), ("complex64", "complex128"), (False, True)
+        ):
+            with self.subTest(n=n, dtype=dtype, shared=shared):
+                m = n // 2
+                caps = HardwareCapabilities(supports_tle_smem=shared)
+                specs = [
+                    TransformSpec("leaf_c2c", m, direction, dtype, batch_hint=batch,
+                                  real_boundary=f"packed_{boundary}")
+                    for direction, boundary in (("forward", "r2c"), ("inverse", "c2r"))
+                ]
+                fwd, inv = [generate_kernel(s, select_config(caps, s), caps) for s in specs]
+                atol = 2e-6 if dtype == "complex64" else 2e-12
+                rows = [[z.real for z in row] for row in _random_complex_batch(batch, n)]
+                expected = [_naive_dft_1d(row, "forward")[:m + 1] for row in rows]
+                half = _random_complex_batch(batch, m + 1, seed=987)
+                for row in half:
+                    row[0], row[m] = row[0].real, row[m].real
+                full = [row + [z.conjugate() for z in row[1:m][::-1]] for row in half]
+                inverse = [_naive_dft_1d(row, "inverse") for row in full]
+                sentinel = 345.25
+                for inplace in (False, True):
+                    dist = n + 2 if inplace else n
+                    x = [v for row in rows for v in (row + [sentinel] * (dist - n))]
+                    out = x if inplace else [0.0] * (batch * (n + 2))
+                    x.extend([sentinel, sentinel])
+                    if out is not x:
+                        out.extend([sentinel, sentinel])
+                    blocks = (batch + fwd.batch_per_block - 1) // fwd.batch_per_block
+                    self._launch(fwd, specs[0], x, out, (blocks, 1, 1), batch, dist, m + 1)
+                    self.assertLess(_max_rel_error(
+                        _unpack_complex_flat(out, batch, m + 1, m + 1), expected), atol)
+                    self.assertEqual(out[-2:], [sentinel, sentinel])
+                    for spectrum, oracle in (
+                        (_pack_complex_flat(half, m + 1), inverse),
+                        (out[:batch * (n + 2)], [[n * x for x in r] for r in rows]),
+                    ):
+                        spectrum.extend([sentinel, sentinel])
+                        real = spectrum if inplace else [0.0] * (batch * dist) + [sentinel] * 2
+                        pad = [real[b * dist + n:(b + 1) * dist] for b in range(batch)]
+                        blocks = (batch + inv.batch_per_block - 1) // inv.batch_per_block
+                        self._launch(inv, specs[1], spectrum, real, (blocks, 1, 1), batch, m + 1, dist)
+                        result = [real[b * dist:b * dist + n] for b in range(batch)]
+                        self.assertLess(_max_rel_error(result, oracle), atol)
+                        self.assertEqual(real[-2:], [sentinel, sentinel])
+                        self.assertEqual([real[b * dist + n:(b + 1) * dist]
+                                          for b in range(batch)], pad)
+
+
 if __name__ == "__main__":
     unittest.main()

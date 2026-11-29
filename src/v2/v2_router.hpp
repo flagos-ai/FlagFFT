@@ -26,6 +26,7 @@ enum class V2Mode {
   Off,       // Bypass V2 completely (pure dev baseline for A/B comparison)
   Auto,      // Route qualified strangler slices (currently Slice 1) to V2; rest -> dev
   Slice1,    // Explicit Slice 1 (1D C2C/Z2Z Leaf) -> V2; rest -> dev
+  Slice2,    // Slice 1 plus fused 1D FourStep and packed even-length Real
   Fallback,  // Route ALL supported 1D/2D/3D plans through V2 universal fallback
 };
 

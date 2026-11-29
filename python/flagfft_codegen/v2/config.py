@@ -140,6 +140,10 @@ def choose_ct2d_split(length: int) -> tuple[int, int] | None:
     return a, b
 
 
+IoLayout = Literal["contiguous", "fourstep_row", "fourstep_col"]
+RealBoundary = Literal["none", "packed_r2c", "packed_c2r"]
+
+
 @dataclass(frozen=True)
 class TransformSpec:
     """Mathematical and layout specification of a single V2 kernel."""
@@ -158,6 +162,8 @@ class TransformSpec:
     conv_length: int = 0
     apply_twiddle: bool = False
     batch_hint: int = 1
+    io_layout: IoLayout = "contiguous"
+    real_boundary: RealBoundary = "none"
 
     def __post_init__(self) -> None:
         if self.direction not in ("forward", "inverse"):
@@ -197,9 +203,20 @@ class OptimizationConfig:
     num_stages: int = 1
     reorder_output_in_wave: bool = False
     wave_radix: int = 0
-    use_pfa: bool = True
+    use_pfa: bool = True  # Allow PFA when the axis factors are coprime.
+    io_layout: IoLayout = "contiguous"
+    real_boundary: RealBoundary = "none"
+    inner_pack: int = 1
     smem_buffers: int = 2
     swizzle_smem: bool = False
+
+    @property
+    def leaf_pack(self) -> int:
+        return self.batch_pack if self.io_layout == "contiguous" else self.inner_pack
+
+    def pfa_active(self, spec: TransformSpec) -> bool:
+        split = choose_ct2d_split(spec.length) if self.algorithm == "ct2d_register" else None
+        return self.use_pfa and split is not None and math.gcd(*split) == 1
 
     @property
     def fingerprint(self) -> str:
@@ -300,6 +317,26 @@ def validate_config(
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
+    if cfg.io_layout not in ("contiguous", "fourstep_row", "fourstep_col"):
+        raise ValueError(f"invalid IO layout: {cfg.io_layout}")
+    if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r"):
+        raise ValueError(f"invalid real boundary: {cfg.real_boundary}")
+    if not is_power_of_two(cfg.inner_pack):
+        raise ValueError(f"inner_pack must be a positive power of two, got {cfg.inner_pack}")
+    if cfg.io_layout != "contiguous":
+        axis = spec.n1 if cfg.io_layout == "fourstep_row" else spec.n2
+        if spec.kind != "leaf_c2c" or axis != spec.length or min(spec.n1, spec.n2) < 2:
+            raise ValueError("a FourStep layout requires both dimensions and a matching leaf axis")
+        if cfg.real_boundary != "none" or cfg.batch_pack != 1:
+            raise ValueError("FourStep leaves pack inner transforms and require complex IO")
+    elif cfg.inner_pack != 1:
+        raise ValueError("inner packing requires a FourStep axis")
+    if cfg.real_boundary != "none":
+        direction = "forward" if cfg.real_boundary == "packed_r2c" else "inverse"
+        if spec.kind != "leaf_c2c" or spec.direction != direction:
+            raise ValueError("packed real boundary requires a leaf with matching direction")
+    if cfg.algorithm == "direct" and (cfg.io_layout != "contiguous" or cfg.real_boundary != "none"):
+        raise ValueError("fused boundaries require a butterfly leaf")
     if cfg.num_warps not in caps.legal_num_warps():
         raise ValueError(
             f"illegal num_warps={cfg.num_warps} for legal_num_warps={caps.legal_num_warps()}"
@@ -345,7 +382,7 @@ def validate_config(
                 raise ValueError("coop_smem requires one or two shared-memory buffers")
             if cfg.swizzle_smem and (not caps.supports_smem_swizzle or not is_power_of_two(spec.length)):
                 raise ValueError("shared-memory swizzling requires support and a power-of-two length")
-            if cooperative_smem_bytes(spec, cfg.batch_pack, len(factors), cfg.smem_buffers) > caps.max_shared_memory_bytes:
+            if cooperative_smem_bytes(spec, cfg.leaf_pack, len(factors) + (cfg.real_boundary == "packed_r2c"), cfg.smem_buffers) > caps.max_shared_memory_bytes:
                 raise ValueError("coop_smem buffers exceed the device shared-memory budget")
         elif cfg.algorithm == "wave_dif":
             if not caps.is_simt or not caps.supports_wave_gather:
@@ -436,7 +473,7 @@ def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
     *,
-    mode: Literal["fallback", "slice1", "auto"] = "auto",
+    mode: Literal["fallback", "slice1", "slice2", "auto"] = "auto",
     overrides: Mapping[str, Any] | None = None,
 ) -> OptimizationConfig:
     """Capability- and problem-feature-driven optimization selector.
@@ -450,6 +487,33 @@ def select_config(
     else:
         cfg = _select_optimized(caps, spec)
 
+    cfg = replace(cfg, io_layout=spec.io_layout, real_boundary=spec.real_boundary)
+    if spec.io_layout != "contiguous":
+        # Neighboring transforms share a CTA. Their pack is independent of the
+        # number of actual batches in the launch.
+        axis_contiguous = spec.io_layout == "fourstep_col"
+        other = spec.n1 if axis_contiguous else spec.n2
+        footprint = cfg.block_size * spec.complex_bytes
+        pack = min(8 if not axis_contiguous else 4, next_power_of_two(other))
+        while pack > 1 and pack * footprint > 32768:
+            pack //= 2
+        if cfg.algorithm == "thread_local":
+            pack = min(cfg.batch_pack, next_power_of_two(other))
+        if cfg.algorithm == "coop_smem":
+            factors = cooperative_radices(spec.length)
+            while pack > 1 and cooperative_smem_bytes(
+                spec, pack, len(factors), cfg.smem_buffers
+            ) > caps.max_shared_memory_bytes:
+                pack //= 2
+        cfg = replace(cfg, batch_pack=1, inner_pack=pack)
+    if spec.real_boundary == "packed_r2c":
+        if cfg.algorithm == "wave_dif":
+            cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)
+        if cfg.algorithm == "coop_smem" and cooperative_smem_bytes(
+            spec, cfg.batch_pack, len(cooperative_radices(spec.length)) + 1, cfg.smem_buffers
+        ) > caps.max_shared_memory_bytes:
+            cfg = replace(cfg, algorithm="dif_register", exchange="register_permute",
+                          twiddle_mode="table")
     if mode != "fallback" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
