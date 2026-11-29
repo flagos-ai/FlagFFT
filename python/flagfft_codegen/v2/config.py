@@ -449,10 +449,8 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             # Radix-4 DIF reduces twiddle operations and works cleanly for
             # larger transforms and FP64 where register pressure dominates.
             use_dif = spec.length >= 256 or spec.dtype == "complex128"
-            max_elems = (
-                caps.register_file_bytes_per_thread * caps.warp_size * 4
-                // (4 * spec.complex_bytes)
-            )
+            register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
+            max_elems = register_bytes_per_wave // spec.complex_bytes
             batch_pack = _choose_batch_pack(
                 caps,
                 spec,
@@ -460,16 +458,23 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 max_pack=16 if caps.is_simt else 1,
             )
             total_elems = batch_pack * spec.length
-            wanted_warps = 1 if not caps.is_simt else max(1, total_elems // (caps.warp_size * 4))
-            num_warps = _clamp_warps(caps, wanted_warps)
+            wanted_warps = 1
+            if caps.is_simt:
+                # A compact CTA limits cross-wave layout exchanges. Widen it when
+                # the live tile exceeds the conservative per-wave register estimate.
+                compact_warps = max(1, 128 // caps.warp_size)
+                tile_warps = total_elems // (caps.warp_size * 4)
+                byte_budget = 2 * register_bytes_per_wave
+                need_warps = (total_elems * spec.complex_bytes + byte_budget - 1) // byte_budget
+                wanted_warps = max(need_warps, min(compact_warps, tile_warps))
             return OptimizationConfig(
                 algorithm="dif_register" if use_dif else "dit_register",
                 exchange="register_permute",
                 io_mode=io_mode,
-                twiddle_mode="table" if use_dif or spec.dtype == "complex128" else twiddle_mode,
+                twiddle_mode="recurrence" if use_dif and spec.dtype == "complex64" else "table",
                 batch_pack=batch_pack,
                 block_size=spec.length,
-                num_warps=num_warps,
+                num_warps=_clamp_warps(caps, wanted_warps),
                 num_stages=caps.preferred_num_stages,
             )
 
@@ -477,17 +482,23 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         split = choose_ct2d_split(spec.length)
         if split is not None:
             a, b = split
-            tile_elements = next_power_of_two(a) * next_power_of_two(b)
+            p_a, p_b = next_power_of_two(a), next_power_of_two(b)
+            tile_elements = p_a * p_b
+            register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
             batch_pack = _choose_batch_pack(
                 caps, spec,
                 max_elements_per_block=max(
                     spec.length,
-                    caps.register_file_bytes_per_thread * caps.warp_size
-                    // (spec.complex_bytes * 2) * spec.length // tile_elements,
+                    register_bytes_per_wave // (spec.complex_bytes * 2) * spec.length // tile_elements,
                 ),
                 max_pack=4 if caps.is_simt else 1,
             )
-            wanted_warps = max(1, batch_pack * tile_elements // (caps.warp_size * 4)) if caps.is_simt else 1
+            live_bytes = batch_pack * tile_elements * spec.complex_bytes * 2
+            wanted_warps = (live_bytes + register_bytes_per_wave - 1) // register_bytes_per_wave
+            # Scalar vectors that fill at least half a wave benefit from CT's
+            # unit-stride loading and storing. Packed IO and sparse vectors
+            # favor PFA's elimination of the inter-axis root lookup.
+            use_pfa = io_mode == "packed_u64" or 2 * max(p_a, p_b) < caps.warp_size
             return OptimizationConfig(
                 algorithm="ct2d_register",
                 exchange="register_permute",
@@ -497,6 +508,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 block_size=tile_elements,
                 num_warps=_clamp_warps(caps, wanted_warps),
                 num_stages=caps.preferred_num_stages,
+                use_pfa=use_pfa,
             )
 
         # 4. Thread-local register mixed-radix leaf (arbitrary factorized N <= 64)
