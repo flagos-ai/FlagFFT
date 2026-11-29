@@ -1,0 +1,1447 @@
+// Copyright 2026 FlagOS Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#include "v2/v2_router.hpp"
+
+#include <array>
+#include <cerrno>
+#include <cmath>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <fcntl.h>
+#include <iomanip>
+#include <nlohmann/json.hpp>
+#include <sstream>
+#include <stdexcept>
+#include <sys/file.h>
+#include <unistd.h>
+#include <unordered_map>
+
+#if defined(BACKEND_MACA)
+#include "triton_jit/jit_utils.h"
+#endif
+
+namespace flagfft::v2 {
+namespace {
+
+using json = nlohmann::json;
+
+bool is_pow2(int64_t n) {
+  return n > 0 && (n & (n - 1)) == 0;
+}
+
+std::vector<int64_t> factorize_v2(int64_t n) {
+  if (n <= 1) return {};
+  static constexpr int64_t kRadices[] = {16, 8, 4, 2, 19, 17, 15, 13, 12, 11, 10, 9, 7, 6, 5, 3};
+  int64_t rem = n;
+  std::vector<int64_t> factors;
+  for (int64_t r : kRadices) {
+    while (rem % r == 0) {
+      factors.push_back(r);
+      rem /= r;
+    }
+  }
+  if (rem != 1) return {};
+  return factors;
+}
+
+std::pair<int64_t, int64_t> choose_balanced_four_step_split(int64_t n) {
+  int64_t best_n1 = 0;
+  int64_t best_n2 = 0;
+  int64_t best_diff = n;
+  for (int64_t d = 2; d * d <= n; ++d) {
+    if (n % d != 0) continue;
+    int64_t q = n / d;
+    if (factorize_v2(d).empty() || factorize_v2(q).empty()) continue;
+    int64_t diff = std::abs(q - d);
+    if (diff < best_diff) {
+      best_diff = diff;
+      best_n1 = d;
+      best_n2 = q;
+    }
+  }
+  return {best_n1, best_n2};
+}
+
+std::string python_executable_v2() {
+  const char *override_path = std::getenv("FLAGFFT_PYTHON");
+  if (override_path != nullptr && std::strlen(override_path) > 0) {
+    return override_path;
+  }
+  return "python3";
+}
+
+std::string fnv_hash_hex(const std::string &payload) {
+  constexpr uint64_t prime = 1099511628211ULL;
+  uint64_t h1 = 14695981039346656037ULL;
+  uint64_t h2 = 7809847782465536322ULL;
+  for (unsigned char b : payload) {
+    h1 = (h1 ^ b) * prime;
+    h2 = (h2 ^ b) * prime;
+  }
+  std::ostringstream oss;
+  oss << std::hex << std::setfill('0') << std::setw(16) << h1 << std::setw(16) << h2;
+  return oss.str();
+}
+
+std::string run_capture_stdout(const std::string &command) {
+  std::array<char, 4096> buf {};
+  std::string out;
+  FILE *pipe = popen(command.c_str(), "r");
+  if (pipe == nullptr) {
+    throw std::runtime_error("V2 codegen failed to start: " + command);
+  }
+  while (fgets(buf.data(), static_cast<int>(buf.size()), pipe) != nullptr) {
+    out += buf.data();
+  }
+  const int status = pclose(pipe);
+  if (status != 0) {
+    std::ostringstream msg;
+    msg << "V2 codegen command exited with " << status << ": " << command << "\n" << out;
+    throw std::runtime_error(msg.str());
+  }
+  return out;
+}
+
+class FileLock {
+ public:
+  explicit FileLock(const std::filesystem::path &path) {
+    std::filesystem::create_directories(path.parent_path());
+    fd_ = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
+    if (fd_ < 0) {
+      throw std::runtime_error("V2 cannot open cache lock " + path.string());
+    }
+    while (flock(fd_, LOCK_EX) != 0) {
+      if (errno == EINTR) continue;
+      close(fd_);
+      throw std::runtime_error("V2 cannot acquire cache lock " + path.string());
+    }
+  }
+  ~FileLock() {
+    if (fd_ >= 0) {
+      flock(fd_, LOCK_UN);
+      close(fd_);
+    }
+  }
+  FileLock(const FileLock &) = delete;
+  FileLock &operator=(const FileLock &) = delete;
+
+ private:
+  int fd_ = -1;
+};
+
+struct V2CompiledKernel {
+  std::shared_ptr<JitKernel> kernel;
+  int64_t block_size = 128;
+  int64_t tile_size = 16;
+  bool requires_root_table = false;
+  std::string config_summary;
+};
+
+struct V2CacheState {
+  std::mutex mutex;
+  std::unordered_map<std::string, V2CompiledKernel> kernels;
+};
+
+V2CacheState &v2_cache() {
+  static V2CacheState *state = new V2CacheState();
+  return *state;
+}
+
+std::string env_overrides_fingerprint() {
+  static constexpr const char *kEnvKeys[] = {
+      "FLAGFFT_V2_OPT_ALGORITHM",
+      "FLAGFFT_V2_OPT_EXCHANGE",
+      "FLAGFFT_V2_OPT_IO_MODE",
+      "FLAGFFT_V2_OPT_TWIDDLE_MODE",
+      "FLAGFFT_V2_OPT_BATCH_PACK",
+      "FLAGFFT_V2_OPT_BLOCK_SIZE",
+      "FLAGFFT_V2_OPT_TILE_SIZE",
+      "FLAGFFT_V2_OPT_NUM_WARPS",
+      "FLAGFFT_V2_OPT_NUM_STAGES",
+      "FLAGFFT_V2_OPT_REORDER_WAVE",
+  };
+  std::ostringstream oss;
+  for (const char *k : kEnvKeys) {
+    if (const char *v = std::getenv(k)) {
+      oss << k << "=" << v << ";";
+    }
+  }
+  return oss.str();
+}
+
+std::string build_device_json(const std::string &device_arch) {
+  json dev = json::parse(adaptor::device_capabilities_json());
+  dev["target_triple"] = adaptor::triton_target(device_arch);
+  const int64_t max_blocks = adaptor::max_launch_blocks();
+  if (max_blocks > 0) {
+    dev["max_launch_blocks"] = max_blocks;
+  }
+  return dev.dump();
+}
+
+V2CompiledKernel compile_v2_kernel(const json &spec_json,
+                                   const std::string &device_arch,
+                                   V2Mode mode) {
+  const std::string mode_str = mode == V2Mode::Fallback ? "fallback" : "auto";
+  const std::string device_json = build_device_json(device_arch);
+  const std::string spec_str = spec_json.dump();
+  const std::string cache_key =
+      "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" + env_overrides_fingerprint();
+
+  auto &cache = v2_cache();
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.kernels.find(cache_key);
+    if (it != cache.kernels.end()) {
+      return it->second;
+    }
+  }
+
+  const auto out_dir = default_cache_dir();
+  const std::string lock_id = fnv_hash_hex(cache_key);
+  FileLock file_lock(out_dir / ".locks" / ("v2_" + lock_id + ".lock"));
+
+  {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.kernels.find(cache_key);
+    if (it != cache.kernels.end()) {
+      return it->second;
+    }
+  }
+
+  std::ostringstream cmd;
+  cmd << shell_quote(python_executable_v2())
+      << " -m flagfft_codegen.v2.cli"
+      << " --spec-json " << shell_quote(spec_str)
+      << " --device-json " << shell_quote(device_json)
+      << " --out-dir " << shell_quote(out_dir.string())
+      << " --mode " << shell_quote(mode_str);
+#if defined(BACKEND_MACA)
+  cmd << " --compile-script "
+      << shell_quote((triton_jit::get_script_dir() / "standalone_compile.py").string());
+#endif
+
+  const std::string stdout_json = run_capture_stdout(cmd.str());
+  const json meta = json::parse(stdout_json);
+
+  auto kernel = std::make_shared<JitKernel>();
+  kernel->kernel_name = meta.at("kernel_name").get<std::string>();
+  kernel->module_path = meta.at("module_path").get<std::string>();
+  kernel->signature = meta.at("signature").get<std::string>();
+  kernel->num_warps = meta.at("num_warps").get<int64_t>();
+  kernel->num_stages = meta.at("num_stages").get<int64_t>();
+  kernel->warp_size = meta.at("warp_size").get<int64_t>();
+  kernel->batch_per_block = meta.at("batch_per_block").get<int64_t>();
+  kernel->profile_id = meta.at("profile_id").get<std::string>();
+#if defined(BACKEND_MACA)
+  if (meta.contains("binary_dir")) {
+    kernel->binary_dir = meta.at("binary_dir").get<std::string>();
+  }
+#endif
+  kernel->compile();
+
+  const json &cfg = meta.at("config");
+  std::ostringstream summary;
+  summary << "alg=" << cfg.at("algorithm").get<std::string>()
+          << ",exch=" << cfg.at("exchange").get<std::string>()
+          << ",io=" << cfg.at("io_mode").get<std::string>()
+          << ",tw=" << cfg.at("twiddle_mode").get<std::string>()
+          << ",pack=" << cfg.at("batch_pack").get<int64_t>()
+          << ",warps=" << cfg.at("num_warps").get<int64_t>();
+
+  V2CompiledKernel result;
+  result.kernel = std::move(kernel);
+  result.block_size = meta.at("block_size").get<int64_t>();
+  result.tile_size = meta.at("tile_size").get<int64_t>();
+  result.requires_root_table = meta.at("requires_root_table").get<bool>();
+  result.config_summary = summary.str();
+
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  auto [it, inserted] = cache.kernels.emplace(cache_key, result);
+  return inserted ? result : it->second;
+}
+
+DeviceAllocation build_root_table(int64_t length, const std::string &direction, const std::string &dtype) {
+  const double sign = direction == "inverse" ? 1.0 : -1.0;
+  if (dtype == "complex128") {
+    std::vector<double> host(static_cast<std::size_t>(2 * length));
+    for (int64_t k = 0; k < length; ++k) {
+      const double angle = sign * 2.0 * kPi * static_cast<double>(k) / static_cast<double>(length);
+      host[static_cast<std::size_t>(2 * k)] = std::cos(angle);
+      host[static_cast<std::size_t>(2 * k + 1)] = std::sin(angle);
+    }
+    return DeviceAllocation::from_doubles(host);
+  }
+  std::vector<float> host(static_cast<std::size_t>(2 * length));
+  for (int64_t k = 0; k < length; ++k) {
+    const double angle = sign * 2.0 * kPi * static_cast<double>(k) / static_cast<double>(length);
+    host[static_cast<std::size_t>(2 * k)] = static_cast<float>(std::cos(angle));
+    host[static_cast<std::size_t>(2 * k + 1)] = static_cast<float>(std::sin(angle));
+  }
+  return DeviceAllocation::from_floats(host);
+}
+
+int64_t complex_bytes_for(const std::string &dtype) {
+  return dtype == "complex128" ? 16 : 8;
+}
+
+int64_t real_bytes_for(const std::string &dtype) {
+  return dtype == "complex128" ? 8 : 4;
+}
+
+inline constexpr int64_t kV2MaxGridYZ = 65535;
+
+// ---------------------------------------------------------------------------
+// Composable V2 CompiledRawNode Implementations
+// ---------------------------------------------------------------------------
+
+class V2IdentityNode final : public CompiledRawNode {
+ public:
+  V2IdentityNode(int64_t elem_bytes) : elem_bytes_(elem_bytes) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    if (input == output) return FLAGFFT_SUCCESS;
+    const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : 1;
+    const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : 1;
+    if (in_dist == 1 && out_dist == 1) {
+      adaptor::copy_device_to_device(output, input, static_cast<std::size_t>(ctx.batch * elem_bytes_),
+                                     ctx.stream);
+    } else {
+      for (int64_t b = 0; b < ctx.batch; ++b) {
+        adaptor::copy_device_to_device(output + b * out_dist * elem_bytes_,
+                                       input + b * in_dist * elem_bytes_,
+                                       static_cast<std::size_t>(elem_bytes_), ctx.stream);
+      }
+    }
+    return FLAGFFT_SUCCESS;
+  }
+
+  std::string describe() const override { return "V2Identity(n=1)"; }
+  bool is_single_kernel() const override { return true; }
+
+ private:
+  int64_t elem_bytes_;
+};
+
+class V2LeafNode final : public CompiledRawNode {
+ public:
+  V2LeafNode(int64_t length,
+             std::string dtype,
+             V2CompiledKernel compiled,
+             DeviceAllocation roots)
+      : length_(length),
+        dtype_(std::move(dtype)),
+        compiled_(std::move(compiled)),
+        roots_(std::move(roots)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
+      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
+      const int64_t elem_bytes = complex_bytes_for(dtype_);
+      const int64_t pack = std::max<int64_t>(1, compiled_.kernel->batch_per_block);
+      const int64_t max_blocks = std::max<int64_t>(1, adaptor::max_launch_blocks());
+      const int64_t batch_limit = std::max<int64_t>(1, pack * max_blocks);
+
+      for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit) {
+        const int64_t chunk = std::min(batch_limit, ctx.batch - offset);
+        const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
+        const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
+        std::vector<JitKernelArg> args;
+        args.push_back(JitKernelArg::device(in_ptr));
+        args.push_back(JitKernelArg::device(out_ptr));
+        if (compiled_.requires_root_table) {
+          args.push_back(JitKernelArg::device(roots_.get()));
+        }
+        args.push_back(JitKernelArg::i32(static_cast<int32_t>(chunk)));
+        args.push_back(JitKernelArg::i64(in_dist));
+        args.push_back(JitKernelArg::i64(out_dist));
+        compiled_.kernel->launch(ctx.stream, args, ceil_div(chunk, pack), 1, 1);
+      }
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] Leaf execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2Leaf(n=" << length_ << ", " << compiled_.config_summary
+        << ", kernel=" << compiled_.kernel->kernel_name << ")";
+    return oss.str();
+  }
+
+  bool is_single_kernel() const override { return true; }
+
+ private:
+  int64_t length_;
+  std::string dtype_;
+  V2CompiledKernel compiled_;
+  DeviceAllocation roots_;
+};
+
+class V2StockhamNode final : public CompiledRawNode {
+ public:
+  struct Stage {
+    int64_t radix = 0;
+    int64_t span = 0;
+    V2CompiledKernel compiled;
+  };
+
+  V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, DeviceAllocation roots)
+      : length_(length),
+        dtype_(std::move(dtype)),
+        stages_(std::move(stages)),
+        roots_(std::move(roots)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      const int64_t elem_bytes = complex_bytes_for(dtype_);
+      const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
+      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
+      const std::size_t bytes = static_cast<std::size_t>(ctx.batch * length_ * elem_bytes);
+      {
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        if (scratch_a_.size() < bytes) scratch_a_.allocate(bytes);
+        if (stages_.size() > 1 && scratch_b_.size() < bytes) scratch_b_.allocate(bytes);
+      }
+      adaptor::DevicePtr cur_in = input;
+      int64_t cur_in_dist = in_dist;
+      for (std::size_t s = 0; s < stages_.size(); ++s) {
+        const bool last = (s + 1 == stages_.size());
+        adaptor::DevicePtr cur_out =
+            last ? output : ((s % 2 == 0) ? scratch_a_.get() : scratch_b_.get());
+        if (last && cur_out == cur_in) {
+          // Ensure out-of-place stage when single-stage in-place
+          cur_out = scratch_a_.get();
+        }
+        const int64_t cur_out_dist = last && cur_out == output ? out_dist : length_;
+        const auto &st = stages_[s];
+        const int64_t m = length_ / st.radix;
+        const int64_t total_bf = ctx.batch * m;
+        const int64_t grid_x = ceil_div(total_bf, st.compiled.block_size);
+        std::vector<JitKernelArg> args;
+        args.push_back(JitKernelArg::device(cur_in));
+        args.push_back(JitKernelArg::device(cur_out));
+        if (st.compiled.requires_root_table) {
+          args.push_back(JitKernelArg::device(roots_.get()));
+        }
+        args.push_back(JitKernelArg::i32(static_cast<int32_t>(ctx.batch)));
+        args.push_back(JitKernelArg::i64(cur_in_dist));
+        args.push_back(JitKernelArg::i64(cur_out_dist));
+        st.compiled.kernel->launch(ctx.stream, args, grid_x, 1, 1);
+
+        if (last && cur_out != output) {
+          if (out_dist == length_) {
+            adaptor::copy_device_to_device(output, cur_out, bytes, ctx.stream);
+          } else {
+            for (int64_t b = 0; b < ctx.batch; ++b) {
+              adaptor::copy_device_to_device(output + b * out_dist * elem_bytes,
+                                             cur_out + b * length_ * elem_bytes,
+                                             static_cast<std::size_t>(length_ * elem_bytes),
+                                             ctx.stream);
+            }
+          }
+        }
+        cur_in = cur_out;
+        cur_in_dist = cur_out_dist;
+      }
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] Stockham execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2Stockham(n=" << length_ << ", stages=" << stages_.size() << ")";
+    return oss.str();
+  }
+
+ private:
+  int64_t length_;
+  std::string dtype_;
+  std::vector<Stage> stages_;
+  DeviceAllocation roots_;
+  mutable std::mutex scratch_mutex_;
+  mutable DeviceAllocation scratch_a_;
+  mutable DeviceAllocation scratch_b_;
+};
+
+class V2FourStepNode final : public CompiledRawNode {
+ public:
+  V2FourStepNode(int64_t n1,
+                 int64_t n2,
+                 std::string dtype,
+                 std::shared_ptr<CompiledRawNode> row_fft,
+                 std::shared_ptr<CompiledRawNode> col_fft,
+                 V2CompiledKernel twiddle_transpose,
+                 V2CompiledKernel final_transpose)
+      : n1_(n1),
+        n2_(n2),
+        dtype_(std::move(dtype)),
+        row_fft_(std::move(row_fft)),
+        col_fft_(std::move(col_fft)),
+        twiddle_transpose_(std::move(twiddle_transpose)),
+        final_transpose_(std::move(final_transpose)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      // Standard Four-Step decomposition of length N = n1 * n2:
+      // View input x[n1, n2] -> transpose (n1,n2)->(n2,n1) -> FFT length n1 (batch*n2)
+      // -> twiddle_transpose (n2,n1)->(n1,n2) -> FFT length n2 (batch*n1)
+      // -> transpose (n1,n2)->(n2,n1) (natural output order).
+      const int64_t n = n1_ * n2_;
+      const int64_t elem_bytes = complex_bytes_for(dtype_);
+      const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : n;
+      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : n;
+      const std::size_t bytes = static_cast<std::size_t>(ctx.batch * n * elem_bytes);
+      {
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        if (buf_a_.size() < bytes) buf_a_.allocate(bytes);
+        if (buf_b_.size() < bytes) buf_b_.allocate(bytes);
+      }
+      // Step 1: Transpose (n1, n2) -> (n2, n1) using final_transpose_ (plain n1 x n2 -> n2 x n1)
+      {
+        const int64_t t = final_transpose_.tile_size;
+        std::vector<JitKernelArg> args = {
+            JitKernelArg::device(input),
+            JitKernelArg::device(buf_a_.get()),
+            JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+            JitKernelArg::i64(in_dist),
+            JitKernelArg::i64(n),
+        };
+        final_transpose_.kernel->launch(ctx.stream, args, ceil_div(n1_, t), ceil_div(n2_, t),
+                                        ctx.batch);
+      }
+      // Step 2: FFT along n1 (batch * n2 transforms)
+      {
+        RawExecutionContext sub {ctx.request, ctx.stream, ctx.batch * n2_, n1_, n1_};
+        auto res = row_fft_->execute(buf_a_.get(), buf_a_.get(), sub);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      // Step 3: Multiply Four-Step twiddle W_N^{sign * r * c} and transpose (n2, n1) -> (n1, n2)
+      {
+        const int64_t t = twiddle_transpose_.tile_size;
+        std::vector<JitKernelArg> args = {
+            JitKernelArg::device(buf_a_.get()),
+            JitKernelArg::device(buf_b_.get()),
+            JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+            JitKernelArg::i64(n),
+            JitKernelArg::i64(n),
+        };
+        twiddle_transpose_.kernel->launch(ctx.stream, args, ceil_div(n2_, t), ceil_div(n1_, t),
+                                          ctx.batch);
+      }
+      // Step 4: FFT along n2 (batch * n1 transforms)
+      {
+        RawExecutionContext sub {ctx.request, ctx.stream, ctx.batch * n1_, n2_, n2_};
+        auto res = col_fft_->execute(buf_b_.get(), buf_b_.get(), sub);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      // Step 5: Final transpose (n1, n2) -> (n2, n1) to natural order
+      {
+        const int64_t t = final_transpose_.tile_size;
+        std::vector<JitKernelArg> args = {
+            JitKernelArg::device(buf_b_.get()),
+            JitKernelArg::device(output),
+            JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+            JitKernelArg::i64(n),
+            JitKernelArg::i64(out_dist),
+        };
+        final_transpose_.kernel->launch(ctx.stream, args, ceil_div(n1_, t), ceil_div(n2_, t),
+                                        ctx.batch);
+      }
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] FourStep execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2FourStep(n=" << (n1_ * n2_) << "=" << n1_ << "x" << n2_
+        << ", row=" << row_fft_->describe() << ", col=" << col_fft_->describe() << ")";
+    return oss.str();
+  }
+
+ private:
+  int64_t n1_;
+  int64_t n2_;
+  std::string dtype_;
+  std::shared_ptr<CompiledRawNode> row_fft_;
+  std::shared_ptr<CompiledRawNode> col_fft_;
+  V2CompiledKernel twiddle_transpose_;
+  V2CompiledKernel final_transpose_;
+  mutable std::mutex scratch_mutex_;
+  mutable DeviceAllocation buf_a_;
+  mutable DeviceAllocation buf_b_;
+};
+
+class V2BluesteinNode final : public CompiledRawNode {
+ public:
+  V2BluesteinNode(int64_t length,
+                  int64_t conv_length,
+                  std::string direction,
+                  std::string dtype,
+                  std::shared_ptr<CompiledRawNode> child_fwd,
+                  std::shared_ptr<CompiledRawNode> child_inv,
+                  V2CompiledKernel prepare,
+                  V2CompiledKernel pointwise,
+                  V2CompiledKernel finish)
+      : length_(length),
+        conv_length_(conv_length),
+        direction_(std::move(direction)),
+        dtype_(std::move(dtype)),
+        child_fwd_(std::move(child_fwd)),
+        child_inv_(std::move(child_inv)),
+        prepare_(std::move(prepare)),
+        pointwise_(std::move(pointwise)),
+        finish_(std::move(finish)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      ensure_b_fft(ctx);
+      const int64_t elem_bytes = complex_bytes_for(dtype_);
+      const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
+      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
+      const int64_t chunk_max = std::max<int64_t>(1, std::min(ctx.batch, kBluesteinMaxBatchChunk));
+      const std::size_t buf_bytes = static_cast<std::size_t>(chunk_max * conv_length_ * elem_bytes);
+      {
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        if (work_a_.size() < buf_bytes) work_a_.allocate(buf_bytes);
+      }
+
+      for (int64_t offset = 0; offset < ctx.batch; offset += chunk_max) {
+        const int64_t chunk = std::min(chunk_max, ctx.batch - offset);
+        const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
+        const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
+        // 1. Prepare padded chirped sequence
+        {
+          std::vector<JitKernelArg> args = {
+              JitKernelArg::device(in_ptr),
+              JitKernelArg::device(work_a_.get()),
+              JitKernelArg::i32(static_cast<int32_t>(chunk)),
+              JitKernelArg::i64(in_dist),
+              JitKernelArg::i64(conv_length_),
+          };
+          prepare_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, prepare_.block_size),
+                                  chunk, 1);
+        }
+        // 2. Forward FFT of length M
+        {
+          RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
+          auto res = child_fwd_->execute(work_a_.get(), work_a_.get(), sub);
+          if (res != FLAGFFT_SUCCESS) return res;
+        }
+        // 3. Pointwise multiply with B_fft
+        {
+          std::vector<JitKernelArg> args = {
+              JitKernelArg::device(work_a_.get()),
+              JitKernelArg::device(b_fft_.get()),
+              JitKernelArg::device(work_a_.get()),
+              JitKernelArg::i32(static_cast<int32_t>(chunk)),
+          };
+          pointwise_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, pointwise_.block_size),
+                                    chunk, 1);
+        }
+        // 4. Inverse FFT of length M
+        {
+          RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
+          auto res = child_inv_->execute(work_a_.get(), work_a_.get(), sub);
+          if (res != FLAGFFT_SUCCESS) return res;
+        }
+        // 5. Finish (scale 1/M and multiply chirp)
+        {
+          std::vector<JitKernelArg> args = {
+              JitKernelArg::device(work_a_.get()),
+              JitKernelArg::device(out_ptr),
+              JitKernelArg::i32(static_cast<int32_t>(chunk)),
+              JitKernelArg::i64(conv_length_),
+              JitKernelArg::i64(out_dist),
+          };
+          finish_.kernel->launch(ctx.stream, args, ceil_div(length_, finish_.block_size), chunk, 1);
+        }
+      }
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] Bluestein execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2Bluestein(n=" << length_ << ", conv=" << conv_length_
+        << ", child=" << child_fwd_->describe() << ")";
+    return oss.str();
+  }
+
+ private:
+  void ensure_b_fft(const RawExecutionContext &ctx) const {
+    std::lock_guard<std::mutex> lock(b_mutex_);
+    if (b_ready_) return;
+    // b[0] = 1, b[k] = b[M - k] = W_{2N}^{-sign * k^2} for 1 <= k < N
+    const double neg_sign = direction_ == "inverse" ? -1.0 : 1.0;
+    if (dtype_ == "complex128") {
+      std::vector<double> host(static_cast<std::size_t>(2 * conv_length_), 0.0);
+      host[0] = 1.0;
+      for (int64_t k = 1; k < length_; ++k) {
+        const int64_t k2 = (k * k) % (2 * length_);
+        const double angle = neg_sign * kPi * static_cast<double>(k2) / static_cast<double>(length_);
+        const double cr = std::cos(angle);
+        const double ci = std::sin(angle);
+        host[static_cast<std::size_t>(2 * k)] = cr;
+        host[static_cast<std::size_t>(2 * k + 1)] = ci;
+        host[static_cast<std::size_t>(2 * (conv_length_ - k))] = cr;
+        host[static_cast<std::size_t>(2 * (conv_length_ - k) + 1)] = ci;
+      }
+      b_fft_ = DeviceAllocation::from_doubles(host);
+    } else {
+      std::vector<float> host(static_cast<std::size_t>(2 * conv_length_), 0.0f);
+      host[0] = 1.0f;
+      for (int64_t k = 1; k < length_; ++k) {
+        const int64_t k2 = (k * k) % (2 * length_);
+        const double angle = neg_sign * kPi * static_cast<double>(k2) / static_cast<double>(length_);
+        const float cr = static_cast<float>(std::cos(angle));
+        const float ci = static_cast<float>(std::sin(angle));
+        host[static_cast<std::size_t>(2 * k)] = cr;
+        host[static_cast<std::size_t>(2 * k + 1)] = ci;
+        host[static_cast<std::size_t>(2 * (conv_length_ - k))] = cr;
+        host[static_cast<std::size_t>(2 * (conv_length_ - k) + 1)] = ci;
+      }
+      b_fft_ = DeviceAllocation::from_floats(host);
+    }
+    RawExecutionContext sub {ctx.request, ctx.stream, 1, conv_length_, conv_length_};
+    if (child_fwd_->execute(b_fft_.get(), b_fft_.get(), sub) != FLAGFFT_SUCCESS) {
+      throw std::runtime_error("failed to precompute V2 Bluestein b_fft");
+    }
+    b_ready_ = true;
+  }
+
+  int64_t length_;
+  int64_t conv_length_;
+  std::string direction_;
+  std::string dtype_;
+  std::shared_ptr<CompiledRawNode> child_fwd_;
+  std::shared_ptr<CompiledRawNode> child_inv_;
+  V2CompiledKernel prepare_;
+  V2CompiledKernel pointwise_;
+  V2CompiledKernel finish_;
+  mutable std::mutex b_mutex_;
+  mutable bool b_ready_ = false;
+  mutable DeviceAllocation b_fft_;
+  mutable std::mutex scratch_mutex_;
+  mutable DeviceAllocation work_a_;
+};
+
+class V2Real1DNode final : public CompiledRawNode {
+ public:
+  V2Real1DNode(int64_t length,
+               bool inverse,
+               std::string dtype,
+               V2CompiledKernel pre_kernel,
+               std::shared_ptr<CompiledRawNode> complex_fft,
+               V2CompiledKernel post_kernel)
+      : length_(length),
+        inverse_(inverse),
+        dtype_(std::move(dtype)),
+        pre_kernel_(std::move(pre_kernel)),
+        complex_fft_(std::move(complex_fft)),
+        post_kernel_(std::move(post_kernel)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      const int64_t half = length_ / 2 + 1;
+      const int64_t default_in = inverse_ ? half : length_;
+      const int64_t default_out = inverse_ ? length_ : half;
+      const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : default_in;
+      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : default_out;
+      const std::size_t bytes =
+          static_cast<std::size_t>(ctx.batch * length_ * complex_bytes_for(dtype_));
+      {
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        if (scratch_.size() < bytes) scratch_.allocate(bytes);
+      }
+      // 1. Pre-boundary (real->complex or hermitian expand), chunked by kV2MaxGridYZ
+      {
+        const int64_t in_elem_bytes = inverse_ ? complex_bytes_for(dtype_) : real_bytes_for(dtype_);
+        const int64_t c_bytes = complex_bytes_for(dtype_);
+        const int64_t grid_x = ceil_div(length_, pre_kernel_.block_size);
+        for (int64_t off = 0; off < ctx.batch; off += kV2MaxGridYZ) {
+          const int64_t chunk = std::min(kV2MaxGridYZ, ctx.batch - off);
+          std::vector<JitKernelArg> args = {
+              JitKernelArg::device(input + off * in_dist * in_elem_bytes),
+              JitKernelArg::device(scratch_.get() + off * length_ * c_bytes),
+              JitKernelArg::i32(static_cast<int32_t>(chunk)),
+              JitKernelArg::i64(in_dist),
+              JitKernelArg::i64(length_),
+          };
+          pre_kernel_.kernel->launch(ctx.stream, args, grid_x, chunk, 1);
+        }
+      }
+      // 2. Full complex 1D FFT
+      {
+        RawExecutionContext sub {ctx.request, ctx.stream, ctx.batch, length_, length_};
+        auto res = complex_fft_->execute(scratch_.get(), scratch_.get(), sub);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      // 3. Post-boundary (half-pack or complex->real), chunked by kV2MaxGridYZ
+      {
+        const int64_t post_len = inverse_ ? length_ : half;
+        const int64_t out_elem_bytes = inverse_ ? real_bytes_for(dtype_) : complex_bytes_for(dtype_);
+        const int64_t c_bytes = complex_bytes_for(dtype_);
+        const int64_t grid_x = ceil_div(post_len, post_kernel_.block_size);
+        for (int64_t off = 0; off < ctx.batch; off += kV2MaxGridYZ) {
+          const int64_t chunk = std::min(kV2MaxGridYZ, ctx.batch - off);
+          std::vector<JitKernelArg> args = {
+              JitKernelArg::device(scratch_.get() + off * length_ * c_bytes),
+              JitKernelArg::device(output + off * out_dist * out_elem_bytes),
+              JitKernelArg::i32(static_cast<int32_t>(chunk)),
+              JitKernelArg::i64(length_),
+              JitKernelArg::i64(out_dist),
+          };
+          post_kernel_.kernel->launch(ctx.stream, args, grid_x, chunk, 1);
+        }
+      }
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] Real1D execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2Real1D(" << (inverse_ ? "c2r" : "r2c") << ", n=" << length_
+        << ", child=" << complex_fft_->describe() << ")";
+    return oss.str();
+  }
+
+ private:
+  int64_t length_;
+  bool inverse_;
+  std::string dtype_;
+  V2CompiledKernel pre_kernel_;
+  std::shared_ptr<CompiledRawNode> complex_fft_;
+  V2CompiledKernel post_kernel_;
+  mutable std::mutex scratch_mutex_;
+  mutable DeviceAllocation scratch_;
+};
+
+class V2TwoDimNode final : public CompiledRawNode {
+ public:
+  V2TwoDimNode(int64_t n0,
+               int64_t n1,
+               bool real_fwd,
+               bool real_inv,
+               std::string dtype,
+               std::shared_ptr<CompiledRawNode> row_plan,
+               std::shared_ptr<CompiledRawNode> col_plan,
+               V2CompiledKernel t_rc,
+               V2CompiledKernel t_cr)
+      : n0_(n0),
+        n1_(n1),
+        n1_spec_((real_fwd || real_inv) ? (n1 / 2 + 1) : n1),
+        real_fwd_(real_fwd),
+        real_inv_(real_inv),
+        dtype_(std::move(dtype)),
+        row_plan_(std::move(row_plan)),
+        col_plan_(std::move(col_plan)),
+        t_rc_(std::move(t_rc)),
+        t_cr_(std::move(t_cr)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      const int64_t spec_elems = n0_ * n1_spec_;
+      const std::size_t bytes =
+          static_cast<std::size_t>(ctx.batch * spec_elems * complex_bytes_for(dtype_));
+      {
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        if (buf_a_.size() < bytes) buf_a_.allocate(bytes);
+        if (buf_b_.size() < bytes) buf_b_.allocate(bytes);
+      }
+
+      if (real_inv_) {
+        // C2R/Z2D: transpose (n0, half_n1)->(half_n1, n0) -> col IFFT(n0) ->
+        // transpose (half_n1, n0)->(n0, half_n1) -> row C2R(n1)
+        const int64_t t1 = t_rc_.tile_size;
+        t_rc_.kernel->launch(ctx.stream,
+                             {JitKernelArg::device(input), JitKernelArg::device(buf_a_.get()),
+                              JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+                              JitKernelArg::i64(spec_elems), JitKernelArg::i64(spec_elems)},
+                             ceil_div(n0_, t1), ceil_div(n1_spec_, t1), ctx.batch);
+        RawExecutionContext col_ctx {ctx.request, ctx.stream, ctx.batch * n1_spec_, n0_, n0_};
+        auto res = col_plan_->execute(buf_a_.get(), buf_a_.get(), col_ctx);
+        if (res != FLAGFFT_SUCCESS) return res;
+        const int64_t t2 = t_cr_.tile_size;
+        t_cr_.kernel->launch(ctx.stream,
+                             {JitKernelArg::device(buf_a_.get()), JitKernelArg::device(buf_b_.get()),
+                              JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+                              JitKernelArg::i64(spec_elems), JitKernelArg::i64(spec_elems)},
+                             ceil_div(n1_spec_, t2), ceil_div(n0_, t2), ctx.batch);
+        RawExecutionContext row_ctx {ctx.request, ctx.stream, ctx.batch * n0_, n1_spec_, n1_};
+        return row_plan_->execute(buf_b_.get(), output, row_ctx);
+      }
+
+      // C2C/Z2Z/R2C/D2Z: row FFT(n1) -> transpose (n0, n1_spec)->(n1_spec, n0) ->
+      // col FFT(n0) -> transpose (n1_spec, n0)->(n0, n1_spec)
+      {
+        RawExecutionContext row_ctx {ctx.request, ctx.stream, ctx.batch * n0_, n1_, n1_spec_};
+        auto res = row_plan_->execute(input, buf_a_.get(), row_ctx);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      {
+        const int64_t t1 = t_rc_.tile_size;
+        t_rc_.kernel->launch(ctx.stream,
+                             {JitKernelArg::device(buf_a_.get()), JitKernelArg::device(buf_b_.get()),
+                              JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+                              JitKernelArg::i64(spec_elems), JitKernelArg::i64(spec_elems)},
+                             ceil_div(n0_, t1), ceil_div(n1_spec_, t1), ctx.batch);
+      }
+      {
+        RawExecutionContext col_ctx {ctx.request, ctx.stream, ctx.batch * n1_spec_, n0_, n0_};
+        auto res = col_plan_->execute(buf_b_.get(), buf_b_.get(), col_ctx);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      {
+        const int64_t t2 = t_cr_.tile_size;
+        t_cr_.kernel->launch(ctx.stream,
+                             {JitKernelArg::device(buf_b_.get()), JitKernelArg::device(output),
+                              JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+                              JitKernelArg::i64(spec_elems), JitKernelArg::i64(spec_elems)},
+                             ceil_div(n1_spec_, t2), ceil_div(n0_, t2), ctx.batch);
+      }
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] 2D execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2TwoDim(n=" << n0_ << "x" << n1_ << ", row=" << row_plan_->describe()
+        << ", col=" << col_plan_->describe() << ")";
+    return oss.str();
+  }
+
+ private:
+  int64_t n0_;
+  int64_t n1_;
+  int64_t n1_spec_;
+  bool real_fwd_;
+  bool real_inv_;
+  std::string dtype_;
+  std::shared_ptr<CompiledRawNode> row_plan_;
+  std::shared_ptr<CompiledRawNode> col_plan_;
+  V2CompiledKernel t_rc_;
+  V2CompiledKernel t_cr_;
+  mutable std::mutex scratch_mutex_;
+  mutable DeviceAllocation buf_a_;
+  mutable DeviceAllocation buf_b_;
+};
+
+class V2ThreeDimNode final : public CompiledRawNode {
+ public:
+  V2ThreeDimNode(int64_t n0,
+                 int64_t n1,
+                 int64_t n2,
+                 bool real_fwd,
+                 bool real_inv,
+                 std::string dtype,
+                 std::shared_ptr<CompiledRawNode> n2_plan,
+                 std::shared_ptr<CompiledRawNode> n1_plan,
+                 std::shared_ptr<CompiledRawNode> n0_plan,
+                 V2CompiledKernel rot_a,
+                 V2CompiledKernel rot_b,
+                 V2CompiledKernel rot_c)
+      : n0_(n0),
+        n1_(n1),
+        n2_(n2),
+        n2_spec_((real_fwd || real_inv) ? (n2 / 2 + 1) : n2),
+        real_fwd_(real_fwd),
+        real_inv_(real_inv),
+        dtype_(std::move(dtype)),
+        n2_plan_(std::move(n2_plan)),
+        n1_plan_(std::move(n1_plan)),
+        n0_plan_(std::move(n0_plan)),
+        rot_a_(std::move(rot_a)),
+        rot_b_(std::move(rot_b)),
+        rot_c_(std::move(rot_c)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      // Three cyclic 201 rotations:
+      // (n0, n1, n2s) --rot_a--> (n2s, n0, n1) --rot_b--> (n1, n2s, n0) --rot_c--> (n0, n1, n2s)
+      const int64_t total = n0_ * n1_ * n2_spec_;
+      const std::size_t bytes =
+          static_cast<std::size_t>(ctx.batch * total * complex_bytes_for(dtype_));
+      {
+        std::lock_guard<std::mutex> lock(scratch_mutex_);
+        if (buf_a_.size() < bytes) buf_a_.allocate(bytes);
+        if (buf_b_.size() < bytes) buf_b_.allocate(bytes);
+      }
+
+      auto launch_rot = [&](const V2CompiledKernel &k, adaptor::DevicePtr src,
+                            adaptor::DevicePtr dst) {
+        k.kernel->launch(ctx.stream,
+                         {JitKernelArg::device(src), JitKernelArg::device(dst),
+                          JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
+                          JitKernelArg::i64(total), JitKernelArg::i64(total)},
+                         ceil_div(total, k.block_size), ctx.batch, 1);
+      };
+
+      if (real_inv_) {
+        launch_rot(rot_a_, input, buf_a_.get());
+        RawExecutionContext c1 {ctx.request, ctx.stream, ctx.batch * n2_spec_ * n0_, n1_, n1_};
+        auto res = n1_plan_->execute(buf_a_.get(), buf_a_.get(), c1);
+        if (res != FLAGFFT_SUCCESS) return res;
+        launch_rot(rot_b_, buf_a_.get(), buf_b_.get());
+        RawExecutionContext c0 {ctx.request, ctx.stream, ctx.batch * n1_ * n2_spec_, n0_, n0_};
+        res = n0_plan_->execute(buf_b_.get(), buf_b_.get(), c0);
+        if (res != FLAGFFT_SUCCESS) return res;
+        launch_rot(rot_c_, buf_b_.get(), buf_a_.get());
+        RawExecutionContext c2 {ctx.request, ctx.stream, ctx.batch * n0_ * n1_, n2_spec_, n2_};
+        return n2_plan_->execute(buf_a_.get(), output, c2);
+      }
+
+      {
+        RawExecutionContext c2 {ctx.request, ctx.stream, ctx.batch * n0_ * n1_, n2_, n2_spec_};
+        auto res = n2_plan_->execute(input, buf_a_.get(), c2);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      launch_rot(rot_a_, buf_a_.get(), buf_b_.get());
+      {
+        RawExecutionContext c1 {ctx.request, ctx.stream, ctx.batch * n2_spec_ * n0_, n1_, n1_};
+        auto res = n1_plan_->execute(buf_b_.get(), buf_b_.get(), c1);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      launch_rot(rot_b_, buf_b_.get(), buf_a_.get());
+      {
+        RawExecutionContext c0 {ctx.request, ctx.stream, ctx.batch * n1_ * n2_spec_, n0_, n0_};
+        auto res = n0_plan_->execute(buf_a_.get(), buf_a_.get(), c0);
+        if (res != FLAGFFT_SUCCESS) return res;
+      }
+      launch_rot(rot_c_, buf_a_.get(), output);
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] 3D execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2ThreeDim(n=" << n0_ << "x" << n1_ << "x" << n2_
+        << ", n2=" << n2_plan_->describe() << ", n1=" << n1_plan_->describe()
+        << ", n0=" << n0_plan_->describe() << ")";
+    return oss.str();
+  }
+
+ private:
+  int64_t n0_;
+  int64_t n1_;
+  int64_t n2_;
+  int64_t n2_spec_;
+  bool real_fwd_;
+  bool real_inv_;
+  std::string dtype_;
+  std::shared_ptr<CompiledRawNode> n2_plan_;
+  std::shared_ptr<CompiledRawNode> n1_plan_;
+  std::shared_ptr<CompiledRawNode> n0_plan_;
+  V2CompiledKernel rot_a_;
+  V2CompiledKernel rot_b_;
+  V2CompiledKernel rot_c_;
+  mutable std::mutex scratch_mutex_;
+  mutable DeviceAllocation buf_a_;
+  mutable DeviceAllocation buf_b_;
+};
+
+// ---------------------------------------------------------------------------
+// Recursive V2 1D Complex / Real Plan Builders
+// ---------------------------------------------------------------------------
+
+std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
+                                                       const std::string &direction,
+                                                       const std::string &dtype,
+                                                       const std::string &device_arch,
+                                                       int64_t batch_hint,
+                                                       V2Mode mode) {
+  if (length == 1) {
+    return std::make_shared<V2IdentityNode>(complex_bytes_for(dtype));
+  }
+  const auto factors = factorize_v2(length);
+
+  // 1. Single-CTA Leaf (Slice 1 target: power-of-2 <= 2048 or mixed-radix <= 64)
+  if ((is_pow2(length) && length <= 2048) || (!factors.empty() && length <= 64)) {
+    json spec = {
+        {"kind", "leaf_c2c"},
+        {"length", length},
+        {"direction", direction},
+        {"dtype", dtype},
+        {"factors", factors},
+        {"batch_hint", batch_hint},
+    };
+    auto compiled = compile_v2_kernel(spec, device_arch, mode);
+    DeviceAllocation roots;
+    if (compiled.requires_root_table) {
+      roots = build_root_table(length, direction, dtype);
+    }
+    return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots));
+  }
+
+  // 2. Multi-stage Stockham for moderate factorized lengths (<= 4096)
+  if (!factors.empty() && length <= 4096) {
+    std::vector<V2StockhamNode::Stage> stages;
+    int64_t span = 1;
+    bool need_roots = false;
+    for (int64_t r : factors) {
+      json spec = {
+          {"kind", "stockham_stage"},
+          {"length", length},
+          {"direction", direction},
+          {"dtype", dtype},
+          {"stage_radix", r},
+          {"stage_span", span},
+          {"batch_hint", batch_hint},
+      };
+      auto compiled = compile_v2_kernel(spec, device_arch, mode);
+      need_roots = need_roots || compiled.requires_root_table;
+      stages.push_back({r, span, std::move(compiled)});
+      span *= r;
+    }
+    DeviceAllocation roots;
+    if (need_roots) {
+      roots = build_root_table(length, direction, dtype);
+    }
+    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(roots));
+  }
+
+  // 3. Large factorized lengths (> 4096): balanced FourStep decomposition
+  if (!factors.empty()) {
+    const auto [n1, n2] = choose_balanced_four_step_split(length);
+    if (n1 > 1 && n2 > 1) {
+      auto row_fft = compile_v2_1d_complex(n1, direction, dtype, device_arch, batch_hint * n2, mode);
+      auto col_fft = compile_v2_1d_complex(n2, direction, dtype, device_arch, batch_hint * n1, mode);
+      json tw_spec = {
+          {"kind", "four_step_twiddle_transpose"},
+          {"length", length},
+          {"direction", direction},
+          {"dtype", dtype},
+          {"n1", n2},
+          {"n2", n1},
+          {"apply_twiddle", true},
+          {"batch_hint", batch_hint},
+      };
+      json tr_spec = {
+          {"kind", "transpose2d"},
+          {"length", length},
+          {"direction", direction},
+          {"dtype", dtype},
+          {"n1", n1},
+          {"n2", n2},
+          {"apply_twiddle", false},
+          {"batch_hint", batch_hint},
+      };
+      auto tw_t = compile_v2_kernel(tw_spec, device_arch, mode);
+      auto tr = compile_v2_kernel(tr_spec, device_arch, mode);
+      return std::make_shared<V2FourStepNode>(n1, n2, dtype, std::move(row_fft), std::move(col_fft),
+                                              std::move(tw_t), std::move(tr));
+    }
+  }
+
+  // 4. Small unfactorizable / prime lengths (<= 128): DirectDFT
+  if (length <= kDirectDftMaxN) {
+    json spec = {
+        {"kind", "direct_dft"},
+        {"length", length},
+        {"direction", direction},
+        {"dtype", dtype},
+        {"batch_hint", batch_hint},
+    };
+    auto compiled = compile_v2_kernel(spec, device_arch, mode);
+    return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), DeviceAllocation {});
+  }
+
+  // 5. Large primes / arbitrary lengths (> 128): Universal Bluestein convolution
+  const int64_t conv_length = ceil_power_of_two(2 * length - 1);
+  auto child_fwd = compile_v2_1d_complex(conv_length, "forward", dtype, device_arch, batch_hint, mode);
+  auto child_inv = compile_v2_1d_complex(conv_length, "inverse", dtype, device_arch, batch_hint, mode);
+  auto prep = compile_v2_kernel(
+      {{"kind", "bluestein_prepare"},
+       {"length", length},
+       {"conv_length", conv_length},
+       {"direction", direction},
+       {"dtype", dtype},
+       {"batch_hint", batch_hint}},
+      device_arch, mode);
+  auto pw = compile_v2_kernel(
+      {{"kind", "bluestein_pointwise"},
+       {"length", conv_length},
+       {"conv_length", conv_length},
+       {"direction", direction},
+       {"dtype", dtype},
+       {"batch_hint", batch_hint}},
+      device_arch, mode);
+  auto fin = compile_v2_kernel(
+      {{"kind", "bluestein_finish"},
+       {"length", length},
+       {"conv_length", conv_length},
+       {"direction", direction},
+       {"dtype", dtype},
+       {"batch_hint", batch_hint}},
+      device_arch, mode);
+  return std::make_shared<V2BluesteinNode>(length, conv_length, direction, dtype,
+                                           std::move(child_fwd), std::move(child_inv),
+                                           std::move(prep), std::move(pw), std::move(fin));
+}
+
+std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
+                                                    bool inverse,
+                                                    const std::string &dtype,
+                                                    const std::string &device_arch,
+                                                    int64_t batch_hint,
+                                                    V2Mode mode) {
+  const std::string dir = inverse ? "inverse" : "forward";
+  auto pre = compile_v2_kernel(
+      {{"kind", inverse ? "c2r_hermitian_expand" : "real_to_complex"},
+       {"length", length},
+       {"direction", dir},
+       {"dtype", dtype},
+       {"batch_hint", batch_hint}},
+      device_arch, mode);
+  auto complex_fft = compile_v2_1d_complex(length, dir, dtype, device_arch, batch_hint, mode);
+  auto post = compile_v2_kernel(
+      {{"kind", inverse ? "complex_to_real" : "r2c_half_pack"},
+       {"length", length},
+       {"direction", dir},
+       {"dtype", dtype},
+       {"batch_hint", batch_hint}},
+      device_arch, mode);
+  return std::make_shared<V2Real1DNode>(length, inverse, dtype, std::move(pre),
+                                        std::move(complex_fft), std::move(post));
+}
+
+}  // namespace
+
+V2Mode current_v2_mode() {
+  const char *raw = std::getenv("FLAGFFT_V2_MODE");
+  if (raw == nullptr || std::strlen(raw) == 0) {
+    return V2Mode::Auto;
+  }
+  const std::string value(raw);
+  if (value == "off" || value == "0") return V2Mode::Off;
+  if (value == "auto") return V2Mode::Auto;
+  if (value == "slice1") return V2Mode::Slice1;
+  if (value == "fallback") return V2Mode::Fallback;
+  throw std::runtime_error("FLAGFFT_V2_MODE must be off, auto, slice1, or fallback");
+}
+
+std::string v2_mode_name(V2Mode mode) {
+  switch (mode) {
+    case V2Mode::Off:
+      return "off";
+    case V2Mode::Auto:
+      return "auto";
+    case V2Mode::Slice1:
+      return "slice1";
+    case V2Mode::Fallback:
+      return "fallback";
+  }
+  return "unknown";
+}
+
+bool is_slice1_eligible(const FlagFFTPlanDesc &desc) {
+  if (desc.rank != 1 || desc.n.size() != 1) return false;
+  if (desc.type != FLAGFFT_C2C && desc.type != FLAGFFT_Z2Z) return false;
+  if (desc.istride != 1 || desc.ostride != 1) return false;
+  const int64_t n = desc.n[0];
+  if (n <= 0) return false;
+  if (n == 1) return true;
+  if (is_pow2(n) && n <= 2048) return true;
+  return n <= 64 && !factorize_v2(n).empty();
+}
+
+std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
+                                                  const FFTRequest &forward_request,
+                                                  const FFTRequest & /*inverse_request*/) {
+  const V2Mode mode = current_v2_mode();
+  if (mode == V2Mode::Off) {
+    return std::nullopt;
+  }
+  if (desc.istride != 1 || desc.ostride != 1) {
+    return std::nullopt;
+  }
+  if (mode == V2Mode::Auto || mode == V2Mode::Slice1) {
+    if (!is_slice1_eligible(desc)) {
+      return std::nullopt;
+    }
+  }
+
+  const std::string dtype =
+      desc.precision == FlagFFTPrecision::Float64 ? "complex128" : "complex64";
+  const bool real_fwd = desc.type == FLAGFFT_R2C || desc.type == FLAGFFT_D2Z;
+  const bool real_inv = desc.type == FLAGFFT_C2R || desc.type == FLAGFFT_Z2D;
+
+  V2CompiledPlan out;
+  if (desc.rank == 1) {
+    const int64_t n = desc.n[0];
+    if (real_fwd) {
+      out.forward = compile_v2_1d_real(n, false, dtype, desc.device_arch, desc.batch, mode);
+    } else if (real_inv) {
+      out.inverse = compile_v2_1d_real(n, true, dtype, desc.device_arch, desc.batch, mode);
+    } else {
+      out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode);
+      out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode);
+    }
+    out.summary = "V2(rank=1,mode=" + v2_mode_name(mode) + ")";
+    return out;
+  }
+
+  if (desc.rank == 2) {
+    const int64_t n0 = desc.n[0];
+    const int64_t n1 = desc.n[1];
+    const int64_t n1_spec = (real_fwd || real_inv) ? (n1 / 2 + 1) : n1;
+    auto build_2d = [&](const std::string &dir) -> std::shared_ptr<CompiledRawNode> {
+      auto row = (real_fwd || real_inv)
+                     ? compile_v2_1d_real(n1, real_inv, dtype, desc.device_arch, desc.batch * n0,
+                                          mode)
+                     : compile_v2_1d_complex(n1, dir, dtype, desc.device_arch, desc.batch * n0,
+                                             mode);
+      auto col = compile_v2_1d_complex(n0, dir, dtype, desc.device_arch, desc.batch * n1_spec, mode);
+      auto t_rc = compile_v2_kernel({{"kind", "transpose2d"},
+                                     {"length", n0 * n1_spec},
+                                     {"direction", dir},
+                                     {"dtype", dtype},
+                                     {"n1", n0},
+                                     {"n2", n1_spec},
+                                     {"batch_hint", desc.batch}},
+                                    desc.device_arch, mode);
+      auto t_cr = compile_v2_kernel({{"kind", "transpose2d"},
+                                     {"length", n0 * n1_spec},
+                                     {"direction", dir},
+                                     {"dtype", dtype},
+                                     {"n1", n1_spec},
+                                     {"n2", n0},
+                                     {"batch_hint", desc.batch}},
+                                    desc.device_arch, mode);
+      return std::make_shared<V2TwoDimNode>(n0, n1, real_fwd, real_inv, dtype, std::move(row),
+                                            std::move(col), std::move(t_rc), std::move(t_cr));
+    };
+    if (real_fwd) {
+      out.forward = build_2d("forward");
+    } else if (real_inv) {
+      out.inverse = build_2d("inverse");
+    } else {
+      out.forward = build_2d("forward");
+      out.inverse = build_2d("inverse");
+    }
+    out.summary = "V2(rank=2,mode=" + v2_mode_name(mode) + ")";
+    return out;
+  }
+
+  if (desc.rank == 3) {
+    const int64_t n0 = desc.n[0];
+    const int64_t n1 = desc.n[1];
+    const int64_t n2 = desc.n[2];
+    const int64_t n2_spec = (real_fwd || real_inv) ? (n2 / 2 + 1) : n2;
+    auto build_3d = [&](const std::string &dir) -> std::shared_ptr<CompiledRawNode> {
+      auto p2 = (real_fwd || real_inv)
+                    ? compile_v2_1d_real(n2, real_inv, dtype, desc.device_arch,
+                                         desc.batch * n0 * n1, mode)
+                    : compile_v2_1d_complex(n2, dir, dtype, desc.device_arch,
+                                            desc.batch * n0 * n1, mode);
+      auto p1 = compile_v2_1d_complex(n1, dir, dtype, desc.device_arch,
+                                      desc.batch * n0 * n2_spec, mode);
+      auto p0 = compile_v2_1d_complex(n0, dir, dtype, desc.device_arch,
+                                      desc.batch * n1 * n2_spec, mode);
+      auto rot_a = compile_v2_kernel({{"kind", "transpose3d"},
+                                      {"length", n0 * n1 * n2_spec},
+                                      {"direction", dir},
+                                      {"dtype", dtype},
+                                      {"n0", n0},
+                                      {"n1", n1},
+                                      {"n2", n2_spec},
+                                      {"perm", "201"},
+                                      {"batch_hint", desc.batch}},
+                                     desc.device_arch, mode);
+      auto rot_b = compile_v2_kernel({{"kind", "transpose3d"},
+                                      {"length", n0 * n1 * n2_spec},
+                                      {"direction", dir},
+                                      {"dtype", dtype},
+                                      {"n0", n2_spec},
+                                      {"n1", n0},
+                                      {"n2", n1},
+                                      {"perm", "201"},
+                                      {"batch_hint", desc.batch}},
+                                     desc.device_arch, mode);
+      auto rot_c = compile_v2_kernel({{"kind", "transpose3d"},
+                                      {"length", n0 * n1 * n2_spec},
+                                      {"direction", dir},
+                                      {"dtype", dtype},
+                                      {"n0", n1},
+                                      {"n1", n2_spec},
+                                      {"n2", n0},
+                                      {"perm", "201"},
+                                      {"batch_hint", desc.batch}},
+                                     desc.device_arch, mode);
+      return std::make_shared<V2ThreeDimNode>(n0, n1, n2, real_fwd, real_inv, dtype, std::move(p2),
+                                              std::move(p1), std::move(p0), std::move(rot_a),
+                                              std::move(rot_b), std::move(rot_c));
+    };
+    if (real_fwd) {
+      out.forward = build_3d("forward");
+    } else if (real_inv) {
+      out.inverse = build_3d("inverse");
+    } else {
+      out.forward = build_3d("forward");
+      out.inverse = build_3d("inverse");
+    }
+    out.summary = "V2(rank=3,mode=" + v2_mode_name(mode) + ")";
+    return out;
+  }
+
+  (void)forward_request;
+  return std::nullopt;
+}
+
+void clear_v2_kernel_cache() {
+  auto &cache = v2_cache();
+  std::lock_guard<std::mutex> lock(cache.mutex);
+  cache.kernels.clear();
+}
+
+}  // namespace flagfft::v2

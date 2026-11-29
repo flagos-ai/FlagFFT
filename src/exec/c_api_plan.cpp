@@ -19,6 +19,7 @@
 #include "flagfft/tune_json.hpp"
 #include "flagfft/maca_tail_policy.hpp"
 #include "plan/rader_utils.hpp"
+#include "v2/v2_router.hpp"
 
 
 namespace flagfft {
@@ -96,6 +97,27 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     const BackendPerformanceScope performance_policy(adaptor::backend_name(), desc.device_arch, "complex64");
     auto plan = std::make_unique<FlagFFTPlan>();
     plan->desc = std::move(desc);
+
+    // Top-level V2 unified generator router: handles active strangler slices
+    // (Slice 1 by default) and full-V2 fallback mode; returns std::nullopt to
+    // fall through unchanged to the frozen dev path.
+    {
+      FFTRequest v2_fwd = request_from_desc(plan->desc, "forward");
+      FFTRequest v2_inv = request_from_desc(plan->desc, "inverse");
+      if (auto v2_plan = v2::try_compile_v2_plan(plan->desc, v2_fwd, v2_inv)) {
+        plan->executable.forward_request = std::move(v2_fwd);
+        plan->executable.inverse_request = std::move(v2_inv);
+        plan->executable.forward_problem_key = ProblemKey::from_request(plan->executable.forward_request);
+        plan->executable.inverse_problem_key = ProblemKey::from_request(plan->executable.inverse_request);
+        plan->executable.forward = std::move(v2_plan->forward);
+        plan->executable.inverse = std::move(v2_plan->inverse);
+        plan->state.initialized = true;
+        auto *handle = new flagfftPlan_t();
+        handle->impl = plan.release();
+        *out = handle;
+        return FLAGFFT_SUCCESS;
+      }
+    }
 
     PlanBuilder builder;
 

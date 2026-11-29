@@ -1,0 +1,502 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Problem specification, orthogonal optimization switches, and capability-driven selection.
+
+ZERO vendor or backend names appear in this module. Every decision is derived
+strictly from ``TransformSpec`` and ``HardwareCapabilities``.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+from dataclasses import asdict, dataclass, replace
+from typing import Any, Literal, Mapping
+
+from .capabilities import HardwareCapabilities
+
+SUPPORTED_CODELET_RADICES: tuple[int, ...] = (
+    2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 19
+)
+WAVE_LOCAL_RADICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+VALID_PERM_3D: tuple[str, ...] = ("021", "102", "120", "201", "210")
+
+KernelKindV2 = Literal[
+    "leaf_c2c",
+    "stockham_stage",
+    "direct_dft",
+    "four_step_twiddle_transpose",
+    "bluestein_prepare",
+    "bluestein_pointwise",
+    "bluestein_finish",
+    "real_to_complex",
+    "complex_to_real",
+    "r2c_half_pack",
+    "c2r_hermitian_expand",
+    "transpose2d",
+    "transpose3d",
+]
+
+AlgorithmMode = Literal["stockham", "dit_register", "dif_register", "wave_dif", "direct"]
+ExchangeMode = Literal["global_stage", "register_permute", "wave_gather"]
+IoMode = Literal["scalar", "packed_u64"]
+TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table"]
+
+
+def is_power_of_two(value: int) -> bool:
+    return value > 0 and (value & (value - 1)) == 0
+
+
+def next_power_of_two(value: int) -> int:
+    if value <= 1:
+        return 1
+    return 1 << (value - 1).bit_length()
+
+
+def factorize_radices(length: int) -> tuple[int, ...]:
+    """Factorize ``length`` into supported radices, preferring larger power-of-2 factors."""
+    if length < 1:
+        raise ValueError(f"invalid FFT length: {length}")
+    if length == 1:
+        return ()
+    rem = length
+    factors: list[int] = []
+    # Prefer power-of-2 radices 4/2 first for register-friendly stages, then
+    # descending supported mixed radices.
+    for radix in (16, 8, 4, 2, 19, 17, 15, 13, 12, 11, 10, 9, 7, 6, 5, 3):
+        while rem % radix == 0:
+            factors.append(radix)
+            rem //= radix
+    if rem != 1:
+        return ()
+    return tuple(factors)
+
+
+@dataclass(frozen=True)
+class TransformSpec:
+    """Mathematical and layout specification of a single V2 kernel."""
+
+    kind: KernelKindV2
+    length: int
+    direction: Literal["forward", "inverse"] = "forward"
+    dtype: Literal["complex64", "complex128"] = "complex64"
+    factors: tuple[int, ...] = ()
+    stage_radix: int = 0
+    stage_span: int = 0
+    n0: int = 0
+    n1: int = 0
+    n2: int = 0
+    perm: str = ""
+    conv_length: int = 0
+    apply_twiddle: bool = False
+    batch_hint: int = 1
+
+    def __post_init__(self) -> None:
+        if self.direction not in ("forward", "inverse"):
+            raise ValueError(f"invalid direction: {self.direction}")
+        if self.dtype not in ("complex64", "complex128"):
+            raise ValueError(f"invalid dtype: {self.dtype}")
+        if self.length <= 0:
+            raise ValueError(f"invalid length: {self.length}")
+        if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
+            raise ValueError(f"invalid 3D permutation: {self.perm!r}")
+
+    @property
+    def complex_bytes(self) -> int:
+        return 16 if self.dtype == "complex128" else 8
+
+    @property
+    def real_dtype_str(self) -> str:
+        return "tl.float64" if self.dtype == "complex128" else "tl.float32"
+
+    @property
+    def dtype_suffix(self) -> str:
+        return "f64" if self.dtype == "complex128" else "f32"
+
+
+@dataclass(frozen=True)
+class OptimizationConfig:
+    """Orthogonal optimization switches for the unified V2 Triton generator."""
+
+    algorithm: AlgorithmMode = "stockham"
+    exchange: ExchangeMode = "global_stage"
+    io_mode: IoMode = "scalar"
+    twiddle_mode: TwiddleMode = "compute"
+    batch_pack: int = 1
+    block_size: int = 128
+    tile_size: int = 16
+    num_warps: int = 4
+    num_stages: int = 1
+    reorder_output_in_wave: bool = False
+    wave_radix: int = 0
+
+    @property
+    def fingerprint(self) -> str:
+        payload = json.dumps(asdict(self), sort_keys=True).encode("utf-8")
+        return hashlib.sha256(payload).hexdigest()[:16]
+
+    def to_dict(self) -> dict[str, Any]:
+        return asdict(self)
+
+
+def _clamp_warps(caps: HardwareCapabilities, wanted: int) -> int:
+    legal = caps.legal_num_warps()
+    for candidate in legal:
+        if candidate >= wanted:
+            return candidate
+    return legal[-1]
+
+
+def fallback_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    """Deterministic, 100% standard-Triton conservative configuration.
+
+    Uses only portable ``tl.*`` operations (no fast_trig, no packed u64, no
+    wave gather, no host twiddle tables). Guaranteed legal on every backend.
+    """
+    if spec.dtype == "complex128" and not caps.supports_fp64:
+        raise ValueError("target hardware does not support FP64 complex128")
+
+    warps = _clamp_warps(caps, 4 if caps.is_simt else 1)
+    if spec.kind == "leaf_c2c":
+        if is_power_of_two(spec.length) and spec.length <= 2048:
+            return OptimizationConfig(
+                algorithm="dit_register",
+                exchange="register_permute",
+                io_mode="scalar",
+                twiddle_mode="compute",
+                batch_pack=1,
+                block_size=max(1, spec.length),
+                num_warps=warps,
+                num_stages=1,
+            )
+        if spec.length <= 32 and factorize_radices(spec.length):
+            return OptimizationConfig(
+                algorithm="dit_register",
+                exchange="register_permute",
+                io_mode="scalar",
+                twiddle_mode="compute",
+                batch_pack=16 if caps.is_simt else 8,
+                block_size=16 if caps.is_simt else 8,
+                num_warps=warps,
+                num_stages=1,
+            )
+        return OptimizationConfig(
+            algorithm="direct",
+            exchange="global_stage",
+            io_mode="scalar",
+            twiddle_mode="compute",
+            batch_pack=1,
+            block_size=min(256, max(16, next_power_of_two(spec.length))),
+            num_warps=warps,
+            num_stages=1,
+        )
+
+    if spec.kind == "stockham_stage":
+        return OptimizationConfig(
+            algorithm="stockham",
+            exchange="global_stage",
+            io_mode="scalar",
+            twiddle_mode="compute",
+            batch_pack=1,
+            block_size=128 if caps.is_simt else 64,
+            num_warps=warps,
+            num_stages=1,
+        )
+
+    if spec.kind == "direct_dft":
+        return OptimizationConfig(
+            algorithm="direct",
+            exchange="global_stage",
+            io_mode="scalar",
+            twiddle_mode="compute",
+            batch_pack=1,
+            block_size=max(16, next_power_of_two(spec.length)),
+            num_warps=warps,
+            num_stages=1,
+        )
+
+    if spec.kind in ("four_step_twiddle_transpose", "transpose2d", "transpose3d"):
+        return OptimizationConfig(
+            algorithm="stockham",
+            exchange="global_stage",
+            io_mode="scalar",
+            twiddle_mode="compute",
+            batch_pack=1,
+            tile_size=16,
+            block_size=16,
+            num_warps=warps,
+            num_stages=1,
+        )
+
+    # Pointwise / real / bluestein auxiliary kernels
+    return OptimizationConfig(
+        algorithm="stockham",
+        exchange="global_stage",
+        io_mode="scalar",
+        twiddle_mode="compute",
+        batch_pack=1,
+        block_size=256 if caps.is_simt else 128,
+        num_warps=warps,
+        num_stages=1,
+    )
+
+
+def validate_config(
+    caps: HardwareCapabilities,
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> None:
+    """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
+    if spec.dtype == "complex128" and not caps.supports_fp64:
+        raise ValueError("complex128 requested on hardware without FP64 support")
+    if cfg.num_warps not in caps.legal_num_warps():
+        raise ValueError(
+            f"illegal num_warps={cfg.num_warps} for legal_num_warps={caps.legal_num_warps()}"
+        )
+    if cfg.batch_pack < 1 or not is_power_of_two(cfg.batch_pack):
+        raise ValueError(f"batch_pack must be a positive power of two, got {cfg.batch_pack}")
+    if cfg.block_size < 1 or not is_power_of_two(cfg.block_size):
+        raise ValueError(f"block_size must be a positive power of two, got {cfg.block_size}")
+    if cfg.tile_size < 1 or not is_power_of_two(cfg.tile_size):
+        raise ValueError(f"tile_size must be a positive power of two, got {cfg.tile_size}")
+    if cfg.io_mode == "packed_u64":
+        if spec.dtype != "complex64":
+            raise ValueError("packed_u64 IO is only legal for complex64")
+        if not caps.supports_packed_u64_io:
+            raise ValueError("packed_u64 IO requested on hardware without packed_u64 support")
+    if cfg.twiddle_mode == "fast_trig":
+        if spec.dtype != "complex64":
+            raise ValueError("fast_trig is only legal for complex64")
+        if not caps.supports_fast_trig:
+            raise ValueError("fast_trig requested on hardware without fast_trig support")
+
+    if spec.kind == "leaf_c2c":
+        if cfg.algorithm == "wave_dif":
+            if not caps.is_simt or not caps.supports_wave_gather:
+                raise ValueError("wave_dif requires SIMT hardware with supports_wave_gather=True")
+            if cfg.exchange != "wave_gather":
+                raise ValueError("wave_dif requires exchange='wave_gather'")
+            if not is_power_of_two(spec.length) or spec.length < caps.warp_size:
+                raise ValueError(
+                    f"wave_dif requires power-of-two length >= warp_size ({caps.warp_size}), got {spec.length}"
+                )
+            radix = cfg.wave_radix or (spec.length // caps.warp_size)
+            if radix not in WAVE_LOCAL_RADICES or radix * caps.warp_size != spec.length:
+                raise ValueError(
+                    f"wave_dif requires length = warp_size * radix with radix in {WAVE_LOCAL_RADICES}, "
+                    f"got length={spec.length}, warp_size={caps.warp_size}, radix={radix}"
+                )
+        elif cfg.algorithm == "dif_register":
+            if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > 4096:
+                raise ValueError(
+                    f"dif_register requires power-of-two length in [2, 4096], got {spec.length}"
+                )
+            if cfg.exchange != "register_permute":
+                raise ValueError("dif_register requires exchange='register_permute'")
+        elif cfg.algorithm == "dit_register":
+            if cfg.exchange != "register_permute":
+                raise ValueError("dit_register requires exchange='register_permute'")
+            if is_power_of_two(spec.length):
+                if spec.length > 4096:
+                    raise ValueError(f"dit_register power-of-two length exceeds 4096: {spec.length}")
+            else:
+                factors = spec.factors or factorize_radices(spec.length)
+                if not factors or math.prod(factors) != spec.length:
+                    raise ValueError(f"dit_register cannot factorize length={spec.length}")
+                if spec.length > 64:
+                    raise ValueError(
+                        f"thread-local mixed-radix dit_register supports length <= 64, got {spec.length}"
+                    )
+        elif cfg.algorithm == "direct":
+            if spec.length > 256:
+                raise ValueError(f"direct leaf supports length <= 256, got {spec.length}")
+        else:
+            raise ValueError(f"unsupported algorithm {cfg.algorithm!r} for leaf_c2c")
+
+    elif spec.kind == "stockham_stage":
+        if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
+            raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
+        if spec.length % spec.stage_radix != 0:
+            raise ValueError(f"length {spec.length} not divisible by radix {spec.stage_radix}")
+        if spec.stage_span <= 0 or spec.length % (spec.stage_radix * spec.stage_span) != 0:
+            raise ValueError(
+                f"invalid stage_span={spec.stage_span} for length={spec.length}, radix={spec.stage_radix}"
+            )
+
+
+def _choose_batch_pack(
+    caps: HardwareCapabilities,
+    spec: TransformSpec,
+    *,
+    max_elements_per_block: int,
+    max_pack: int = 16,
+) -> int:
+    """Choose power-of-two rows/CTA balancing register footprint vs device saturation."""
+    budget_pack = max(1, max_elements_per_block // max(1, spec.length))
+    # Do not pack so aggressively that the CTA grid under-fills the device MPs.
+    target_ctas = max(1, caps.multiprocessor_count * 2)
+    parallel_pack = max(1, spec.batch_hint // target_ctas) if spec.batch_hint > 1 else 1
+    wanted = min(max_pack, budget_pack, max(1, parallel_pack))
+    pack = 1
+    while pack * 2 <= wanted:
+        pack *= 2
+    return pack
+
+
+def select_config(
+    caps: HardwareCapabilities,
+    spec: TransformSpec,
+    *,
+    mode: Literal["fallback", "slice1", "auto"] = "auto",
+    overrides: Mapping[str, Any] | None = None,
+) -> OptimizationConfig:
+    """Capability- and problem-feature-driven optimization selector.
+
+    In ``fallback`` mode, returns the conservative pure-``tl.*`` configuration.
+    In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
+    strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
+    """
+    if mode == "fallback":
+        cfg = fallback_config(caps, spec)
+    else:
+        cfg = _select_optimized(caps, spec)
+
+    if overrides:
+        valid_fields = set(OptimizationConfig.__dataclass_fields__)
+        filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
+        cfg = replace(cfg, **filtered)
+
+    validate_config(caps, spec, cfg)
+    return cfg
+
+
+def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    base = fallback_config(caps, spec)
+    io_mode: IoMode = (
+        "packed_u64" if (spec.dtype == "complex64" and caps.supports_packed_u64_io) else "scalar"
+    )
+    twiddle_mode: TwiddleMode = (
+        "fast_trig"
+        if (spec.dtype == "complex64" and caps.supports_fast_trig)
+        else "compute"
+    )
+
+    if spec.kind == "leaf_c2c":
+        # 1. Wave-local DIF (unifies warp32 and warp64 wave-level register FFTs)
+        if (
+            caps.is_simt
+            and caps.supports_wave_gather
+            and is_power_of_two(spec.length)
+            and spec.length >= caps.warp_size
+        ):
+            radix = spec.length // caps.warp_size
+            live_bytes_per_lane = radix * spec.complex_bytes
+            if (
+                radix in WAVE_LOCAL_RADICES
+                and live_bytes_per_lane <= caps.register_file_bytes_per_thread
+            ):
+                # Pack multiple independent waves per CTA when batch is large
+                max_waves = min(8, caps.max_warps_per_block)
+                max_elems = max_waves * spec.length
+                batch_pack = _choose_batch_pack(
+                    caps, spec, max_elements_per_block=max_elems, max_pack=max_waves
+                )
+                num_warps = _clamp_warps(caps, max(1, batch_pack))
+                return OptimizationConfig(
+                    algorithm="wave_dif",
+                    exchange="wave_gather",
+                    io_mode=io_mode,
+                    twiddle_mode=twiddle_mode,
+                    batch_pack=batch_pack,
+                    block_size=caps.warp_size,
+                    num_warps=num_warps,
+                    num_stages=caps.preferred_num_stages,
+                    reorder_output_in_wave=True,
+                    wave_radix=radix,
+                )
+
+        # 2. Register-tiled power-of-two DIF / DIT (unifies MACA DIF + portable CT)
+        if is_power_of_two(spec.length) and 2 <= spec.length <= 2048:
+            # Radix-4 DIF reduces twiddle operations and works cleanly for
+            # larger transforms and FP64 where register pressure dominates.
+            use_dif = spec.length >= 256 or spec.dtype == "complex128"
+            max_elems = 2048 if spec.dtype == "complex64" else 1024
+            batch_pack = _choose_batch_pack(
+                caps,
+                spec,
+                max_elements_per_block=max_elems if caps.is_simt else spec.length,
+                max_pack=16 if caps.is_simt else 1,
+            )
+            total_elems = batch_pack * spec.length
+            wanted_warps = 1 if not caps.is_simt else max(1, min(8, total_elems // (caps.warp_size * 4)))
+            num_warps = _clamp_warps(caps, wanted_warps)
+            return OptimizationConfig(
+                algorithm="dif_register" if use_dif else "dit_register",
+                exchange="register_permute",
+                io_mode=io_mode,
+                twiddle_mode="recurrence" if (use_dif and spec.dtype == "complex128") else twiddle_mode,
+                batch_pack=batch_pack,
+                block_size=spec.length,
+                num_warps=num_warps,
+                num_stages=caps.preferred_num_stages,
+            )
+
+        # 3. Thread-local register mixed-radix leaf (arbitrary factorized N <= 64)
+        factors = spec.factors or factorize_radices(spec.length)
+        if factors and math.prod(factors) == spec.length and spec.length <= 64:
+            batch_pack = 32 if (caps.is_simt and spec.length <= 16) else (16 if caps.is_simt else 8)
+            if spec.dtype == "complex128":
+                batch_pack = max(4, batch_pack // 2)
+            num_warps = _clamp_warps(caps, max(1, batch_pack // max(1, caps.warp_size // 4)))
+            return OptimizationConfig(
+                algorithm="dit_register",
+                exchange="register_permute",
+                io_mode=io_mode,
+                twiddle_mode=twiddle_mode,
+                batch_pack=batch_pack,
+                block_size=batch_pack,
+                num_warps=num_warps,
+                num_stages=caps.preferred_num_stages,
+            )
+
+    if spec.kind == "stockham_stage":
+        return replace(
+            base,
+            io_mode=io_mode,
+            twiddle_mode=twiddle_mode,
+            num_stages=caps.preferred_num_stages,
+        )
+
+    if spec.kind in ("four_step_twiddle_transpose", "transpose2d"):
+        tile = 32 if (caps.is_simt and spec.dtype == "complex64" and caps.max_shared_memory_bytes >= 65536) else 16
+        return replace(
+            base,
+            io_mode=io_mode,
+            twiddle_mode=twiddle_mode,
+            tile_size=tile,
+            block_size=tile,
+            num_stages=caps.preferred_num_stages,
+        )
+
+    if spec.kind in ("bluestein_prepare", "bluestein_pointwise", "bluestein_finish", "transpose3d"):
+        return replace(
+            base,
+            io_mode=io_mode,
+            twiddle_mode=twiddle_mode,
+            num_stages=caps.preferred_num_stages,
+        )
+
+    return base

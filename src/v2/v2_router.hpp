@@ -1,0 +1,52 @@
+// Copyright 2026 FlagOS Contributors
+//
+// Licensed under the Apache License, Version 2.0 (the "License");
+// you may not use this file except in compliance with the License.
+// You may obtain a copy of the License at
+//
+//     http://www.apache.org/licenses/LICENSE-2.0
+//
+// Unless required by applicable law or agreed to in writing, software
+// distributed under the License is distributed on an "AS IS" BASIS,
+// WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+// See the License for the specific language governing permissions and
+// limitations under the License.
+
+#pragma once
+
+#include <memory>
+#include <optional>
+#include <string>
+
+#include "exec/c_api_internal.hpp"
+
+namespace flagfft::v2 {
+
+enum class V2Mode {
+  Off,       // Bypass V2 completely (pure dev baseline for A/B comparison)
+  Auto,      // Route qualified strangler slices (currently Slice 1) to V2; rest -> dev
+  Slice1,    // Explicit Slice 1 (1D C2C/Z2Z Leaf) -> V2; rest -> dev
+  Fallback,  // Route ALL supported 1D/2D/3D plans through V2 universal fallback
+};
+
+V2Mode current_v2_mode();
+std::string v2_mode_name(V2Mode mode);
+
+// True if `desc` belongs to Slice 1 (1D C2C/Z2Z single-CTA Leaf FFT).
+bool is_slice1_eligible(const FlagFFTPlanDesc &desc);
+
+struct V2CompiledPlan {
+  std::shared_ptr<CompiledRawNode> forward;
+  std::shared_ptr<CompiledRawNode> inverse;
+  std::string summary;
+};
+
+// Attempt to compile `desc` through the V2 unified generator.
+// Returns std::nullopt when the request should fall back to the frozen dev path.
+std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
+                                                  const FFTRequest &forward_request,
+                                                  const FFTRequest &inverse_request);
+
+void clear_v2_kernel_cache();
+
+}  // namespace flagfft::v2

@@ -1,0 +1,1498 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Unified V2 Triton kernel generator for FlagFFT.
+
+Single generator supporting:
+  - Universal pure-Triton fallback paths covering 1D (Stockham, DIT/DIF Leaf,
+    DirectDFT, FourStep twiddle-transpose, Bluestein prepare/pointwise/finish,
+    real/Hermitian boundaries) and 2D/3D transposes.
+  - Slice 1 orthogonal optimization paths for 1D C2C/Z2Z Leaf kernels:
+      * ``wave_dif`` (warp/wave-local register FFT parameterized over warp_size)
+      * ``dif_register`` (register-tiled radix-4/2 DIF for arbitrary power-of-2)
+      * ``dit_register`` (auto-sort power-of-2 Stockham & thread-local mixed-radix)
+      * orthogonal IO (``scalar`` / ``packed_u64``), twiddle
+        (``compute`` / ``fast_trig`` / ``recurrence`` / ``table``),
+        ``batch_pack``, and ``reorder_output_in_wave``.
+
+ZERO vendor or backend name branches exist anywhere in this module.
+"""
+
+from __future__ import annotations
+
+import hashlib
+import math
+from dataclasses import dataclass
+from typing import Any
+
+from .capabilities import HardwareCapabilities
+from .config import (
+    OptimizationConfig,
+    TransformSpec,
+    factorize_radices,
+    is_power_of_two,
+    next_power_of_two,
+    validate_config,
+)
+from .primitives import (
+    arg_signature,
+    emit_codelet_call,
+    emit_complex_load,
+    emit_complex_store,
+    emit_module_header,
+    emit_trig,
+)
+
+
+@dataclass(frozen=True)
+class GeneratedKernelV2:
+    """Complete emitted Triton module and launch contract."""
+
+    kernel_name: str
+    source: str
+    arg_names: tuple[str, ...]
+    signature: str
+    num_warps: int
+    num_stages: int
+    warp_size: int
+    batch_per_block: int
+    block_size: int
+    tile_size: int
+    requires_root_table: bool
+    source_digest: str
+    config: OptimizationConfig
+    capabilities_fingerprint: str
+
+    def metadata(self, module_path: str) -> dict[str, Any]:
+        return {
+            "v2_schema_version": 1,
+            "kernel_name": self.kernel_name,
+            "module_path": module_path,
+            "arg_names": list(self.arg_names),
+            "signature": self.signature,
+            "num_warps": self.num_warps,
+            "num_stages": self.num_stages,
+            "warp_size": self.warp_size,
+            "block_threads": self.num_warps * self.warp_size,
+            "batch_per_block": self.batch_per_block,
+            "block_size": self.block_size,
+            "tile_size": self.tile_size,
+            "requires_root_table": self.requires_root_table,
+            "source_digest": self.source_digest,
+            "profile_id": self.capabilities_fingerprint,
+            "config": self.config.to_dict(),
+        }
+
+
+def _sign(direction: str) -> float:
+    return 1.0 if direction == "inverse" else -1.0
+
+
+def _fmt_float(value: float) -> str:
+    if abs(value) < 1e-15:
+        return "0.0"
+    if abs(value - 1.0) < 1e-15:
+        return "1.0"
+    if abs(value + 1.0) < 1e-15:
+        return "-1.0"
+    return repr(float(value))
+
+
+def _bit_reverse_expr(var: str, bits: int) -> str:
+    if bits <= 0:
+        return "0"
+    terms = [f"((({var} >> {b}) & 1) << {bits - 1 - b})" for b in range(bits)]
+    return "(" + " | ".join(terms) + ")"
+
+
+def _power2_radix4_factors(length: int) -> tuple[int, ...]:
+    """Decompose power-of-two ``length`` into radix-4 stages plus optional trailing 2."""
+    rem = length
+    factors: list[int] = []
+    while rem >= 4:
+        factors.append(4)
+        rem //= 4
+    if rem == 2:
+        factors.append(2)
+    return tuple(factors)
+
+
+def _radix_split_lines(
+    indent: str,
+    src_var: str,
+    out_vars: list[str],
+    radix: int,
+) -> list[str]:
+    """Split a tensor whose last dimension is ``radix`` (2 or 4) via binary ``tl.split``."""
+    if radix == 2:
+        return [f"{indent}{out_vars[0]}, {out_vars[1]} = tl.split({src_var})"]
+    if radix == 4:
+        return [
+            f"{indent}_sp0, _sp1 = tl.split({src_var})",
+            f"{indent}{out_vars[0]}, {out_vars[2]} = tl.split(_sp0)",
+            f"{indent}{out_vars[1]}, {out_vars[3]} = tl.split(_sp1)",
+        ]
+    raise ValueError(f"unsupported binary split radix={radix}")
+
+
+def _radix_join_expr(in_vars: list[str], radix: int) -> str:
+    """Recombine 2 or 4 tensors into a trailing ``(2,)`` or ``(2, 2)`` axis via ``tl.join``."""
+    if radix == 2:
+        return f"tl.join({in_vars[0]}, {in_vars[1]})"
+    if radix == 4:
+        return f"tl.join(tl.join({in_vars[0]}, {in_vars[2]}), tl.join({in_vars[1]}, {in_vars[3]}))"
+    raise ValueError(f"unsupported binary join radix={radix}")
+
+
+# ---------------------------------------------------------------------------
+# Slice 1 Leaf Emitters (Wave-DIF, Register-DIF, Register-DIT / Mixed-Radix)
+# ---------------------------------------------------------------------------
+
+
+def _emit_wave_dif_leaf(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+    caps: HardwareCapabilities,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Warp/wavefront-local register DIF FFT parameterized over ``caps.warp_size``."""
+    n = spec.length
+    w = caps.warp_size
+    radix = cfg.wave_radix or (n // w)
+    w_bits = w.bit_length() - 1
+    pack = cfg.batch_pack
+    sign = _sign(spec.direction)
+    use_table = cfg.twiddle_mode == "table"
+
+    params = ["in_ptr", "out_ptr"]
+    if use_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
+
+    reord_tag = "reord" if cfg.reorder_output_in_wave else "bitrev"
+    name = (
+        f"v2_wave_dif_{spec.direction}_n{n}_w{w}_r{radix}_p{pack}_"
+        f"{cfg.io_mode}_{cfg.twiddle_mode}_{reord_tag}_{spec.dtype_suffix}"
+    )
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    lane = tl.arange(0, {w})[None, :]",
+        "    valid = row < nbatch",
+        "    in_base = row * in_dist",
+        "    out_base = row * out_dist",
+    ]
+
+    # Step 1: Load radix strided elements per wave lane: x[q * W + lane]
+    for q in range(radix):
+        lines.extend(
+            emit_complex_load(
+                "    ",
+                io_mode=cfg.io_mode,
+                dtype=spec.dtype,
+                ptr_expr="in_ptr",
+                idx_expr=f"in_base + ({q * w} + lane)",
+                mask_expr="valid",
+                r_var=f"r{q}",
+                i_var=f"i{q}",
+                pair_var=f"_in_pair_{q}",
+            )
+        )
+
+    # Step 2: Local radix-R DFT across the R register elements in each lane
+    if radix > 1:
+        lines.extend(
+            emit_codelet_call(
+                "    ",
+                radix,
+                spec.direction,
+                [f"r{q}" for q in range(radix)],
+                [f"i{q}" for q in range(radix)],
+            )
+        )
+
+    # Step 3: Inter-stage twiddle multiply W_N^{sign * lane * q} for q = 1..R-1
+    if radix > 1:
+        if cfg.twiddle_mode == "recurrence":
+            base_step = _fmt_float(sign * 2.0 * math.pi / n)
+            lines.extend(
+                emit_trig(
+                    "    ",
+                    twiddle_mode="compute",
+                    dtype=spec.dtype,
+                    angle_expr=f"lane * {base_step}",
+                    cos_var="_base_wr",
+                    sin_var="_base_wi",
+                )
+            )
+            lines.append("    _wr = _base_wr")
+            lines.append("    _wi = _base_wi")
+            for q in range(1, radix):
+                if q > 1:
+                    lines.append("    _wr, _wi = _cmul(_wr, _wi, _base_wr, _base_wi)")
+                lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, _wr, _wi)")
+        elif use_table:
+            for q in range(1, radix):
+                lines.extend(
+                    emit_complex_load(
+                        "    ",
+                        io_mode=cfg.io_mode,
+                        dtype=spec.dtype,
+                        ptr_expr="roots_ptr",
+                        idx_expr=f"lane * {q}",
+                        mask_expr=None,
+                        r_var=f"_twr_{q}",
+                        i_var=f"_twi_{q}",
+                        pair_var=f"_tw_pair_{q}",
+                    )
+                )
+                lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, _twr_{q}, _twi_{q})")
+        else:
+            for q in range(1, radix):
+                step = _fmt_float(sign * 2.0 * math.pi * q / n)
+                lines.extend(
+                    emit_trig(
+                        "    ",
+                        twiddle_mode=cfg.twiddle_mode,
+                        dtype=spec.dtype,
+                        angle_expr=f"lane * {step}",
+                        cos_var=f"_twr_{q}",
+                        sin_var=f"_twi_{q}",
+                    )
+                )
+                lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, _twr_{q}, _twi_{q})")
+
+    # Step 4: Length-W DIF FFT across wave lanes via tl.gather
+    for stage in reversed(range(w_bits)):
+        half = 1 << stage
+        lines.append(f"    _peer = tl.broadcast_to(lane ^ {half}, ({pack}, {w}))")
+        lines.append(f"    _high = (lane & {half}) != 0")
+        if half > 2:
+            step = _fmt_float(sign * math.pi / half)
+            angle_expr = f"tl.where(_high, (lane & {half - 1}) * {step}, 0.0)"
+            lines.extend(
+                emit_trig(
+                    "    ",
+                    twiddle_mode=cfg.twiddle_mode,
+                    dtype=spec.dtype,
+                    angle_expr=angle_expr,
+                    cos_var="_w_cos",
+                    sin_var="_w_sin",
+                )
+            )
+        elif half == 2:
+            lines.append("    _rot = (lane & 3) == 3")
+        for q in range(radix):
+            lines.extend(
+                [
+                    f"    _pr = tl.gather(r{q}, _peer, axis=1)",
+                    f"    _pi = tl.gather(i{q}, _peer, axis=1)",
+                    f"    _sr = _pr + tl.where(_high, -r{q}, r{q})",
+                    f"    _si = _pi + tl.where(_high, -i{q}, i{q})",
+                ]
+            )
+            if half > 2:
+                lines.append(f"    r{q}, i{q} = _cmul(_sr, _si, _w_cos, _w_sin)")
+            elif half == 2:
+                if sign < 0:
+                    # Multiply by -i: (sr, si) -> (si, -sr)
+                    lines.append(f"    r{q} = tl.where(_rot, _si, _sr)")
+                    lines.append(f"    i{q} = tl.where(_rot, -_sr, _si)")
+                else:
+                    # Multiply by +i: (sr, si) -> (-si, sr)
+                    lines.append(f"    r{q} = tl.where(_rot, -_si, _sr)")
+                    lines.append(f"    i{q} = tl.where(_rot, _sr, _si)")
+            else:
+                lines.append(f"    r{q} = _sr")
+                lines.append(f"    i{q} = _si")
+
+    # Step 5: Reorder in wave registers (optional) and store frequency outputs
+    rev_expr = _bit_reverse_expr("lane", w_bits)
+    if cfg.reorder_output_in_wave:
+        lines.append(f"    _rev_lane = tl.broadcast_to({rev_expr}, ({pack}, {w}))")
+        for q in range(radix):
+            lines.append(f"    r{q} = tl.gather(r{q}, _rev_lane, axis=1)")
+            lines.append(f"    i{q} = tl.gather(i{q}, _rev_lane, axis=1)")
+        k1_expr = "lane"
+    else:
+        lines.append(f"    _k1 = {rev_expr}")
+        k1_expr = "_k1"
+
+    for q in range(radix):
+        lines.extend(
+            emit_complex_store(
+                "    ",
+                io_mode=cfg.io_mode,
+                dtype=spec.dtype,
+                ptr_expr="out_ptr",
+                idx_expr=f"out_base + {k1_expr} * {radix} + {q}",
+                mask_expr="valid",
+                r_expr=f"r{q}",
+                i_expr=f"i{q}",
+                tmp_prefix=f"_out_{q}",
+            )
+        )
+
+    used_radices = (radix,) if radix > 1 else ()
+    return name, "\n".join(lines) + "\n", params, used_radices
+
+
+def _emit_dif_register_leaf(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Register-tiled power-of-two radix-4/2 DIF FFT (generalizes register DIF to any N)."""
+    n = spec.length
+    pack = cfg.batch_pack
+    sign = _sign(spec.direction)
+    factors = _power2_radix4_factors(n)
+    use_table = cfg.twiddle_mode == "table"
+
+    params = ["in_ptr", "out_ptr"]
+    if use_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
+
+    name = (
+        f"v2_dif_reg_{spec.direction}_n{n}_p{pack}_"
+        f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    )
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    idx = tl.arange(0, {n})[None, :]",
+        "    valid = row < nbatch",
+        "    in_base = row * in_dist",
+        "    out_base = row * out_dist",
+    ]
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="in_ptr",
+            idx_expr="in_base + idx",
+            mask_expr="valid",
+            r_var="real",
+            i_var="imag",
+            pair_var="_in_pair",
+        )
+    )
+
+    groups = 1
+    for stage_idx, radix in enumerate(factors):
+        if radix == 4:
+            quarter = n // (4 * groups)
+            bg = pack * groups
+            lines.extend(
+                [
+                    f"    _g_r = tl.reshape(tl.permute(tl.reshape(real, ({bg}, 4, {quarter})), (0, 2, 1)), ({bg}, {quarter}, 2, 2))",
+                    f"    _g_i = tl.reshape(tl.permute(tl.reshape(imag, ({bg}, 4, {quarter})), (0, 2, 1)), ({bg}, {quarter}, 2, 2))",
+                ]
+            )
+            lines.extend(_radix_split_lines("    ", "_g_r", ["ar", "br", "cr", "dr"], 4))
+            lines.extend(_radix_split_lines("    ", "_g_i", ["ai", "bi", "ci", "di"], 4))
+            lines.extend(
+                [
+                    "    e0r = ar + cr",
+                    "    e0i = ai + ci",
+                    "    e1r = ar - cr",
+                    "    e1i = ai - ci",
+                    "    o0r = br + dr",
+                    "    o0i = bi + di",
+                    "    o1r = br - dr",
+                    "    o1i = bi - di",
+                    "    y0r = e0r + o0r",
+                    "    y0i = e0i + o0i",
+                    "    y2r = e0r - o0r",
+                    "    y2i = e0i - o0i",
+                ]
+            )
+            if sign < 0:
+                # Forward: y1 = e1 - i*o1 = (e1r + o1i, e1i - o1r), y3 = e1 + i*o1
+                lines.extend(
+                    [
+                        "    y1r = e1r + o1i",
+                        "    y1i = e1i - o1r",
+                        "    y3r = e1r - o1i",
+                        "    y3i = e1i + o1r",
+                    ]
+                )
+            else:
+                # Inverse: y1 = e1 + i*o1 = (e1r - o1i, e1i + o1r), y3 = e1 - i*o1
+                lines.extend(
+                    [
+                        "    y1r = e1r - o1i",
+                        "    y1i = e1i + o1r",
+                        "    y3r = e1r + o1i",
+                        "    y3i = e1i - o1r",
+                    ]
+                )
+            if quarter > 1:
+                lines.append(f"    _q = tl.arange(0, {quarter})[None, :]")
+                if cfg.twiddle_mode == "recurrence":
+                    step = _fmt_float(sign * 2.0 * math.pi * groups / n)
+                    lines.extend(
+                        emit_trig(
+                            "    ",
+                            twiddle_mode="compute",
+                            dtype=spec.dtype,
+                            angle_expr=f"_q * {step}",
+                            cos_var="_w1r",
+                            sin_var="_w1i",
+                        )
+                    )
+                    lines.extend(
+                        [
+                            "    _w2r, _w2i = _cmul(_w1r, _w1i, _w1r, _w1i)",
+                            "    _w3r, _w3i = _cmul(_w2r, _w2i, _w1r, _w1i)",
+                            "    y1r, y1i = _cmul(y1r, y1i, _w1r, _w1i)",
+                            "    y2r, y2i = _cmul(y2r, y2i, _w2r, _w2i)",
+                            "    y3r, y3i = _cmul(y3r, y3i, _w3r, _w3i)",
+                        ]
+                    )
+                elif use_table:
+                    for m in (1, 2, 3):
+                        lines.extend(
+                            emit_complex_load(
+                                "    ",
+                                io_mode=cfg.io_mode,
+                                dtype=spec.dtype,
+                                ptr_expr="roots_ptr",
+                                idx_expr=f"_q * {groups * m}",
+                                mask_expr=None,
+                                r_var=f"_w{m}r",
+                                i_var=f"_w{m}i",
+                                pair_var=f"_tw_p_{stage_idx}_{m}",
+                            )
+                        )
+                        lines.append(f"    y{m}r, y{m}i = _cmul(y{m}r, y{m}i, _w{m}r, _w{m}i)")
+                else:
+                    for m in (1, 2, 3):
+                        step = _fmt_float(sign * 2.0 * math.pi * groups * m / n)
+                        lines.extend(
+                            emit_trig(
+                                "    ",
+                                twiddle_mode=cfg.twiddle_mode,
+                                dtype=spec.dtype,
+                                angle_expr=f"_q * {step}",
+                                cos_var=f"_w{m}r",
+                                sin_var=f"_w{m}i",
+                            )
+                        )
+                        lines.append(f"    y{m}r, y{m}i = _cmul(y{m}r, y{m}i, _w{m}r, _w{m}i)")
+            jr = _radix_join_expr(["y0r", "y1r", "y2r", "y3r"], 4)
+            ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
+            lines.extend(
+                [
+                    f"    real = tl.reshape(tl.permute(tl.reshape({jr}, ({bg}, {quarter}, 4)), (0, 2, 1)), ({pack}, {n}))",
+                    f"    imag = tl.reshape(tl.permute(tl.reshape({ji}, ({bg}, {quarter}, 4)), (0, 2, 1)), ({pack}, {n}))",
+                ]
+            )
+        else:
+            # Terminal radix-2 stage (groups = N // 2, half = 1)
+            bg = pack * groups
+            lines.extend(
+                [
+                    f"    _l_r, _h_r = tl.split(tl.reshape(real, ({bg}, 2)))",
+                    f"    _l_i, _h_i = tl.split(tl.reshape(imag, ({bg}, 2)))",
+                    f"    real = tl.reshape(tl.join(_l_r + _h_r, _l_r - _h_r), ({pack}, {n}))",
+                    f"    imag = tl.reshape(tl.join(_l_i + _h_i, _l_i - _h_i), ({pack}, {n}))",
+                ]
+            )
+        groups *= radix
+
+    # Digit-reverse to natural order:
+    # If rank fits in <= 6 dims, permute in registers for coalesced store;
+    # otherwise compute digit-reversed store indices directly.
+    if len(factors) > 1 and (len(factors) + (1 if pack > 1 else 0)) <= 6:
+        if pack == 1:
+            shape = ", ".join(str(r) for r in factors)
+            perm = ", ".join(str(i) for i in reversed(range(len(factors))))
+            lines.extend(
+                [
+                    f"    real = tl.reshape(tl.permute(tl.reshape(real, ({shape})), ({perm})), (1, {n}))",
+                    f"    imag = tl.reshape(tl.permute(tl.reshape(imag, ({shape})), ({perm})), (1, {n}))",
+                ]
+            )
+        else:
+            shape = ", ".join([str(pack)] + [str(r) for r in factors])
+            perm = ", ".join(["0"] + [str(i + 1) for i in reversed(range(len(factors)))])
+            lines.extend(
+                [
+                    f"    real = tl.reshape(tl.permute(tl.reshape(real, ({shape})), ({perm})), ({pack}, {n}))",
+                    f"    imag = tl.reshape(tl.permute(tl.reshape(imag, ({shape})), ({perm})), ({pack}, {n}))",
+                ]
+            )
+        dst_idx_expr = "idx"
+    elif len(factors) > 1:
+        # Compute digit-reversed index from bit-fields of idx
+        bits_total = n.bit_length() - 1
+        # factors = (4, 4, ..., [2]): each factor extracts its digit from MSB down
+        pos = bits_total
+        out_shift = 0
+        terms: list[str] = []
+        for r in factors:
+            rbits = r.bit_length() - 1
+            pos -= rbits
+            mask = (1 << rbits) - 1
+            terms.append(f"(((idx >> {pos}) & {mask}) << {out_shift})")
+            out_shift += rbits
+        lines.append("    _dst_idx = " + " | ".join(terms))
+        dst_idx_expr = "_dst_idx"
+    else:
+        dst_idx_expr = "idx"
+
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr=f"out_base + {dst_idx_expr}",
+            mask_expr="valid",
+            r_expr="real",
+            i_expr="imag",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_dit_register_power2_leaf(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Auto-sort register-tiled power-of-two Stockham/DIT FFT (zero final permute)."""
+    n = spec.length
+    pack = cfg.batch_pack
+    sign = _sign(spec.direction)
+    factors = _power2_radix4_factors(n) if n > 1 else ()
+    use_table = cfg.twiddle_mode == "table"
+
+    params = ["in_ptr", "out_ptr"]
+    if use_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
+
+    name = (
+        f"v2_dit_reg_{spec.direction}_n{n}_p{pack}_"
+        f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    )
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    idx = tl.arange(0, {n})[None, :]",
+        "    valid = row < nbatch",
+        "    in_base = row * in_dist",
+        "    out_base = row * out_dist",
+    ]
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="in_ptr",
+            idx_expr="in_base + idx",
+            mask_expr="valid",
+            r_var="real",
+            i_var="imag",
+            pair_var="_in_pair",
+        )
+    )
+
+    span = 1
+    for stage_idx, radix in enumerate(factors):
+        k_groups = n // (radix * span)
+        bk = pack * k_groups
+        # View (pack, N) as (pack, radix, k_groups, span) -> permute to (pack, k_groups, span, radix)
+        if radix == 4:
+            lines.extend(
+                [
+                    f"    _t_r = tl.reshape(tl.permute(tl.reshape(real, ({pack}, 4, {k_groups}, {span})), (0, 2, 3, 1)), ({bk}, {span}, 2, 2))",
+                    f"    _t_i = tl.reshape(tl.permute(tl.reshape(imag, ({pack}, 4, {k_groups}, {span})), (0, 2, 3, 1)), ({bk}, {span}, 2, 2))",
+                ]
+            )
+            lines.extend(_radix_split_lines("    ", "_t_r", ["x0r", "x1r", "x2r", "x3r"], 4))
+            lines.extend(_radix_split_lines("    ", "_t_i", ["x0i", "x1i", "x2i", "x3i"], 4))
+        else:
+            lines.extend(
+                [
+                    f"    _t_r = tl.reshape(tl.permute(tl.reshape(real, ({pack}, 2, {k_groups}, {span})), (0, 2, 3, 1)), ({bk}, {span}, 2))",
+                    f"    _t_i = tl.reshape(tl.permute(tl.reshape(imag, ({pack}, 2, {k_groups}, {span})), (0, 2, 3, 1)), ({bk}, {span}, 2))",
+                ]
+            )
+            lines.extend(_radix_split_lines("    ", "_t_r", ["x0r", "x1r"], 2))
+            lines.extend(_radix_split_lines("    ", "_t_i", ["x0i", "x1i"], 2))
+
+        # Apply DIT twiddle W_{radix * span}^{sign * d * j} for d = 1..radix-1
+        if span > 1:
+            lines.append(f"    _j = tl.arange(0, {span})[None, :]")
+            if use_table:
+                stride = n // (radix * span)
+                for d in range(1, radix):
+                    lines.extend(
+                        emit_complex_load(
+                            "    ",
+                            io_mode=cfg.io_mode,
+                            dtype=spec.dtype,
+                            ptr_expr="roots_ptr",
+                            idx_expr=f"_j * {d * stride}",
+                            mask_expr=None,
+                            r_var=f"_w{d}r",
+                            i_var=f"_w{d}i",
+                            pair_var=f"_tw_p_{stage_idx}_{d}",
+                        )
+                    )
+                    lines.append(f"    x{d}r, x{d}i = _cmul(x{d}r, x{d}i, _w{d}r, _w{d}i)")
+            else:
+                for d in range(1, radix):
+                    step = _fmt_float(sign * 2.0 * math.pi * d / (radix * span))
+                    lines.extend(
+                        emit_trig(
+                            "    ",
+                            twiddle_mode=cfg.twiddle_mode,
+                            dtype=spec.dtype,
+                            angle_expr=f"_j * {step}",
+                            cos_var=f"_w{d}r",
+                            sin_var=f"_w{d}i",
+                        )
+                    )
+                    lines.append(f"    x{d}r, x{d}i = _cmul(x{d}r, x{d}i, _w{d}r, _w{d}i)")
+
+        # Local radix-2 or radix-4 butterfly
+        if radix == 4:
+            lines.extend(
+                [
+                    "    e0r = x0r + x2r",
+                    "    e0i = x0i + x2i",
+                    "    e1r = x0r - x2r",
+                    "    e1i = x0i - x2i",
+                    "    o0r = x1r + x3r",
+                    "    o0i = x1i + x3i",
+                    "    o1r = x1r - x3r",
+                    "    o1i = x1i - x3i",
+                    "    y0r = e0r + o0r",
+                    "    y0i = e0i + o0i",
+                    "    y2r = e0r - o0r",
+                    "    y2i = e0i - o0i",
+                ]
+            )
+            if sign < 0:
+                lines.extend(
+                    [
+                        "    y1r = e1r + o1i",
+                        "    y1i = e1i - o1r",
+                        "    y3r = e1r - o1i",
+                        "    y3i = e1i + o1r",
+                    ]
+                )
+            else:
+                lines.extend(
+                    [
+                        "    y1r = e1r - o1i",
+                        "    y1i = e1i + o1r",
+                        "    y3r = e1r + o1i",
+                        "    y3i = e1i - o1r",
+                    ]
+                )
+            jr = _radix_join_expr(["y0r", "y1r", "y2r", "y3r"], 4)
+            ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
+            lines.extend(
+                [
+                    f"    real = tl.reshape(tl.permute(tl.reshape({jr}, ({bk}, {span}, 4)), (0, 2, 1)), ({pack}, {n}))",
+                    f"    imag = tl.reshape(tl.permute(tl.reshape({ji}, ({bk}, {span}, 4)), (0, 2, 1)), ({pack}, {n}))",
+                ]
+            )
+        else:
+            lines.extend(
+                [
+                    "    y0r = x0r + x1r",
+                    "    y0i = x0i + x1i",
+                    "    y1r = x0r - x1r",
+                    "    y1i = x0i - x1i",
+                    f"    real = tl.reshape(tl.permute(tl.join(y0r, y1r), (0, 2, 1)), ({pack}, {n}))",
+                    f"    imag = tl.reshape(tl.permute(tl.join(y0i, y1i), (0, 2, 1)), ({pack}, {n}))",
+                ]
+            )
+        span *= radix
+
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr="out_base + idx",
+            mask_expr="valid",
+            r_expr="real",
+            i_expr="imag",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_thread_local_mixed_radix_leaf(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Batch-vectorized in-register mixed-radix Stockham leaf for arbitrary N <= 64."""
+    n = spec.length
+    factors = spec.factors or factorize_radices(n)
+    pack = cfg.batch_pack
+    sign = _sign(spec.direction)
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    ftag = "x".join(str(r) for r in factors)
+    name = (
+        f"v2_mixed_reg_{spec.direction}_n{n}_f{ftag}_p{pack}_"
+        f"{cfg.io_mode}_{spec.dtype_suffix}"
+    )
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})",
+        "    valid = row < nbatch",
+        "    in_base = row * in_dist",
+        "    out_base = row * out_dist",
+    ]
+    for i in range(n):
+        lines.extend(
+            emit_complex_load(
+                "    ",
+                io_mode=cfg.io_mode,
+                dtype=spec.dtype,
+                ptr_expr="in_ptr",
+                idx_expr=f"in_base + {i}",
+                mask_expr="valid",
+                r_var=f"ar_{i}",
+                i_var=f"ai_{i}",
+                pair_var=f"_in_p_{i}",
+            )
+        )
+
+    src_prefix = "a"
+    dst_prefix = "b"
+    span = 1
+    for radix in factors:
+        m = n // radix
+        for k in range(m):
+            j = k % span
+            in_r: list[str] = []
+            in_i: list[str] = []
+            for d in range(radix):
+                src_idx = k + d * m
+                rv = f"{src_prefix}r_{src_idx}"
+                iv = f"{src_prefix}i_{src_idx}"
+                if d > 0 and j > 0:
+                    angle = sign * 2.0 * math.pi * d * j / (radix * span)
+                    cr = _fmt_float(math.cos(angle))
+                    ci = _fmt_float(math.sin(angle))
+                    tr = f"_tr_{k}_{d}"
+                    ti = f"_ti_{k}_{d}"
+                    lines.append(f"    {tr}, {ti} = _cmul({rv}, {iv}, {cr}, {ci})")
+                    in_r.append(tr)
+                    in_i.append(ti)
+                else:
+                    in_r.append(rv)
+                    in_i.append(iv)
+            dst_base = radix * k - (radix - 1) * j
+            out_r = [f"{dst_prefix}r_{dst_base + d * span}" for d in range(radix)]
+            out_i = [f"{dst_prefix}i_{dst_base + d * span}" for d in range(radix)]
+            lines.extend(
+                emit_codelet_call(
+                    "    ",
+                    radix,
+                    spec.direction,
+                    in_r,
+                    in_i,
+                    out_r_vars=out_r,
+                    out_i_vars=out_i,
+                )
+            )
+        src_prefix, dst_prefix = dst_prefix, src_prefix
+        span *= radix
+
+    for i in range(n):
+        lines.extend(
+            emit_complex_store(
+                "    ",
+                io_mode=cfg.io_mode,
+                dtype=spec.dtype,
+                ptr_expr="out_ptr",
+                idx_expr=f"out_base + {i}",
+                mask_expr="valid",
+                r_expr=f"{src_prefix}r_{i}",
+                i_expr=f"{src_prefix}i_{i}",
+                tmp_prefix=f"_out_{i}",
+            )
+        )
+    return name, "\n".join(lines) + "\n", params, tuple(sorted(set(factors)))
+
+
+# ---------------------------------------------------------------------------
+# Universal Fallback Emitters (Stockham Stage, DirectDFT, FourStep, Bluestein,
+# Real Boundaries, 2D/3D Transposes)
+# ---------------------------------------------------------------------------
+
+
+def _emit_stockham_stage(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Universal Stockham stage for arbitrary length N and supported radix."""
+    n = spec.length
+    radix = spec.stage_radix
+    span = spec.stage_span
+    block = cfg.block_size
+    m = n // radix
+    sign = _sign(spec.direction)
+    use_table = cfg.twiddle_mode == "table"
+
+    params = ["in_ptr", "out_ptr"]
+    if use_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
+
+    name = (
+        f"v2_stockham_{spec.direction}_n{n}_r{radix}_s{span}_b{block}_"
+        f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    )
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    index = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+        f"    mask = index < nbatch.to(tl.int64) * {m}",
+        f"    batch = index // {m}",
+        f"    k = index % {m}",
+        f"    j = k % {span}",
+        "    in_base = batch * in_dist",
+        "    out_base = batch * out_dist",
+    ]
+    for d in range(radix):
+        lines.extend(
+            emit_complex_load(
+                "    ",
+                io_mode=cfg.io_mode,
+                dtype=spec.dtype,
+                ptr_expr="in_ptr",
+                idx_expr=f"in_base + k + {d * m}",
+                mask_expr="mask",
+                r_var=f"r{d}",
+                i_var=f"i{d}",
+                pair_var=f"_in_p_{d}",
+            )
+        )
+        if d > 0 and span > 1:
+            if use_table:
+                stride = n // (radix * span)
+                lines.extend(
+                    emit_complex_load(
+                        "    ",
+                        io_mode=cfg.io_mode,
+                        dtype=spec.dtype,
+                        ptr_expr="roots_ptr",
+                        idx_expr=f"j * {d * stride}",
+                        mask_expr="mask",
+                        r_var=f"_w{d}r",
+                        i_var=f"_w{d}i",
+                        pair_var=f"_tw_p_{d}",
+                    )
+                )
+            else:
+                step = _fmt_float(sign * 2.0 * math.pi * d / (radix * span))
+                lines.extend(
+                    emit_trig(
+                        "    ",
+                        twiddle_mode=cfg.twiddle_mode,
+                        dtype=spec.dtype,
+                        angle_expr=f"j * {step}",
+                        cos_var=f"_w{d}r",
+                        sin_var=f"_w{d}i",
+                    )
+                )
+            lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _w{d}r, _w{d}i)")
+
+    lines.extend(
+        emit_codelet_call(
+            "    ",
+            radix,
+            spec.direction,
+            [f"r{d}" for d in range(radix)],
+            [f"i{d}" for d in range(radix)],
+        )
+    )
+    lines.append(f"    dst = out_base + {radix} * k - {radix - 1} * j")
+    for d in range(radix):
+        lines.extend(
+            emit_complex_store(
+                "    ",
+                io_mode=cfg.io_mode,
+                dtype=spec.dtype,
+                ptr_expr="out_ptr",
+                idx_expr=f"dst + {d * span}",
+                mask_expr="mask",
+                r_expr=f"r{d}",
+                i_expr=f"i{d}",
+                tmp_prefix=f"_out_{d}",
+            )
+        )
+    return name, "\n".join(lines) + "\n", params, (radix,)
+
+
+def _emit_direct_dft(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Universal self-contained Direct DFT (works for any small/prime N)."""
+    n = spec.length
+    block = max(16, next_power_of_two(n))
+    sign = _sign(spec.direction)
+    acc_dtype = spec.real_dtype_str
+    step = _fmt_float(sign * 2.0 * math.pi / n)
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_direct_dft_{spec.direction}_n{n}_b{block}_{spec.dtype_suffix}"
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        "    row = tl.program_id(0).to(tl.int64)",
+        "    if row >= nbatch:",
+        "        return",
+        f"    k = tl.arange(0, {block})",
+        f"    k_mask = k < {n}",
+        f"    acc_r = tl.zeros(({block},), dtype={acc_dtype})",
+        f"    acc_i = tl.zeros(({block},), dtype={acc_dtype})",
+        "    in_base = row * in_dist",
+        "    out_base = row * out_dist",
+        f"    for j in range(0, {n}):",
+        "        xr = tl.load(in_ptr + (in_base + j) * 2)",
+        "        xi = tl.load(in_ptr + (in_base + j) * 2 + 1)",
+        f"        angle = ((j * k) % {n}) * {step}",
+    ]
+    lines.extend(
+        emit_trig(
+            "        ",
+            twiddle_mode=cfg.twiddle_mode,
+            dtype=spec.dtype,
+            angle_expr="angle",
+            cos_var="wr",
+            sin_var="wi",
+        )
+    )
+    lines.extend(
+        [
+            "        acc_r = acc_r + (xr * wr - xi * wi)",
+            "        acc_i = acc_i + (xr * wi + xi * wr)",
+        ]
+    )
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr="out_base + k",
+            mask_expr="k_mask",
+            r_expr="acc_r",
+            i_expr="acc_i",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_four_step_twiddle_transpose(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Tiled 2D transpose ``(n1, n2) -> (n2, n1)`` with optional fused FourStep twiddle."""
+    n1 = spec.n1
+    n2 = spec.n2
+    tile = cfg.tile_size
+    sign = _sign(spec.direction)
+    n_total = n1 * n2
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    tw_tag = f"tw_{spec.direction}" if spec.apply_twiddle else "plain"
+    name = f"v2_transpose2d_{tw_tag}_{n1}x{n2}_t{tile}_{cfg.io_mode}_{spec.dtype_suffix}"
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    r = tl.program_id(0).to(tl.int64) * {tile} + tl.arange(0, {tile})[:, None]",
+        f"    c = tl.program_id(1).to(tl.int64) * {tile} + tl.arange(0, {tile})[None, :]",
+        "    batch = tl.program_id(2).to(tl.int64)",
+        f"    mask = (batch < nbatch) & (r < {n1}) & (c < {n2})",
+        f"    src_idx = batch * in_dist + r * {n2} + c",
+    ]
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="in_ptr",
+            idx_expr="src_idx",
+            mask_expr="mask",
+            r_var="xr",
+            i_var="xi",
+            pair_var="_in_pair",
+        )
+    )
+    if spec.apply_twiddle:
+        step = _fmt_float(sign * 2.0 * math.pi / n_total)
+        lines.append(f"    _angle = ((r * c) % {n_total}) * {step}")
+        lines.extend(
+            emit_trig(
+                "    ",
+                twiddle_mode=cfg.twiddle_mode,
+                dtype=spec.dtype,
+                angle_expr="_angle",
+                cos_var="_wr",
+                sin_var="_wi",
+            )
+        )
+        lines.append("    xr, xi = _cmul(xr, xi, _wr, _wi)")
+    lines.extend(
+        [
+            "    tr = tl.trans(xr)",
+            "    ti = tl.trans(xi)",
+            f"    out_r = tl.program_id(1).to(tl.int64) * {tile} + tl.arange(0, {tile})[:, None]",
+            f"    out_c = tl.program_id(0).to(tl.int64) * {tile} + tl.arange(0, {tile})[None, :]",
+            f"    out_mask = (batch < nbatch) & (out_r < {n2}) & (out_c < {n1})",
+            f"    dst_idx = batch * out_dist + out_r * {n1} + out_c",
+        ]
+    )
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr="dst_idx",
+            mask_expr="out_mask",
+            r_expr="tr",
+            i_expr="ti",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_transpose3d(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Universal 3D axis permutation kernel for arbitrary (n0, n1, n2) and perm."""
+    n0, n1, n2 = spec.n0, spec.n1, spec.n2
+    perm = spec.perm
+    p0, p1, p2 = int(perm[0]), int(perm[1]), int(perm[2])
+    dims = (n0, n1, n2)
+    out_dims = (dims[p0], dims[p1], dims[p2])
+    total = n0 * n1 * n2
+    block = cfg.block_size
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_transpose3d_{perm}_{n0}x{n1}x{n2}_b{block}_{cfg.io_mode}_{spec.dtype_suffix}"
+
+    coord_vars = ("i0", "i1", "i2")
+    o0, o1, o2 = coord_vars[p0], coord_vars[p1], coord_vars[p2]
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    idx = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    mask = (batch < nbatch) & (idx < {total})",
+        f"    i0 = idx // {n1 * n2}",
+        f"    rem = idx % {n1 * n2}",
+        f"    i1 = rem // {n2}",
+        f"    i2 = rem % {n2}",
+        "    src_idx = batch * in_dist + idx",
+        f"    dst_idx = batch * out_dist + ({o0} * {out_dims[1]} + {o1}) * {out_dims[2]} + {o2}",
+    ]
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="in_ptr",
+            idx_expr="src_idx",
+            mask_expr="mask",
+            r_var="xr",
+            i_var="xi",
+            pair_var="_in_pair",
+        )
+    )
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr="dst_idx",
+            mask_expr="mask",
+            r_expr="xr",
+            i_expr="xi",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_bluestein_prepare(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Zero-pad length-N input to M and multiply by chirp W_{2N}^{sign * k^2}."""
+    n = spec.length
+    m = spec.conv_length
+    block = cfg.block_size
+    sign = _sign(spec.direction)
+    step = _fmt_float(sign * math.pi / n)
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_bluestein_prepare_{spec.direction}_n{n}_m{m}_b{block}_{spec.dtype_suffix}"
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    out_mask = (batch < nbatch) & (k < {m})",
+        f"    in_mask = (batch < nbatch) & (k < {n})",
+        "    src_idx = batch * in_dist + k",
+        "    dst_idx = batch * out_dist + k",
+    ]
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="in_ptr",
+            idx_expr="src_idx",
+            mask_expr="in_mask",
+            r_var="xr",
+            i_var="xi",
+            pair_var="_in_pair",
+        )
+    )
+    lines.append(f"    _k2 = (k * k) % {2 * n}")
+    lines.extend(
+        emit_trig(
+            "    ",
+            twiddle_mode=cfg.twiddle_mode,
+            dtype=spec.dtype,
+            angle_expr=f"_k2 * {step}",
+            cos_var="_wr",
+            sin_var="_wi",
+        )
+    )
+    lines.extend(
+        [
+            "    yr, yi = _cmul(xr, xi, _wr, _wi)",
+            "    yr = tl.where(in_mask, yr, 0.0)",
+            "    yi = tl.where(in_mask, yi, 0.0)",
+        ]
+    )
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr="dst_idx",
+            mask_expr="out_mask",
+            r_expr="yr",
+            i_expr="yi",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_bluestein_pointwise(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Pointwise complex multiply A[batch, k] * B_fft[k] for k in 0..M-1."""
+    m = spec.conv_length or spec.length
+    block = cfg.block_size
+    params = ["a_ptr", "b_ptr", "out_ptr", "nbatch"]
+    name = f"v2_bluestein_pointwise_m{m}_b{block}_{cfg.io_mode}_{spec.dtype_suffix}"
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    mask = (batch < nbatch) & (k < {m})",
+        f"    idx = batch * {m} + k",
+    ]
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="a_ptr",
+            idx_expr="idx",
+            mask_expr="mask",
+            r_var="ar",
+            i_var="ai",
+            pair_var="_a_pair",
+        )
+    )
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="b_ptr",
+            idx_expr="k",
+            mask_expr="mask",
+            r_var="br",
+            i_var="bi",
+            pair_var="_b_pair",
+        )
+    )
+    lines.append("    yr, yi = _cmul(ar, ai, br, bi)")
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr="idx",
+            mask_expr="mask",
+            r_expr="yr",
+            i_expr="yi",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_bluestein_finish(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Truncate M->N, scale by 1/M, and multiply by chirp W_{2N}^{sign * k^2}."""
+    n = spec.length
+    m = spec.conv_length
+    block = cfg.block_size
+    sign = _sign(spec.direction)
+    step = _fmt_float(sign * math.pi / n)
+    inv_m = _fmt_float(1.0 / m)
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_bluestein_finish_{spec.direction}_n{n}_m{m}_b{block}_{spec.dtype_suffix}"
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    mask = (batch < nbatch) & (k < {n})",
+        "    src_idx = batch * in_dist + k",
+        "    dst_idx = batch * out_dist + k",
+    ]
+    lines.extend(
+        emit_complex_load(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="in_ptr",
+            idx_expr="src_idx",
+            mask_expr="mask",
+            r_var="xr",
+            i_var="xi",
+            pair_var="_in_pair",
+        )
+    )
+    lines.append(f"    _k2 = (k * k) % {2 * n}")
+    lines.extend(
+        emit_trig(
+            "    ",
+            twiddle_mode=cfg.twiddle_mode,
+            dtype=spec.dtype,
+            angle_expr=f"_k2 * {step}",
+            cos_var="_wr",
+            sin_var="_wi",
+        )
+    )
+    lines.extend(
+        [
+            "    yr, yi = _cmul(xr, xi, _wr, _wi)",
+            f"    yr = yr * {inv_m}",
+            f"    yi = yi * {inv_m}",
+        ]
+    )
+    lines.extend(
+        emit_complex_store(
+            "    ",
+            io_mode=cfg.io_mode,
+            dtype=spec.dtype,
+            ptr_expr="out_ptr",
+            idx_expr="dst_idx",
+            mask_expr="mask",
+            r_expr="yr",
+            i_expr="yi",
+            tmp_prefix="_out",
+        )
+    )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_real_boundary(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Universal real/Hermitian boundary conversion kernels for 1D/2D/3D R2C & C2R."""
+    n = spec.length
+    half = n // 2 + 1
+    block = cfg.block_size
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_{spec.kind}_n{n}_b{block}_{spec.dtype_suffix}"
+
+    if spec.kind == "real_to_complex":
+        lines = [
+            "@triton.jit",
+            f"def {name}({', '.join(params)}):",
+            f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+            "    batch = tl.program_id(1).to(tl.int64)",
+            f"    mask = (batch < nbatch) & (k < {n})",
+            "    val = tl.load(in_ptr + batch * in_dist + k, mask=mask, other=0.0)",
+            "    dst = (batch * out_dist + k) * 2",
+            "    tl.store(out_ptr + dst, val, mask=mask)",
+            f"    tl.store(out_ptr + dst + 1, tl.zeros(({block},), dtype={spec.real_dtype_str}), mask=mask)",
+        ]
+    elif spec.kind == "complex_to_real":
+        lines = [
+            "@triton.jit",
+            f"def {name}({', '.join(params)}):",
+            f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+            "    batch = tl.program_id(1).to(tl.int64)",
+            f"    mask = (batch < nbatch) & (k < {n})",
+            "    val = tl.load(in_ptr + (batch * in_dist + k) * 2, mask=mask, other=0.0)",
+            "    tl.store(out_ptr + batch * out_dist + k, val, mask=mask)",
+        ]
+    elif spec.kind == "r2c_half_pack":
+        lines = [
+            "@triton.jit",
+            f"def {name}({', '.join(params)}):",
+            f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+            "    batch = tl.program_id(1).to(tl.int64)",
+            f"    mask = (batch < nbatch) & (k < {half})",
+            "    src = (batch * in_dist + k) * 2",
+            "    dst = (batch * out_dist + k) * 2",
+            "    xr = tl.load(in_ptr + src, mask=mask, other=0.0)",
+            "    xi = tl.load(in_ptr + src + 1, mask=mask, other=0.0)",
+            "    tl.store(out_ptr + dst, xr, mask=mask)",
+            "    tl.store(out_ptr + dst + 1, xi, mask=mask)",
+        ]
+    elif spec.kind == "c2r_hermitian_expand":
+        nyquist_cond = f" | (k == {n // 2})" if n % 2 == 0 else ""
+        lines = [
+            "@triton.jit",
+            f"def {name}({', '.join(params)}):",
+            f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+            "    batch = tl.program_id(1).to(tl.int64)",
+            f"    mask = (batch < nbatch) & (k < {n})",
+            f"    src_k = tl.where(k < {half}, k, {n} - k)",
+            "    src = (batch * in_dist + src_k) * 2",
+            "    xr = tl.load(in_ptr + src, mask=mask, other=0.0)",
+            "    xi = tl.load(in_ptr + src + 1, mask=mask, other=0.0)",
+            f"    xi = tl.where(k < {half}, xi, -xi)",
+            f"    xi = tl.where((k == 0){nyquist_cond}, 0.0, xi)",
+            "    dst = (batch * out_dist + k) * 2",
+            "    tl.store(out_ptr + dst, xr, mask=mask)",
+            "    tl.store(out_ptr + dst + 1, xi, mask=mask)",
+        ]
+    else:
+        raise ValueError(f"unsupported real boundary kind: {spec.kind}")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+# ---------------------------------------------------------------------------
+# Unified Public Entry Point
+# ---------------------------------------------------------------------------
+
+
+def generate_kernel(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+    caps: HardwareCapabilities,
+) -> GeneratedKernelV2:
+    """Emit a complete, self-contained Triton Python module for ``(spec, cfg, caps)``."""
+    validate_config(caps, spec, cfg)
+
+    if spec.kind == "leaf_c2c":
+        if cfg.algorithm == "wave_dif":
+            kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)
+        elif cfg.algorithm == "dif_register":
+            kernel_name, body, params, radices = _emit_dif_register_leaf(spec, cfg)
+        elif cfg.algorithm == "dit_register":
+            if is_power_of_two(spec.length):
+                kernel_name, body, params, radices = _emit_dit_register_power2_leaf(spec, cfg)
+            else:
+                kernel_name, body, params, radices = _emit_thread_local_mixed_radix_leaf(spec, cfg)
+        elif cfg.algorithm == "direct":
+            kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
+        else:
+            raise ValueError(f"unsupported leaf_c2c algorithm: {cfg.algorithm}")
+    elif spec.kind == "stockham_stage":
+        kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
+    elif spec.kind == "direct_dft":
+        kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
+    elif spec.kind in ("four_step_twiddle_transpose", "transpose2d"):
+        kernel_name, body, params, radices = _emit_four_step_twiddle_transpose(spec, cfg)
+    elif spec.kind == "transpose3d":
+        kernel_name, body, params, radices = _emit_transpose3d(spec, cfg)
+    elif spec.kind == "bluestein_prepare":
+        kernel_name, body, params, radices = _emit_bluestein_prepare(spec, cfg)
+    elif spec.kind == "bluestein_pointwise":
+        kernel_name, body, params, radices = _emit_bluestein_pointwise(spec, cfg)
+    elif spec.kind == "bluestein_finish":
+        kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg)
+    elif spec.kind in ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand"):
+        kernel_name, body, params, radices = _emit_real_boundary(spec, cfg)
+    else:
+        raise ValueError(f"unsupported V2 kernel kind: {spec.kind}")
+
+    header = emit_module_header(cfg, radices)
+    source = header + body
+    source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
+    signature = ",".join(arg_signature(p, spec) for p in params)
+    requires_root_table = "roots_ptr" in params
+    batch_per_block = cfg.batch_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
+
+    return GeneratedKernelV2(
+        kernel_name=kernel_name,
+        source=source,
+        arg_names=tuple(params),
+        signature=signature,
+        num_warps=cfg.num_warps,
+        num_stages=cfg.num_stages,
+        warp_size=caps.warp_size,
+        batch_per_block=batch_per_block,
+        block_size=cfg.block_size,
+        tile_size=cfg.tile_size,
+        requires_root_table=requires_root_table,
+        source_digest=source_digest,
+        config=cfg,
+        capabilities_fingerprint=caps.fingerprint,
+    )

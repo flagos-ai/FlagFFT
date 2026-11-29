@@ -1,0 +1,149 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Standalone CLI for the FlagFFT V2 unified Triton generator.
+
+Invoked by the C++ V2 bridge as ``python3 -m flagfft_codegen.v2.cli``.
+Accepts a single JSON specification plus device capability JSON, selects (or
+validates explicit) orthogonal optimization switches, writes the deterministic
+Triton Python module and metadata JSON atomically, and prints metadata JSON to
+stdout.
+"""
+
+from __future__ import annotations
+
+import argparse
+import importlib.util
+import json
+import os
+import sys
+from pathlib import Path
+from typing import Any
+
+from ..artifacts import write_text_atomic
+from .capabilities import HardwareCapabilities, capabilities_from_device
+from .config import TransformSpec, select_config
+from .generator import GeneratedKernelV2, generate_kernel
+
+
+def _parse_env_overrides() -> dict[str, Any]:
+    """Optional orthogonal optimization overrides for autotuning / ablation."""
+    overrides: dict[str, Any] = {}
+    str_map = {
+        "FLAGFFT_V2_OPT_ALGORITHM": "algorithm",
+        "FLAGFFT_V2_OPT_EXCHANGE": "exchange",
+        "FLAGFFT_V2_OPT_IO_MODE": "io_mode",
+        "FLAGFFT_V2_OPT_TWIDDLE_MODE": "twiddle_mode",
+    }
+    int_map = {
+        "FLAGFFT_V2_OPT_BATCH_PACK": "batch_pack",
+        "FLAGFFT_V2_OPT_BLOCK_SIZE": "block_size",
+        "FLAGFFT_V2_OPT_TILE_SIZE": "tile_size",
+        "FLAGFFT_V2_OPT_NUM_WARPS": "num_warps",
+        "FLAGFFT_V2_OPT_NUM_STAGES": "num_stages",
+    }
+    for env_key, field in str_map.items():
+        val = os.environ.get(env_key)
+        if val:
+            overrides[field] = val
+    for env_key, field in int_map.items():
+        val = os.environ.get(env_key)
+        if val:
+            overrides[field] = int(val)
+    reord = os.environ.get("FLAGFFT_V2_OPT_REORDER_WAVE")
+    if reord in ("0", "1"):
+        overrides["reorder_output_in_wave"] = reord == "1"
+    return overrides
+
+
+def emit_v2_artifact(
+    *,
+    spec: TransformSpec,
+    caps: HardwareCapabilities,
+    out_dir: str | Path,
+    mode: str = "auto",
+    overrides: dict[str, Any] | None = None,
+    compile_script: str | None = None,
+) -> dict[str, Any]:
+    """Select optimization config, generate Triton source, and persist artifact."""
+    merged_overrides = _parse_env_overrides()
+    if overrides:
+        merged_overrides.update(overrides)
+    cfg = select_config(caps, spec, mode=mode, overrides=merged_overrides or None)
+    artifact: GeneratedKernelV2 = generate_kernel(spec, cfg, caps)
+
+    target_dir = Path(out_dir) / "v2" / f"{caps.fingerprint}_{artifact.source_digest}"
+    target_dir.mkdir(parents=True, exist_ok=True)
+    module_path = target_dir / f"{artifact.kernel_name}.py"
+    write_text_atomic(module_path, artifact.source)
+    metadata = artifact.metadata(str(module_path))
+
+    if compile_script:
+        # Support offline standalone compilation for targets that require
+        # compiling inside the codegen process rather than in-process Torch.
+        compile_spec = importlib.util.spec_from_file_location("standalone_compile", compile_script)
+        if compile_spec is None or compile_spec.loader is None:
+            raise RuntimeError(f"cannot load standalone compile script: {compile_script}")
+        compiler = importlib.util.module_from_spec(compile_spec)
+        sys.modules[compile_spec.name] = compiler
+        compile_spec.loader.exec_module(compiler)
+        from triton.backends.compiler import GPUTarget
+
+        backend, arch, warp = caps.target_triple.split(":", 2)
+        metadata["binary_dir"] = compiler.compile_a_kernel(
+            metadata["module_path"],
+            metadata["kernel_name"],
+            metadata["signature"],
+            metadata["num_warps"],
+            metadata["num_stages"],
+            0,
+            {},
+            compile_target=GPUTarget(backend, int(arch), int(warp)),
+        )
+
+    write_text_atomic(module_path.with_suffix(".json"), json.dumps(metadata, sort_keys=True))
+    return metadata
+
+
+def main(argv: list[str] | None = None) -> None:
+    parser = argparse.ArgumentParser(description="FlagFFT V2 unified Triton code generator")
+    parser.add_argument("--spec-json", required=True, help="JSON TransformSpec payload")
+    parser.add_argument("--device-json", required=True, help="JSON device capabilities payload")
+    parser.add_argument("--out-dir", required=True, help="Output cache directory")
+    parser.add_argument("--mode", choices=("auto", "slice1", "fallback"), default="auto")
+    parser.add_argument("--overrides-json", default="", help="Optional JSON OptimizationConfig overrides")
+    parser.add_argument("--compile-script", default="", help="Optional standalone compile script")
+    args = parser.parse_args(argv)
+
+    raw_spec = json.loads(args.spec_json)
+    if "factors" in raw_spec and isinstance(raw_spec["factors"], list):
+        raw_spec["factors"] = tuple(int(x) for x in raw_spec["factors"])
+    spec = TransformSpec(**raw_spec)
+    device = json.loads(args.device_json)
+    caps = capabilities_from_device(device)
+    overrides = json.loads(args.overrides_json) if args.overrides_json else None
+
+    metadata = emit_v2_artifact(
+        spec=spec,
+        caps=caps,
+        out_dir=args.out_dir,
+        mode=args.mode,
+        overrides=overrides,
+        compile_script=args.compile_script or None,
+    )
+    print(json.dumps(metadata, sort_keys=True))
+
+
+if __name__ == "__main__":
+    main()

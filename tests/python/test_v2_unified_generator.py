@@ -1,0 +1,1197 @@
+# Copyright 2026 FlagOS Contributors
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+"""Comprehensive host verification suite for the FlagFFT V2 unified Triton generator.
+
+Includes:
+  1. Static architecture gates (zero vendor branches outside capabilities.py,
+     strict Triton AST & dialect hygiene, power-of-two tl.arange enforcement).
+  2. Pure-Python Triton-subset numerical simulator that executes the ACTUAL
+     emitted @triton.jit kernel sources and verifies exact numerical agreement
+     against naive DFT across Slice 1 (wave_dif, dif_register, dit_register,
+     mixed-radix) and all universal fallback paths (Stockham, DirectDFT,
+     FourStep, Bluestein, Real 1D, 2D, 3D).
+  3. Cross-backend capability selection, CLI artifact emission, and legality
+     negative tests (including an unseen synthetic future backend).
+"""
+
+from __future__ import annotations
+
+import ast
+import json
+import math
+import random
+import struct
+import subprocess
+import sys
+import tempfile
+import types
+import unittest
+from pathlib import Path
+from typing import Any
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+sys.path.insert(0, str(REPO_ROOT / "python"))
+
+from flagfft_codegen.v2 import (  # noqa: E402
+    HardwareCapabilities,
+    OptimizationConfig,
+    TransformSpec,
+    capabilities_from_device,
+    emit_v2_artifact,
+    factorize_radices,
+    fallback_config,
+    generate_kernel,
+    select_config,
+    validate_config,
+)
+
+# ---------------------------------------------------------------------------
+# Minimal Pure-Python Triton-Subset Numerical Simulator (no numpy/GPU needed)
+# ---------------------------------------------------------------------------
+
+
+def _prod(shape: tuple[int, ...]) -> int:
+    out = 1
+    for d in shape:
+        out *= d
+    return out
+
+
+def _broadcast_shape(s1: tuple[int, ...], s2: tuple[int, ...]) -> tuple[int, ...]:
+    n = max(len(s1), len(s2))
+    a = (1,) * (n - len(s1)) + s1
+    b = (1,) * (n - len(s2)) + s2
+    res = []
+    for x, y in zip(a, b):
+        if x == y:
+            res.append(x)
+        elif x == 1:
+            res.append(y)
+        elif y == 1:
+            res.append(x)
+        else:
+            raise ValueError(f"cannot broadcast shapes {s1} and {s2}")
+    return tuple(res)
+
+
+def _unflatten(idx: int, shape: tuple[int, ...]) -> tuple[int, ...]:
+    coords = [0] * len(shape)
+    for i in range(len(shape) - 1, -1, -1):
+        coords[i] = idx % shape[i]
+        idx //= shape[i]
+    return tuple(coords)
+
+
+def _flatten(coords: tuple[int, ...], shape: tuple[int, ...]) -> int:
+    idx = 0
+    for c, s in zip(coords, shape):
+        idx = idx * s + c
+    return idx
+
+
+def _f32_to_u32(x: float) -> int:
+    return struct.unpack("<I", struct.pack("<f", float(x)))[0]
+
+
+def _u32_to_f32(x: int) -> float:
+    return struct.unpack("<f", struct.pack("<I", int(x) & 0xFFFFFFFF))[0]
+
+
+class _SimPointer:
+    """Simulated flat device buffer with element-width cast support."""
+
+    def __init__(self, buf: list[float], elem_type: str = "f32", offset: int = 0) -> None:
+        self.buf = buf
+        self.elem_type = elem_type  # "f32", "f64", "u64"
+        self.offset = offset
+
+    def cast_u64(self) -> "_SimPointer":
+        assert self.elem_type == "f32" and self.offset == 0
+        return _SimPointer(self.buf, "u64", 0)
+
+    def __add__(self, other: Any) -> "_SimPtrTensor":
+        t = _to_tensor(other)
+        return _SimPtrTensor(self, t)
+
+
+class _SimPtrTensor:
+    def __init__(self, base: _SimPointer, offsets: "_SimTensor") -> None:
+        self.base = base
+        self.offsets = offsets
+
+    def __add__(self, other: Any) -> "_SimPtrTensor":
+        return _SimPtrTensor(self.base, self.offsets + other)
+
+
+class _SimTensor:
+    """N-dimensional tensor supporting the exact Triton ops emitted by V2."""
+
+    def __init__(self, data: list[Any], shape: tuple[int, ...], dtype: str = "f32") -> None:
+        assert len(data) == _prod(shape), f"data len {len(data)} != shape {shape}"
+        self.data = data
+        self.shape = shape
+        self.dtype = dtype
+
+    def to(self, dtype: str) -> "_SimTensor":
+        if dtype in ("i64", "i32", "u32", "u64"):
+            return _SimTensor([int(v) for v in self.data], self.shape, dtype)
+        if dtype == "f32":
+            return _SimTensor([float(v) for v in self.data], self.shape, "f32")
+        if dtype == "f64":
+            return _SimTensor([float(v) for v in self.data], self.shape, "f64")
+        return _SimTensor(list(self.data), self.shape, dtype)
+
+    def __getitem__(self, key: Any) -> "_SimTensor":
+        if not isinstance(key, tuple):
+            key = (key,)
+        new_shape: list[int] = []
+        src_i = 0
+        for item in key:
+            if item is None:
+                new_shape.append(1)
+            elif isinstance(item, slice) and item == slice(None):
+                new_shape.append(self.shape[src_i])
+                src_i += 1
+            else:
+                raise NotImplementedError(f"unsupported slice key: {key}")
+        while src_i < len(self.shape):
+            new_shape.append(self.shape[src_i])
+            src_i += 1
+        return _SimTensor(list(self.data), tuple(new_shape), self.dtype)
+
+    def _binop(self, other: Any, fn: Any, out_dtype: str | None = None) -> "_SimTensor":
+        o = _to_tensor(other)
+        shape = _broadcast_shape(self.shape, o.shape)
+        sa = (1,) * (len(shape) - len(self.shape)) + self.shape
+        sb = (1,) * (len(shape) - len(o.shape)) + o.shape
+        out = []
+        for flat in range(_prod(shape)):
+            coords = _unflatten(flat, shape)
+            ca = tuple(0 if d == 1 else c for c, d in zip(coords, sa))
+            cb = tuple(0 if d == 1 else c for c, d in zip(coords, sb))
+            va = self.data[_flatten(ca, sa)]
+            vb = o.data[_flatten(cb, sb)]
+            out.append(fn(va, vb))
+        dt = out_dtype or (
+            "f64" if "f64" in (self.dtype, o.dtype) else ("f32" if "f32" in (self.dtype, o.dtype) else self.dtype)
+        )
+        return _SimTensor(out, shape, dt)
+
+    def __add__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: a + b)
+
+    def __radd__(self, other: Any) -> "_SimTensor":
+        return _to_tensor(other)._binop(self, lambda a, b: a + b)
+
+    def __sub__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: a - b)
+
+    def __rsub__(self, other: Any) -> "_SimTensor":
+        return _to_tensor(other)._binop(self, lambda a, b: a - b)
+
+    def __mul__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: a * b)
+
+    def __rmul__(self, other: Any) -> "_SimTensor":
+        return _to_tensor(other)._binop(self, lambda a, b: a * b)
+
+    def __floordiv__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: int(a) // int(b), "i64")
+
+    def __mod__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: int(a) % int(b), "i64")
+
+    def __neg__(self) -> "_SimTensor":
+        return _SimTensor([-v for v in self.data], self.shape, self.dtype)
+
+    def __and__(self, other: Any) -> "_SimTensor":
+        return self._binop(
+            other,
+            lambda a, b: (bool(a) and bool(b)) if isinstance(a, bool) else (int(a) & int(b)),
+            "bool" if self.dtype == "bool" else "i64",
+        )
+
+    def __rand__(self, other: Any) -> "_SimTensor":
+        return _to_tensor(other).__and__(self)
+
+    def __or__(self, other: Any) -> "_SimTensor":
+        return self._binop(
+            other,
+            lambda a, b: (bool(a) or bool(b)) if isinstance(a, bool) else (int(a) | int(b)),
+            "bool" if self.dtype == "bool" else "i64",
+        )
+
+    def __ror__(self, other: Any) -> "_SimTensor":
+        return _to_tensor(other).__or__(self)
+
+    def __xor__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: int(a) ^ int(b), "i64")
+
+    def __rshift__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: int(a) >> int(b), "u64")
+
+    def __lshift__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: int(a) << int(b), "u64")
+
+    def __lt__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: a < b, "bool")
+
+    def __ge__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: a >= b, "bool")
+
+    def __eq__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: a == b, "bool")
+
+    def __ne__(self, other: Any) -> Any:
+        return self._binop(other, lambda a, b: a != b, "bool")
+
+    def __bool__(self) -> bool:
+        assert len(self.data) == 1
+        return bool(self.data[0])
+
+
+def _to_tensor(v: Any) -> _SimTensor:
+    if isinstance(v, _SimTensor):
+        return v
+    if isinstance(v, bool):
+        return _SimTensor([v], (), "bool")
+    if isinstance(v, int):
+        return _SimTensor([v], (), "i64")
+    return _SimTensor([float(v)], (), "f64")
+
+
+class _SimScalar(int):
+    def to(self, dtype: str) -> "_SimScalar":
+        return _SimScalar(int(self))
+
+
+def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> tuple[Any, Any, Any]:
+    triton_mod = types.ModuleType("triton")
+    tl_mod = types.ModuleType("triton.language")
+    extra_mod = types.ModuleType("triton.language.extra")
+    ld_mod = types.ModuleType("triton.language.extra.libdevice")
+
+    triton_mod.jit = lambda fn: fn
+
+    tl_mod.int64 = "i64"
+    tl_mod.int32 = "i32"
+    tl_mod.uint32 = "u32"
+    tl_mod.uint64 = "u64"
+    tl_mod.float32 = "f32"
+    tl_mod.float64 = "f64"
+    tl_mod.pointer_type = lambda dt: ("ptr", dt)
+
+    tl_mod.program_id = lambda axis: _SimScalar(pid_ref[0][axis])
+    tl_mod.arange = lambda start, end: _SimTensor(list(range(start, end)), (end - start,), "i64")
+    tl_mod.zeros = lambda shape, dtype="f32": _SimTensor([0.0] * _prod(shape), tuple(shape), dtype)
+
+    def _broadcast_to(x: Any, shape: tuple[int, ...]) -> _SimTensor:
+        t = _to_tensor(x)
+        sa = (1,) * (len(shape) - len(t.shape)) + t.shape
+        out = []
+        for flat in range(_prod(shape)):
+            coords = _unflatten(flat, shape)
+            ca = tuple(0 if d == 1 else c for c, d in zip(coords, sa))
+            out.append(t.data[_flatten(ca, sa)])
+        return _SimTensor(out, tuple(shape), t.dtype)
+
+    def _reshape(x: Any, shape: tuple[int, ...]) -> _SimTensor:
+        t = _to_tensor(x)
+        return _SimTensor(list(t.data), tuple(shape), t.dtype)
+
+    def _permute(x: Any, order: tuple[int, ...]) -> _SimTensor:
+        t = _to_tensor(x)
+        new_shape = tuple(t.shape[i] for i in order)
+        out = [0] * len(t.data)
+        for flat in range(len(t.data)):
+            coords = _unflatten(flat, t.shape)
+            nc = tuple(coords[i] for i in order)
+            out[_flatten(nc, new_shape)] = t.data[flat]
+        return _SimTensor(out, new_shape, t.dtype)
+
+    def _trans(x: Any) -> _SimTensor:
+        t = _to_tensor(x)
+        assert len(t.shape) == 2
+        return _permute(t, (1, 0))
+
+    def _split(x: Any) -> tuple[_SimTensor, _SimTensor]:
+        t = _to_tensor(x)
+        assert t.shape[-1] == 2
+        out_shape = t.shape[:-1]
+        a, b = [], []
+        for i in range(0, len(t.data), 2):
+            a.append(t.data[i])
+            b.append(t.data[i + 1])
+        return _SimTensor(a, out_shape, t.dtype), _SimTensor(b, out_shape, t.dtype)
+
+    def _join(a: Any, b: Any) -> _SimTensor:
+        ta, tb = _to_tensor(a), _to_tensor(b)
+        shape = _broadcast_shape(ta.shape, tb.shape)
+        ta = _broadcast_to(ta, shape)
+        tb = _broadcast_to(tb, shape)
+        out = []
+        for va, vb in zip(ta.data, tb.data):
+            out.append(va)
+            out.append(vb)
+        return _SimTensor(out, shape + (2,), ta.dtype)
+
+    def _gather(src: Any, index: Any, axis: int = 0) -> _SimTensor:
+        ts, ti = _to_tensor(src), _to_tensor(index)
+        assert ts.shape == ti.shape
+        out = []
+        for flat in range(len(ti.data)):
+            coords = list(_unflatten(flat, ts.shape))
+            coords[axis] = int(ti.data[flat])
+            out.append(ts.data[_flatten(tuple(coords), ts.shape)])
+        return _SimTensor(out, ts.shape, ts.dtype)
+
+    def _where(cond: Any, a: Any, b: Any) -> _SimTensor:
+        tc, ta, tb = _to_tensor(cond), _to_tensor(a), _to_tensor(b)
+        shape = _broadcast_shape(_broadcast_shape(tc.shape, ta.shape), tb.shape)
+        tc, ta, tb = _broadcast_to(tc, shape), _broadcast_to(ta, shape), _broadcast_to(tb, shape)
+        out = [va if bool(c) else vb for c, va, vb in zip(tc.data, ta.data, tb.data)]
+        return _SimTensor(out, shape, ta.dtype)
+
+    def _cast(val: Any, dtype: Any, bitcast: bool = False) -> Any:
+        if isinstance(dtype, tuple) and dtype[0] == "ptr" and dtype[1] == "u64":
+            assert isinstance(val, _SimPointer)
+            return val.cast_u64()
+        t = _to_tensor(val)
+        if bitcast:
+            if dtype == "u32":
+                return _SimTensor([_f32_to_u32(v) for v in t.data], t.shape, "u32")
+            if dtype == "f32":
+                return _SimTensor([_u32_to_f32(v) for v in t.data], t.shape, "f32")
+        if dtype == "u32":
+            return _SimTensor([int(v) & 0xFFFFFFFF for v in t.data], t.shape, "u32")
+        if dtype == "u64":
+            return _SimTensor([int(v) & 0xFFFFFFFFFFFFFFFF for v in t.data], t.shape, "u64")
+        return t.to(dtype)
+
+    def _load(ptr_t: Any, mask: Any = None, other: Any = 0.0) -> _SimTensor:
+        if isinstance(ptr_t, _SimPointer):
+            ptr_t = _SimPtrTensor(ptr_t, _SimTensor([0], (), "i64"))
+        base = ptr_t.base
+        offs = ptr_t.offsets
+        if mask is not None:
+            tm = _to_tensor(mask)
+            shape = _broadcast_shape(offs.shape, tm.shape)
+            offs = _broadcast_to(offs, shape)
+            tm = _broadcast_to(tm, shape)
+            masks = [bool(x) for x in tm.data]
+        else:
+            shape = offs.shape
+            masks = [True] * len(offs.data)
+        out = []
+        for o, m in zip(offs.data, masks):
+            if not m:
+                out.append(0 if base.elem_type == "u64" else float(other))
+            elif base.elem_type == "u64":
+                lo = _f32_to_u32(base.buf[int(o) * 2])
+                hi = _f32_to_u32(base.buf[int(o) * 2 + 1])
+                out.append(lo | (hi << 32))
+            else:
+                out.append(base.buf[int(o)])
+        return _SimTensor(out, shape, base.elem_type)
+
+    def _store(ptr_t: Any, val: Any, mask: Any = None) -> None:
+        base = ptr_t.base
+        offs = ptr_t.offsets
+        tv = _to_tensor(val)
+        shape = _broadcast_shape(offs.shape, tv.shape)
+        if mask is not None:
+            tm = _to_tensor(mask)
+            shape = _broadcast_shape(shape, tm.shape)
+            tm = _broadcast_to(tm, shape)
+            masks = [bool(x) for x in tm.data]
+        else:
+            masks = [True] * _prod(shape)
+        offs = _broadcast_to(offs, shape)
+        tv = _broadcast_to(tv, shape)
+        for o, v, m in zip(offs.data, tv.data, masks):
+            if not m:
+                continue
+            if base.elem_type == "u64":
+                u = int(v)
+                base.buf[int(o) * 2] = _u32_to_f32(u & 0xFFFFFFFF)
+                base.buf[int(o) * 2 + 1] = _u32_to_f32((u >> 32) & 0xFFFFFFFF)
+            else:
+                base.buf[int(o)] = float(v)
+
+    def _cos(x: Any) -> _SimTensor:
+        t = _to_tensor(x)
+        return _SimTensor([math.cos(float(v)) for v in t.data], t.shape, t.dtype)
+
+    def _sin(x: Any) -> _SimTensor:
+        t = _to_tensor(x)
+        return _SimTensor([math.sin(float(v)) for v in t.data], t.shape, t.dtype)
+
+    tl_mod.broadcast_to = _broadcast_to
+    tl_mod.reshape = _reshape
+    tl_mod.permute = _permute
+    tl_mod.trans = _trans
+    tl_mod.split = _split
+    tl_mod.join = _join
+    tl_mod.gather = _gather
+    tl_mod.where = _where
+    tl_mod.cast = _cast
+    tl_mod.load = _load
+    tl_mod.store = _store
+    tl_mod.cos = _cos
+    tl_mod.sin = _sin
+
+    ld_mod.fast_cosf = _cos
+    ld_mod.fast_sinf = _sin
+    extra_mod.libdevice = ld_mod
+    tl_mod.extra = extra_mod
+    triton_mod.language = tl_mod
+    return triton_mod, tl_mod, ld_mod
+
+
+def _run_simulated_kernel(
+    source: str,
+    kernel_name: str,
+    grid: tuple[int, int, int],
+    *args: Any,
+) -> None:
+    """Compile and execute an emitted V2 @triton.jit module on the CPU simulator."""
+    pid_ref = [(0, 0, 0)]
+    triton_mod, tl_mod, ld_mod = _make_fake_triton(pid_ref)
+    saved = {}
+    injected = {
+        "triton": triton_mod,
+        "triton.language": tl_mod,
+        "triton.language.extra": tl_mod.extra,
+        "triton.language.extra.libdevice": ld_mod,
+    }
+    for k, v in injected.items():
+        saved[k] = sys.modules.get(k)
+        sys.modules[k] = v
+    try:
+        ns: dict[str, Any] = {}
+        exec(compile(source, f"<v2:{kernel_name}>", "exec"), ns)
+        fn = ns[kernel_name]
+        wrapped_args = [_SimScalar(a) if isinstance(a, int) else a for a in args]
+        gx, gy, gz = grid
+        for pz in range(gz):
+            for py in range(gy):
+                for px in range(gx):
+                    pid_ref[0] = (px, py, pz)
+                    fn(*wrapped_args)
+    finally:
+        for k, prev in saved.items():
+            if prev is None:
+                sys.modules.pop(k, None)
+            else:
+                sys.modules[k] = prev
+
+
+def _naive_dft_1d(vals: list[complex], direction: str) -> list[complex]:
+    n = len(vals)
+    sign = 1.0 if direction == "inverse" else -1.0
+    out = []
+    for k in range(n):
+        acc = 0j
+        for j, x in enumerate(vals):
+            angle = sign * 2.0 * math.pi * ((j * k) % n) / n
+            acc += x * complex(math.cos(angle), math.sin(angle))
+        out.append(acc)
+    return out
+
+
+def _random_complex_batch(batch: int, n: int, seed: int = 42) -> list[list[complex]]:
+    rng = random.Random(seed)
+    return [
+        [complex(rng.uniform(-1.0, 1.0), rng.uniform(-1.0, 1.0)) for _ in range(n)]
+        for _ in range(batch)
+    ]
+
+
+def _pack_complex_flat(rows: list[list[complex]], dist: int) -> list[float]:
+    buf = [0.0] * (len(rows) * dist * 2)
+    for b, row in enumerate(rows):
+        for i, z in enumerate(row):
+            buf[(b * dist + i) * 2] = z.real
+            buf[(b * dist + i) * 2 + 1] = z.imag
+    return buf
+
+
+def _unpack_complex_flat(buf: list[float], batch: int, n: int, dist: int) -> list[list[complex]]:
+    return [
+        [complex(buf[(b * dist + i) * 2], buf[(b * dist + i) * 2 + 1]) for i in range(n)]
+        for b in range(batch)
+    ]
+
+
+def _max_rel_error(actual: list[list[complex]], expected: list[list[complex]]) -> float:
+    num = 0.0
+    den = 0.0
+    for row_a, row_e in zip(actual, expected):
+        for a, e in zip(row_a, row_e):
+            num = max(num, abs(a - e))
+            den = max(den, abs(e))
+    return num / max(den, 1e-12)
+
+
+def _build_roots_flat(n: int, direction: str) -> list[float]:
+    sign = 1.0 if direction == "inverse" else -1.0
+    buf = []
+    for k in range(n):
+        ang = sign * 2.0 * math.pi * k / n
+        buf.append(math.cos(ang))
+        buf.append(math.sin(ang))
+    return buf
+
+
+# ---------------------------------------------------------------------------
+# Gate 1 & Gate 2: Architecture Hygiene & Triton Dialect Static Checks
+# ---------------------------------------------------------------------------
+
+
+class TestV2ArchitectureGates(unittest.TestCase):
+    """Enforce Red Line #3 (zero vendor branches) and Triton dialect hygiene."""
+
+    FORBIDDEN_VENDOR_LITERALS = {"cuda", "maca", "ix", "hcu", "musa", "npu", "ppu", "ascend", "metax", "hygon"}
+
+    def test_zero_vendor_branches_in_generator_and_config(self) -> None:
+        v2_dir = REPO_ROOT / "python" / "flagfft_codegen" / "v2"
+        for py_file in sorted(v2_dir.glob("*.py")):
+            if py_file.name == "capabilities.py":
+                continue
+            tree = ast.parse(py_file.read_text(), filename=str(py_file))
+            for node in ast.walk(tree):
+                if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                    lowered = node.value.lower()
+                    self.assertNotIn(
+                        lowered,
+                        self.FORBIDDEN_VENDOR_LITERALS,
+                        f"forbidden vendor literal {node.value!r} in {py_file.name}:{node.lineno}",
+                    )
+
+    def _assert_triton_source_hygiene(self, source: str, cfg: OptimizationConfig) -> None:
+        tree = ast.parse(source)
+        self.assertNotIn("inline_asm", source)
+        self.assertNotIn("tle.", source)
+        if cfg.twiddle_mode != "fast_trig":
+            self.assertNotIn("libdevice", source)
+            self.assertNotIn("ld.", source)
+        else:
+            self.assertIn("libdevice", source)
+        # Every tl.arange(0, K) must have power-of-two K
+        for node in ast.walk(tree):
+            if (
+                isinstance(node, ast.Call)
+                and isinstance(node.func, ast.Attribute)
+                and node.func.attr == "arange"
+                and len(node.args) == 2
+                and isinstance(node.args[1], ast.Constant)
+                and isinstance(node.args[1].value, int)
+            ):
+                k = node.args[1].value
+                self.assertTrue(
+                    k > 0 and (k & (k - 1)) == 0,
+                    f"non-power-of-two tl.arange(0, {k}) emitted",
+                )
+
+    def test_all_seven_backends_and_future_backend_select_legal_configs(self) -> None:
+        devices = [
+            {"backend": "cuda", "device_arch": "80", "warp_size": 32, "max_threads_per_block": 1024},
+            {"backend": "ix", "device_arch": "71", "warp_size": 64, "max_threads_per_block": 4096},
+            {"backend": "hcu", "device_arch": "936", "warp_size": 64, "max_threads_per_block": 1024},
+            {"backend": "maca", "device_arch": "102", "warp_size": 64, "max_threads_per_block": 1024},
+            {"backend": "musa", "device_arch": "31", "warp_size": 32, "max_threads_per_block": 1024},
+            {"backend": "ppu", "device_arch": "1", "warp_size": 32, "max_threads_per_block": 1024},
+            {"backend": "npu", "device_arch": "910b", "warp_size": 1, "max_threads_per_block": 65535},
+            # Brand-new unseen backend: inherits full wave_dif + packed_u64 with ZERO code changes!
+            {
+                "backend": "future_gpu_x",
+                "device_arch": "100",
+                "warp_size": 64,
+                "max_threads_per_block": 2048,
+                "max_dynamic_shared_memory": 131072,
+                "multiprocessor_count": 128,
+                "supports_wave_gather": True,
+                "supports_packed_u64_io": True,
+                "supports_fast_trig": False,
+            },
+        ]
+        for dev in devices:
+            caps = capabilities_from_device(dev)
+            for length in (16, 64, 256, 1024, 2048, 24, 60):
+                spec = TransformSpec(kind="leaf_c2c", length=length, direction="forward", dtype="complex64", batch_hint=64)
+                cfg = select_config(caps, spec, mode="auto")
+                art = generate_kernel(spec, cfg, caps)
+                self._assert_triton_source_hygiene(art.source, cfg)
+                # Verify unseen future_gpu_x automatically activates wave_dif on 256 and dif_register on 2048
+                if dev["backend"] == "future_gpu_x" and length == 256:
+                    self.assertEqual(cfg.algorithm, "wave_dif")
+                    self.assertEqual(cfg.io_mode, "packed_u64")
+                if dev["backend"] == "future_gpu_x" and length == 2048:
+                    self.assertEqual(cfg.algorithm, "dif_register")
+                    self.assertEqual(cfg.io_mode, "packed_u64")
+
+    def test_legality_negative_cases_rejected(self) -> None:
+        npu_caps = capabilities_from_device({"backend": "npu", "device_arch": "910b"})
+        with self.assertRaises(ValueError):
+            select_config(npu_caps, TransformSpec(kind="leaf_c2c", length=64, dtype="complex128"))
+
+        cuda_caps = capabilities_from_device({"backend": "cuda", "device_arch": "80"})
+        # packed_u64 illegal on complex128
+        with self.assertRaises(ValueError):
+            select_config(
+                cuda_caps,
+                TransformSpec(kind="leaf_c2c", length=64, dtype="complex128"),
+                overrides={"io_mode": "packed_u64"},
+            )
+        # fast_trig illegal when supports_fast_trig=False
+        with self.assertRaises(ValueError):
+            select_config(
+                cuda_caps,
+                TransformSpec(kind="leaf_c2c", length=64, dtype="complex64"),
+                overrides={"twiddle_mode": "fast_trig"},
+            )
+        # wave_dif illegal when supports_wave_gather=False
+        maca_caps = capabilities_from_device({"backend": "maca", "device_arch": "102"})
+        with self.assertRaises(ValueError):
+            select_config(
+                maca_caps,
+                TransformSpec(kind="leaf_c2c", length=256, dtype="complex64"),
+                overrides={"algorithm": "wave_dif", "exchange": "wave_gather"},
+            )
+
+
+# ---------------------------------------------------------------------------
+# Gate 3: Numerical Verification of Slice 1 (All Orthogonal Switches!)
+# ---------------------------------------------------------------------------
+
+
+class TestV2Slice1Numerical(unittest.TestCase):
+    """Numerically execute emitted Slice 1 Triton kernels and check against naive DFT."""
+
+    def _verify_leaf(
+        self,
+        *,
+        caps: HardwareCapabilities,
+        spec: TransformSpec,
+        cfg: OptimizationConfig,
+        batch: int = 5,
+        in_dist: int | None = None,
+        out_dist: int | None = None,
+        in_place: bool = False,
+    ) -> None:
+        art = generate_kernel(spec, cfg, caps)
+        n = spec.length
+        idist = in_dist or n
+        odist = out_dist or n
+        rows = _random_complex_batch(batch, n, seed=100 + n + (1 if spec.direction == "inverse" else 0))
+        expected = [_naive_dft_1d(r, spec.direction) for r in rows]
+
+        elem_type = "f64" if spec.dtype == "complex128" else "f32"
+        in_buf = _pack_complex_flat(rows, idist)
+        out_buf = in_buf if in_place else [0.0] * (batch * odist * 2)
+        in_ptr = _SimPointer(in_buf, elem_type)
+        out_ptr = in_ptr if in_place else _SimPointer(out_buf, elem_type)
+
+        args: list[Any] = [in_ptr, out_ptr]
+        if art.requires_root_table:
+            args.append(_SimPointer(_build_roots_flat(n, spec.direction), elem_type))
+        args.extend([batch, idist, odist])
+
+        gx = (batch + art.batch_per_block - 1) // art.batch_per_block
+        _run_simulated_kernel(art.source, art.kernel_name, (gx, 1, 1), *args)
+
+        actual = _unpack_complex_flat(out_buf, batch, n, odist)
+        err = _max_rel_error(actual, expected)
+        tol = 1e-11 if spec.dtype == "complex128" else 2e-5
+        self.assertLess(
+            err,
+            tol,
+            f"failed {art.kernel_name} (in_place={in_place}, idist={idist}, odist={odist}): err={err}",
+        )
+
+    def test_wave_dif_warp32_and_warp64_all_switches(self) -> None:
+        for warp_size in (32, 64):
+            caps = HardwareCapabilities(
+                warp_size=warp_size,
+                max_threads_per_block=1024,
+                supports_wave_gather=True,
+                supports_packed_u64_io=True,
+                supports_fast_trig=True,
+                supports_fp64=True,
+            )
+            for mult in (1, 2, 4, 8):
+                n = warp_size * mult
+                for direction in ("forward", "inverse"):
+                    combos = (
+                        (("packed_u64", "recurrence", True, 2),)
+                        if mult == 8
+                        else (
+                            ("scalar", "compute", False, 1),
+                            ("packed_u64", "fast_trig", True, 2),
+                            ("packed_u64", "recurrence", True, 4),
+                            ("scalar", "table", True, 2),
+                        )
+                    )
+                    for io_mode, tw_mode, reord, pack in combos:
+                        spec = TransformSpec(kind="leaf_c2c", length=n, direction=direction, dtype="complex64")
+                        cfg = OptimizationConfig(
+                            algorithm="wave_dif",
+                            exchange="wave_gather",
+                            io_mode=io_mode,
+                            twiddle_mode=tw_mode,
+                            batch_pack=pack,
+                            block_size=warp_size,
+                            num_warps=pack,
+                            reorder_output_in_wave=reord,
+                            wave_radix=mult,
+                        )
+                        self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=5, in_place=(pack == 2))
+
+            # FP64 wave_dif with strided distances
+            spec64 = TransformSpec(kind="leaf_c2c", length=warp_size * 2, direction="forward", dtype="complex128")
+            cfg64 = OptimizationConfig(
+                algorithm="wave_dif",
+                exchange="wave_gather",
+                io_mode="scalar",
+                twiddle_mode="recurrence",
+                batch_pack=2,
+                block_size=warp_size,
+                num_warps=2,
+                reorder_output_in_wave=True,
+                wave_radix=2,
+            )
+            self._verify_leaf(caps=caps, spec=spec64, cfg=cfg64, batch=3, in_dist=warp_size * 2 + 4, out_dist=warp_size * 2 + 8)
+
+    def test_dif_register_arbitrary_power2_and_switches(self) -> None:
+        caps = HardwareCapabilities(
+            warp_size=64,
+            supports_packed_u64_io=True,
+            supports_fast_trig=True,
+            supports_fp64=True,
+        )
+        for n in (2, 4, 8, 16, 32, 64, 128, 256):
+            for direction in ("forward", "inverse"):
+                spec = TransformSpec(kind="leaf_c2c", length=n, direction=direction, dtype="complex64")
+                for io_mode, tw_mode, pack in (
+                    ("scalar", "compute", 1),
+                    ("packed_u64", "recurrence", 2),
+                    ("packed_u64", "table", 1),
+                ):
+                    cfg = OptimizationConfig(
+                        algorithm="dif_register",
+                        exchange="register_permute",
+                        io_mode=io_mode,
+                        twiddle_mode=tw_mode,
+                        batch_pack=pack,
+                        block_size=n,
+                        num_warps=4,
+                    )
+                    self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=3, in_place=(pack == 1))
+
+        # FP64 DIF 128 & 256 (same register-tiled radix-4/2 path as 1024/2048)
+        for n in (128, 256):
+            spec64 = TransformSpec(kind="leaf_c2c", length=n, direction="inverse", dtype="complex128")
+            cfg64 = OptimizationConfig(
+                algorithm="dif_register",
+                exchange="register_permute",
+                io_mode="scalar",
+                twiddle_mode="recurrence",
+                batch_pack=1,
+                block_size=n,
+                num_warps=4,
+            )
+            self._verify_leaf(caps=caps, spec=spec64, cfg=cfg64, batch=2, in_place=True)
+
+    def test_dit_register_power2_and_mixed_radix(self) -> None:
+        caps = HardwareCapabilities(warp_size=32, supports_packed_u64_io=True, supports_fp64=True)
+        for n in (1, 2, 4, 8, 16, 32, 64, 128):
+            for direction in ("forward", "inverse"):
+                spec = TransformSpec(kind="leaf_c2c", length=n, direction=direction, dtype="complex64")
+                cfg = OptimizationConfig(
+                    algorithm="dit_register",
+                    exchange="register_permute",
+                    io_mode="packed_u64",
+                    twiddle_mode="compute",
+                    batch_pack=2,
+                    block_size=max(1, n),
+                    num_warps=4,
+                )
+                self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=3, in_place=True)
+
+        # Mixed-radix thread-local register leaf (arbitrary factorized N <= 64)
+        for n in (3, 5, 6, 9, 10, 12, 15, 18, 20, 24, 30, 48):
+            for direction in ("forward", "inverse"):
+                spec = TransformSpec(
+                    kind="leaf_c2c",
+                    length=n,
+                    direction=direction,
+                    dtype="complex64" if n != 15 else "complex128",
+                    factors=factorize_radices(n),
+                )
+                cfg = OptimizationConfig(
+                    algorithm="dit_register",
+                    exchange="register_permute",
+                    io_mode="packed_u64" if spec.dtype == "complex64" else "scalar",
+                    twiddle_mode="compute",
+                    batch_pack=4,
+                    block_size=4,
+                    num_warps=2,
+                )
+                self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=5, in_place=True)
+
+
+# ---------------------------------------------------------------------------
+# Gate 4: Numerical Verification of Universal Fallback Pipelines
+# ---------------------------------------------------------------------------
+
+
+class TestV2UniversalFallbackPipelines(unittest.TestCase):
+    """End-to-end numerical checks for Stockham, DirectDFT, FourStep, Bluestein, Real, 2D, 3D."""
+
+    def setUp(self) -> None:
+        self.caps = HardwareCapabilities(warp_size=32, supports_fp64=True)
+
+    def _run_stockham_1d(
+        self,
+        in_buf: list[float],
+        out_buf: list[float],
+        n: int,
+        batch: int,
+        direction: str,
+        dtype: str = "complex64",
+    ) -> None:
+        factors = factorize_radices(n)
+        elem = "f64" if dtype == "complex128" else "f32"
+        scratch_a = [0.0] * (batch * n * 2)
+        scratch_b = [0.0] * (batch * n * 2)
+        cur_in = in_buf
+        span = 1
+        for idx, r in enumerate(factors):
+            last = idx + 1 == len(factors)
+            cur_out = out_buf if last else (scratch_a if idx % 2 == 0 else scratch_b)
+            spec = TransformSpec(
+                kind="stockham_stage",
+                length=n,
+                direction=direction,
+                dtype=dtype,
+                stage_radix=r,
+                stage_span=span,
+            )
+            cfg = fallback_config(self.caps, spec)
+            art = generate_kernel(spec, cfg, self.caps)
+            total_bf = batch * (n // r)
+            gx = (total_bf + art.block_size - 1) // art.block_size
+            _run_simulated_kernel(
+                art.source,
+                art.kernel_name,
+                (gx, 1, 1),
+                _SimPointer(cur_in, elem),
+                _SimPointer(cur_out, elem),
+                batch,
+                n,
+                n,
+            )
+            cur_in = cur_out
+            span *= r
+
+    def test_stockham_multi_stage_mixed_radix(self) -> None:
+        for n in (12, 30, 48, 72, 210):
+            for direction in ("forward", "inverse"):
+                rows = _random_complex_batch(3, n, seed=200 + n)
+                expected = [_naive_dft_1d(r, direction) for r in rows]
+                in_buf = _pack_complex_flat(rows, n)
+                out_buf = [0.0] * len(in_buf)
+                self._run_stockham_1d(in_buf, out_buf, n, 3, direction)
+                actual = _unpack_complex_flat(out_buf, 3, n, n)
+                self.assertLess(_max_rel_error(actual, expected), 2e-5)
+
+    def test_direct_dft_primes(self) -> None:
+        for n in (7, 13, 23):
+            for dtype in ("complex64", "complex128"):
+                for direction in ("forward", "inverse"):
+                    rows = _random_complex_batch(3, n, seed=300 + n)
+                    expected = [_naive_dft_1d(r, direction) for r in rows]
+                    spec = TransformSpec(kind="direct_dft", length=n, direction=direction, dtype=dtype)
+                    cfg = fallback_config(self.caps, spec)
+                    art = generate_kernel(spec, cfg, self.caps)
+                    elem = "f64" if dtype == "complex128" else "f32"
+                    in_buf = _pack_complex_flat(rows, n)
+                    out_buf = [0.0] * len(in_buf)
+                    _run_simulated_kernel(
+                        art.source,
+                        art.kernel_name,
+                        (3, 1, 1),
+                        _SimPointer(in_buf, elem),
+                        _SimPointer(out_buf, elem),
+                        3,
+                        n,
+                        n,
+                    )
+                    actual = _unpack_complex_flat(out_buf, 3, n, n)
+                    tol = 1e-11 if dtype == "complex128" else 2e-5
+                    self.assertLess(_max_rel_error(actual, expected), tol)
+
+    def test_four_step_pipeline_end_to_end(self) -> None:
+        for n1, n2 in ((4, 6), (8, 8), (6, 10)):
+            n = n1 * n2
+            for direction in ("forward", "inverse"):
+                batch = 2
+                rows = _random_complex_batch(batch, n, seed=400 + n)
+                expected = [_naive_dft_1d(r, direction) for r in rows]
+                in_buf = _pack_complex_flat(rows, n)
+                buf_a = [0.0] * len(in_buf)
+                buf_b = [0.0] * len(in_buf)
+                out_buf = [0.0] * len(in_buf)
+
+                tr_spec = TransformSpec(kind="transpose2d", length=n, direction=direction, n1=n1, n2=n2)
+                tr_art = generate_kernel(tr_spec, fallback_config(self.caps, tr_spec), self.caps)
+                tw_spec = TransformSpec(
+                    kind="four_step_twiddle_transpose",
+                    length=n,
+                    direction=direction,
+                    n1=n2,
+                    n2=n1,
+                    apply_twiddle=True,
+                )
+                tw_art = generate_kernel(tw_spec, fallback_config(self.caps, tw_spec), self.caps)
+                t = tr_art.tile_size
+
+                # 1. Transpose (n1, n2) -> (n2, n1)
+                _run_simulated_kernel(
+                    tr_art.source, tr_art.kernel_name,
+                    ((n1 + t - 1) // t, (n2 + t - 1) // t, batch),
+                    _SimPointer(in_buf), _SimPointer(buf_a), batch, n, n,
+                )
+                # 2. FFT n1
+                self._run_stockham_1d(buf_a, buf_a, n1, batch * n2, direction)
+                # 3. Twiddle + Transpose (n2, n1) -> (n1, n2)
+                _run_simulated_kernel(
+                    tw_art.source, tw_art.kernel_name,
+                    ((n2 + t - 1) // t, (n1 + t - 1) // t, batch),
+                    _SimPointer(buf_a), _SimPointer(buf_b), batch, n, n,
+                )
+                # 4. FFT n2
+                self._run_stockham_1d(buf_b, buf_b, n2, batch * n1, direction)
+                # 5. Final Transpose (n1, n2) -> (n2, n1)
+                _run_simulated_kernel(
+                    tr_art.source, tr_art.kernel_name,
+                    ((n1 + t - 1) // t, (n2 + t - 1) // t, batch),
+                    _SimPointer(buf_b), _SimPointer(out_buf), batch, n, n,
+                )
+                actual = _unpack_complex_flat(out_buf, batch, n, n)
+                self.assertLess(_max_rel_error(actual, expected), 2e-5)
+
+    def test_bluestein_pipeline_end_to_end(self) -> None:
+        for n in (17, 29, 37):
+            m = 1 << (2 * n - 2).bit_length()
+            for direction in ("forward", "inverse"):
+                batch = 2
+                rows = _random_complex_batch(batch, n, seed=500 + n)
+                expected = [_naive_dft_1d(r, direction) for r in rows]
+                in_buf = _pack_complex_flat(rows, n)
+                work = [0.0] * (batch * m * 2)
+                out_buf = [0.0] * (batch * n * 2)
+
+                # Precompute b_fft
+                neg_sign = -1.0 if direction == "inverse" else 1.0
+                b_buf = [0.0] * (m * 2)
+                b_buf[0] = 1.0
+                for k in range(1, n):
+                    ang = neg_sign * math.pi * ((k * k) % (2 * n)) / n
+                    cr, ci = math.cos(ang), math.sin(ang)
+                    b_buf[2 * k], b_buf[2 * k + 1] = cr, ci
+                    b_buf[2 * (m - k)], b_buf[2 * (m - k) + 1] = cr, ci
+                self._run_stockham_1d(b_buf, b_buf, m, 1, "forward")
+
+                prep_spec = TransformSpec(kind="bluestein_prepare", length=n, conv_length=m, direction=direction)
+                prep = generate_kernel(prep_spec, fallback_config(self.caps, prep_spec), self.caps)
+                pw_spec = TransformSpec(kind="bluestein_pointwise", length=m, conv_length=m, direction=direction)
+                pw = generate_kernel(pw_spec, fallback_config(self.caps, pw_spec), self.caps)
+                fin_spec = TransformSpec(kind="bluestein_finish", length=n, conv_length=m, direction=direction)
+                fin = generate_kernel(fin_spec, fallback_config(self.caps, fin_spec), self.caps)
+
+                _run_simulated_kernel(
+                    prep.source, prep.kernel_name, ((m + prep.block_size - 1) // prep.block_size, batch, 1),
+                    _SimPointer(in_buf), _SimPointer(work), batch, n, m,
+                )
+                self._run_stockham_1d(work, work, m, batch, "forward")
+                _run_simulated_kernel(
+                    pw.source, pw.kernel_name, ((m + pw.block_size - 1) // pw.block_size, batch, 1),
+                    _SimPointer(work), _SimPointer(b_buf), _SimPointer(work), batch,
+                )
+                self._run_stockham_1d(work, work, m, batch, "inverse")
+                _run_simulated_kernel(
+                    fin.source, fin.kernel_name, ((n + fin.block_size - 1) // fin.block_size, batch, 1),
+                    _SimPointer(work), _SimPointer(out_buf), batch, m, n,
+                )
+                actual = _unpack_complex_flat(out_buf, batch, n, n)
+                self.assertLess(_max_rel_error(actual, expected), 3e-5)
+
+    def test_real_1d_r2c_and_c2r_roundtrip(self) -> None:
+        for n in (15, 16, 24):
+            batch = 3
+            half = n // 2 + 1
+            rng = random.Random(600 + n)
+            real_rows = [[rng.uniform(-1.0, 1.0) for _ in range(n)] for _ in range(batch)]
+            real_in = [v for row in real_rows for v in row]
+            c_buf = [0.0] * (batch * n * 2)
+            half_buf = [0.0] * (batch * half * 2)
+
+            r2c_pre = generate_kernel(
+                TransformSpec(kind="real_to_complex", length=n),
+                fallback_config(self.caps, TransformSpec(kind="real_to_complex", length=n)),
+                self.caps,
+            )
+            r2c_post = generate_kernel(
+                TransformSpec(kind="r2c_half_pack", length=n),
+                fallback_config(self.caps, TransformSpec(kind="r2c_half_pack", length=n)),
+                self.caps,
+            )
+            _run_simulated_kernel(
+                r2c_pre.source, r2c_pre.kernel_name, ((n + r2c_pre.block_size - 1) // r2c_pre.block_size, batch, 1),
+                _SimPointer(real_in), _SimPointer(c_buf), batch, n, n,
+            )
+            self._run_stockham_1d(c_buf, c_buf, n, batch, "forward")
+            _run_simulated_kernel(
+                r2c_post.source, r2c_post.kernel_name, ((half + r2c_post.block_size - 1) // r2c_post.block_size, batch, 1),
+                _SimPointer(c_buf), _SimPointer(half_buf), batch, n, half,
+            )
+            # Check R2C against naive DFT half spectrum
+            expected_half = [_naive_dft_1d([complex(x, 0.0) for x in row], "forward")[:half] for row in real_rows]
+            actual_half = _unpack_complex_flat(half_buf, batch, half, half)
+            self.assertLess(_max_rel_error(actual_half, expected_half), 2e-5)
+
+            # Now C2R roundtrip -> should equal N * real_in
+            c2r_pre = generate_kernel(
+                TransformSpec(kind="c2r_hermitian_expand", length=n, direction="inverse"),
+                fallback_config(self.caps, TransformSpec(kind="c2r_hermitian_expand", length=n, direction="inverse")),
+                self.caps,
+            )
+            c2r_post = generate_kernel(
+                TransformSpec(kind="complex_to_real", length=n, direction="inverse"),
+                fallback_config(self.caps, TransformSpec(kind="complex_to_real", length=n, direction="inverse")),
+                self.caps,
+            )
+            real_out = [0.0] * (batch * n)
+            _run_simulated_kernel(
+                c2r_pre.source, c2r_pre.kernel_name, ((n + c2r_pre.block_size - 1) // c2r_pre.block_size, batch, 1),
+                _SimPointer(half_buf), _SimPointer(c_buf), batch, half, n,
+            )
+            self._run_stockham_1d(c_buf, c_buf, n, batch, "inverse")
+            _run_simulated_kernel(
+                c2r_post.source, c2r_post.kernel_name, ((n + c2r_post.block_size - 1) // c2r_post.block_size, batch, 1),
+                _SimPointer(c_buf), _SimPointer(real_out), batch, n, n,
+            )
+            max_err = max(abs(real_out[i] / n - real_in[i]) for i in range(len(real_in)))
+            self.assertLess(max_err, 2e-5)
+
+    def test_3d_cyclic_201_transpose_and_c2c_pipeline(self) -> None:
+        n0, n1, n2 = 3, 4, 5
+        total = n0 * n1 * n2
+        batch = 2
+        rng = random.Random(700)
+        cubes = [
+            [[[complex(rng.uniform(-1, 1), rng.uniform(-1, 1)) for _ in range(n2)] for _ in range(n1)] for _ in range(n0)]
+            for _ in range(batch)
+        ]
+        # Reference 3D DFT
+        ref_flat = []
+        for b in range(batch):
+            # axis 2
+            a = [[_naive_dft_1d(cubes[b][i0][i1], "forward") for i1 in range(n1)] for i0 in range(n0)]
+            # axis 1
+            for i0 in range(n0):
+                for i2 in range(n2):
+                    col = _naive_dft_1d([a[i0][i1][i2] for i1 in range(n1)], "forward")
+                    for i1 in range(n1):
+                        a[i0][i1][i2] = col[i1]
+            # axis 0
+            for i1 in range(n1):
+                for i2 in range(n2):
+                    col = _naive_dft_1d([a[i0][i1][i2] for i0 in range(n0)], "forward")
+                    for i0 in range(n0):
+                        a[i0][i1][i2] = col[i0]
+            ref_flat.append([a[i0][i1][i2] for i0 in range(n0) for i1 in range(n1) for i2 in range(n2)])
+
+        in_buf = _pack_complex_flat(
+            [[cubes[b][i0][i1][i2] for i0 in range(n0) for i1 in range(n1) for i2 in range(n2)] for b in range(batch)],
+            total,
+        )
+        buf_a = [0.0] * len(in_buf)
+        buf_b = [0.0] * len(in_buf)
+        out_buf = [0.0] * len(in_buf)
+
+        def rot(d0: int, d1: int, d2: int, src: list[float], dst: list[float]) -> None:
+            sp = TransformSpec(kind="transpose3d", length=total, n0=d0, n1=d1, n2=d2, perm="201")
+            art = generate_kernel(sp, fallback_config(self.caps, sp), self.caps)
+            _run_simulated_kernel(
+                art.source, art.kernel_name, ((total + art.block_size - 1) // art.block_size, batch, 1),
+                _SimPointer(src), _SimPointer(dst), batch, total, total,
+            )
+
+        self._run_stockham_1d(in_buf, buf_a, n2, batch * n0 * n1, "forward")
+        rot(n0, n1, n2, buf_a, buf_b)
+        self._run_stockham_1d(buf_b, buf_b, n1, batch * n2 * n0, "forward")
+        rot(n2, n0, n1, buf_b, buf_a)
+        self._run_stockham_1d(buf_a, buf_a, n0, batch * n1 * n2, "forward")
+        rot(n1, n2, n0, buf_a, out_buf)
+
+        actual = _unpack_complex_flat(out_buf, batch, total, total)
+        self.assertLess(_max_rel_error(actual, ref_flat), 2e-5)
+
+    def test_cli_roundtrip_and_artifact_emission(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            spec_json = json.dumps({
+                "kind": "leaf_c2c",
+                "length": 256,
+                "direction": "forward",
+                "dtype": "complex64",
+                "batch_hint": 64,
+            })
+            dev_json = json.dumps({
+                "backend": "ix",
+                "device_arch": "71",
+                "warp_size": 64,
+                "max_threads_per_block": 4096,
+            })
+            proc = subprocess.run(
+                [
+                    sys.executable,
+                    "-m",
+                    "flagfft_codegen.v2.cli",
+                    "--spec-json",
+                    spec_json,
+                    "--device-json",
+                    dev_json,
+                    "--out-dir",
+                    tmp,
+                    "--mode",
+                    "auto",
+                ],
+                cwd=str(REPO_ROOT / "python"),
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            meta = json.loads(proc.stdout)
+            self.assertTrue(Path(meta["module_path"]).exists())
+            self.assertEqual(meta["config"]["algorithm"], "wave_dif")
+            self.assertEqual(meta["config"]["io_mode"], "packed_u64")
+            self.assertEqual(meta["config"]["twiddle_mode"], "fast_trig")
+            self.assertEqual(meta["warp_size"], 64)
+
+
+if __name__ == "__main__":
+    unittest.main()
