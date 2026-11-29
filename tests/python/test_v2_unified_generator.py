@@ -800,6 +800,22 @@ class TestV2ArchitectureGates(unittest.TestCase):
         fallback = select_config(caps, spec, mode="fallback")
         self._assert_triton_source_hygiene(generate_kernel(spec, fallback, caps).source, fallback)
 
+    def test_large_tile_cooperation_uses_register_budget_and_grid_size(self) -> None:
+        tight = HardwareCapabilities(
+            warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+            register_file_bytes_per_thread=128, multiprocessor_count=60,
+        )
+        roomy = HardwareCapabilities(supports_tle_smem=True, register_file_bytes_per_thread=256)
+        small_grid = TransformSpec("leaf_c2c", 2048, dtype="complex128")
+        full_grid = TransformSpec("leaf_c2c", 2048, dtype="complex128", batch_hint=64)
+        self.assertEqual(select_config(tight, small_grid).algorithm, "coop_smem")
+        self.assertEqual(select_config(tight, full_grid).algorithm, "dif_register")
+        self.assertEqual(select_config(roomy, small_grid).algorithm, "dif_register")
+        short = TransformSpec("leaf_c2c", 16, dtype="complex128")
+        short_batched = TransformSpec("leaf_c2c", 16, dtype="complex128", batch_hint=64)
+        self.assertEqual(select_config(roomy, short).algorithm, "thread_local")
+        self.assertEqual(select_config(roomy, short_batched).algorithm, "dif_register")
+
     def test_legality_negative_cases_rejected(self) -> None:
         npu_caps = capabilities_from_device({"backend": "npu", "device_arch": "910b"})
         with self.assertRaises(ValueError):
@@ -915,7 +931,9 @@ class TestV2Slice1Numerical(unittest.TestCase):
                 cfg = OptimizationConfig(
                     algorithm="coop_smem", exchange="tle_smem",
                     io_mode="packed_u64" if dtype == "complex64" and in_place else "scalar",
-                    twiddle_mode="table" if in_place else "compute", batch_pack=2,
+                    twiddle_mode="table_recurrence" if in_place else "compute", batch_pack=2,
+                    smem_buffers=1 if in_place else 2,
+                    swizzle_smem=in_place and n & (n - 1) == 0,
                 )
                 self._verify_leaf(
                     caps=caps, spec=spec, cfg=cfg, batch=3, in_place=in_place,

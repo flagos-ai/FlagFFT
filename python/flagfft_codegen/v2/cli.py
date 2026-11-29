@@ -48,6 +48,7 @@ def _parse_env_overrides() -> dict[str, Any]:
     }
     int_map = {
         "FLAGFFT_V2_OPT_BATCH_PACK": "batch_pack",
+        "FLAGFFT_V2_OPT_SMEM_BUFFERS": "smem_buffers",
         "FLAGFFT_V2_OPT_BLOCK_SIZE": "block_size",
         "FLAGFFT_V2_OPT_TILE_SIZE": "tile_size",
         "FLAGFFT_V2_OPT_NUM_WARPS": "num_warps",
@@ -67,6 +68,9 @@ def _parse_env_overrides() -> dict[str, Any]:
     use_pfa = os.environ.get("FLAGFFT_V2_OPT_USE_PFA")
     if use_pfa in ("0", "1"):
         overrides["use_pfa"] = use_pfa == "1"
+    swizzle_smem = os.environ.get("FLAGFFT_V2_OPT_SWIZZLE_SMEM")
+    if swizzle_smem in ("0", "1"):
+        overrides["swizzle_smem"] = swizzle_smem == "1"
     wave_radix = os.environ.get("FLAGFFT_V2_OPT_WAVE_RADIX")
     if wave_radix:
         overrides["wave_radix"] = int(wave_radix)

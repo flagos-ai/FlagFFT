@@ -1037,22 +1037,32 @@ def _emit_coop_smem_leaf(
     n, pack = spec.length, cfg.batch_pack
     factors = cooperative_radices(n)
     ftag = "x".join(str(r) for r in factors)
+    layout = "_b1" if cfg.smem_buffers == 1 else ""
+    if cfg.swizzle_smem:
+        layout += "_swizzle"
     name = (
         f"v2_coop_smem_{spec.direction}_n{n}_f{ftag}_p{pack}_"
-        f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+        f"{cfg.io_mode}_{cfg.twiddle_mode}{layout}_{spec.dtype_suffix}"
     )
-    use_table = cfg.twiddle_mode == "table" and len(factors) > 1
+    recurrence = cfg.twiddle_mode == "table_recurrence"
+    use_table = cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
     params = ["in_ptr", "out_ptr"]
     if use_table:
         params.append("roots_ptr")
     params.extend(["nbatch", "in_dist", "out_dist"])
 
     pitch = next_power_of_two(n)
-    buffer_count = min(2, len(factors) - 1)
+    buffer_count = min(cfg.smem_buffers, len(factors) - 1)
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     for buf in range(buffer_count):
         for component in ("r", "i"):
             lines.append(emit_smem_alloc(f"smem_{buf}_{component}", pack * pitch, spec.real_dtype_str))
+
+    def shared_index(index: str, span: int, radix: int) -> str:
+        if cfg.swizzle_smem:
+            # Fold the butterfly group into the low bits to spread stride-radix writes.
+            index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
+        return f"slot * {pitch} + {index}"
 
     span = 1
     for stage, radix in enumerate(factors):
@@ -1076,11 +1086,28 @@ def _emit_coop_smem_leaf(
                     r_var=f"r{d}", i_var=f"i{d}", pair_var=f"_in_{d}",
                 ))
             else:
+                prev_radix = factors[stage - 1]
+                src_index = shared_index(src, span // prev_radix, prev_radix)
                 for component in ("r", "i"):
-                    ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", f"slot * {pitch} + {src}")
+                    ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
             if d > 0 and span > 1:
-                _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
+                if recurrence:
+                    if d == 1:
+                        lines.extend(emit_complex_load(
+                            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
+                            idx_expr=f"j * {n // (radix * span)}", mask_expr="mask",
+                            r_var="wr1", i_var="wi1", pair_var="_tw",
+                        ))
+                    else:
+                        a, b = d // 2, d - d // 2
+                        lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
+                    lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, wr{d}, wi{d})")
+                else:
+                    _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
+        if buffer_count == 1 and not first and not last:
+            # Every lane must finish reading before any lane overwrites the shared buffer.
+            lines.append(emit_smem_barrier())
         lines.extend(emit_codelet_call(
             "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
         ))
@@ -1094,8 +1121,9 @@ def _emit_coop_smem_leaf(
                     r_expr=f"r{d}", i_expr=f"i{d}", tmp_prefix=f"_out_{d}",
                 ))
             else:
+                dst_index = shared_index(index, span, radix)
                 for component in ("r", "i"):
-                    ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", f"slot * {pitch} + {index}")
+                    ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                     lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
         if not last:
             lines.append(emit_smem_barrier())

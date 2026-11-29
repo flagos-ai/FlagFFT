@@ -62,7 +62,7 @@ AlgorithmMode = Literal[
 ]
 ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
 IoMode = Literal["scalar", "packed_u64"]
-TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table"]
+TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table", "table_recurrence"]
 
 
 def is_power_of_two(value: int) -> bool:
@@ -117,8 +117,8 @@ def cooperative_radices(length: int) -> tuple[int, ...]:
     return min(candidates, key=lambda rs: (sum(rs) + 5 * len(rs), max(rs), rs), default=())
 
 
-def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: int) -> int:
-    return next_power_of_two(spec.length) * batch_pack * spec.complex_bytes * min(2, stage_count - 1)
+def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: int, buffers: int) -> int:
+    return next_power_of_two(spec.length) * batch_pack * spec.complex_bytes * min(buffers, stage_count - 1)
 
 
 
@@ -198,6 +198,8 @@ class OptimizationConfig:
     reorder_output_in_wave: bool = False
     wave_radix: int = 0
     use_pfa: bool = True
+    smem_buffers: int = 2
+    swizzle_smem: bool = False
 
     @property
     def fingerprint(self) -> str:
@@ -319,6 +321,8 @@ def validate_config(
         if not caps.supports_fast_trig:
             raise ValueError("fast_trig requested on hardware without fast_trig support")
 
+    if cfg.twiddle_mode == "table_recurrence" and (spec.kind != "leaf_c2c" or cfg.algorithm != "coop_smem"):
+        raise ValueError("table_recurrence twiddles require a coop_smem leaf")
     if cfg.exchange == "tle_smem" and (spec.kind != "leaf_c2c" or cfg.algorithm != "coop_smem"):
         raise ValueError("tle_smem exchange requires a coop_smem leaf")
     if spec.kind == "leaf_c2c":
@@ -335,9 +339,13 @@ def validate_config(
             factors = cooperative_radices(spec.length)
             if not factors:
                 raise ValueError(f"coop_smem cannot factorize length={spec.length}")
-            if cfg.twiddle_mode not in ("compute", "fast_trig", "table"):
-                raise ValueError("coop_smem requires compute, fast_trig, or table twiddles")
-            if cooperative_smem_bytes(spec, cfg.batch_pack, len(factors)) > caps.max_shared_memory_bytes:
+            if cfg.twiddle_mode not in ("compute", "fast_trig", "table", "table_recurrence"):
+                raise ValueError("unsupported coop_smem twiddle mode")
+            if cfg.smem_buffers not in (1, 2):
+                raise ValueError("coop_smem requires one or two shared-memory buffers")
+            if cfg.swizzle_smem and (not caps.supports_smem_swizzle or not is_power_of_two(spec.length)):
+                raise ValueError("shared-memory swizzling requires support and a power-of-two length")
+            if cooperative_smem_bytes(spec, cfg.batch_pack, len(factors), cfg.smem_buffers) > caps.max_shared_memory_bytes:
                 raise ValueError("coop_smem buffers exceed the device shared-memory budget")
         elif cfg.algorithm == "wave_dif":
             if not caps.is_simt or not caps.supports_wave_gather:
@@ -462,7 +470,16 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
     )
 
     if spec.kind == "leaf_c2c":
-        if caps.is_simt and spec.length <= 16 and spec.length < caps.warp_size:
+        short_transform = caps.is_simt and spec.length <= 16 and spec.length < caps.warp_size
+        # Scalar complex IO on a populated grid benefits from lanes coalescing
+        # the row when one transform fills the conservative per-thread budget.
+        parallel_scalar_io = (
+            is_power_of_two(spec.length)
+            and io_mode == "scalar"
+            and spec.length * spec.complex_bytes >= caps.register_file_bytes_per_thread
+            and 4 * spec.batch_hint >= caps.multiprocessor_count
+        )
+        if short_transform and not parallel_scalar_io:
             batch_pack = _choose_batch_pack(
                 caps, spec, max_elements_per_block=spec.length * caps.warp_size,
                 max_pack=caps.warp_size,
@@ -479,16 +496,19 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
 
         register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
         mixed = not is_power_of_two(spec.length)
-        # Small grids can trade some occupancy for fewer live registers per lane.
+        # Compare the live tile to a 256-thread CTA register budget. On a
+        # sparse grid, cooperative stages can trade shared memory for registers.
+        cta_register_budget = min(256, caps.max_threads_per_block) * caps.register_file_bytes_per_thread
         register_pressure = (
             spec.dtype == "complex128"
-            and spec.length * spec.complex_bytes >= 4 * register_bytes_per_wave
-            and spec.batch_hint < caps.multiprocessor_count
+            and spec.length * spec.complex_bytes >= cta_register_budget
+            and 4 * spec.batch_hint < caps.multiprocessor_count
         )
         if caps.is_simt and caps.supports_tle_smem and (mixed or register_pressure):
             factors = cooperative_radices(spec.length)
             if factors:
-                per_batch = cooperative_smem_bytes(spec, 1, len(factors))
+                buffers = 2 if mixed else 1
+                per_batch = cooperative_smem_bytes(spec, 1, len(factors), buffers)
                 if per_batch <= caps.max_shared_memory_bytes:
                     max_pack = min(4, caps.max_shared_memory_bytes // max(1, per_batch))
                     batch_pack = _choose_batch_pack(
@@ -496,7 +516,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         max_pack=max_pack,
                     )
                     work = max(next_power_of_two(spec.length // r) for r in factors) * batch_pack
-                    lanes_per_thread = 1 if spec.batch_hint < caps.multiprocessor_count else 2
+                    lanes_per_thread = 1 if mixed and spec.batch_hint < caps.multiprocessor_count else 2
                     num_warps = _clamp_warps(
                         caps, math.ceil(work / (lanes_per_thread * caps.warp_size)),
                     )
@@ -504,9 +524,11 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         algorithm="coop_smem",
                         exchange="tle_smem",
                         io_mode=io_mode,
-                        twiddle_mode="table",
+                        twiddle_mode="table" if mixed else "table_recurrence",
                         batch_pack=batch_pack,
                         block_size=work,
+                        smem_buffers=buffers,
+                        swizzle_smem=not mixed and caps.supports_smem_swizzle,
                         num_warps=num_warps,
                         num_stages=caps.preferred_num_stages,
                     )
