@@ -64,6 +64,12 @@ def _parse_env_overrides() -> dict[str, Any]:
     reord = os.environ.get("FLAGFFT_V2_OPT_REORDER_WAVE")
     if reord in ("0", "1"):
         overrides["reorder_output_in_wave"] = reord == "1"
+    use_pfa = os.environ.get("FLAGFFT_V2_OPT_USE_PFA")
+    if use_pfa in ("0", "1"):
+        overrides["use_pfa"] = use_pfa == "1"
+    wave_radix = os.environ.get("FLAGFFT_V2_OPT_WAVE_RADIX")
+    if wave_radix:
+        overrides["wave_radix"] = int(wave_radix)
     return overrides
 
 

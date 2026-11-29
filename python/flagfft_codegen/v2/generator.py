@@ -40,6 +40,7 @@ from .capabilities import HardwareCapabilities
 from .config import (
     OptimizationConfig,
     TransformSpec,
+    choose_ct2d_split,
     factorize_radices,
     is_power_of_two,
     next_power_of_two,
@@ -280,7 +281,14 @@ def _emit_wave_dif_leaf(
         half = 1 << stage
         lines.append(f"    _peer = tl.broadcast_to(lane ^ {half}, ({pack}, {w}))")
         lines.append(f"    _high = (lane & {half}) != 0")
-        if half > 2:
+        if half > 2 and use_table:
+            root = f"tl.where(_high, (lane & {half - 1}) * {n // (2 * half)}, 0)"
+            lines.extend(emit_complex_load(
+                "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
+                idx_expr=root, mask_expr=None, r_var="_w_cos", i_var="_w_sin",
+                pair_var="_wave_twiddle",
+            ))
+        elif half > 2:
             step = _fmt_float(sign * math.pi / half)
             phase = phase_angle(f"lane & {half - 1}", step, spec.dtype)
             angle_expr = f"tl.where(_high, {phase}, 0.0)"
@@ -751,6 +759,56 @@ def _emit_dit_register_power2_leaf(
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_register_axis(
+    lines: list[str], prefix: str, factors: tuple[int, ...], sign: float, direction: str,
+) -> str:
+    """Apply compile-time Stockham codelets to a list of register vectors."""
+    n = math.prod(factors)
+    src_prefix = prefix
+    dst_prefix = prefix + "_tmp"
+    span = 1
+    for radix in factors:
+        m = n // radix
+        for k in range(m):
+            j = k % span
+            in_r: list[str] = []
+            in_i: list[str] = []
+            for d in range(radix):
+                src_idx = k + d * m
+                rv = f"{src_prefix}r_{src_idx}"
+                iv = f"{src_prefix}i_{src_idx}"
+                if d > 0 and j > 0:
+                    angle = sign * 2.0 * math.pi * d * j / (radix * span)
+                    cr = _fmt_float(math.cos(angle))
+                    ci = _fmt_float(math.sin(angle))
+                    tr = f"{prefix}_tr_{k}_{d}"
+                    ti = f"{prefix}_ti_{k}_{d}"
+                    lines.append(f"    {tr}, {ti} = _cmul({rv}, {iv}, {cr}, {ci})")
+                    in_r.append(tr)
+                    in_i.append(ti)
+                else:
+                    in_r.append(rv)
+                    in_i.append(iv)
+            dst_base = radix * k - (radix - 1) * j
+            out_r = [f"{dst_prefix}r_{dst_base + d * span}" for d in range(radix)]
+            out_i = [f"{dst_prefix}i_{dst_base + d * span}" for d in range(radix)]
+            lines.extend(
+                emit_codelet_call(
+                    "    ",
+                    radix,
+                    direction,
+                    in_r,
+                    in_i,
+                    out_r_vars=out_r,
+                    out_i_vars=out_i,
+                )
+            )
+        src_prefix, dst_prefix = dst_prefix, src_prefix
+        span *= radix
+
+    return src_prefix
+
+
 def _emit_thread_local_mixed_radix_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -790,47 +848,7 @@ def _emit_thread_local_mixed_radix_leaf(
             )
         )
 
-    src_prefix = "a"
-    dst_prefix = "b"
-    span = 1
-    for radix in factors:
-        m = n // radix
-        for k in range(m):
-            j = k % span
-            in_r: list[str] = []
-            in_i: list[str] = []
-            for d in range(radix):
-                src_idx = k + d * m
-                rv = f"{src_prefix}r_{src_idx}"
-                iv = f"{src_prefix}i_{src_idx}"
-                if d > 0 and j > 0:
-                    angle = sign * 2.0 * math.pi * d * j / (radix * span)
-                    cr = _fmt_float(math.cos(angle))
-                    ci = _fmt_float(math.sin(angle))
-                    tr = f"_tr_{k}_{d}"
-                    ti = f"_ti_{k}_{d}"
-                    lines.append(f"    {tr}, {ti} = _cmul({rv}, {iv}, {cr}, {ci})")
-                    in_r.append(tr)
-                    in_i.append(ti)
-                else:
-                    in_r.append(rv)
-                    in_i.append(iv)
-            dst_base = radix * k - (radix - 1) * j
-            out_r = [f"{dst_prefix}r_{dst_base + d * span}" for d in range(radix)]
-            out_i = [f"{dst_prefix}i_{dst_base + d * span}" for d in range(radix)]
-            lines.extend(
-                emit_codelet_call(
-                    "    ",
-                    radix,
-                    spec.direction,
-                    in_r,
-                    in_i,
-                    out_r_vars=out_r,
-                    out_i_vars=out_i,
-                )
-            )
-        src_prefix, dst_prefix = dst_prefix, src_prefix
-        span *= radix
+    src_prefix = _emit_register_axis(lines, "a", factors, sign, spec.direction)
 
     for i in range(n):
         lines.extend(
@@ -847,6 +865,121 @@ def _emit_thread_local_mixed_radix_leaf(
             )
         )
     return name, "\n".join(lines) + "\n", params, tuple(sorted(set(factors)))
+
+
+def _join_register_columns(columns: list[str], pack: int, lanes: int) -> str:
+    """Join vectors in natural order on a binary register axis."""
+    if len(columns) == 1:
+        return columns[0]
+    even = _join_register_columns(columns[::2], pack, lanes)
+    odd = _join_register_columns(columns[1::2], pack, lanes)
+    return f"tl.reshape(tl.join({even}, {odd}), ({pack}, {lanes}, {len(columns)}))"
+
+
+def _split_register_columns(
+    lines: list[str], matrix: str, prefix: str, pack: int, lanes: int, count: int,
+    offset: int = 0, stride: int = 1,
+) -> None:
+    """Split the trailing axis in natural order using binary splits."""
+    if count == 1:
+        lines.append(f"    {prefix}_{offset} = tl.reshape({matrix}, ({pack}, {lanes}))")
+        return
+    half = count // 2
+    even, odd = f"_{prefix}_ev_{count}_{offset}", f"_{prefix}_od_{count}_{offset}"
+    shape = (pack, lanes, half, 2)
+    lines.append(f"    {even}, {odd} = tl.split(tl.reshape({matrix}, {shape}))")
+    _split_register_columns(lines, even, prefix, pack, lanes, half, offset, stride * 2)
+    _split_register_columns(lines, odd, prefix, pack, lanes, half, offset + stride, stride * 2)
+
+
+def _emit_ct2d_register_leaf(
+    spec: TransformSpec, cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    split = choose_ct2d_split(spec.length)
+    assert split is not None  # checked by validate_config
+    a, b = split
+    pa, pb = next_power_of_two(a), next_power_of_two(b)
+    fa, fb = factorize_radices(a), factorize_radices(b)
+    n, pack, sign = spec.length, cfg.batch_pack, _sign(spec.direction)
+    pfa = cfg.use_pfa and math.gcd(a, b) == 1
+    use_table = not pfa and cfg.twiddle_mode == "table"
+    params = ["in_ptr", "out_ptr"]
+    if use_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
+
+    mapping = "pfa" if pfa else cfg.twiddle_mode
+    name = f"v2_ct2d_{spec.direction}_n{n}_{a}x{b}_p{pack}_{cfg.io_mode}_{mapping}_{spec.dtype_suffix}"
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    jb = tl.arange(0, {pb})[None, :]",
+        f"    in_valid = (row < nbatch) & (jb < {b})",
+        "    in_base = row * in_dist",
+        "    out_base = row * out_dist",
+    ]
+    if pfa:
+        # Good-Thomas uses additive residues for input and CRT residues for output.
+        lines.append(f"    _input_residue_b = ({a} * jb) % {n}")
+    for ia in range(a):
+        index = f"{b * ia} + jb"
+        if pfa:
+            lines.append(f"    _idx = {b * ia} + _input_residue_b")
+            index = f"tl.where(_idx < {n}, _idx, _idx - {n})"
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+            idx_expr=f"in_base + ({index})", mask_expr="in_valid",
+            r_var=f"ar_{ia}", i_var=f"ai_{ia}", pair_var=f"_in_{ia}",
+        ))
+    axis_a = _emit_register_axis(lines, "a", fa, sign, spec.direction)
+    if not pfa:
+        for ka in range(1, a):
+            if use_table:
+                lines.extend(emit_complex_load(
+                    "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
+                    idx_expr=f"jb * {ka}", mask_expr=f"jb < {b}",
+                    r_var="_wr", i_var="_wi", pair_var="_cross_tw",
+                ))
+            else:
+                step = _fmt_float(sign * 2.0 * math.pi * ka / n)
+                lines.extend(emit_trig(
+                    "    ", twiddle_mode="compute", dtype=spec.dtype,
+                    angle_expr=phase_angle("jb", step, spec.dtype), cos_var="_wr", sin_var="_wi",
+                ))
+            real, imag = f"{axis_a}r_{ka}", f"{axis_a}i_{ka}"
+            lines.append(f"    {real}, {imag} = _cmul({real}, {imag}, _wr, _wi)")
+
+    if pa > a:
+        lines.append(f"    _pad = tl.zeros(({pack}, {pb}), dtype={spec.real_dtype_str})")
+    for component in ("r", "i"):
+        columns = [f"{axis_a}{component}_{ka}" for ka in range(a)] + ["_pad"] * (pa - a)
+        joined = _join_register_columns(columns, pack, pb)
+        if pack == 1:
+            transpose = f"tl.trans(tl.reshape({joined}, ({pb}, {pa})))"
+        else:
+            transpose = f"tl.permute({joined}, (0, 2, 1))"
+        _split_register_columns(lines, transpose, f"b{component}", pack, pa, pb)
+
+    axis_b = _emit_register_axis(lines, "b", fb, sign, spec.direction)
+    lines.extend([
+        f"    ka = tl.arange(0, {pa})[None, :]",
+        f"    out_valid = (row < nbatch) & (ka < {a})",
+    ])
+    if pfa:
+        crt_a, crt_b = b * pow(b, -1, a), a * pow(a, -1, b)
+        lines.append(f"    _output_residue_a = (ka * {crt_a}) % {n}")
+    for kb in range(b):
+        index = f"ka + {a * kb}"
+        if pfa:
+            lines.append(f"    _idx = _output_residue_a + {(kb * crt_b) % n}")
+            index = f"tl.where(_idx < {n}, _idx, _idx - {n})"
+        lines.extend(emit_complex_store(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+            idx_expr=f"out_base + ({index})", mask_expr="out_valid",
+            r_expr=f"{axis_b}r_{kb}", i_expr=f"{axis_b}i_{kb}", tmp_prefix=f"_out_{kb}",
+        ))
+    return name, "\n".join(lines) + "\n", params, (*fa, *fb)
 
 
 # ---------------------------------------------------------------------------
@@ -1454,6 +1587,8 @@ def generate_kernel(
                 kernel_name, body, params, radices = _emit_dit_register_power2_leaf(spec, cfg)
             else:
                 kernel_name, body, params, radices = _emit_thread_local_mixed_radix_leaf(spec, cfg)
+        elif cfg.algorithm == "ct2d_register":
+            kernel_name, body, params, radices = _emit_ct2d_register_leaf(spec, cfg)
         elif cfg.algorithm == "direct":
             kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
         else:

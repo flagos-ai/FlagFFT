@@ -677,11 +677,6 @@ class TestV2ArchitectureGates(unittest.TestCase):
             self.assertEqual(stored["num_stages"], 1)
 
     def test_complex128_phase_cast_precedes_float_multiplication(self) -> None:
-        def is_float_literal(node: ast.AST) -> bool:
-            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
-                node = node.operand
-            return isinstance(node, ast.Constant) and isinstance(node.value, float)
-
         caps = HardwareCapabilities()
         for direction in ("forward", "inverse"):
             leaf = TransformSpec(kind="leaf_c2c", length=128, dtype="complex128", direction=direction)
@@ -692,7 +687,7 @@ class TestV2ArchitectureGates(unittest.TestCase):
             ):
                 for mode in ("compute", "recurrence"):
                     cfg = OptimizationConfig(algorithm=algorithm, exchange=exchange, twiddle_mode=mode)
-                    self._check_phase_products(generate_kernel(leaf, cfg, caps), is_float_literal)
+                    self._check_phase_products(generate_kernel(leaf, cfg, caps))
 
             for kind, extras in (
                 ("stockham_stage", {"stage_radix": 4, "stage_span": 8}),
@@ -703,9 +698,14 @@ class TestV2ArchitectureGates(unittest.TestCase):
             ):
                 spec = TransformSpec(kind=kind, length=32, dtype="complex128", direction=direction, **extras)
                 artifact = generate_kernel(spec, fallback_config(caps, spec), caps)
-                self._check_phase_products(artifact, is_float_literal)
+                self._check_phase_products(artifact)
 
-    def _check_phase_products(self, artifact, is_float_literal) -> None:
+    def _check_phase_products(self, artifact) -> None:
+        def is_float_literal(node: ast.AST) -> bool:
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                node = node.operand
+            return isinstance(node, ast.Constant) and isinstance(node.value, float)
+
         kernel = ast.parse(artifact.source).body[-1]
         aliases = {
             node.targets[0].id: node.value
@@ -732,6 +732,37 @@ class TestV2ArchitectureGates(unittest.TestCase):
                         self.assertEqual(ast.unparse(index.args[0]), "tl.float64", ast.unparse(node))
         self.assertGreater(count, 0, artifact.kernel_name)
 
+    def test_auto_selection_bounds_and_batch_pack(self) -> None:
+        for warp in (32, 64):
+            caps = HardwareCapabilities(warp_size=warp, multiprocessor_count=100)
+            wave = TransformSpec(kind="leaf_c2c", length=4 * warp, dtype="complex128")
+            cfg = select_config(caps, wave)
+            self.assertEqual((cfg.algorithm, cfg.twiddle_mode), ("wave_dif", "table"))
+            art = generate_kernel(wave, cfg, caps)
+            self.assertNotIn("tl.sin(", art.source)
+            self.assertNotIn("tl.cos(", art.source)
+
+            wide_wave = TransformSpec(kind="leaf_c2c", length=8 * warp)
+            self.assertEqual(select_config(caps, wide_wave).algorithm, "dif_register")
+            self.assertEqual(select_config(
+                caps, wide_wave, overrides={"algorithm": "wave_dif", "exchange": "wave_gather"}
+            ).algorithm, "wave_dif")
+            self.assertGreater(select_config(
+                caps, TransformSpec(kind="leaf_c2c", length=16, batch_hint=64)
+            ).batch_pack, 1)
+            self.assertEqual(select_config(
+                caps, TransformSpec(kind="leaf_c2c", length=4096)
+            ).algorithm, "dif_register")
+            self.assertEqual(select_config(
+                caps, TransformSpec(kind="leaf_c2c", length=720)
+            ).algorithm, "ct2d_register")
+
+    def test_ct2d_complex128_compute_phase_is_f64(self) -> None:
+        caps = HardwareCapabilities()
+        spec = TransformSpec(kind="leaf_c2c", length=210, dtype="complex128")
+        cfg = select_config(caps, spec, overrides={"twiddle_mode": "compute", "use_pfa": False})
+        self._check_phase_products(generate_kernel(spec, cfg, caps))
+
     def test_legality_negative_cases_rejected(self) -> None:
         npu_caps = capabilities_from_device({"backend": "npu", "device_arch": "910b"})
         with self.assertRaises(ValueError):
@@ -756,7 +787,7 @@ class TestV2ArchitectureGates(unittest.TestCase):
             select_config(
                 cuda_caps,
                 TransformSpec(kind="leaf_c2c", length=15),
-                overrides={"twiddle_mode": "table"},
+                overrides={"algorithm": "dit_register", "twiddle_mode": "table"},
             )
         # wave_dif illegal when supports_wave_gather=False
         maca_caps = capabilities_from_device({"backend": "maca", "device_arch": "102"})
@@ -816,6 +847,35 @@ class TestV2Slice1Numerical(unittest.TestCase):
             tol,
             f"failed {art.kernel_name} (in_place={in_place}, idist={idist}, odist={odist}): err={err}",
         )
+
+    def test_ct2d_register_transforms_and_tail_pack(self) -> None:
+        caps = HardwareCapabilities()
+        for n in (60, 100, 120, 210, 360):
+            for dtype in ("complex64", "complex128"):
+                for direction in ("forward", "inverse"):
+                    for use_pfa, in_place in ((True, True), (True, False), (False, True), (False, False)):
+                        with self.subTest(n=n, dtype=dtype, direction=direction,
+                                          use_pfa=use_pfa, in_place=in_place):
+                            spec = TransformSpec(kind="leaf_c2c", length=n, dtype=dtype, direction=direction)
+                            cfg = OptimizationConfig(
+                                algorithm="ct2d_register", exchange="register_permute",
+                                io_mode="packed_u64" if dtype == "complex64" else "scalar",
+                                twiddle_mode="table" if in_place else "compute",
+                                batch_pack=4 if in_place else 1,
+                                use_pfa=use_pfa,
+                            )
+                            artifact = generate_kernel(spec, cfg, caps)
+                            self.assertNotIn("tl.gather", artifact.source)
+                            self.assertNotIn("tle.", artifact.source)
+                            if use_pfa and n in (60, 210):
+                                self.assertIn("_pfa_", artifact.kernel_name)
+                                self.assertNotIn("tl.sin(", artifact.source)
+                                self.assertNotIn("tl.cos(", artifact.source)
+                                self.assertFalse(artifact.requires_root_table)
+                            self._verify_leaf(
+                                caps=caps, spec=spec, cfg=cfg, batch=5, in_place=in_place,
+                                in_dist=n + 3, out_dist=n + (3 if in_place else 7),
+                            )
 
     def test_wave_dif_warp32_and_warp64_all_switches(self) -> None:
         for warp_size in (32, 64):

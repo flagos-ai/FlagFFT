@@ -32,6 +32,11 @@ SUPPORTED_CODELET_RADICES: tuple[int, ...] = (
     2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 15, 16, 17, 19
 )
 WAVE_LOCAL_RADICES: tuple[int, ...] = (1, 2, 4, 8, 16)
+MAX_AUTO_WAVE_RADIX = 4
+# Keep the structural bounds in sync with src/v2/v2_router.cpp.
+MAX_POWER2_LEAF_LENGTH = 4096
+MAX_CT2D_ELEMENTS = 1024
+MAX_THREAD_LOCAL_MIXED_LENGTH = 64
 VALID_PERM_3D: tuple[str, ...] = ("021", "102", "120", "201", "210")
 
 KernelKindV2 = Literal[
@@ -50,7 +55,7 @@ KernelKindV2 = Literal[
     "transpose3d",
 ]
 
-AlgorithmMode = Literal["stockham", "dit_register", "dif_register", "wave_dif", "direct"]
+AlgorithmMode = Literal["stockham", "dit_register", "dif_register", "wave_dif", "ct2d_register", "direct"]
 ExchangeMode = Literal["global_stage", "register_permute", "wave_gather"]
 IoMode = Literal["scalar", "packed_u64"]
 TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table"]
@@ -83,6 +88,24 @@ def factorize_radices(length: int) -> tuple[int, ...]:
     if rem != 1:
         return ()
     return tuple(factors)
+
+
+def choose_ct2d_split(length: int) -> tuple[int, int] | None:
+    """Choose a factorizable pair with the smallest padded register tile."""
+    if length > MAX_CT2D_ELEMENTS:
+        return None
+    candidates = []
+    for a in range(2, math.isqrt(length) + 1):
+        if length % a:
+            continue
+        b = length // a
+        padded = next_power_of_two(a) * next_power_of_two(b)
+        if padded <= MAX_CT2D_ELEMENTS and factorize_radices(a) and factorize_radices(b):
+            candidates.append((padded, math.gcd(a, b) != 1, b - a, a, b))
+    if not candidates:
+        return None
+    _, _, _, a, b = min(candidates)
+    return a, b
 
 
 @dataclass(frozen=True)
@@ -142,6 +165,7 @@ class OptimizationConfig:
     num_stages: int = 1
     reorder_output_in_wave: bool = False
     wave_radix: int = 0
+    use_pfa: bool = True
 
     @property
     def fingerprint(self) -> str:
@@ -280,7 +304,7 @@ def validate_config(
                     f"got length={spec.length}, warp_size={caps.warp_size}, radix={radix}"
                 )
         elif cfg.algorithm == "dif_register":
-            if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > 4096:
+            if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > MAX_POWER2_LEAF_LENGTH:
                 raise ValueError(
                     f"dif_register requires power-of-two length in [2, 4096], got {spec.length}"
                 )
@@ -290,7 +314,7 @@ def validate_config(
             if cfg.exchange != "register_permute":
                 raise ValueError("dit_register requires exchange='register_permute'")
             if is_power_of_two(spec.length):
-                if spec.length > 4096:
+                if spec.length > MAX_POWER2_LEAF_LENGTH:
                     raise ValueError(f"dit_register power-of-two length exceeds 4096: {spec.length}")
             else:
                 if cfg.twiddle_mode != "compute":
@@ -298,10 +322,17 @@ def validate_config(
                 factors = spec.factors or factorize_radices(spec.length)
                 if not factors or math.prod(factors) != spec.length:
                     raise ValueError(f"dit_register cannot factorize length={spec.length}")
-                if spec.length > 64:
+                if spec.length > MAX_THREAD_LOCAL_MIXED_LENGTH:
                     raise ValueError(
                         f"thread-local mixed-radix dit_register supports length <= 64, got {spec.length}"
                     )
+        elif cfg.algorithm == "ct2d_register":
+            if cfg.exchange != "register_permute":
+                raise ValueError("ct2d_register requires exchange='register_permute'")
+            if cfg.twiddle_mode not in ("compute", "table"):
+                raise ValueError("ct2d_register requires compute or table twiddles")
+            if choose_ct2d_split(spec.length) is None:
+                raise ValueError(f"ct2d_register cannot tile length={spec.length}")
         elif cfg.algorithm == "direct":
             if spec.length > 256:
                 raise ValueError(f"direct leaf supports length <= 256, got {spec.length}")
@@ -329,8 +360,12 @@ def _choose_batch_pack(
     """Choose power-of-two rows/CTA balancing register footprint vs device saturation."""
     budget_pack = max(1, max_elements_per_block // max(1, spec.length))
     # Do not pack so aggressively that the CTA grid under-fills the device MPs.
-    target_ctas = max(1, caps.multiprocessor_count * 2)
-    parallel_pack = max(1, spec.batch_hint // target_ctas) if spec.batch_hint > 1 else 1
+    small_transform = spec.length <= caps.warp_size * 2
+    target_ctas = (
+        max(1, (caps.multiprocessor_count + 3) // 4)
+        if small_transform else caps.multiprocessor_count * 2
+    )
+    parallel_pack = max(1, spec.batch_hint // target_ctas)
     wanted = min(max_pack, budget_pack, max(1, parallel_pack))
     pack = 1
     while pack * 2 <= wanted:
@@ -386,7 +421,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             radix = spec.length // caps.warp_size
             live_bytes_per_lane = radix * spec.complex_bytes
             if (
-                radix in WAVE_LOCAL_RADICES
+                radix <= MAX_AUTO_WAVE_RADIX
                 and live_bytes_per_lane <= caps.register_file_bytes_per_thread
             ):
                 # Pack multiple independent waves per CTA when batch is large
@@ -400,7 +435,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     algorithm="wave_dif",
                     exchange="wave_gather",
                     io_mode=io_mode,
-                    twiddle_mode=twiddle_mode,
+                    twiddle_mode="table" if spec.dtype == "complex128" else twiddle_mode,
                     batch_pack=batch_pack,
                     block_size=caps.warp_size,
                     num_warps=num_warps,
@@ -410,11 +445,14 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 )
 
         # 2. Register-tiled power-of-two DIF / DIT (unifies MACA DIF + portable CT)
-        if is_power_of_two(spec.length) and 2 <= spec.length <= 2048:
+        if is_power_of_two(spec.length) and 2 <= spec.length <= MAX_POWER2_LEAF_LENGTH:
             # Radix-4 DIF reduces twiddle operations and works cleanly for
             # larger transforms and FP64 where register pressure dominates.
             use_dif = spec.length >= 256 or spec.dtype == "complex128"
-            max_elems = 2048 if spec.dtype == "complex64" else 1024
+            max_elems = (
+                caps.register_file_bytes_per_thread * caps.warp_size * 4
+                // (4 * spec.complex_bytes)
+            )
             batch_pack = _choose_batch_pack(
                 caps,
                 spec,
@@ -422,22 +460,48 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 max_pack=16 if caps.is_simt else 1,
             )
             total_elems = batch_pack * spec.length
-            wanted_warps = 1 if not caps.is_simt else max(1, min(8, total_elems // (caps.warp_size * 4)))
+            wanted_warps = 1 if not caps.is_simt else max(1, total_elems // (caps.warp_size * 4))
             num_warps = _clamp_warps(caps, wanted_warps)
             return OptimizationConfig(
                 algorithm="dif_register" if use_dif else "dit_register",
                 exchange="register_permute",
                 io_mode=io_mode,
-                twiddle_mode="recurrence" if (use_dif and spec.dtype == "complex128") else twiddle_mode,
+                twiddle_mode="table" if use_dif or spec.dtype == "complex128" else twiddle_mode,
                 batch_pack=batch_pack,
                 block_size=spec.length,
                 num_warps=num_warps,
                 num_stages=caps.preferred_num_stages,
             )
 
-        # 3. Thread-local register mixed-radix leaf (arbitrary factorized N <= 64)
+        # 3. Factor the length across the two axes of a register tile.
+        split = choose_ct2d_split(spec.length)
+        if split is not None:
+            a, b = split
+            tile_elements = next_power_of_two(a) * next_power_of_two(b)
+            batch_pack = _choose_batch_pack(
+                caps, spec,
+                max_elements_per_block=max(
+                    spec.length,
+                    caps.register_file_bytes_per_thread * caps.warp_size
+                    // (spec.complex_bytes * 2) * spec.length // tile_elements,
+                ),
+                max_pack=4 if caps.is_simt else 1,
+            )
+            wanted_warps = max(1, batch_pack * tile_elements // (caps.warp_size * 4)) if caps.is_simt else 1
+            return OptimizationConfig(
+                algorithm="ct2d_register",
+                exchange="register_permute",
+                io_mode=io_mode,
+                twiddle_mode="table",
+                batch_pack=batch_pack,
+                block_size=tile_elements,
+                num_warps=_clamp_warps(caps, wanted_warps),
+                num_stages=caps.preferred_num_stages,
+            )
+
+        # 4. Thread-local register mixed-radix leaf (arbitrary factorized N <= 64)
         factors = spec.factors or factorize_radices(spec.length)
-        if factors and math.prod(factors) == spec.length and spec.length <= 64:
+        if factors and math.prod(factors) == spec.length and spec.length <= MAX_THREAD_LOCAL_MIXED_LENGTH:
             batch_pack = 32 if (caps.is_simt and spec.length <= 16) else (16 if caps.is_simt else 8)
             if spec.dtype == "complex128":
                 batch_pack = max(4, batch_pack // 2)

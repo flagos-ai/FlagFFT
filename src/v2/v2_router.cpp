@@ -57,6 +57,26 @@ std::vector<int64_t> factorize_v2(int64_t n) {
   return factors;
 }
 
+// Match the structural limits in flagfft_codegen.v2.config.
+constexpr int64_t kMaxPower2LeafLength = 4096;
+constexpr int64_t kMaxCt2dElements = 1024;
+constexpr int64_t kMaxThreadLocalMixedLength = 64;
+
+bool has_single_cta_leaf(int64_t length) {
+  if (is_pow2(length)) return length <= kMaxPower2LeafLength;
+  if (length > kMaxCt2dElements) return false;
+  if (length <= kMaxThreadLocalMixedLength && !factorize_v2(length).empty()) return true;
+  for (int64_t a = 2; a <= length / a; ++a) {
+    if (length % a != 0) continue;
+    const int64_t b = length / a;
+    if (ceil_power_of_two(a) * ceil_power_of_two(b) <= kMaxCt2dElements &&
+        !factorize_v2(a).empty() && !factorize_v2(b).empty()) {
+      return true;
+    }
+  }
+  return false;
+}
+
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(int64_t n) {
   int64_t best_n1 = 0;
   int64_t best_n2 = 0;
@@ -176,6 +196,8 @@ std::string env_overrides_fingerprint() {
       "FLAGFFT_V2_OPT_NUM_WARPS",
       "FLAGFFT_V2_OPT_NUM_STAGES",
       "FLAGFFT_V2_OPT_REORDER_WAVE",
+      "FLAGFFT_V2_OPT_USE_PFA",
+      "FLAGFFT_V2_OPT_WAVE_RADIX",
   };
   std::ostringstream oss;
   for (const char *k : kEnvKeys) {
@@ -270,7 +292,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
           << ",block=" << cfg.at("block_size").get<int64_t>()
           << ",tile=" << cfg.at("tile_size").get<int64_t>()
           << ",wave_radix=" << cfg.at("wave_radix").get<int64_t>()
-          << ",wave_reorder=" << cfg.at("reorder_output_in_wave").get<bool>();
+          << ",wave_reorder=" << cfg.at("reorder_output_in_wave").get<bool>()
+          << ",use_pfa=" << cfg.at("use_pfa").get<bool>();
 
   V2CompiledKernel result;
   result.kernel = std::move(kernel);
@@ -1128,9 +1151,8 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
   }
   const auto factors = factorize_v2(length);
 
-  // 1. Single-CTA Leaf (Slice 1 target: power-of-2 <= 2048 or mixed-radix <= 64)
-  if (mode != V2Mode::Fallback &&
-      ((is_pow2(length) && length <= 2048) || (!factors.empty() && length <= 64))) {
+  // 1. Single-CTA leaf within Slice 1's structural bounds.
+  if (mode != V2Mode::Fallback && has_single_cta_leaf(length)) {
     json spec = {
         {"kind", "leaf_c2c"},
         {"length", length},
@@ -1312,11 +1334,7 @@ bool is_slice1_eligible(const FlagFFTPlanDesc &desc) {
   if (desc.rank != 1 || desc.n.size() != 1) return false;
   if (desc.type != FLAGFFT_C2C && desc.type != FLAGFFT_Z2Z) return false;
   if (desc.istride != 1 || desc.ostride != 1) return false;
-  const int64_t n = desc.n[0];
-  if (n <= 0) return false;
-  if (n == 1) return true;
-  if (is_pow2(n) && n <= 2048) return true;
-  return n <= 64 && !factorize_v2(n).empty();
+  return has_single_cta_leaf(desc.n[0]);
 }
 
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
