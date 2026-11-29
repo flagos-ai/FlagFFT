@@ -43,9 +43,7 @@ struct V2CompiledPlan {
 
 // Attempt to compile `desc` through the V2 unified generator.
 // Returns std::nullopt when the request should fall back to the frozen dev path.
-std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
-                                                  const FFTRequest &forward_request,
-                                                  const FFTRequest &inverse_request);
+std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode);
 
 void clear_v2_kernel_cache();
 

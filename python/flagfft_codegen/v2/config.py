@@ -171,28 +171,8 @@ def fallback_config(caps: HardwareCapabilities, spec: TransformSpec) -> Optimiza
 
     warps = _clamp_warps(caps, 4 if caps.is_simt else 1)
     if spec.kind == "leaf_c2c":
-        if is_power_of_two(spec.length) and spec.length <= 2048:
-            return OptimizationConfig(
-                algorithm="dit_register",
-                exchange="register_permute",
-                io_mode="scalar",
-                twiddle_mode="compute",
-                batch_pack=1,
-                block_size=max(1, spec.length),
-                num_warps=warps,
-                num_stages=1,
-            )
-        if spec.length <= 32 and factorize_radices(spec.length):
-            return OptimizationConfig(
-                algorithm="dit_register",
-                exchange="register_permute",
-                io_mode="scalar",
-                twiddle_mode="compute",
-                batch_pack=16 if caps.is_simt else 8,
-                block_size=16 if caps.is_simt else 8,
-                num_warps=warps,
-                num_stages=1,
-            )
+        if spec.length > 256:
+            raise ValueError("scalar fallback requires stockham_stage decomposition for length > 256")
         return OptimizationConfig(
             algorithm="direct",
             exchange="global_stage",
@@ -313,6 +293,8 @@ def validate_config(
                 if spec.length > 4096:
                     raise ValueError(f"dit_register power-of-two length exceeds 4096: {spec.length}")
             else:
+                if cfg.twiddle_mode != "compute":
+                    raise ValueError("mixed-radix register leaf requires twiddle_mode='compute'")
                 factors = spec.factors or factorize_radices(spec.length)
                 if not factors or math.prod(factors) != spec.length:
                     raise ValueError(f"dit_register cannot factorize length={spec.length}")
@@ -374,7 +356,7 @@ def select_config(
     else:
         cfg = _select_optimized(caps, spec)
 
-    if overrides:
+    if mode != "fallback" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
         cfg = replace(cfg, **filtered)
@@ -384,7 +366,6 @@ def select_config(
 
 
 def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
-    base = fallback_config(caps, spec)
     io_mode: IoMode = (
         "packed_u64" if (spec.dtype == "complex64" and caps.supports_packed_u64_io) else "scalar"
     )
@@ -465,13 +446,14 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 algorithm="dit_register",
                 exchange="register_permute",
                 io_mode=io_mode,
-                twiddle_mode=twiddle_mode,
+                twiddle_mode="compute",
                 batch_pack=batch_pack,
                 block_size=batch_pack,
                 num_warps=num_warps,
                 num_stages=caps.preferred_num_stages,
             )
 
+    base = fallback_config(caps, spec)
     if spec.kind == "stockham_stage":
         return replace(
             base,

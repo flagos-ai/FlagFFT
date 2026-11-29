@@ -148,6 +148,10 @@ struct V2CompiledKernel {
   int64_t tile_size = 16;
   bool requires_root_table = false;
   std::string config_summary;
+
+  std::string describe() const {
+    return "kernel=" + kernel->kernel_name + ", " + config_summary;
+  }
 };
 
 struct V2CacheState {
@@ -199,7 +203,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   const std::string device_json = build_device_json(device_arch);
   const std::string spec_str = spec_json.dump();
   const std::string cache_key =
-      "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" + env_overrides_fingerprint();
+      "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" +
+      (mode == V2Mode::Fallback ? "" : env_overrides_fingerprint());
 
   auto &cache = v2_cache();
   {
@@ -260,7 +265,12 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
           << ",io=" << cfg.at("io_mode").get<std::string>()
           << ",tw=" << cfg.at("twiddle_mode").get<std::string>()
           << ",pack=" << cfg.at("batch_pack").get<int64_t>()
-          << ",warps=" << cfg.at("num_warps").get<int64_t>();
+          << ",warps=" << kernel->num_warps
+          << ",stages=" << kernel->num_stages
+          << ",block=" << cfg.at("block_size").get<int64_t>()
+          << ",tile=" << cfg.at("tile_size").get<int64_t>()
+          << ",wave_radix=" << cfg.at("wave_radix").get<int64_t>()
+          << ",wave_reorder=" << cfg.at("reorder_output_in_wave").get<bool>();
 
   V2CompiledKernel result;
   result.kernel = std::move(kernel);
@@ -384,8 +394,7 @@ class V2LeafNode final : public CompiledRawNode {
 
   std::string describe() const override {
     std::ostringstream oss;
-    oss << "V2Leaf(n=" << length_ << ", " << compiled_.config_summary
-        << ", kernel=" << compiled_.kernel->kernel_name << ")";
+    oss << "V2Leaf(n=" << length_ << ", " << compiled_.describe() << ")";
     return oss.str();
   }
 
@@ -475,7 +484,12 @@ class V2StockhamNode final : public CompiledRawNode {
 
   std::string describe() const override {
     std::ostringstream oss;
-    oss << "V2Stockham(n=" << length_ << ", stages=" << stages_.size() << ")";
+    oss << "V2Stockham(n=" << length_ << ", stages=" << stages_.size();
+    for (const auto &stage : stages_) {
+      oss << ", radix=" << stage.radix << " span=" << stage.span
+          << " [" << stage.compiled.describe() << "]";
+    }
+    oss << ")";
     return oss.str();
   }
 
@@ -585,7 +599,9 @@ class V2FourStepNode final : public CompiledRawNode {
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2FourStep(n=" << (n1_ * n2_) << "=" << n1_ << "x" << n2_
-        << ", row=" << row_fft_->describe() << ", col=" << col_fft_->describe() << ")";
+        << ", row=" << row_fft_->describe() << ", col=" << col_fft_->describe()
+        << ", twiddle=[" << twiddle_transpose_.describe() << "]"
+        << ", transpose=[" << final_transpose_.describe() << "])";
     return oss.str();
   }
 
@@ -699,7 +715,9 @@ class V2BluesteinNode final : public CompiledRawNode {
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2Bluestein(n=" << length_ << ", conv=" << conv_length_
-        << ", child=" << child_fwd_->describe() << ")";
+        << ", forward=" << child_fwd_->describe() << ", inverse=" << child_inv_->describe()
+        << ", prepare=[" << prepare_.describe() << "], pointwise=[" << pointwise_.describe()
+        << "], finish=[" << finish_.describe() << "])";
     return oss.str();
   }
 
@@ -842,7 +860,8 @@ class V2Real1DNode final : public CompiledRawNode {
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2Real1D(" << (inverse_ ? "c2r" : "r2c") << ", n=" << length_
-        << ", child=" << complex_fft_->describe() << ")";
+        << ", pre=[" << pre_kernel_.describe() << "], child=" << complex_fft_->describe()
+        << ", post=[" << post_kernel_.describe() << "])";
     return oss.str();
   }
 
@@ -952,7 +971,9 @@ class V2TwoDimNode final : public CompiledRawNode {
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2TwoDim(n=" << n0_ << "x" << n1_ << ", row=" << row_plan_->describe()
-        << ", col=" << col_plan_->describe() << ")";
+        << ", col=" << col_plan_->describe()
+        << ", transpose_rc=[" << t_rc_.describe() << "], transpose_cr=[" << t_cr_.describe()
+        << "])";
     return oss.str();
   }
 
@@ -1067,7 +1088,9 @@ class V2ThreeDimNode final : public CompiledRawNode {
     std::ostringstream oss;
     oss << "V2ThreeDim(n=" << n0_ << "x" << n1_ << "x" << n2_
         << ", n2=" << n2_plan_->describe() << ", n1=" << n1_plan_->describe()
-        << ", n0=" << n0_plan_->describe() << ")";
+        << ", n0=" << n0_plan_->describe()
+        << ", rotate_a=[" << rot_a_.describe() << "], rotate_b=[" << rot_b_.describe()
+        << "], rotate_c=[" << rot_c_.describe() << "])";
     return oss.str();
   }
 
@@ -1106,7 +1129,8 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
   const auto factors = factorize_v2(length);
 
   // 1. Single-CTA Leaf (Slice 1 target: power-of-2 <= 2048 or mixed-radix <= 64)
-  if ((is_pow2(length) && length <= 2048) || (!factors.empty() && length <= 64)) {
+  if (mode != V2Mode::Fallback &&
+      ((is_pow2(length) && length <= 2048) || (!factors.empty() && length <= 64))) {
     json spec = {
         {"kind", "leaf_c2c"},
         {"length", length},
@@ -1260,7 +1284,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
 V2Mode current_v2_mode() {
   const char *raw = std::getenv("FLAGFFT_V2_MODE");
   if (raw == nullptr || std::strlen(raw) == 0) {
-    return V2Mode::Auto;
+    return V2Mode::Off;
   }
   const std::string value(raw);
   if (value == "off" || value == "0") return V2Mode::Off;
@@ -1295,10 +1319,7 @@ bool is_slice1_eligible(const FlagFFTPlanDesc &desc) {
   return n <= 64 && !factorize_v2(n).empty();
 }
 
-std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
-                                                  const FFTRequest &forward_request,
-                                                  const FFTRequest & /*inverse_request*/) {
-  const V2Mode mode = current_v2_mode();
+std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
   if (mode == V2Mode::Off) {
     return std::nullopt;
   }
@@ -1317,6 +1338,7 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
   const bool real_inv = desc.type == FLAGFFT_C2R || desc.type == FLAGFFT_Z2D;
 
   V2CompiledPlan out;
+  out.summary = "V2Router(mode=" + v2_mode_name(mode) + ")";
   if (desc.rank == 1) {
     const int64_t n = desc.n[0];
     if (real_fwd) {
@@ -1327,7 +1349,6 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
       out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode);
       out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode);
     }
-    out.summary = "V2(rank=1,mode=" + v2_mode_name(mode) + ")";
     return out;
   }
 
@@ -1369,7 +1390,6 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
       out.forward = build_2d("forward");
       out.inverse = build_2d("inverse");
     }
-    out.summary = "V2(rank=2,mode=" + v2_mode_name(mode) + ")";
     return out;
   }
 
@@ -1430,11 +1450,9 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc,
       out.forward = build_3d("forward");
       out.inverse = build_3d("inverse");
     }
-    out.summary = "V2(rank=3,mode=" + v2_mode_name(mode) + ")";
     return out;
   }
 
-  (void)forward_request;
   return std::nullopt;
 }
 

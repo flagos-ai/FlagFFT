@@ -13,6 +13,7 @@
 // limitations under the License.
 #include <cstdio>
 #include <cstdlib>
+#include <string_view>
 
 #include "adaptor/adaptor.h"
 #include "c_api_internal.hpp"
@@ -98,25 +99,34 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     auto plan = std::make_unique<FlagFFTPlan>();
     plan->desc = std::move(desc);
 
-    // Top-level V2 unified generator router: handles active strangler slices
-    // (Slice 1 by default) and full-V2 fallback mode; returns std::nullopt to
-    // fall through unchanged to the frozen dev path.
-    {
-      FFTRequest v2_fwd = request_from_desc(plan->desc, "forward");
-      FFTRequest v2_inv = request_from_desc(plan->desc, "inverse");
-      if (auto v2_plan = v2::try_compile_v2_plan(plan->desc, v2_fwd, v2_inv)) {
-        plan->executable.forward_request = std::move(v2_fwd);
-        plan->executable.inverse_request = std::move(v2_inv);
+    const auto v2_mode = v2::current_v2_mode();
+    if (v2_mode != v2::V2Mode::Off) {
+      const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
+      const bool require_v2 = require != nullptr && std::string_view(require) == "1";
+      std::optional<v2::V2CompiledPlan> v2_plan;
+      try {
+        v2_plan = v2::try_compile_v2_plan(plan->desc, v2_mode);
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &e) {
+        std::fprintf(stderr, "[flagfft-v2] plan compilation failed: %s\n", e.what());
+        if (require_v2) return FLAGFFT_NOT_SUPPORTED;
+      }
+      if (v2_plan) {
+        plan->executable.forward_request = request_from_desc(plan->desc, "forward");
+        plan->executable.inverse_request = request_from_desc(plan->desc, "inverse");
         plan->executable.forward_problem_key = ProblemKey::from_request(plan->executable.forward_request);
         plan->executable.inverse_problem_key = ProblemKey::from_request(plan->executable.inverse_request);
         plan->executable.forward = std::move(v2_plan->forward);
         plan->executable.inverse = std::move(v2_plan->inverse);
+        plan->executable.v2_description = std::move(v2_plan->summary);
         plan->state.initialized = true;
         auto *handle = new flagfftPlan_t();
         handle->impl = plan.release();
         *out = handle;
         return FLAGFFT_SUCCESS;
       }
+      if (require_v2) return FLAGFFT_NOT_SUPPORTED;
     }
 
     PlanBuilder builder;

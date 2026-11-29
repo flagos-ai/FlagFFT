@@ -229,7 +229,9 @@ extern "C" const char *flagfftGetPlanDescription(flagfftHandle handle) {
 
 
   oss << "\n-- Plan tree --\n";
-  if (plan->executable.root) {
+  if (!plan->executable.v2_description.empty()) {
+    oss << plan->executable.v2_description << "\n";
+  } else if (plan->executable.root) {
     oss << plan->executable.root->describe() << "\n";
   } else {
     oss << "(no plan tree)\n";

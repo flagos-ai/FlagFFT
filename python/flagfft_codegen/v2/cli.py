@@ -77,19 +77,22 @@ def emit_v2_artifact(
     compile_script: str | None = None,
 ) -> dict[str, Any]:
     """Select optimization config, generate Triton source, and persist artifact."""
-    merged_overrides = _parse_env_overrides()
-    if overrides:
+    merged_overrides = _parse_env_overrides() if mode != "fallback" else {}
+    if mode != "fallback" and overrides:
         merged_overrides.update(overrides)
     cfg = select_config(caps, spec, mode=mode, overrides=merged_overrides or None)
     artifact: GeneratedKernelV2 = generate_kernel(spec, cfg, caps)
 
-    target_dir = Path(out_dir) / "v2" / f"{caps.fingerprint}_{artifact.source_digest}"
+    target_dir = Path(out_dir) / "v2" / f"{caps.fingerprint}_{cfg.fingerprint}_{artifact.source_digest}"
     target_dir.mkdir(parents=True, exist_ok=True)
     module_path = target_dir / f"{artifact.kernel_name}.py"
     write_text_atomic(module_path, artifact.source)
     metadata = artifact.metadata(str(module_path))
 
     if compile_script:
+        compile_backend = caps.standalone_compile_backend
+        if compile_backend:
+            os.environ["TRITON_JIT_BACKEND"] = compile_backend
         # Support offline standalone compilation for targets that require
         # compiling inside the codegen process rather than in-process Torch.
         compile_spec = importlib.util.spec_from_file_location("standalone_compile", compile_script)
@@ -111,6 +114,13 @@ def emit_v2_artifact(
             {},
             compile_target=GPUTarget(backend, int(arch), int(warp)),
         )
+        if compile_backend:
+            compiled_path = Path(metadata["binary_dir"]) / f"{artifact.kernel_name}.json"
+            compiled = json.loads(compiled_path.read_text())
+            if compiled.get("global_scratch_size", 0) or compiled.get("profile_scratch_size", 0):
+                raise RuntimeError(
+                    f"{compile_backend} kernel requires scratch allocation unsupported by raw launch"
+                )
 
     write_text_atomic(module_path.with_suffix(".json"), json.dumps(metadata, sort_keys=True))
     return metadata

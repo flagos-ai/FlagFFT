@@ -180,6 +180,12 @@ def emit_complex_store(
     ]
 
 
+def phase_angle(index_expr: str, step: str, dtype: str) -> str:
+    """Convert an integer phase index before the first floating-point product."""
+    index = f"({index_expr}).to(tl.float64)" if dtype == "complex128" else f"({index_expr})"
+    return f"{index} * {step}"
+
+
 def emit_trig(
     indent: str,
     *,
@@ -195,10 +201,11 @@ def emit_trig(
             f"{indent}{cos_var} = ld.fast_cosf({angle_expr})",
             f"{indent}{sin_var} = ld.fast_sinf({angle_expr})",
         ]
-    cast_suffix = ".to(tl.float64)" if dtype == "complex128" else ".to(tl.float32)"
+    # FP64 phase construction already converted the index before multiplication.
+    angle = angle_expr if dtype == "complex128" else f"({angle_expr}).to(tl.float32)"
     return [
-        f"{indent}{cos_var} = tl.cos(({angle_expr}){cast_suffix})",
-        f"{indent}{sin_var} = tl.sin(({angle_expr}){cast_suffix})",
+        f"{indent}{cos_var} = tl.cos({angle})",
+        f"{indent}{sin_var} = tl.sin({angle})",
     ]
 
 

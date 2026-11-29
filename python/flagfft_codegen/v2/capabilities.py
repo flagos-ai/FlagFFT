@@ -98,6 +98,11 @@ class HardwareCapabilities:
         payload = json.dumps(asdict(self), sort_keys=True).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:20]
 
+    @property
+    def standalone_compile_backend(self) -> str | None:
+        backend = self.target_triple.partition(":")[0]
+        return _STANDALONE_COMPILE_BACKENDS.get(backend)
+
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
@@ -219,7 +224,7 @@ _GENERIC_DEFAULTS: dict[str, Any] = {
     "max_shared_memory_bytes": 49152,
     "register_file_bytes_per_thread": 128,
     "multiprocessor_count": 32,
-    "supports_fp64": True,
+    "supports_fp64": False,
     "supports_wave_gather": False,
     "supports_packed_u64_io": False,
     "supports_fast_trig": False,
@@ -228,6 +233,8 @@ _GENERIC_DEFAULTS: dict[str, Any] = {
     "supports_matrix_unit": False,
     "preferred_num_stages": 1,
 }
+
+_STANDALONE_COMPILE_BACKENDS = {"maca": "MACA"}
 
 _BACKEND_ALIASES = {"corex": "ix", "iluvatar": "ix", "metax": "maca", "hygon": "hcu"}
 

@@ -31,6 +31,7 @@ from __future__ import annotations
 import ast
 import json
 import math
+import os
 import random
 import struct
 import subprocess
@@ -40,6 +41,7 @@ import types
 import unittest
 from pathlib import Path
 from typing import Any
+from unittest.mock import patch
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "python"))
@@ -642,6 +644,94 @@ class TestV2ArchitectureGates(unittest.TestCase):
                     self.assertEqual(cfg.algorithm, "dif_register")
                     self.assertEqual(cfg.io_mode, "packed_u64")
 
+    def test_fallback_ignores_tuning_overrides_and_unknown_fp64_is_opt_in(self) -> None:
+        caps = capabilities_from_device({"backend": "future_gpu"})
+        spec = TransformSpec(kind="leaf_c2c", length=32, dtype="complex128")
+        with self.assertRaises(ValueError):
+            select_config(caps, spec, mode="fallback")
+
+        caps = capabilities_from_device({"backend": "future_gpu", "supports_fp64": True})
+        with tempfile.TemporaryDirectory() as tmp, patch.dict(
+            os.environ, {"FLAGFFT_V2_OPT_NUM_WARPS": "not-an-integer"}
+        ):
+            meta = emit_v2_artifact(
+                spec=spec, caps=caps, out_dir=tmp, mode="fallback",
+                overrides={"algorithm": "dif_register"},
+            )
+        self.assertEqual(meta["config"]["algorithm"], "direct")
+        self.assertEqual(meta["config"]["io_mode"], "scalar")
+
+    def test_compiler_config_is_part_of_artifact_directory_key(self) -> None:
+        caps = HardwareCapabilities()
+        spec = TransformSpec(kind="leaf_c2c", length=64)
+        with tempfile.TemporaryDirectory() as tmp:
+            first = emit_v2_artifact(
+                spec=spec, caps=caps, out_dir=tmp, overrides={"num_stages": 1}
+            )
+            second = emit_v2_artifact(
+                spec=spec, caps=caps, out_dir=tmp, overrides={"num_stages": 2}
+            )
+            self.assertEqual(first["source_digest"], second["source_digest"])
+            self.assertNotEqual(Path(first["module_path"]).parent, Path(second["module_path"]).parent)
+            stored = json.loads(Path(first["module_path"]).with_suffix(".json").read_text())
+            self.assertEqual(stored["num_stages"], 1)
+
+    def test_complex128_phase_cast_precedes_float_multiplication(self) -> None:
+        def is_float_literal(node: ast.AST) -> bool:
+            if isinstance(node, ast.UnaryOp) and isinstance(node.op, (ast.UAdd, ast.USub)):
+                node = node.operand
+            return isinstance(node, ast.Constant) and isinstance(node.value, float)
+
+        caps = HardwareCapabilities()
+        for direction in ("forward", "inverse"):
+            leaf = TransformSpec(kind="leaf_c2c", length=128, dtype="complex128", direction=direction)
+            for algorithm, exchange in (
+                ("wave_dif", "wave_gather"),
+                ("dif_register", "register_permute"),
+                ("dit_register", "register_permute"),
+            ):
+                for mode in ("compute", "recurrence"):
+                    cfg = OptimizationConfig(algorithm=algorithm, exchange=exchange, twiddle_mode=mode)
+                    self._check_phase_products(generate_kernel(leaf, cfg, caps), is_float_literal)
+
+            for kind, extras in (
+                ("stockham_stage", {"stage_radix": 4, "stage_span": 8}),
+                ("direct_dft", {}),
+                ("four_step_twiddle_transpose", {"n1": 8, "n2": 4, "apply_twiddle": True}),
+                ("bluestein_prepare", {"conv_length": 64}),
+                ("bluestein_finish", {"conv_length": 64}),
+            ):
+                spec = TransformSpec(kind=kind, length=32, dtype="complex128", direction=direction, **extras)
+                artifact = generate_kernel(spec, fallback_config(caps, spec), caps)
+                self._check_phase_products(artifact, is_float_literal)
+
+    def _check_phase_products(self, artifact, is_float_literal) -> None:
+        kernel = ast.parse(artifact.source).body[-1]
+        aliases = {
+            node.targets[0].id: node.value
+            for node in ast.walk(kernel)
+            if isinstance(node, ast.Assign) and isinstance(node.targets[0], ast.Name)
+            and node.targets[0].id in ("angle", "_angle")
+        }
+        count = 0
+        for call in ast.walk(kernel):
+            if not isinstance(call, ast.Call) or ast.unparse(call.func) not in ("tl.cos", "tl.sin"):
+                continue
+            angle = call.args[0]
+            if isinstance(angle, ast.Name):
+                angle = aliases[angle.id]
+            for node in ast.walk(angle):
+                if isinstance(node, ast.BinOp) and isinstance(node.op, ast.Mult):
+                    a, b = node.left, node.right
+                    index = b if is_float_literal(a) else a if is_float_literal(b) else None
+                    if index is not None:
+                        count += 1
+                        self.assertIsInstance(index, ast.Call, ast.unparse(node))
+                        self.assertIsInstance(index.func, ast.Attribute, ast.unparse(node))
+                        self.assertEqual(index.func.attr, "to", ast.unparse(node))
+                        self.assertEqual(ast.unparse(index.args[0]), "tl.float64", ast.unparse(node))
+        self.assertGreater(count, 0, artifact.kernel_name)
+
     def test_legality_negative_cases_rejected(self) -> None:
         npu_caps = capabilities_from_device({"backend": "npu", "device_arch": "910b"})
         with self.assertRaises(ValueError):
@@ -661,6 +751,12 @@ class TestV2ArchitectureGates(unittest.TestCase):
                 cuda_caps,
                 TransformSpec(kind="leaf_c2c", length=64, dtype="complex64"),
                 overrides={"twiddle_mode": "fast_trig"},
+            )
+        with self.assertRaisesRegex(ValueError, "mixed-radix"):
+            select_config(
+                cuda_caps,
+                TransformSpec(kind="leaf_c2c", length=15),
+                overrides={"twiddle_mode": "table"},
             )
         # wave_dif illegal when supports_wave_gather=False
         maca_caps = capabilities_from_device({"backend": "maca", "device_arch": "102"})

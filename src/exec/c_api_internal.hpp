@@ -58,6 +58,7 @@ struct FlagFFTExecutable {
   ProblemKey inverse_problem_key;
   PlanKey plan_key;
   PlanNodePtr root;
+  std::string v2_description;
   std::shared_ptr<CompiledRawNode> forward;
   std::shared_ptr<CompiledRawNode> inverse;
 };

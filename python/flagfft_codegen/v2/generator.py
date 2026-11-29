@@ -52,6 +52,7 @@ from .primitives import (
     emit_complex_store,
     emit_module_header,
     emit_trig,
+    phase_angle,
 )
 
 
@@ -232,7 +233,7 @@ def _emit_wave_dif_leaf(
                     "    ",
                     twiddle_mode="compute",
                     dtype=spec.dtype,
-                    angle_expr=f"lane * {base_step}",
+                    angle_expr=phase_angle("lane", base_step, spec.dtype),
                     cos_var="_base_wr",
                     sin_var="_base_wi",
                 )
@@ -267,7 +268,7 @@ def _emit_wave_dif_leaf(
                         "    ",
                         twiddle_mode=cfg.twiddle_mode,
                         dtype=spec.dtype,
-                        angle_expr=f"lane * {step}",
+                        angle_expr=phase_angle("lane", step, spec.dtype),
                         cos_var=f"_twr_{q}",
                         sin_var=f"_twi_{q}",
                     )
@@ -281,7 +282,8 @@ def _emit_wave_dif_leaf(
         lines.append(f"    _high = (lane & {half}) != 0")
         if half > 2:
             step = _fmt_float(sign * math.pi / half)
-            angle_expr = f"tl.where(_high, (lane & {half - 1}) * {step}, 0.0)"
+            phase = phase_angle(f"lane & {half - 1}", step, spec.dtype)
+            angle_expr = f"tl.where(_high, {phase}, 0.0)"
             lines.extend(
                 emit_trig(
                     "    ",
@@ -451,7 +453,7 @@ def _emit_dif_register_leaf(
                             "    ",
                             twiddle_mode="compute",
                             dtype=spec.dtype,
-                            angle_expr=f"_q * {step}",
+                            angle_expr=phase_angle("_q", step, spec.dtype),
                             cos_var="_w1r",
                             sin_var="_w1i",
                         )
@@ -489,7 +491,7 @@ def _emit_dif_register_leaf(
                                 "    ",
                                 twiddle_mode=cfg.twiddle_mode,
                                 dtype=spec.dtype,
-                                angle_expr=f"_q * {step}",
+                                angle_expr=phase_angle("_q", step, spec.dtype),
                                 cos_var=f"_w{m}r",
                                 sin_var=f"_w{m}i",
                             )
@@ -669,7 +671,7 @@ def _emit_dit_register_power2_leaf(
                             "    ",
                             twiddle_mode=cfg.twiddle_mode,
                             dtype=spec.dtype,
-                            angle_expr=f"_j * {step}",
+                            angle_expr=phase_angle("_j", step, spec.dtype),
                             cos_var=f"_w{d}r",
                             sin_var=f"_w{d}i",
                         )
@@ -924,7 +926,7 @@ def _emit_stockham_stage(
                         "    ",
                         twiddle_mode=cfg.twiddle_mode,
                         dtype=spec.dtype,
-                        angle_expr=f"j * {step}",
+                        angle_expr=phase_angle("j", step, spec.dtype),
                         cos_var=f"_w{d}r",
                         sin_var=f"_w{d}i",
                     )
@@ -968,6 +970,7 @@ def _emit_direct_dft(
     sign = _sign(spec.direction)
     acc_dtype = spec.real_dtype_str
     step = _fmt_float(sign * 2.0 * math.pi / n)
+    phase = phase_angle(f"(j * k) % {n}", step, spec.dtype)
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     name = f"v2_direct_dft_{spec.direction}_n{n}_b{block}_{spec.dtype_suffix}"
 
@@ -986,7 +989,7 @@ def _emit_direct_dft(
         f"    for j in range(0, {n}):",
         "        xr = tl.load(in_ptr + (in_base + j) * 2)",
         "        xi = tl.load(in_ptr + (in_base + j) * 2 + 1)",
-        f"        angle = ((j * k) % {n}) * {step}",
+        f"        angle = {phase}",
     ]
     lines.extend(
         emit_trig(
@@ -1058,7 +1061,8 @@ def _emit_four_step_twiddle_transpose(
     )
     if spec.apply_twiddle:
         step = _fmt_float(sign * 2.0 * math.pi / n_total)
-        lines.append(f"    _angle = ((r * c) % {n_total}) * {step}")
+        phase = phase_angle(f"(r * c) % {n_total}", step, spec.dtype)
+        lines.append(f"    _angle = {phase}")
         lines.extend(
             emit_trig(
                 "    ",
@@ -1198,7 +1202,7 @@ def _emit_bluestein_prepare(
             "    ",
             twiddle_mode=cfg.twiddle_mode,
             dtype=spec.dtype,
-            angle_expr=f"_k2 * {step}",
+            angle_expr=phase_angle("_k2", step, spec.dtype),
             cos_var="_wr",
             sin_var="_wi",
         )
@@ -1329,7 +1333,7 @@ def _emit_bluestein_finish(
             "    ",
             twiddle_mode=cfg.twiddle_mode,
             dtype=spec.dtype,
-            angle_expr=f"_k2 * {step}",
+            angle_expr=phase_angle("_k2", step, spec.dtype),
             cos_var="_wr",
             sin_var="_wi",
         )
