@@ -659,7 +659,7 @@ def _select_fused_cooperative(
         grid_pack = max(1, spec.batch_hint // max(1, caps.multiprocessor_count // 2))
         if (spec.packed_fourstep_axis and spec.dtype == "complex128" and spec.single_outer_batch
                 and caps.warp_size >= 64 and other >= caps.multiprocessor_count
-                and 2 * max(factors) * spec.complex_bytes > 3 * register_budget):
+                and live_bytes > 3 * caps.register_file_bytes_per_thread):
             # Give register-heavy sparse transforms more independent CTAs.
             grid_pack = min(grid_pack, max(1, other * 2 // (3 * caps.multiprocessor_count)))
         wanted = min(max_pack, grid_pack)
@@ -703,13 +703,18 @@ def _select_fourstep_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
     other = spec.n1 if spec.io_layout in FOURSTEP_COL_LAYOUTS else spec.n2
+    direct_inverse_wave = (
+        spec.single_outer_batch
+        and spec.io_layout in ("fourstep_hermitian_row", "fourstep_c2r_col")
+        and 4 * cfg.wave_radix * spec.complex_bytes <= caps.register_file_bytes_per_thread
+    )
     sparse_wave = (
-        cfg.algorithm == "wave_dif" and cfg.wave_radix <= 2
+        cfg.algorithm == "wave_dif" and (cfg.wave_radix <= 2 or direct_inverse_wave)
         and spec.batch_hint <= other and other >= caps.multiprocessor_count
     )
     if sparse_wave:
-        # A grid with one transform per wave spans the device at low batch.
-        # This skips a CTA exchange when each lane holds at most two values.
+        # A grid with one transform per wave spans the device at low batch
+        # and avoids a CTA exchange when the lane's state fits in registers.
         cfg = replace(cfg, batch_pack=1, num_warps=1)
     elif cfg.algorithm != "thread_local":
         cfg = _select_fused_cooperative(caps, spec, cfg)
