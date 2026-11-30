@@ -611,7 +611,7 @@ class TestV2ArchitectureGates(unittest.TestCase):
         self.assertEqual("import triton.experimental.tle.language as tle" in source, uses_tle)
         if not uses_tle:
             self.assertNotIn("tle.", source)
-        if cfg.twiddle_mode != "fast_trig":
+        if "fast_trig" not in (cfg.twiddle_mode, cfg.fourstep_twiddle):
             self.assertNotIn("libdevice", source)
             self.assertNotIn("ld.", source)
         else:
@@ -1468,8 +1468,9 @@ class TestV2Slice2Numerical(unittest.TestCase):
 
     def test_fused_fourstep(self):
         batch = 3
-        for (n1, n2), dtype, direction in itertools.product(
-            ((16, 16), (15, 17)), ("complex64", "complex128"), ("forward", "inverse")
+        for (n1, n2, shared, phase), dtype, direction in itertools.product(
+            ((16, 16, False, "table"), (15, 17, False, "table"), (24, 13, True, "recurrence")),
+            ("complex64", "complex128"), ("forward", "inverse")
         ):
             with self.subTest(n1=n1, n2=n2, dtype=dtype, direction=direction):
                 n = n1 * n2
@@ -1478,7 +1479,8 @@ class TestV2Slice2Numerical(unittest.TestCase):
                 values[1] = [complex(math.cos(2 * math.pi * 7 * k / n),
                                      math.sin(2 * math.pi * 7 * k / n)) for k in range(n)]
                 expected = [_naive_dft_1d(x, direction) for x in values]
-                caps = HardwareCapabilities(supports_packed_u64_io=dtype == "complex64")
+                caps = HardwareCapabilities(supports_packed_u64_io=dtype == "complex64",
+                                            supports_tle_smem=shared)
                 axes = [
                     TransformSpec("leaf_c2c", length, direction, dtype,
                                   n1=n1, n2=n2, io_layout=layout, batch_hint=batch * count)
@@ -1486,7 +1488,9 @@ class TestV2Slice2Numerical(unittest.TestCase):
                                                   (n2, n1, "fourstep_col"))
                 ]
                 kernels = [
-                    generate_kernel(spec, select_config(caps, spec, overrides={"inner_pack": 4}), caps)
+                    generate_kernel(spec, select_config(caps, spec, overrides={
+                        "inner_pack": 4, "fourstep_twiddle": phase if spec.io_layout == "fourstep_row" else "compute",
+                    }), caps)
                     for spec in axes
                 ]
                 if dtype == "complex128":

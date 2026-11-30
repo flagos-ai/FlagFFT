@@ -120,7 +120,7 @@ _DEFAULT_CAPABILITY_TABLE: dict[str, dict[str, Any]] = {
         "supports_fp64": True,
         "supports_wave_gather": True,
         "supports_packed_u64_io": True,
-        "supports_fast_trig": False,
+        "supports_fast_trig": True,
         "supports_tle_smem": True,
         "supports_smem_swizzle": True,
         "supports_matrix_unit": False,

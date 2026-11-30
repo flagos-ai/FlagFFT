@@ -99,25 +99,35 @@ def _paired_codelet(radix: int) -> list[str]:
 
 def _composite_codelet(radix: int) -> list[str]:
     a, b = COMPOSITE_CODELET_AXES[radix]
+    coprime = math.gcd(a, b) == 1
     real, imag = ([f"{c}{j}" for j in range(radix)] for c in "ri")
     lines = _codelet_header(radix, real, imag)
+
+    def index(ja: int, jb: int) -> int:
+        if coprime:
+            return (b * ja + a * jb) % radix
+        return ja + a * jb
+
     for ja in range(a):
-        indices = range(ja, radix, a)
+        indices = [index(ja, jb) for jb in range(b)]
         lines.extend(emit_codelet_call(
             "    ", b, "forward", [real[j] for j in indices], [imag[j] for j in indices],
         ))
     for kb in range(b):
-        indices = range(kb * a, (kb + 1) * a)
+        indices = [index(ja, kb) for ja in range(a)]
         rr, ii = [real[j] for j in indices], [imag[j] for j in indices]
         for ja in range(1, a):
             phase = -math.tau * ja * kb / radix
-            if kb:
+            if kb and not coprime:
                 lines.append(
                     f"    {rr[ja]}, {ii[ja]} = _cmul({rr[ja]}, {ii[ja]}, "
                     f"{math.cos(phase)!r}, {math.sin(phase)!r})"
                 )
         lines.extend(emit_codelet_call("    ", a, "forward", rr, ii))
-    order = [ka + a * kb for ka in range(a) for kb in range(b)]
+    if coprime:
+        order = [index(k % a, k % b) for k in range(radix)]
+    else:
+        order = [index(ka, kb) for ka in range(a) for kb in range(b)]
     lines.append("    return " + ", ".join(v[j] for v in (real, imag) for j in order))
     return lines
 

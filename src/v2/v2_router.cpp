@@ -111,8 +111,8 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(int64_t n, bool fuse
     if (fused) {
       const auto [d_stages, d_lanes] = cooperative_axis_cost(d, d, 32);
       const auto [q_stages, q_lanes] = cooperative_axis_cost(q, q, 32);
-      cost = {std::max(d_stages, q_stages), d_stages + q_stages,
-              std::max(d_lanes, q_lanes), q - d};
+      cost = {std::max(d_stages, q_stages), std::max(d_lanes, q_lanes),
+              d_stages + q_stages, q - d};
     }
     if (cost < best) {
       best = cost;

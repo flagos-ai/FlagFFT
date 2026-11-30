@@ -112,9 +112,8 @@ def factorize_radices(length: int) -> tuple[int, ...]:
 
 
 def cooperative_radix_limit(caps: HardwareCapabilities, spec: TransformSpec) -> int:
-    # A register codelet may consume up to a quarter of the architectural
-    # 256-register limit in packed 32-bit units per component. Its inputs
-    # are consumed in groups by the composite codelet.
+    # The capability reports an occupancy budget. A single butterfly may
+    # use a larger live tile because composite groups are consumed in phases.
     if spec.io_layout != "contiguous" or spec.real_boundary != "none":
         return min(32, max(2, 4 * caps.register_file_bytes_per_thread // spec.complex_bytes))
     return 19
