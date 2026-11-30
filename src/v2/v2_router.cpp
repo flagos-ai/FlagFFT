@@ -18,6 +18,7 @@
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <compare>
 #include <limits>
 #include <cmath>
 #include <cstdio>
@@ -26,6 +27,7 @@
 #include <fcntl.h>
 #include <iomanip>
 #include <nlohmann/json.hpp>
+#include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <sys/file.h>
@@ -82,37 +84,55 @@ bool has_single_cta_leaf(int64_t length) {
   return false;
 }
 
-std::pair<int64_t, int64_t> cooperative_axis_cost(
-    int64_t axis, int64_t remaining, int64_t max_radix) {
-  if (remaining == 1) return {0, 1};
-  std::pair<int64_t, int64_t> best {kMaxPower2LeafLength, axis};
+struct AxisCost {
+  int64_t stages;
+  int64_t lanes;
+  int64_t radix_sum;
+  int64_t elements;
+  auto operator<=>(const AxisCost &) const = default;
+};
+
+AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radix) {
+  if (remaining == 1) return {0, 1, 0, 0};
+  AxisCost best {kMaxPower2LeafLength, axis, 0, 0};
   for (int64_t radix = 2; radix <= max_radix; ++radix) {
     if (remaining % radix != 0) continue;
     // The register codelets cover the supported primes and their two-axis
     // composites through radix 32.
     if (factorize_v2(radix).empty()) continue;
-    auto [stages, lanes] = cooperative_axis_cost(axis, remaining / radix, radix);
-    best = std::min(best, std::pair<int64_t, int64_t> {
-        stages + 1, std::max(lanes, ceil_power_of_two(axis / radix))});
+    const auto [stages, lanes, radix_sum, elements] =
+        cooperative_axis_cost(axis, remaining / radix, radix);
+    const auto padded = ceil_power_of_two(axis / radix);
+    best = std::min(best, AxisCost {stages + 1, std::max(lanes, padded),
+                                  radix_sum + radix, elements + radix * padded});
   }
   return best;
 }
 
-std::pair<int64_t, int64_t> choose_balanced_four_step_split(int64_t n, bool fused = false) {
+std::pair<int64_t, int64_t> choose_balanced_four_step_split(
+    int64_t n, bool fused = false, int64_t elem_bytes = 8) {
   int64_t best_n1 = 0;
   int64_t best_n2 = 0;
-  auto best = std::tuple {n, n, n, n};
+  using SplitCost = std::tuple<int64_t, int64_t, int64_t, bool, int64_t, int64_t>;
+  SplitCost best {n, n, n, true, 0, n};
   for (int64_t d = 2; d <= n / d; ++d) {
     if (n % d != 0) continue;
     int64_t q = n / d;
     if (fused ? (!has_single_cta_leaf(d) || !has_single_cta_leaf(q))
               : (factorize_v2(d).empty() || factorize_v2(q).empty())) continue;
-    auto cost = std::tuple {int64_t{0}, int64_t{0}, int64_t{0}, q - d};
+    SplitCost cost {0, 0, 0, false, 0, q - d};
     if (fused) {
-      const auto [d_stages, d_lanes] = cooperative_axis_cost(d, d, 32);
-      const auto [q_stages, q_lanes] = cooperative_axis_cost(q, q, 32);
-      cost = {std::max(d_stages, q_stages), std::max(d_lanes, q_lanes),
-              d_stages + q_stages, q - d};
+      const auto row = cooperative_axis_cost(d, d, 32);
+      const auto col = cooperative_axis_cost(q, q, 32);
+      // The final stores cover adjacent frequencies along n1. If the
+      // output pitch breaks the alignment of a 32-byte sector, some stores
+      // touch a second sector. Account for that alongside padded lane work.
+      const int64_t sector_elements = 32 / elem_bytes;
+      const int64_t extra_stores = n * (sector_elements - std::gcd(d, sector_elements)) /
+                                   sector_elements;
+      cost = {std::max(row.stages, col.stages), std::max(row.lanes, col.lanes),
+              row.stages + col.stages, 2 * q > 3 * d,
+              q * row.elements + d * col.elements + extra_stores, q - d};
     }
     if (cost < best) {
       best = cost;
@@ -1756,7 +1776,7 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
       auto leaf = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
       (real_inv ? out.inverse : out.forward) = std::move(leaf);
     } else {
-      const auto [n1, n2] = choose_balanced_four_step_split(n, true);
+      const auto [n1, n2] = choose_balanced_four_step_split(n, true, complex_bytes_for(dtype));
       if (n1 == 0 || n > workspace_budget() / complex_bytes_for(dtype)) return std::nullopt;
       out.forward = compile_fused_four_step(n1, n2, "forward", dtype, desc.device_arch, desc.batch);
       out.inverse = compile_fused_four_step(n1, n2, "inverse", dtype, desc.device_arch, desc.batch);
