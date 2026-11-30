@@ -419,6 +419,13 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c_direct":
             mask = f"({mask}) & (({index}) < {spec.length // 2 + 1})"
         store_pair(idx, mask, r, i)
+        if spec.fold_hermitian_rows:
+            # Reflecting j2 pairs j1 with n1 - 1 - j1. The inverse
+            # FourStep phase cancels the resulting shift, so the
+            # reflected scratch row is the conjugate at the same k1.
+            mirror = f"{idx} + {spec.n2} - 2 * ({row})"
+            mirror_mask = f"({mask}) & (({row}) > 0) & (2 * ({row}) < {spec.n2})"
+            store_pair(mirror, mirror_mask, r, f"-({i})")
 
     def gather_pair(
         self, r: str, i: str, index: str, shape: tuple[int, int],
@@ -1292,7 +1299,7 @@ def _emit_coop_smem_leaf(
 
     if spec.single_outer_batch:
         rows = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
-        batch_bound = str(rows)
+        batch_bound = str(rows // 2 + 1 if spec.fold_hermitian_rows else rows)
     else:
         batch_bound = "nbatch"
     span = 1
@@ -2116,6 +2123,8 @@ def generate_kernel(
         if spec.aligned_complex_edge:
             alignment_tag = "_aligned"
         fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"
+        if spec.fold_hermitian_rows:
+            fused_name += "_folded"
         body = body.replace(f"def {kernel_name}(", f"def {fused_name}(", 1)
         kernel_name = fused_name
     header = emit_module_header(cfg, radices)

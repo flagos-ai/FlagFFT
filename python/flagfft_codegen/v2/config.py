@@ -232,6 +232,7 @@ class TransformSpec:
     single_outer_batch: bool = False
     packed_fourstep_axis: bool = False
     aligned_complex_edge: bool = False
+    fold_hermitian_rows: bool = False
     cooperative_register_budget: int = 0
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
@@ -655,7 +656,7 @@ def _select_fused_cooperative(
                 and (caps.warp_size >= 64 or not is_power_of_two(spec.length))
                 and other >= caps.multiprocessor_count):
             # Give register-heavy sparse transforms more independent CTAs.
-            grid_pack = min(grid_pack, max(1, other // caps.multiprocessor_count))
+            grid_pack = min(grid_pack, max(1, other * 2 // (3 * caps.multiprocessor_count)))
         wanted = min(max_pack, grid_pack)
         pack = 1 << (wanted.bit_length() - 1)
     elif (spec.real_boundary == "packed_r2c" and caps.warp_size >= 64
