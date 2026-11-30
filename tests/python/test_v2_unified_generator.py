@@ -252,6 +252,12 @@ class _SimTensor:
     def __lt__(self, other: Any) -> "_SimTensor":
         return self._binop(other, lambda a, b: a < b, "bool")
 
+    def __le__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: a <= b, "bool")
+
+    def __gt__(self, other: Any) -> "_SimTensor":
+        return self._binop(other, lambda a, b: a > b, "bool")
+
     def __ge__(self, other: Any) -> "_SimTensor":
         return self._binop(other, lambda a, b: a >= b, "bool")
 
