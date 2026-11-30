@@ -659,7 +659,7 @@ def _select_fused_cooperative(
         grid_pack = max(1, spec.batch_hint // max(1, caps.multiprocessor_count // 2))
         if (spec.packed_fourstep_axis and spec.dtype == "complex128" and spec.single_outer_batch
                 and 2 * max(factors) * spec.complex_bytes > 3 * register_budget
-                and (caps.warp_size >= 64 or not is_power_of_two(spec.length))
+                and (caps.warp_size >= 64 or (len(factors) == 2 and math.gcd(*factors) == 1))
                 and other >= caps.multiprocessor_count):
             # Give register-heavy sparse transforms more independent CTAs.
             grid_pack = min(grid_pack, max(1, other * 2 // (3 * caps.multiprocessor_count)))

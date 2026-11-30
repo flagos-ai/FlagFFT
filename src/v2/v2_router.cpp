@@ -117,7 +117,8 @@ AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radi
 }
 
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(
-    int64_t n, bool fused = false, int64_t elem_bytes = 8, int64_t radix_limit = 32) {
+    int64_t n, bool fused = false, int64_t elem_bytes = 8, int64_t radix_limit = 32,
+    bool prefer_balanced_grid = false) {
   int64_t best_n1 = 0;
   int64_t best_n2 = 0;
   using SplitCost = std::tuple<int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, int64_t>;
@@ -141,7 +142,7 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
       const int64_t imbalance = n * (q - d) / d;
       cost = {std::max(row.stages, col.stages), std::max(row.lanes, col.lanes),
               row.stages + col.stages, radix_limit < 32 ? row.lanes : 0,
-              2 * q > 3 * d, std::max(row.common_factor, col.common_factor),
+              2 * q > 3 * d, prefer_balanced_grid ? 0 : std::max(row.common_factor, col.common_factor),
               q * row.elements + d * col.elements + imbalance + extra_stores / 4, q - d};
     }
     if (cost < best) {
@@ -1738,17 +1739,13 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
   const auto row = cooperative_axis_cost(split.row, split.row, 32);
   const auto col = cooperative_axis_cost(split.col, split.col, 32);
   if (wave_width < 64) {
-    // A sparse grid benefits from narrower butterflies when both axes
-    // would issue about one full register-heavy tile per compute unit.
+    // With few CTAs on both axes, reduce uneven final waves and favor
+    // balanced padded work even when an axis needs a radix phase.
     if (!binary && split.col < 5 * compute_units &&
         std::min(row.largest_radix, col.largest_radix) * elem_bytes > 3 * register_bytes) {
-      const auto budget = 5 * register_bytes / 8;
-      const auto limit = std::clamp(4 * budget / elem_bytes, int64_t{2}, int64_t{32});
-      if (cooperative_axis_cost(split.row, split.row, limit).stages < kMaxPower2LeafLength &&
-          cooperative_axis_cost(split.col, split.col, limit).stages < kMaxPower2LeafLength) {
-        split.row_register_budget = budget;
-        split.col_register_budget = budget;
-      }
+      const auto [balanced_row, balanced_col] =
+          choose_balanced_four_step_split(n, true, elem_bytes, 32, true);
+      if (balanced_row != 0) return {balanced_row, balanced_col, 0, 0};
     }
     return split;
   }
