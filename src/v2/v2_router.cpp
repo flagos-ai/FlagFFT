@@ -1690,13 +1690,11 @@ FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch)
 
 std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     const FlagFFTPlanDesc &desc, bool inverse, const std::string &dtype) {
+  if (!is_slice2_large_real_eligible(desc)) return {};
   const int64_t n = desc.n[0];
   const auto elem_bytes = complex_bytes_for(dtype);
   if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return {};
   const int64_t real_dist = inverse ? desc.odist : desc.idist;
-  const int64_t complex_dist = inverse ? desc.idist : desc.odist;
-  if ((real_dist > 0 && real_dist < n) ||
-      (complex_dist > 0 && complex_dist < n / 2 + 1)) return {};
 
   const auto io = inverse ? FourStepIO::RealInverse : FourStepIO::RealForward;
   const std::string direction = inverse ? "inverse" : "forward";
@@ -1944,6 +1942,19 @@ bool is_slice1_eligible(const FlagFFTPlanDesc &desc) {
   if (desc.type != FLAGFFT_C2C && desc.type != FLAGFFT_Z2Z) return false;
   if (desc.istride != 1 || desc.ostride != 1) return false;
   return has_single_cta_leaf(desc.n[0]);
+}
+
+bool is_slice2_large_real_eligible(const FlagFFTPlanDesc &desc) {
+  if (desc.rank != 1 || desc.n.size() != 1 || desc.n[0] <= kMaxPower2LeafLength ||
+      desc.batch <= 0 || desc.istride != 1 || desc.ostride != 1 ||
+      desc.real_input == desc.real_output) return false;
+  const int64_t n = desc.n[0];
+  const int64_t half = n / 2 + 1;
+  const auto valid_side = [](const std::vector<int64_t> &embed, int64_t distance, int64_t extent) {
+    return embed.size() == 1 && embed[0] >= extent && embed[0] <= distance;
+  };
+  return valid_side(desc.inembed, desc.idist, desc.real_input ? n : half) &&
+         valid_side(desc.onembed, desc.odist, desc.real_output ? n : half);
 }
 
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {

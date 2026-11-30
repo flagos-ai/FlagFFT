@@ -80,26 +80,28 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
   // Check if this is a supported 2D descriptor
   const bool is_2d = is_supported_2d_desc(desc);
   const bool is_3d = is_supported_3d_desc(desc);
-  if (!is_supported_minimal_desc(desc) && !is_2d && !is_3d) {
-    return FLAGFFT_NOT_SUPPORTED;
-  }
-
-  flagfftResult device_result = adaptor::ensure_device(desc.device_index, desc.device_arch);
-  if (device_result != FLAGFFT_SUCCESS) {
-    return device_result;
-  }
-  if (adaptor::backend_name() == "npu" &&
-      (desc.type == FLAGFFT_Z2Z || desc.type == FLAGFFT_D2Z || desc.type == FLAGFFT_Z2D)) {
-    // Ascend's SIMD compiler does not support native FP64 vector arithmetic.
+  const bool legacy_supported = is_supported_minimal_desc(desc) || is_2d || is_3d;
+  if (!legacy_supported && !v2::is_slice2_large_real_eligible(desc)) {
     return FLAGFFT_NOT_SUPPORTED;
   }
 
   try {
+    const auto v2_mode = v2::current_v2_mode();
+    if (!legacy_supported && v2_mode != v2::V2Mode::Slice2) return FLAGFFT_NOT_SUPPORTED;
+
+    flagfftResult device_result = adaptor::ensure_device(desc.device_index, desc.device_arch);
+    if (device_result != FLAGFFT_SUCCESS) {
+      return device_result;
+    }
+    if (adaptor::backend_name() == "npu" &&
+        (desc.type == FLAGFFT_Z2Z || desc.type == FLAGFFT_D2Z || desc.type == FLAGFFT_Z2D)) {
+      // Ascend's SIMD compiler does not support native FP64 vector arithmetic.
+      return FLAGFFT_NOT_SUPPORTED;
+    }
+
     const BackendPerformanceScope performance_policy(adaptor::backend_name(), desc.device_arch, "complex64");
     auto plan = std::make_unique<FlagFFTPlan>();
     plan->desc = std::move(desc);
-
-    const auto v2_mode = v2::current_v2_mode();
     if (v2_mode != v2::V2Mode::Off) {
       const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
       const bool require_v2 = require != nullptr && std::string_view(require) == "1";
@@ -129,6 +131,7 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
       if (require_v2) return FLAGFFT_NOT_SUPPORTED;
     }
 
+    if (!legacy_supported) return FLAGFFT_NOT_SUPPORTED;
     PlanBuilder builder;
 
     if (is_2d) {
