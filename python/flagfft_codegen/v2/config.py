@@ -472,6 +472,16 @@ def _choose_batch_pack(
 def _select_fourstep_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
+    # On a sparse grid one lane owns several frequencies in wave DIF.
+    # A register tile lets the compiler distribute the fused IO across lanes.
+    if (
+        cfg.algorithm == "wave_dif"
+        and cfg.wave_radix >= 4
+        and spec.batch_hint <= 2 * caps.multiprocessor_count
+    ):
+        cfg = replace(cfg, algorithm="dif_register", exchange="register_permute",
+                      twiddle_mode="table", block_size=spec.length, wave_radix=0,
+                      reorder_output_in_wave=False)
     col = spec.io_layout == "fourstep_col"
     other = spec.n1 if col else spec.n2
     # Fill the device before packing adjacent transforms. A column FFT has
@@ -488,7 +498,15 @@ def _select_fourstep_config(
         while pack > 1 and pack * per_transform * 2 > caps.max_shared_memory_bytes:
             pack //= 2
         work = max(next_power_of_two(spec.length // r) for r in factors) * pack
-        warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
+        lanes_per_thread = 2
+        if (
+            len(factors) > 2
+            and spec.batch_hint >= 4 * caps.multiprocessor_count
+            and pack * per_transform * 2 >= caps.max_shared_memory_bytes
+        ):
+            cfg = replace(cfg, smem_buffers=1)
+            lanes_per_thread = 4
+        warps = _clamp_warps(caps, math.ceil(work / (lanes_per_thread * caps.warp_size)))
     elif cfg.algorithm == "wave_dif":
         warps = _clamp_warps(caps, pack)
     elif cfg.algorithm == "thread_local":
@@ -498,6 +516,44 @@ def _select_fourstep_config(
         wave_registers = caps.warp_size * caps.register_file_bytes_per_thread
         warps = _clamp_warps(caps, max(warps, math.ceil(tile_bytes / wave_registers)))
     return replace(cfg, batch_pack=1, inner_pack=pack, num_warps=warps, block_size=work)
+
+
+def _select_real_forward_config(
+    caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
+) -> OptimizationConfig:
+    # Long register FFTs require pairing outputs across waves. The existing
+    # CTA exchange can read the conjugate directly from the final shared tile.
+    if (
+        cfg.algorithm in ("dif_register", "dit_register", "wave_dif")
+        and spec.length >= 4 * caps.warp_size
+        and is_power_of_two(spec.length)
+        and caps.is_simt
+        and caps.supports_tle_smem
+        and spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes
+    ):
+        factors = cooperative_radices(spec.length)
+        pack = _choose_batch_pack(
+            caps, spec, max_elements_per_block=caps.max_shared_memory_bytes // spec.complex_bytes,
+            max_pack=4,
+        )
+        work = max(next_power_of_two(spec.length // r) for r in factors) * pack
+        cfg = replace(
+            cfg, algorithm="coop_smem", exchange="tle_smem", twiddle_mode="table_recurrence",
+            batch_pack=pack, block_size=work, smem_buffers=1,
+            num_warps=_clamp_warps(caps, math.ceil(work / caps.warp_size)),
+            swizzle_smem=caps.supports_smem_swizzle, reorder_output_in_wave=False, wave_radix=0,
+        )
+    if cfg.algorithm == "wave_dif":
+        cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)
+    if cfg.algorithm == "coop_smem":
+        stages = len(cooperative_radices(spec.length)) + 1
+        if cooperative_smem_bytes(spec, cfg.batch_pack, stages, cfg.smem_buffers) > caps.max_shared_memory_bytes:
+            cfg = replace(cfg, smem_buffers=1)
+        while cooperative_smem_bytes(spec, cfg.batch_pack, stages, 1) > caps.max_shared_memory_bytes:
+            if cfg.batch_pack == 1:
+                raise ValueError("packed real pairing exceeds the shared-memory budget")
+            cfg = replace(cfg, batch_pack=cfg.batch_pack // 2)
+    return cfg
 
 
 def select_config(
@@ -522,16 +578,7 @@ def select_config(
     if spec.io_layout != "contiguous":
         cfg = _select_fourstep_config(caps, spec, cfg)
     if spec.real_boundary == "packed_r2c":
-        if cfg.algorithm == "wave_dif":
-            cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)
-        if cfg.algorithm == "coop_smem":
-            stages = len(cooperative_radices(spec.length)) + 1
-            if cooperative_smem_bytes(spec, cfg.batch_pack, stages, cfg.smem_buffers) > caps.max_shared_memory_bytes:
-                cfg = replace(cfg, smem_buffers=1)
-            while cooperative_smem_bytes(spec, cfg.batch_pack, stages, 1) > caps.max_shared_memory_bytes:
-                if cfg.batch_pack == 1:
-                    raise ValueError("packed real pairing exceeds the shared-memory budget")
-                cfg = replace(cfg, batch_pack=cfg.batch_pack // 2)
+        cfg = _select_real_forward_config(caps, spec, cfg)
     if mode != "fallback" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
