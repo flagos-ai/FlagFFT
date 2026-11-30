@@ -1,0 +1,132 @@
+"""Numerical and resource checks for the emitted single-CTA and FourStep kernels."""
+
+from dataclasses import replace
+from itertools import product
+from pathlib import Path
+import re
+
+import numpy as np
+import pytest
+
+from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
+from flagfft_codegen.v2.config import PRIME_AXES, PrimeCapacityError
+from test_v2_unified_generator import _SimPointer, _run_simulated_kernel
+
+
+def artifact(spec, caps=HardwareCapabilities(), **overrides):
+    cfg = select_config(caps, spec, mode="slice3", overrides=overrides)
+    return generate_kernel(spec, cfg, caps)
+
+
+def fp64(values):
+    return _SimPointer(np.asarray(values, dtype=np.complex128).ravel().view(np.float64).tolist(), "f64")
+
+
+def roots(length):
+    return fp64(np.exp(-2j * np.pi * np.arange(length) / length))
+
+
+@pytest.mark.parametrize(("n", "impl", "n1", "n2"), [
+    (17, "prime_direct", 0, 1),
+    (31, "prime_direct", 0, 1),
+    (31, "prime_leaf", 64, 1),
+    (61, "fourstep", 8, 16),
+    (53, "fourstep", 16, 8),
+])
+@pytest.mark.parametrize(("io", "direction"), [
+    ("complex", "forward"), ("complex", "inverse"),
+    ("real_forward", "forward"), ("real_inverse", "inverse"),
+])
+def test_emitted_prime_numerics(n, impl, n1, n2, io, direction):
+    batch, pack = 3, 2
+    m = n1 * n2
+    half = n // 2 + 1
+    pitch = 2 * half
+    inverse = direction == "inverse"
+    sign = 1 if inverse else -1
+    rng = np.random.default_rng(179)
+    real = rng.normal(size=(batch, n))
+    imag = rng.normal(size=(batch, n))
+    if io == "real_forward":
+        # The real input and compact spectrum share every padded row.
+        expected = np.fft.rfft(real)
+        memory = _SimPointer(np.pad(real, ((0, 0), (0, 1))).ravel().tolist(), "f64")
+        in_dist, out_dist = pitch, half
+    elif io == "real_inverse":
+        spectrum = real[:, :half] + 1j * imag[:, :half]
+        expected = n * np.fft.irfft(spectrum, n=n)
+        memory = fp64(spectrum)
+        in_dist, out_dist = half, pitch
+    else:
+        signal = real + 1j * imag
+        expected = n * np.fft.ifft(signal) if inverse else np.fft.fft(signal)
+        memory = fp64(signal)
+        in_dist = out_dist = n
+
+    base = TransformSpec(kind=impl, length=n, conv_length=m, n1=n1, n2=n2, direction=direction,
+                         dtype="complex128", prime_io=io, batch_hint=batch)
+    counts = (batch, in_dist, out_dist)
+    if impl == "prime_direct":
+        dft = fp64(np.exp(sign * 2j * np.pi * (np.outer(np.arange(n), np.arange(n)) % n) / n))
+        kernel = artifact(base, batch_pack=pack, num_warps=16)
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory, dft, *counts)
+    else:
+        t = np.arange(n, dtype=np.int64)
+        chirp = np.exp(sign * 1j * np.pi * ((t * t) % (2 * n)) / n)
+        conv = np.zeros(m, dtype=np.complex128)
+        conv[:n] = chirp.conj()
+        conv[-(n - 1):] = chirp[:0:-1].conj()
+        spectrum = np.fft.fft(conv) / m
+        if impl == "prime_leaf":
+            kernel = artifact(base, batch_pack=pack, num_warps=2)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory,
+                                  roots(n1), fp64(chirp), fp64(spectrum), fp64([]), *counts)
+        else:
+            work = fp64(np.full(batch * m, complex(np.nan, np.nan)))
+            spectrum = fp64(spectrum.reshape(n2, n1).T)
+            twiddle = fp64(np.exp(-2j * np.pi * np.outer(np.arange(n1), np.arange(n2)) / m))
+            for stage, axis, source, target in zip(
+                PRIME_AXES, (n1, n2, n1), (memory, work, work), (work, work, memory)
+            ):
+                kernel = artifact(replace(base, kind=stage), batch_pack=1 if axis == n2 else pack)
+                grid = (n1 if axis == n2 else n2 // pack, batch, 1)
+                _run_simulated_kernel(kernel.source, kernel.kernel_name, grid, source, target,
+                                      roots(axis), fp64(chirp), spectrum, twiddle, *counts)
+    output = np.asarray(memory.buf)
+    if io == "real_inverse":
+        output = output.reshape(batch, pitch)[:, :n]
+    else:
+        output = output.view(np.complex128).reshape(expected.shape)
+    np.testing.assert_allclose(output, expected, rtol=3e-14, atol=3e-14)
+
+
+def test_prime_resource_and_layout_validation():
+    spec = TransformSpec(kind="prime_leaf", length=1009, conv_length=2048, dtype="complex128")
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256)
+    leaf = artifact(spec, caps)
+    assert leaf.batch_per_block == 1
+    assert not re.search(r"tl\.(sin|cos)\(", leaf.source)
+    with pytest.raises(PrimeCapacityError):
+        artifact(spec, replace(caps, max_shared_memory_bytes=4096))
+    with pytest.raises(PrimeCapacityError):
+        artifact(spec, replace(caps, max_threads_per_block=128))
+    with pytest.raises(ValueError, match="FP64"):
+        artifact(spec, replace(caps, supports_fp64=False))
+    with pytest.raises(ValueError, match="one complete column"):
+        artifact(replace(spec, kind="bluestein_pointwise_col", n1=32, n2=64), batch_pack=2)
+    with pytest.raises(ValueError, match="paired DIF/DIT"):
+        artifact(spec, caps, reverse_fourstep_axis="row")
+
+
+def test_fp64_phase_is_integer_reduced_before_conversion():
+    router = (Path(__file__).resolve().parents[2] / "src/v2/v2_router.cpp").read_text()
+    assert re.search(r"for \(int64_t t.*n;.*\n\s+chirp\[t\] = prime_phase\(\(t \* t\) % \(2 \* n\)", router)
+    assert "static_cast<long double>(index)" in router
+    # Index above the int32 square-overflow point and near the large prime tail.
+    n, t = 524287, 524285
+    assert (t * t) % (2 * n) == n + 4
+    for sign, axis in product((-1, 1), (32, 64)):
+        caps = HardwareCapabilities(warp_size=axis, register_file_bytes_per_thread=256)
+        spec = TransformSpec(kind="prime_leaf", length=997, conv_length=2048,
+                             dtype="complex128", direction="inverse" if sign > 0 else "forward")
+        assert not re.search(r"tl\.(sin|cos)\(", artifact(spec, caps).source)

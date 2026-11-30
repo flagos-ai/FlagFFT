@@ -84,6 +84,61 @@ std::string architecture_from_properties(const hipDeviceProp_t &properties) {
 
 }  // namespace
 
+bool supports_ordered_memory() {
+  ensure_current_device();
+  int device = 0;
+  int supported = 0;
+  return hipGetDevice(&device) == hipSuccess &&
+         hipDeviceGetAttribute(&supported, hipDeviceAttributeMemoryPoolsSupported, device) ==
+             hipSuccess && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  void *ptr = nullptr;
+  check(hipMallocAsync(&ptr, bytes, as_stream(stream)), "hipMallocAsync");
+  ptr_ = reinterpret_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(hipFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "hipFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+RetirementStream::RetirementStream() {
+  hipStream_t stream = nullptr;
+  check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate(retirement)");
+  stream_ = reinterpret_cast<StreamHandle>(stream);
+}
+
+RetirementStream::~RetirementStream() {
+  if (stream_) hipStreamDestroy(as_stream(stream_));
+}
+
+CompletionEvent::CompletionEvent() {
+  hipEvent_t event = nullptr;
+  check(hipEventCreateWithFlags(&event, hipEventDisableTiming), "hipEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) hipEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(hipEventRecord(as_event(event_), as_stream(stream)), "hipEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(hipStreamWaitEvent(as_stream(stream), as_event(event_), 0), "hipStreamWaitEvent(completion)");
+  }
+}
+
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
 }

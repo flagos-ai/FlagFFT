@@ -462,6 +462,17 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
         t = _to_tensor(x)
         return _SimTensor([math.sin(float(v)) for v in t.data], t.shape, t.dtype)
 
+    def _sum(x: Any, axis: int) -> _SimTensor:
+        t = _to_tensor(x)
+        order = tuple(i for i in range(len(t.shape)) if i != axis) + (axis,)
+        rows = _permute(t, order)
+        width = rows.shape[-1]
+        return _SimTensor(
+            [sum(rows.data[i:i + width]) for i in range(0, len(rows.data), width)],
+            rows.shape[:-1], t.dtype,
+        )
+
+    tl_mod.sum = _sum
     tl_mod.broadcast_to = _broadcast_to
     tl_mod.reshape = _reshape
     tl_mod.expand_dims = _expand_dims

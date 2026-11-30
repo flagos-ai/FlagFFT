@@ -89,6 +89,61 @@ namespace {
 
 }  // namespace
 
+bool supports_ordered_memory() {
+  ensure_cuda_context();
+  CUdevice device = 0;
+  int supported = 0;
+  return cuCtxGetDevice(&device) == CUDA_SUCCESS &&
+         cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, device) ==
+             CUDA_SUCCESS && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  CUdeviceptr ptr = 0;
+  check(cuMemAllocAsync(&ptr, bytes, as_stream(stream)), "cuMemAllocAsync");
+  ptr_ = static_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(cuMemFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "cuMemFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+RetirementStream::RetirementStream() {
+  CUstream stream = nullptr;
+  check(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate(retirement)");
+  stream_ = reinterpret_cast<StreamHandle>(stream);
+}
+
+RetirementStream::~RetirementStream() {
+  if (stream_) cuStreamDestroy(as_stream(stream_));
+}
+
+CompletionEvent::CompletionEvent() {
+  CUevent event = nullptr;
+  check(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) cuEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(cuEventRecord(as_event(event_), as_stream(stream)), "cuEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(cuStreamWaitEvent(as_stream(stream), as_event(event_), 0), "cuStreamWaitEvent(completion)");
+  }
+}
+
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
 }

@@ -508,17 +508,22 @@ inline constexpr int64_t kV2MaxGridYZ = 65535;
 
 // Scratch may be reused after enqueue on the same stream. An enqueue sequence
 // keeps the slot locked so its own kernels cannot be interleaved by another caller.
-template <std::size_t Count>
+template <std::size_t Count, bool Ordered = false>
 class StreamWorkspace {
+  struct NoCompletion {};
+  using Completion = std::conditional_t<Ordered, adaptor::CompletionEvent, NoCompletion>;
+
   struct Slot {
     std::mutex mutex;
     std::array<DeviceAllocation, Count> buffers;
+    [[no_unique_address]] Completion completion;
   };
 
  public:
   struct Lease {
     std::unique_lock<std::mutex> lock;
     std::array<DeviceAllocation, Count> &buffers;
+    Completion &completion;
   };
 
   Lease acquire(adaptor::StreamHandle stream, const std::array<std::size_t, Count> &sizes) const {
@@ -527,18 +532,30 @@ class StreamWorkspace {
       std::lock_guard<std::mutex> lock(mutex_);
       slot = &slots_.try_emplace(stream).first->second;
     }
-    Lease lease {std::unique_lock(slot->mutex), slot->buffers};
-    bool growing = false;
-    for (std::size_t i = 0; i < Count; ++i) {
-      growing |= slot->buffers[i].size() != 0 && slot->buffers[i].size() < sizes[i];
+    Lease lease {std::unique_lock(slot->mutex), slot->buffers, slot->completion};
+    if constexpr (!Ordered) {
+      bool growing = false;
+      for (std::size_t i = 0; i < Count; ++i) {
+        growing |= slot->buffers[i].size() != 0 && slot->buffers[i].size() < sizes[i];
+      }
+      if (growing) adaptor::synchronize();
     }
-    if (growing) adaptor::synchronize();
     for (std::size_t i = 0; i < Count; ++i) {
-      if (slot->buffers[i].size() < sizes[i]) {
+      if (slot->buffers[i].size() >= sizes[i]) continue;
+      if constexpr (Ordered) {
+        slot->buffers[i].allocate_ordered(sizes[i], stream);
+      } else {
         slot->buffers[i] = DeviceAllocation(sizes[i]);
       }
     }
     return lease;
+  }
+
+  void retire(adaptor::StreamHandle stream) requires Ordered {
+    for (auto &[_, slot] : slots_) {
+      slot.completion.wait_on(stream);
+      for (auto &buffer : slot.buffers) buffer.release_ordered(stream);
+    }
   }
 
  private:
@@ -731,6 +748,12 @@ struct PrimeTables {
   DeviceAllocation twiddle;
   DeviceAllocation dft;
 
+  void release(adaptor::StreamHandle stream) {
+    for (auto *table : {&roots_row, &roots_col, &chirp, &spectrum, &twiddle, &dft}) {
+      table->release_ordered(stream);
+    }
+  }
+
   std::size_t bytes() const {
     return roots_row.size() + roots_col.size() + chirp.size() +
            spectrum.size() + twiddle.size() + dft.size();
@@ -808,6 +831,16 @@ class V2PrimeNode final : public CompiledRawNode {
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), stages_(std::move(stages)), tables_(std::move(tables)) {}
 
+  ~V2PrimeNode() override {
+    try {
+      const auto stream = retirement_.get();
+      workspace_.retire(stream);
+      tables_.release(stream);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] Prime retirement failed: %s\n", e.what());
+    }
+  }
+
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
@@ -826,26 +859,33 @@ class V2PrimeNode final : public CompiledRawNode {
         return FLAGFFT_NOT_SUPPORTED;
       }
 
-      if (stages_.size() == 1) {
-        return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
-                              [&](auto src, auto dst, const auto &sub) {
-          launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
-                 sub.batch, in_dist, out_dist);
-          return FLAGFFT_SUCCESS;
-        });
-      }
-      const auto bytes = static_cast<std::size_t>(chunk_ * m_ * elem_bytes_);
+      const bool fused = stages_.size() == 1;
+      const auto bytes = static_cast<std::size_t>(fused ? 0 : chunk_ * m_ * elem_bytes_);
       auto work = workspace_.acquire(ctx.stream, {bytes});
       const auto scratch = work.buffers[0].get();
-      return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
-                            [&](auto src, auto dst, const auto &sub) {
-        launch(0, sub.stream, src, scratch, ceil_div(n2_, pack(0)), sub.batch,
-               sub.batch, in_dist, out_dist);
-        launch(1, sub.stream, scratch, scratch, n1_, sub.batch, sub.batch, in_dist, out_dist);
-        launch(2, sub.stream, scratch, dst, ceil_div(n2_, pack(2)), sub.batch,
-               sub.batch, in_dist, out_dist);
-        return FLAGFFT_SUCCESS;
-      });
+      flagfftResult result;
+      try {
+        result = execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
+                                [&](auto src, auto dst, const auto &sub) {
+          if (fused) {
+            launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
+                   sub.batch, in_dist, out_dist);
+          } else {
+            launch(0, sub.stream, src, scratch, ceil_div(n2_, pack(0)), sub.batch,
+                   sub.batch, in_dist, out_dist);
+            launch(1, sub.stream, scratch, scratch, n1_, sub.batch, sub.batch, in_dist, out_dist);
+            launch(2, sub.stream, scratch, dst, ceil_div(n2_, pack(2)), sub.batch,
+                   sub.batch, in_dist, out_dist);
+          }
+          return FLAGFFT_SUCCESS;
+        });
+      } catch (...) {
+        // Protect any stages enqueued before an error from premature release.
+        work.completion.record(ctx.stream);
+        throw;
+      }
+      work.completion.record(ctx.stream);
+      return result;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] Prime execute failed: %s\n", e.what());
       return FLAGFFT_EXEC_FAILED;
@@ -894,7 +934,8 @@ class V2PrimeNode final : public CompiledRawNode {
   FourStepIO io_;
   std::vector<V2CompiledKernel> stages_;
   PrimeTables tables_;
-  StreamWorkspace<1> workspace_;
+  adaptor::RetirementStream retirement_;
+  StreamWorkspace<1, true> workspace_;
 };
 
 std::shared_ptr<CompiledRawNode> compile_prime(
@@ -2360,6 +2401,7 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
   if (mode == V2Mode::Slice3) {
     const int64_t budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (is_slice3_prime_eligible(desc)) {
+      if (!adaptor::supports_ordered_memory()) return std::nullopt;
       const FourStepIO io = real_fwd ? FourStepIO::RealForward :
                             real_inv ? FourStepIO::RealInverse : FourStepIO::Complex;
       if (!real_inv) out.forward = compile_prime(desc, io, "forward", dtype, budget);

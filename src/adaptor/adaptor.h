@@ -39,6 +39,8 @@ class Memory {
 
   void allocate(std::size_t bytes);
   void reset();
+  void allocate_ordered(std::size_t bytes, StreamHandle stream);
+  void release_ordered(StreamHandle stream);
   DevicePtr get() const noexcept;
   void *data() const noexcept;
   std::size_t size() const noexcept;
@@ -68,6 +70,40 @@ class Stream {
 
  private:
   StreamHandle stream_ = nullptr;
+};
+
+// The optional stream-ordered memory interface keeps allocation and
+// retirement out of unrelated streams.
+bool supports_ordered_memory();
+
+class RetirementStream {
+ public:
+  RetirementStream();
+  ~RetirementStream();
+
+  RetirementStream(const RetirementStream &) = delete;
+  RetirementStream &operator=(const RetirementStream &) = delete;
+
+  StreamHandle get() const noexcept { return stream_; }
+
+ private:
+  StreamHandle stream_ = nullptr;
+};
+
+class CompletionEvent {
+ public:
+  CompletionEvent();
+  ~CompletionEvent();
+
+  CompletionEvent(const CompletionEvent &) = delete;
+  CompletionEvent &operator=(const CompletionEvent &) = delete;
+
+  void record(StreamHandle stream);
+  void wait_on(StreamHandle stream) const;
+
+ private:
+  void *event_ = nullptr;
+  bool recorded_ = false;
 };
 
 class EventTimer {
