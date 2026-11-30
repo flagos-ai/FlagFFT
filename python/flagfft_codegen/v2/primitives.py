@@ -27,7 +27,7 @@ from pathlib import Path
 import re
 from typing import Iterable
 
-from .config import COMPOSITE_CODELET_AXES, IoMode, OptimizationConfig, TransformSpec, TwiddleMode
+from .config import COMPOSITE_CODELET_AXES, IoMode, OptimizationConfig, TransformSpec, TwiddleMode, is_power_of_two
 
 _CODELET_DIR = Path(__file__).resolve().parent.parent / "codelet"
 _CODELET_CALL_RE = re.compile(r"_fwd_rad(\d+)_b1\(")
@@ -256,6 +256,8 @@ def emit_complex_store(
 
 
 def emit_smem_alloc(name: str, size: int, dtype: str) -> str:
+    if not is_power_of_two(size):
+        raise ValueError(f"shared-memory allocation requires a power-of-two extent, got {size}")
     return (
         f"    {name} = tle.gpu.alloc([{size}], dtype={dtype}, layout=None, "
         "scope=tle.gpu.smem, nv_mma_shared_layout=False)"

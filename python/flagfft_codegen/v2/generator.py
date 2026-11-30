@@ -1167,6 +1167,7 @@ def _emit_coop_smem_leaf(
     params = _leaf_parameters(spec, cfg, use_table)
 
     pitch = cooperative_smem_pitch(spec, pack)
+    allocation_size = pack * next_power_of_two(n)
     pair_in_wave = cfg.real_pair_exchange == "wave"
     unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
@@ -1174,7 +1175,7 @@ def _emit_coop_smem_leaf(
     io = _LeafIO(spec, cfg, lines)
     for buf in range(buffer_count):
         for component in ("r", "i"):
-            lines.append(emit_smem_alloc(f"smem_{buf}_{component}", pack * pitch, spec.real_dtype_str))
+            lines.append(emit_smem_alloc(f"smem_{buf}_{component}", allocation_size, spec.real_dtype_str))
 
     def shared_index(index: str, span: int, radix: int) -> str:
         if cfg.swizzle_smem:

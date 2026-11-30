@@ -1469,7 +1469,8 @@ class TestV2Slice2Numerical(unittest.TestCase):
     def test_fused_fourstep(self):
         batch = 3
         for (n1, n2, shared, phase), dtype, direction in itertools.product(
-            ((16, 16, False, "table"), (15, 17, False, "table"), (24, 13, True, "recurrence")),
+            ((16, 16, False, "table"), (15, 17, False, "table"),
+             (24, 13, True, "recurrence"), (8, 35, True, "table")),
             ("complex64", "complex128"), ("forward", "inverse")
         ):
             with self.subTest(n1=n1, n2=n2, dtype=dtype, direction=direction):
@@ -1493,6 +1494,11 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     }), caps)
                     for spec in axes
                 ]
+                for kernel in kernels:
+                    for line in kernel.source.splitlines():
+                        if " = tle.gpu.alloc([" in line:
+                            size = int(line.split("alloc([", 1)[1].split("]", 1)[0])
+                            self.assertEqual(size & (size - 1), 0)
                 if dtype == "complex128":
                     compute = select_config(caps, axes[0], overrides={"fourstep_twiddle": "compute"})
                     TestV2ArchitectureGates()._check_phase_products(generate_kernel(axes[0], compute, caps))

@@ -155,14 +155,17 @@ def cooperative_radices(length: int, radix_limit: int = 19, *, fused: bool = Fal
 def cooperative_smem_pitch(spec: TransformSpec, pack: int) -> int:
     pitch = next_power_of_two(spec.length)
     if spec.io_layout == "fourstep_col" and pack > 1:
-        # The terminal lanes vary the transform slot first. Skew adjacent
-        # slots across 128 bytes of shared memory banks.
-        pitch += max(1, 256 // (spec.complex_bytes * pack))
+        # Use existing padding to skew the slots of a mixed-radix tile.
+        # The allocation keeps its power-of-two extent.
+        bank_elements = 256 // spec.complex_bytes
+        slot_offset = max(1, bank_elements // pack)
+        skew = (slot_offset - spec.length) % bank_elements
+        pitch = min(pitch, spec.length + skew)
     return pitch
 
 
 def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: int, buffers: int) -> int:
-    return cooperative_smem_pitch(spec, batch_pack) * batch_pack * spec.complex_bytes * min(
+    return next_power_of_two(spec.length) * batch_pack * spec.complex_bytes * min(
         buffers, stage_count - 1,
     )
 
@@ -596,10 +599,6 @@ def _select_fused_cooperative(
         pack = _choose_batch_pack(
             caps, spec, max_elements_per_block=max_pack * spec.length, max_pack=max_pack,
         )
-    # The shared-memory pitch includes the slot skew once a tile is packed.
-    stage_count = len(factors) + (spec.real_boundary == "packed_r2c")
-    while pack > 1 and cooperative_smem_bytes(spec, pack, stage_count, 1) > caps.max_shared_memory_bytes:
-        pack //= 2
     work = lanes * pack
     wanted_warps = math.ceil(work / (lane_capacity * caps.warp_size))
     if wide_tile:
