@@ -150,7 +150,9 @@ def cooperative_radices(length: int, radix_limit: int = 19, *, fused: bool = Fal
 def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: int, buffers: int) -> int:
     return next_power_of_two(spec.length) * batch_pack * spec.complex_bytes * min(buffers, stage_count - 1)
 
-
+def cooperative_pfa_active(factors: tuple[int, ...], cfg: OptimizationConfig) -> bool:
+    fused = cfg.io_layout != "contiguous" or cfg.real_boundary != "none"
+    return fused and cfg.use_pfa and len(factors) == 2 and math.gcd(*factors) == 1
 
 def choose_ct2d_split(length: int) -> tuple[int, int] | None:
     """Choose a factorizable pair with the smallest padded register tile."""
@@ -250,7 +252,11 @@ class OptimizationConfig:
     def leaf_pack(self) -> int:
         return self.batch_pack if self.io_layout == "contiguous" else self.inner_pack
 
-    def pfa_active(self, spec: TransformSpec) -> bool:
+    def pfa_active(self, spec: TransformSpec, caps: HardwareCapabilities | None = None) -> bool:
+        if self.algorithm == "coop_smem" and caps is not None:
+            fused = self.io_layout != "contiguous" or self.real_boundary != "none"
+            factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=fused)
+            return cooperative_pfa_active(factors, self)
         split = choose_ct2d_split(spec.length) if self.algorithm == "ct2d_register" else None
         return self.use_pfa and split is not None and math.gcd(*split) == 1
 
@@ -383,6 +389,10 @@ def validate_config(
         raise ValueError(f"block_size must be a positive power of two, got {cfg.block_size}")
     if cfg.tile_size < 1 or not is_power_of_two(cfg.tile_size):
         raise ValueError(f"tile_size must be a positive power of two, got {cfg.tile_size}")
+    if cfg.num_stages < 1:
+        raise ValueError(f"num_stages must be positive, got {cfg.num_stages}")
+    if cfg.io_mode not in ("scalar", "packed_u64"):
+        raise ValueError(f"invalid IO mode: {cfg.io_mode}")
     if cfg.io_mode == "packed_u64":
         if spec.dtype != "complex64":
             raise ValueError("packed_u64 IO is only legal for complex64")
@@ -551,12 +561,15 @@ def _select_fused_cooperative(
             caps, spec, max_elements_per_block=max_pack * spec.length, max_pack=max_pack,
         )
     work = lanes * pack
+    wanted_warps = math.ceil(work / (lane_capacity * caps.warp_size))
+    if spec.real_boundary == "packed_r2c" and is_power_of_two(spec.length):
+        # The final spectrum exchange has one lane per frequency, rather
+        # than one lane per butterfly. Give it a wider coalesced CTA.
+        wanted_warps = max(wanted_warps, target_threads // caps.warp_size)
     return replace(
         cfg, algorithm="coop_smem", exchange="tle_smem", twiddle_mode="table_recurrence",
         batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
-        block_size=work, smem_buffers=1, num_warps=_clamp_warps(
-            caps, math.ceil(work / (lane_capacity * caps.warp_size)),
-        ),
+        block_size=work, smem_buffers=1, num_warps=_clamp_warps(caps, wanted_warps),
         swizzle_smem=is_power_of_two(spec.length) and caps.supports_smem_swizzle,
         wave_radix=0, reorder_output_in_wave=False,
     )

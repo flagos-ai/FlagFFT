@@ -44,6 +44,7 @@ from .config import (
     TransformSpec,
     TwiddleMode,
     choose_ct2d_split,
+    cooperative_pfa_active,
     cooperative_radix_limit,
     cooperative_radices,
     factorize_radices,
@@ -1151,6 +1152,7 @@ def _emit_coop_smem_leaf(
         n, cooperative_radix_limit(caps, spec),
         fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
     )
+    pfa = cooperative_pfa_active(factors, cfg)
     ftag = "x".join(str(r) for r in factors)
     layout = "_b1" if cfg.smem_buffers == 1 else ""
     if cfg.swizzle_smem:
@@ -1160,7 +1162,7 @@ def _emit_coop_smem_leaf(
         f"{cfg.io_mode}_{cfg.twiddle_mode}{layout}_{spec.dtype_suffix}"
     )
     recurrence = cfg.twiddle_mode == "table_recurrence"
-    use_table = cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
+    use_table = not pfa and cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
     params = _leaf_parameters(spec, cfg, use_table)
 
     pitch = next_power_of_two(n)
@@ -1181,6 +1183,12 @@ def _emit_coop_smem_leaf(
         return f"slot * {pitch} + {index}"
 
     span = 1
+    # CRT coefficients reconstruct natural frequency order after the
+    # two independent, coprime DFTs.
+    if pfa:
+        a, b = factors
+        stride_a = b * pow(b, -1, a)
+        stride_b = a * pow(a, -1, b)
     for stage, radix in enumerate(factors):
         first, last = stage == 0, stage == len(factors) - 1
         m = n // radix
@@ -1198,8 +1206,13 @@ def _emit_coop_smem_leaf(
         ])
         if first or last:
             lines.extend(io.bases("batch"))
+        if pfa and last:
+            lines.append(f"    frequency = (k * {stride_a}) % {n}")
         for d in range(radix):
             src = f"k + {d * m}"
+            if pfa and first:
+                residue = f"k * {radix} + {d * m}"
+                src = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if first:
                 io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
             else:
@@ -1208,7 +1221,7 @@ def _emit_coop_smem_leaf(
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
-            if d > 0 and span > 1:
+            if not pfa and d > 0 and span > 1:
                 if recurrence:
                     if d == 1:
                         lines.extend(emit_complex_load(
@@ -1231,6 +1244,9 @@ def _emit_coop_smem_leaf(
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
         for d in range(radix):
             index = f"dst + {d * span}"
+            if pfa and last:
+                residue = f"frequency + {d * stride_b % n}"
+                index = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if last and not unpack:
                 io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch")
             else:
@@ -1895,6 +1911,6 @@ def generate_kernel(
         ),
         source_digest=source_digest,
         config=cfg,
-        pfa_active=cfg.pfa_active(spec),
+        pfa_active=cfg.pfa_active(spec, caps),
         capabilities_fingerprint=caps.fingerprint,
     )

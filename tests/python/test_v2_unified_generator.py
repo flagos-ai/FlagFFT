@@ -838,7 +838,7 @@ class TestV2ArchitectureGates(unittest.TestCase):
         # fast_trig illegal when supports_fast_trig=False
         with self.assertRaises(ValueError):
             select_config(
-                cuda_caps,
+                HardwareCapabilities(supports_fast_trig=False),
                 TransformSpec(kind="leaf_c2c", length=64, dtype="complex64"),
                 overrides={"twiddle_mode": "fast_trig"},
             )
