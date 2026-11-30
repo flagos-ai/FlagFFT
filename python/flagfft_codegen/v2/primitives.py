@@ -22,14 +22,16 @@ helpers and never check vendor or backend names.
 
 from __future__ import annotations
 
+import math
 from pathlib import Path
 import re
 from typing import Iterable
 
-from .config import IoMode, OptimizationConfig, TransformSpec, TwiddleMode
+from .config import COMPOSITE_CODELET_AXES, IoMode, OptimizationConfig, TransformSpec, TwiddleMode
 
 _CODELET_DIR = Path(__file__).resolve().parent.parent / "codelet"
 _CODELET_CALL_RE = re.compile(r"_fwd_rad(\d+)_b1\(")
+_PAIRED_RADICES = (11, 13, 17, 19)
 
 
 def _expand_codelet_radices(radices: Iterable[int]) -> list[int]:
@@ -44,14 +46,17 @@ def _expand_codelet_radices(radices: Iterable[int]) -> list[int]:
         if radix in visiting:
             raise ValueError(f"cyclic codelet dependency at radix={radix}")
         visiting.add(radix)
-        codelet_path = _CODELET_DIR / f"radix{radix}.py"
-        if not codelet_path.exists():
-            raise ValueError(f"missing portable radix codelet for radix={radix}")
-        text = codelet_path.read_text()
-        for match in _CODELET_CALL_RE.finditer(text):
-            dep = int(match.group(1))
-            if dep != radix:
+        if radix in COMPOSITE_CODELET_AXES:
+            for dep in COMPOSITE_CODELET_AXES[radix]:
                 visit(dep)
+        elif radix not in _PAIRED_RADICES:
+            codelet_path = _CODELET_DIR / f"radix{radix}.py"
+            if not codelet_path.exists():
+                raise ValueError(f"missing portable radix codelet for radix={radix}")
+            for match in _CODELET_CALL_RE.finditer(codelet_path.read_text()):
+                dep = int(match.group(1))
+                if dep != radix:
+                    visit(dep)
         visiting.remove(radix)
         visited.add(radix)
         ordered.append(radix)
@@ -61,13 +66,69 @@ def _expand_codelet_radices(radices: Iterable[int]) -> list[int]:
     return ordered
 
 
+def _codelet_header(radix: int, real: list[str], imag: list[str]) -> list[str]:
+    return ["@triton.jit", f"def _fwd_rad{radix}_b1({', '.join(real + imag)}):"]
+
+
+def _paired_codelet(radix: int) -> list[str]:
+    real, imag = ([f"{c}{j}" for j in range(radix)] for c in "ri")
+    lines = _codelet_header(radix, real, imag)
+    half = radix // 2
+    for c in "ri":
+        for j in range(1, half + 1):
+            lines.extend([
+                f"    {c}p{j} = {c}{j} + {c}{radix - j}",
+                f"    {c}m{j} = {c}{j} - {c}{radix - j}",
+            ])
+        lines.append(f"    y{c}0 = " + " + ".join([f"{c}0", *(f"{c}p{j}" for j in range(1, half + 1))]))
+
+    for k in range(1, half + 1):
+        cosine = [math.cos(math.tau * (k * j % radix) / radix) for j in range(1, half + 1)]
+        sine = [math.sin(math.tau * (k * j % radix) / radix) for j in range(1, half + 1)]
+        for c in "ri":
+            even = " + ".join(f"({coeff!r}) * {c}p{j}" for j, coeff in enumerate(cosine, 1))
+            odd = " + ".join(f"({coeff!r}) * {c}m{j}" for j, coeff in enumerate(sine, 1))
+            lines.extend([f"    even_{c} = {c}0 + ({even})", f"    odd_{c} = {odd}"])
+        lines.extend([
+            f"    yr{k}, yr{radix - k} = even_r + odd_i, even_r - odd_i",
+            f"    yi{k}, yi{radix - k} = even_i - odd_r, even_i + odd_r",
+        ])
+    lines.append("    return " + ", ".join(f"y{v}" for v in real + imag))
+    return lines
+
+
+def _composite_codelet(radix: int) -> list[str]:
+    a, b = COMPOSITE_CODELET_AXES[radix]
+    real, imag = ([f"{c}{j}" for j in range(radix)] for c in "ri")
+    lines = _codelet_header(radix, real, imag)
+    for ja in range(a):
+        indices = range(ja, radix, a)
+        lines.extend(emit_codelet_call(
+            "    ", b, "forward", [real[j] for j in indices], [imag[j] for j in indices],
+        ))
+    for kb in range(b):
+        indices = range(kb * a, (kb + 1) * a)
+        rr, ii = [real[j] for j in indices], [imag[j] for j in indices]
+        for ja in range(1, a):
+            phase = -math.tau * ja * kb / radix
+            if kb:
+                lines.append(
+                    f"    {rr[ja]}, {ii[ja]} = _cmul({rr[ja]}, {ii[ja]}, "
+                    f"{math.cos(phase)!r}, {math.sin(phase)!r})"
+                )
+        lines.extend(emit_codelet_call("    ", a, "forward", rr, ii))
+    order = [ka + a * kb for ka in range(a) for kb in range(b)]
+    lines.append("    return " + ", ".join(v[j] for v in (real, imag) for j in order))
+    return lines
+
+
 def emit_module_header(cfg: OptimizationConfig, radices: Iterable[int] = ()) -> str:
     """Emit minimal, dialect-clean imports and required portable radix codelets."""
     lines = [
         "import triton",
         "import triton.language as tl",
     ]
-    if cfg.twiddle_mode == "fast_trig":
+    if "fast_trig" in (cfg.twiddle_mode, cfg.fourstep_twiddle):
         lines.append("from triton.language.extra import libdevice as ld")
     if cfg.exchange == "tle_smem":
         lines.append("import triton.experimental.tle.language as tle")
@@ -86,12 +147,14 @@ def emit_module_header(cfg: OptimizationConfig, radices: Iterable[int] = ()) -> 
         lines.append("")
 
     for radix in _expand_codelet_radices(radices):
-        codelet_path = _CODELET_DIR / f"radix{radix}.py"
-        codelet_lines = [
-            line
-            for line in codelet_path.read_text().splitlines()
-            if not line.startswith("#")
-        ]
+        if radix in _PAIRED_RADICES:
+            codelet_lines = _paired_codelet(radix)
+        elif radix in COMPOSITE_CODELET_AXES:
+            codelet_lines = _composite_codelet(radix)
+        else:
+            codelet_path = _CODELET_DIR / f"radix{radix}.py"
+            codelet_lines = [line for line in codelet_path.read_text().splitlines()
+                             if not line.startswith("#")]
         lines.extend(codelet_lines)
         lines.append("")
 
@@ -242,7 +305,7 @@ def emit_codelet_call(
     out_r_vars: list[str] | None = None,
     out_i_vars: list[str] | None = None,
 ) -> list[str]:
-    """Emit a natural-order call to the portable radix codelet ``codelet/radix{r}.py``.
+    """Emit a natural-order call to a portable radix codelet.
 
     Portable codelets implement ``_fwd_rad{r}_b1``; inverse transforms reuse the
     same forward codelet via the exact identity ``IFFT(r + j*i) = swap(FFT(i + j*r))``.

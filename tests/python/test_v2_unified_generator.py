@@ -1452,7 +1452,17 @@ class TestV2Slice2Numerical(unittest.TestCase):
     def _launch(artifact, spec, src, dst, grid, count, in_dist, out_dist):
         args = [_SimPointer(src), _SimPointer(dst)]
         if artifact.requires_root_table:
-            args.append(_SimPointer(_build_roots_flat(spec.length, spec.direction)))
+            n = spec.length * (2 if artifact.config.uses_real_roots(spec) else 1)
+            args.append(_SimPointer(_build_roots_flat(n, spec.direction)))
+        if "twiddle_ptr" in artifact.arg_names:
+            n1, n2 = spec.n1, spec.n2
+            group = artifact.fourstep_twiddle_group_size
+            frequencies = (range(n1) if not group else
+                           itertools.chain(range(group), range(0, n1, group)))
+            sign = -1 if spec.direction == "forward" else 1
+            phases = [sign * math.tau * k * row / (n1 * n2)
+                      for k in frequencies for row in range(n2)]
+            args.append(_SimPointer([v for angle in phases for v in (math.cos(angle), math.sin(angle))]))
         _run_simulated_kernel(artifact.source, artifact.kernel_name, grid,
                               *args, count, in_dist, out_dist)
 
@@ -1480,7 +1490,8 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     for spec in axes
                 ]
                 if dtype == "complex128":
-                    TestV2ArchitectureGates()._check_phase_products(kernels[0])
+                    compute = select_config(caps, axes[0], overrides={"fourstep_twiddle": "compute"})
+                    TestV2ArchitectureGates()._check_phase_products(generate_kernel(axes[0], compute, caps))
                 for inplace in (False, True):
                     src = _pack_complex_flat(values, n)
                     dst = src if inplace else [0.0] * len(src)

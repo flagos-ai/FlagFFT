@@ -14,6 +14,7 @@
 
 #include "v2/v2_router.hpp"
 
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <charconv>
@@ -28,6 +29,8 @@
 #include <sstream>
 #include <stdexcept>
 #include <sys/file.h>
+#include <tuple>
+#include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
 
@@ -79,18 +82,40 @@ bool has_single_cta_leaf(int64_t length) {
   return false;
 }
 
+std::pair<int64_t, int64_t> cooperative_axis_cost(
+    int64_t axis, int64_t remaining, int64_t max_radix) {
+  if (remaining == 1) return {0, 1};
+  std::pair<int64_t, int64_t> best {kMaxPower2LeafLength, axis};
+  for (int64_t radix = 2; radix <= max_radix; ++radix) {
+    if (remaining % radix != 0) continue;
+    // The register codelets cover the supported primes and their two-axis
+    // composites through radix 32.
+    if (factorize_v2(radix).empty()) continue;
+    auto [stages, lanes] = cooperative_axis_cost(axis, remaining / radix, radix);
+    best = std::min(best, std::pair<int64_t, int64_t> {
+        stages + 1, std::max(lanes, ceil_power_of_two(axis / radix))});
+  }
+  return best;
+}
+
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(int64_t n, bool fused = false) {
   int64_t best_n1 = 0;
   int64_t best_n2 = 0;
-  int64_t best_diff = n;
+  auto best = std::tuple {n, n, n, n};
   for (int64_t d = 2; d <= n / d; ++d) {
     if (n % d != 0) continue;
     int64_t q = n / d;
     if (fused ? (!has_single_cta_leaf(d) || !has_single_cta_leaf(q))
               : (factorize_v2(d).empty() || factorize_v2(q).empty())) continue;
-    int64_t diff = std::abs(q - d);
-    if (diff < best_diff) {
-      best_diff = diff;
+    auto cost = std::tuple {int64_t{0}, int64_t{0}, int64_t{0}, q - d};
+    if (fused) {
+      const auto [d_stages, d_lanes] = cooperative_axis_cost(d, d, 32);
+      const auto [q_stages, q_lanes] = cooperative_axis_cost(q, q, 32);
+      cost = {std::max(d_stages, q_stages), d_stages + q_stages,
+              std::max(d_lanes, q_lanes), q - d};
+    }
+    if (cost < best) {
+      best = cost;
       best_n1 = d;
       best_n2 = q;
     }
@@ -170,6 +195,8 @@ struct V2CompiledKernel {
   int64_t block_size = 128;
   int64_t tile_size = 16;
   bool requires_root_table = false;
+  bool requires_fourstep_twiddles = false;
+  int64_t fourstep_twiddle_group_size = 0;
   std::string config_summary;
 
   std::string describe() const {
@@ -193,6 +220,7 @@ std::string env_overrides_fingerprint() {
       "FLAGFFT_V2_OPT_EXCHANGE",
       "FLAGFFT_V2_OPT_IO_MODE",
       "FLAGFFT_V2_OPT_TWIDDLE_MODE",
+      "FLAGFFT_V2_OPT_FOURSTEP_TWIDDLE",
       "FLAGFFT_V2_OPT_BATCH_PACK",
       "FLAGFFT_V2_OPT_INNER_PACK",
       "FLAGFFT_V2_OPT_SMEM_BUFFERS",
@@ -311,6 +339,12 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   result.block_size = meta.at("block_size").get<int64_t>();
   result.tile_size = meta.at("tile_size").get<int64_t>();
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
+  const auto args = meta.at("arg_names").get<std::vector<std::string>>();
+  result.requires_fourstep_twiddles = std::find(args.begin(), args.end(), "twiddle_ptr") != args.end();
+  result.fourstep_twiddle_group_size = meta.at("fourstep_twiddle_group_size").get<int64_t>();
+  if (result.requires_fourstep_twiddles) {
+    summary << ",fourstep_twiddle=" << cfg.at("fourstep_twiddle").get<std::string>();
+  }
   result.config_summary = summary.str();
 
   std::lock_guard<std::mutex> lock(cache.mutex);
@@ -336,6 +370,29 @@ DeviceAllocation build_root_table(int64_t length, const std::string &direction, 
     host[static_cast<std::size_t>(2 * k + 1)] = static_cast<float>(std::sin(angle));
   }
   return DeviceAllocation::from_floats(host);
+}
+
+template <typename Scalar>
+DeviceAllocation build_fourstep_twiddles(int64_t n1, int64_t n2, int64_t group,
+                                        const std::string &direction) {
+  const int64_t count = group == 0 ? n1 : group + ceil_div(n1, group);
+  const double scale = (direction == "inverse" ? 2.0 : -2.0) * kPi /
+                       static_cast<double>(n1 * n2);
+  std::vector<Scalar> host(static_cast<std::size_t>(2 * count * n2));
+  for (int64_t k = 0; k < count; ++k) {
+    const int64_t frequency = group != 0 && k >= group ? (k - group) * group : k;
+    for (int64_t row = 0; row < n2; ++row) {
+      const double angle = scale * static_cast<double>(frequency * row);
+      const auto index = static_cast<std::size_t>(2 * (k * n2 + row));
+      host[index] = static_cast<Scalar>(std::cos(angle));
+      host[index + 1] = static_cast<Scalar>(std::sin(angle));
+    }
+  }
+  if constexpr (std::is_same_v<Scalar, double>) {
+    return DeviceAllocation::from_doubles(host);
+  } else {
+    return DeviceAllocation::from_floats(host);
+  }
 }
 
 int64_t complex_bytes_for(const std::string &dtype) {
@@ -442,9 +499,11 @@ void launch_leaf(const V2CompiledKernel &compiled,
                  int64_t count,
                  int64_t in_dist,
                  int64_t out_dist,
-                 int64_t outer_count = 1) {
+                 int64_t outer_count = 1,
+                 adaptor::DevicePtr twiddles = 0) {
   std::vector<JitKernelArg> args {JitKernelArg::device(input), JitKernelArg::device(output)};
   if (compiled.requires_root_table) args.push_back(JitKernelArg::device(roots.get()));
+  if (compiled.requires_fourstep_twiddles) args.push_back(JitKernelArg::device(twiddles));
   args.push_back(JitKernelArg::i32(static_cast<int32_t>(count)));
   args.push_back(JitKernelArg::i64(in_dist));
   args.push_back(JitKernelArg::i64(out_dist));
@@ -545,10 +604,12 @@ class V2FusedFourStepNode final : public CompiledRawNode {
  public:
   V2FusedFourStepNode(int64_t n1, int64_t n2, int64_t batch, int64_t elem_bytes,
                       V2CompiledKernel row, V2CompiledKernel col,
-                      DeviceAllocation row_roots, DeviceAllocation col_roots)
+                      DeviceAllocation row_roots, DeviceAllocation col_roots,
+                      DeviceAllocation row_twiddles)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
-        row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)) {
+        row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
+        row_twiddles_(std::move(row_twiddles)) {
     const int64_t grid_x = std::max(ceil_div(n2_, row_.kernel->batch_per_block),
                                     ceil_div(n1_, col_.kernel->batch_per_block));
     chunk_ = std::min({batch_, kV2MaxGridYZ, max_grid_blocks() / grid_x,
@@ -568,7 +629,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
       for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
         const int64_t count = std::min(chunk_, ctx.batch - offset);
         launch_leaf(row_, row_roots_, ctx.stream, input + offset * in_dist * elem_bytes_,
-                    scratch, n2_, in_dist, n, count);
+                    scratch, n2_, in_dist, n, count, row_twiddles_.get());
         launch_leaf(col_, col_roots_, ctx.stream, scratch, output + offset * out_dist * elem_bytes_,
                     n1_, n, out_dist, count);
       }
@@ -599,6 +660,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   V2CompiledKernel col_;
   DeviceAllocation row_roots_;
   DeviceAllocation col_roots_;
+  DeviceAllocation row_twiddles_;
   int64_t chunk_;
   StreamWorkspace<1> workspace_;
 };
@@ -1432,12 +1494,18 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   };
   auto row = compile_axis(n1, n2, "fourstep_row");
   auto col = compile_axis(n2, n1, "fourstep_col");
-  DeviceAllocation row_roots, col_roots;
+  DeviceAllocation row_roots, col_roots, row_twiddles;
   if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype);
   if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype);
+  if (row.requires_fourstep_twiddles) {
+    const auto group = row.fourstep_twiddle_group_size;
+    row_twiddles = dtype == "complex128"
+                       ? build_fourstep_twiddles<double>(n1, n2, group, direction)
+                       : build_fourstep_twiddles<float>(n1, n2, group, direction);
+  }
   return std::make_shared<V2FusedFourStepNode>(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
-      std::move(row_roots), std::move(col_roots));
+      std::move(row_roots), std::move(col_roots), std::move(row_twiddles));
 }
 
 std::shared_ptr<CompiledRawNode> compile_packed_real(
@@ -1451,7 +1519,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
        {"real_boundary", inverse ? "packed_c2r" : "packed_r2c"}},
       device_arch, V2Mode::Slice2);
   DeviceAllocation roots;
-  if (compiled.requires_root_table) roots = build_root_table(m, direction, dtype);
+  if (compiled.requires_root_table) roots = build_root_table(n, direction, dtype);
   return std::make_shared<V2PackedRealLeaf>(n, batch, real_bytes_for(dtype), inverse,
                                             std::move(compiled), std::move(roots));
 }

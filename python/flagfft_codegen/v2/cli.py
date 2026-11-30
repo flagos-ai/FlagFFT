@@ -45,6 +45,7 @@ def _parse_env_overrides() -> dict[str, Any]:
         "FLAGFFT_V2_OPT_EXCHANGE": "exchange",
         "FLAGFFT_V2_OPT_IO_MODE": "io_mode",
         "FLAGFFT_V2_OPT_TWIDDLE_MODE": "twiddle_mode",
+        "FLAGFFT_V2_OPT_FOURSTEP_TWIDDLE": "fourstep_twiddle",
     }
     int_map = {
         "FLAGFFT_V2_OPT_BATCH_PACK": "batch_pack",

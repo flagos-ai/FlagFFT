@@ -38,10 +38,13 @@ from typing import Any
 
 from .capabilities import HardwareCapabilities
 from .config import (
+    FOURSTEP_TWIDDLE_GROUP_SIZE,
     SUPPORTED_CODELET_RADICES,
     OptimizationConfig,
     TransformSpec,
+    TwiddleMode,
     choose_ct2d_split,
+    cooperative_radix_limit,
     cooperative_radices,
     factorize_radices,
     is_power_of_two,
@@ -77,6 +80,7 @@ class GeneratedKernelV2:
     block_size: int
     tile_size: int
     requires_root_table: bool
+    fourstep_twiddle_group_size: int
     source_digest: str
     config: OptimizationConfig
     pfa_active: bool
@@ -97,6 +101,7 @@ class GeneratedKernelV2:
             "block_size": self.block_size,
             "tile_size": self.tile_size,
             "requires_root_table": self.requires_root_table,
+            "fourstep_twiddle_group_size": self.fourstep_twiddle_group_size,
             "source_digest": self.source_digest,
             "profile_id": self.capabilities_fingerprint,
             "config": self.config.to_dict(),
@@ -169,6 +174,19 @@ def _radix_join_expr(in_vars: list[str], radix: int) -> str:
 # ---------------------------------------------------------------------------
 
 
+def _leaf_parameters(spec: TransformSpec, cfg: OptimizationConfig, use_table: bool = False) -> list[str]:
+    params = ["in_ptr", "out_ptr"]
+    if use_table or cfg.uses_real_roots(spec):
+        params.append("roots_ptr")
+    if cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle in ("table", "recurrence"):
+        params.append("twiddle_ptr")
+    return params + ["nbatch", "in_dist", "out_dist"]
+
+
+def _root_index(spec: TransformSpec, cfg: OptimizationConfig, index: str) -> str:
+    return f"({index}) * 2" if cfg.uses_real_roots(spec) else index
+
+
 class _LeafIO:
     """Index mapping and real packing at the edges of an existing CTA FFT."""
 
@@ -214,7 +232,7 @@ class _LeafIO:
             "    ", idx_expr=f"in_base + ({n} - ({index}))", r_var="_peer_r",
             i_var="_peer_i", pair_var="_peer", **kwargs,
         ))
-        self._phase(index, math.pi / n)
+        self._real_phase(index)
         lines.extend([
             f"    _dr = {r} - _peer_r",
             f"    _di = {i} + _peer_i",
@@ -223,19 +241,50 @@ class _LeafIO:
             f"    {r}, {i} = tl.where(({index}) == 0, {r} + _peer_r, _zr), tl.where(({index}) == 0, _dr, _zi)",
         ])
 
-    def _phase(self, index: str, step: float) -> None:
+    def _load_phase(self, ptr: str, index: str, mask: str, real: str, imag: str) -> None:
+        self.lines.extend(emit_complex_load(
+            "    ", io_mode=self.cfg.io_mode, dtype=self.spec.dtype, ptr_expr=ptr,
+            idx_expr=index, mask_expr=mask, r_var=real, i_var=imag, pair_var="_phase_pair",
+        ))
+
+    def _real_phase(self, index: str) -> None:
+        step = _sign(self.spec.direction) * math.pi / self.spec.length
         if index.isdecimal():
             angle = int(index) * step
             self.lines.extend([
                 f"    _wr = tl.full((), {_fmt_float(math.cos(angle))}, {self.spec.real_dtype_str})",
                 f"    _wi = tl.full((), {_fmt_float(math.sin(angle))}, {self.spec.real_dtype_str})",
             ])
-            return
+        elif self.cfg.uses_real_roots(self.spec):
+            self._load_phase("roots_ptr", index, f"({index}) < {self.spec.length}", "_wr", "_wi")
+        else:
+            self._compute_phase(index, step, self.cfg.twiddle_mode)
+
+    def _compute_phase(self, index: str, step: float, mode: TwiddleMode) -> None:
         self.lines.extend(emit_trig(
-            "    ", twiddle_mode=self.cfg.twiddle_mode, dtype=self.spec.dtype,
+            "    ", twiddle_mode=mode, dtype=self.spec.dtype,
             angle_expr=phase_angle(index, _fmt_float(step), self.spec.dtype),
             cos_var="_wr", sin_var="_wi",
         ))
+
+    def _fourstep_phase(self, index: str, row: str, mask: str) -> None:
+        n1, n2 = self.spec.n1, self.spec.n2
+        mode = self.cfg.fourstep_twiddle
+        if mode == "table":
+            self._load_phase("twiddle_ptr", f"({index}) * {n2} + {row}", mask, "_wr", "_wi")
+        elif mode == "recurrence":
+            # Reconstruct W^(row*k) from a group anchor and a short power of W^row.
+            group = min(n1, FOURSTEP_TWIDDLE_GROUP_SIZE)
+            self._load_phase(
+                "twiddle_ptr", f"(({index}) // {group} + {group}) * {n2} + {row}",
+                mask, "_anchor_r", "_anchor_i",
+            )
+            self._load_phase("twiddle_ptr", f"(({index}) % {group}) * {n2} + {row}",
+                             mask, "_step_r", "_step_i")
+            self.lines.append("    _wr, _wi = _cmul(_anchor_r, _anchor_i, _step_r, _step_i)")
+        else:
+            k = index if index.isdecimal() else f"({index}).to(tl.int64)"
+            self._compute_phase(f"{k} * {row}", _sign(self.spec.direction) * math.tau / (n1 * n2), mode)
 
     def store(
         self, index: str, mask: str, r: str, i: str, tmp: str,
@@ -262,15 +311,13 @@ class _LeafIO:
             ))
 
         if cfg.io_layout == "fourstep_row":
-            k = index if index.isdecimal() else f"({index}).to(tl.int64)"
-            self._phase(f"{k} * {row}.to(tl.int64)",
-                        _sign(spec.direction) * 2 * math.pi / (spec.n1 * spec.n2))
+            self._fourstep_phase(index, row, mask)
             lines.append(f"    _fr, _fi = _cmul({r}, {i}, _wr, _wi)")
             r, i = "_fr", "_fi"
         if cfg.real_boundary == "packed_r2c":
             assert peer is not None
             pr, pi = peer
-            self._phase(index, -math.pi / spec.length)
+            self._real_phase(index)
             lines.extend([
                 f"    _dr = {r} - {pr}",
                 f"    _di = {i} + {pi}",
@@ -315,10 +362,7 @@ def _emit_wave_dif_leaf(
     sign = _sign(spec.direction)
     use_table = cfg.twiddle_mode == "table"
 
-    params = ["in_ptr", "out_ptr"]
-    if use_table:
-        params.append("roots_ptr")
-    params.extend(["nbatch", "in_dist", "out_dist"])
+    params = _leaf_parameters(spec, cfg, use_table)
 
     reord_tag = "reord" if cfg.reorder_output_in_wave else "bitrev"
     name = (
@@ -380,7 +424,7 @@ def _emit_wave_dif_leaf(
                         io_mode=cfg.io_mode,
                         dtype=spec.dtype,
                         ptr_expr="roots_ptr",
-                        idx_expr=f"lane * {q}",
+                        idx_expr=_root_index(spec, cfg, f"lane * {q}"),
                         mask_expr=None,
                         r_var=f"_twr_{q}",
                         i_var=f"_twi_{q}",
@@ -412,7 +456,7 @@ def _emit_wave_dif_leaf(
             root = f"tl.where(_high, (lane & {half - 1}) * {n // (2 * half)}, 0)"
             lines.extend(emit_complex_load(
                 "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
-                idx_expr=root, mask_expr=None, r_var="_w_cos", i_var="_w_sin",
+                idx_expr=_root_index(spec, cfg, root), mask_expr=None, r_var="_w_cos", i_var="_w_sin",
                 pair_var="_wave_twiddle",
             ))
         elif half > 2:
@@ -493,10 +537,7 @@ def _emit_dif_register_leaf(
     factors = _power2_radix4_factors(n)
     use_table = cfg.twiddle_mode == "table"
 
-    params = ["in_ptr", "out_ptr"]
-    if use_table:
-        params.append("roots_ptr")
-    params.extend(["nbatch", "in_dist", "out_dist"])
+    params = _leaf_parameters(spec, cfg, use_table)
 
     name = (
         f"v2_dif_reg_{spec.direction}_n{n}_p{pack}_"
@@ -594,7 +635,7 @@ def _emit_dif_register_leaf(
                                 io_mode=cfg.io_mode,
                                 dtype=spec.dtype,
                                 ptr_expr="roots_ptr",
-                                idx_expr=f"_q * {groups * m}",
+                                idx_expr=_root_index(spec, cfg, f"_q * {groups * m}"),
                                 mask_expr=None,
                                 r_var=f"_w{m}r",
                                 i_var=f"_w{m}i",
@@ -708,10 +749,7 @@ def _emit_dit_register_power2_leaf(
     factors = _power2_radix4_factors(n) if n > 1 else ()
     use_table = cfg.twiddle_mode == "table"
 
-    params = ["in_ptr", "out_ptr"]
-    if use_table:
-        params.append("roots_ptr")
-    params.extend(["nbatch", "in_dist", "out_dist"])
+    params = _leaf_parameters(spec, cfg, use_table)
 
     name = (
         f"v2_dit_reg_{spec.direction}_n{n}_p{pack}_"
@@ -765,7 +803,7 @@ def _emit_dit_register_power2_leaf(
                             io_mode=cfg.io_mode,
                             dtype=spec.dtype,
                             ptr_expr="roots_ptr",
-                            idx_expr=f"_j * {d * stride}",
+                            idx_expr=_root_index(spec, cfg, f"_j * {d * stride}"),
                             mask_expr=None,
                             r_var=f"_w{d}r",
                             i_var=f"_w{d}i",
@@ -911,7 +949,7 @@ def _emit_thread_local_leaf(
     factors = spec.factors or factorize_radices(n)
     pack = cfg.leaf_pack
     sign = _sign(spec.direction)
-    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    params = _leaf_parameters(spec, cfg)
     if cfg.algorithm == "thread_local":
         factors = (n,) if n in SUPPORTED_CODELET_RADICES else factorize_radices(n)
     ftag = "x".join(str(r) for r in factors)
@@ -978,10 +1016,7 @@ def _emit_ct2d_register_leaf(
     n, pack, sign = spec.length, cfg.leaf_pack, _sign(spec.direction)
     pfa = cfg.pfa_active(spec)
     use_table = not pfa and cfg.twiddle_mode == "table"
-    params = ["in_ptr", "out_ptr"]
-    if use_table:
-        params.append("roots_ptr")
-    params.extend(["nbatch", "in_dist", "out_dist"])
+    params = _leaf_parameters(spec, cfg, use_table)
 
     mapping = "pfa" if pfa else cfg.twiddle_mode
     name = f"v2_ct2d_{spec.direction}_n{n}_{a}x{b}_p{pack}_{cfg.io_mode}_{mapping}_{spec.dtype_suffix}"
@@ -1009,7 +1044,7 @@ def _emit_ct2d_register_leaf(
             if use_table:
                 lines.extend(emit_complex_load(
                     "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
-                    idx_expr=f"jb * {ka}", mask_expr=f"jb < {b}",
+                    idx_expr=_root_index(spec, cfg, f"jb * {ka}"), mask_expr=f"jb < {b}",
                     r_var="_wr", i_var="_wi", pair_var="_cross_tw",
                 ))
             else:
@@ -1083,7 +1118,7 @@ def _emit_stockham_twiddle(
                 io_mode=cfg.io_mode,
                 dtype=spec.dtype,
                 ptr_expr="roots_ptr",
-                idx_expr=f"j * {d * stride}",
+                idx_expr=_root_index(spec, cfg, f"j * {d * stride}"),
                 mask_expr="mask",
                 r_var=f"_w{d}r",
                 i_var=f"_w{d}i",
@@ -1108,10 +1143,14 @@ def _emit_stockham_twiddle(
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
+    caps: HardwareCapabilities,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Run each Stockham butterfly on one lane and exchange stages within the CTA."""
     n, pack = spec.length, cfg.leaf_pack
-    factors = cooperative_radices(n)
+    factors = cooperative_radices(
+        n, cooperative_radix_limit(caps, spec),
+        fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
+    )
     ftag = "x".join(str(r) for r in factors)
     layout = "_b1" if cfg.smem_buffers == 1 else ""
     if cfg.swizzle_smem:
@@ -1122,10 +1161,7 @@ def _emit_coop_smem_leaf(
     )
     recurrence = cfg.twiddle_mode == "table_recurrence"
     use_table = cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
-    params = ["in_ptr", "out_ptr"]
-    if use_table:
-        params.append("roots_ptr")
-    params.extend(["nbatch", "in_dist", "out_dist"])
+    params = _leaf_parameters(spec, cfg, use_table)
 
     pitch = next_power_of_two(n)
     unpack = cfg.real_boundary == "packed_r2c"
@@ -1177,7 +1213,7 @@ def _emit_coop_smem_leaf(
                     if d == 1:
                         lines.extend(emit_complex_load(
                             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
-                            idx_expr=f"j * {n // (radix * span)}", mask_expr="mask",
+                            idx_expr=_root_index(spec, cfg, f"j * {n // (radix * span)}"), mask_expr="mask",
                             r_var="wr1", i_var="wi1", pair_var="_tw",
                         ))
                     else:
@@ -1788,7 +1824,7 @@ def generate_kernel(
         if cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
         elif cfg.algorithm == "coop_smem":
-            kernel_name, body, params, radices = _emit_coop_smem_leaf(spec, cfg)
+            kernel_name, body, params, radices = _emit_coop_smem_leaf(spec, cfg, caps)
         elif cfg.algorithm == "wave_dif":
             kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)
         elif cfg.algorithm == "dif_register":
@@ -1853,6 +1889,10 @@ def generate_kernel(
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,
+        fourstep_twiddle_group_size=(
+            min(spec.n1, FOURSTEP_TWIDDLE_GROUP_SIZE)
+            if "twiddle_ptr" in params and cfg.fourstep_twiddle == "recurrence" else 0
+        ),
         source_digest=source_digest,
         config=cfg,
         pfa_active=cfg.pfa_active(spec),
