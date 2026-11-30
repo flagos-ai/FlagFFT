@@ -1033,7 +1033,13 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
 
     base = fallback_config(caps, spec)
     if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
-        return replace(base, io_mode=io_mode,
+        # Keep enough CTAs in a sparse grid of conjugate pairs. For a
+        # populated grid, retain the wider block for coalesced bandwidth.
+        pairs = spec.length // 4 + 1
+        pairs_per_unit = math.ceil(pairs * spec.batch_hint / caps.multiprocessor_count)
+        block = min(base.block_size, max(caps.warp_size, next_power_of_two(pairs_per_unit)))
+        return replace(base, io_mode=io_mode, block_size=block,
+                       num_warps=_clamp_warps(caps, min(base.num_warps, block // caps.warp_size)),
                        twiddle_mode="fast_trig" if twiddle_mode == "fast_trig" else "table")
 
     if spec.kind == "stockham_stage":

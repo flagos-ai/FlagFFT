@@ -16,6 +16,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <charconv>
 #include <compare>
@@ -1623,27 +1624,35 @@ class V2ThreeDimNode final : public CompiledRawNode {
 // Recursive V2 1D Complex / Real Plan Builders
 // ---------------------------------------------------------------------------
 
+struct FourStepSplit {
+  int64_t row;
+  int64_t col;
+  int64_t row_register_budget;
+  int64_t col_register_budget;
+};
+
 std::shared_ptr<CompiledRawNode> compile_fused_four_step(
-    int64_t n1, int64_t n2, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, int64_t register_budget = 0,
-    FourStepIO io = FourStepIO::Complex, bool packed = false) {
+    FourStepSplit split, const std::string &direction, const std::string &dtype,
+    const std::string &device_arch, int64_t batch, FourStepIO io = FourStepIO::Complex,
+    bool packed = false) {
+  const auto [n1, n2, row_budget, col_budget] = split;
   const bool single_outer_batch = batch == 1 && dtype == "complex128";
-  auto compile_axis = [&](int64_t length, int64_t inner, const char *layout) {
+  auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget) {
     return compile_v2_kernel({{"kind", "leaf_c2c"}, {"length", length},
                               {"direction", direction}, {"dtype", dtype},
                               {"factors", factorize_v2(length)}, {"n1", n1}, {"n2", n2},
                               {"io_layout", layout}, {"batch_hint", batch * inner},
                               {"single_outer_batch", single_outer_batch},
                               {"unaligned_io", packed},
-                              {"cooperative_register_budget", register_budget}},
+                              {"cooperative_register_budget", budget}},
                              device_arch, V2Mode::Slice2);
   };
   const bool direct = io != FourStepIO::Complex && !packed;
   const bool inverse = io == FourStepIO::RealInverse;
   const char *row_layout = direct ? (inverse ? "fourstep_hermitian_row" : "fourstep_real_row") : "fourstep_row";
   const char *col_layout = direct ? (inverse ? "fourstep_c2r_col" : "fourstep_r2c_col") : "fourstep_col";
-  auto row = compile_axis(n1, n2, row_layout);
-  auto col = compile_axis(n2, n1, col_layout);
+  auto row = compile_axis(n1, n2, row_layout, row_budget);
+  auto col = compile_axis(n2, n1, col_layout, col_budget);
   DeviceAllocation row_roots, col_roots, row_twiddles;
   if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype);
   if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype);
@@ -1671,21 +1680,53 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
       std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary));
 }
 
-struct FourStepSplit {
-  int64_t row;
-  int64_t col;
-  int64_t register_budget;
-};
-
 FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
   auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes);
   const auto budget = sparse_fourstep_register_budget(col, elem_bytes, batch);
   if (budget != 0) {
     const auto limit = std::clamp(4 * budget / elem_bytes, int64_t{2}, int64_t{32});
     const auto [low_row, low_col] = choose_balanced_four_step_split(n, true, elem_bytes, limit);
-    if (low_row != 0) return {low_row, low_col, budget};
+    if (low_row != 0) return {low_row, low_col, budget, budget};
   }
-  return {row, col, 0};
+  return {row, col, 0, 0};
+}
+
+FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
+  auto split = fused_fourstep_split(n, elem_bytes, batch);
+  if (split.row == 0) return split;
+  const auto device = json::parse(adaptor::device_capabilities_json());
+  const auto compute_units = device.value("multiprocessor_count", int64_t{1});
+  const bool sparse = batch == 1;
+  const bool binary = is_pow2(n);
+  if (sparse && binary && 2 * split.row < compute_units) {
+    // A very short row leaves too few independent column CTAs after the transpose.
+    const int64_t balanced = int64_t{1} << ((std::bit_width(static_cast<uint64_t>(n)) - 1) / 2);
+    split.row = balanced;
+    split.col = n / balanced;
+  }
+
+  const auto wave_width = device.value("warp_size", int64_t{32});
+  const auto register_bytes = device.value("register_file_bytes_per_thread", int64_t{128});
+  if (elem_bytes != 16 || wave_width < 64 || split.row_register_budget != 0 ||
+      register_bytes <= 0 || (!sparse && !binary)) return split;
+
+  const auto row = cooperative_axis_cost(split.row, split.row, 32);
+  const auto col = cooperative_axis_cost(split.col, split.col, 32);
+  const int64_t limit = std::clamp(2 * register_bytes / elem_bytes, int64_t{2}, int64_t{32});
+  const int64_t widest = std::max(row.largest_radix, col.largest_radix);
+  if (widest * elem_bytes > 3 * register_bytes &&
+      cooperative_axis_cost(split.row, split.row, limit).stages < kMaxPower2LeafLength &&
+      cooperative_axis_cost(split.col, split.col, limit).stages < kMaxPower2LeafLength) {
+    // Smaller codelets keep the live FP64 values within each wide wave's
+    // register budget. The independent axes can retain the same split.
+    split.row_register_budget = register_bytes / 2;
+    split.col_register_budget = register_bytes / 2;
+  } else if (sparse && row.stages == 2 && row.common_factor == 1 &&
+             row.largest_radix * elem_bytes <= 3 * register_bytes) {
+    // Allow the row to reuse its table anchors without changing the column.
+    split.row_register_budget = 3 * register_bytes / 4;
+  }
+  return split;
 }
 
 std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
@@ -1699,14 +1740,14 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   const auto io = inverse ? FourStepIO::RealInverse : FourStepIO::RealForward;
   const std::string direction = inverse ? "inverse" : "forward";
   if (n % 2 == 0 && real_dist % 2 == 0) {
-    const auto [row, col, budget] = fused_fourstep_split(n / 2, elem_bytes, desc.batch);
-    if (row != 0) {
-      return compile_fused_four_step(row, col, direction, dtype, desc.device_arch, desc.batch, budget, io, true);
+    const auto split = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
+    if (split.row != 0) {
+      return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io, true);
     }
   }
-  const auto [row, col, budget] = fused_fourstep_split(n, elem_bytes, desc.batch);
-  if (row == 0) return {};
-  return compile_fused_four_step(row, col, direction, dtype, desc.device_arch, desc.batch, budget, io);
+  const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
+  if (split.row == 0) return {};
+  return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io);
 }
 
 bool use_full_real_forward(int64_t length, const std::string &dtype) {
@@ -1991,14 +2032,12 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
       }
     } else {
       const auto elem_bytes = complex_bytes_for(dtype);
-      const auto [n1, n2, register_budget] = fused_fourstep_split(n, elem_bytes, desc.batch);
-      if (n1 == 0 || n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) {
+      const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
+      if (split.row == 0 || n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) {
         return std::nullopt;
       }
-      out.forward = compile_fused_four_step(n1, n2, "forward", dtype, desc.device_arch, desc.batch,
-                                             register_budget);
-      out.inverse = compile_fused_four_step(n1, n2, "inverse", dtype, desc.device_arch, desc.batch,
-                                             register_budget);
+      out.forward = compile_fused_four_step(split, "forward", dtype, desc.device_arch, desc.batch);
+      out.inverse = compile_fused_four_step(split, "inverse", dtype, desc.device_arch, desc.batch);
     }
     return out;
   }
