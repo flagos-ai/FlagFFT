@@ -739,6 +739,9 @@ def _select_packed_real_config(
 ) -> OptimizationConfig:
     if cfg.algorithm == "thread_local":
         return cfg
+    native_trig = (
+        spec.dtype == "complex64" and caps.supports_fast_trig and caps.warp_size < 64
+    )
     if caps.is_simt and is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size:
         # Distribute the boundary loads and stores across a full register
         # tile. Large thread-local butterflies leave these edges serialized.
@@ -748,9 +751,10 @@ def _select_packed_real_config(
             and spec.length * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
         )
         warps = 1 if fit_one_wave else max(cfg.num_warps, 128 // caps.warp_size)
+        twiddle: TwiddleMode = "table_recurrence" if wide_wave else "table"
         return replace(
             cfg, algorithm="dif_register", exchange="register_permute",
-            twiddle_mode="table_recurrence" if wide_wave else "table",
+            twiddle_mode="fast_trig" if native_trig else twiddle,
             block_size=spec.length, num_warps=_clamp_warps(caps, warps),
             swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
         )
@@ -770,6 +774,12 @@ def _select_packed_real_config(
                     num_warps=1 if sparse_wide_grid else cfg.num_warps,
                 )
         cfg = _select_fused_cooperative(caps, spec, cfg)
+        if native_trig and spec.real_boundary == "packed_r2c":
+            factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+            if cooperative_pfa_active(factors, cfg):
+                # The coprime FFT stages use no runtime phase. Only the
+                # Hermitian separation needs a twiddle.
+                cfg = replace(cfg, twiddle_mode="fast_trig")
     if cfg.algorithm == "wave_dif" and spec.real_boundary == "packed_r2c":
         cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)
     if cfg.twiddle_mode == "recurrence":

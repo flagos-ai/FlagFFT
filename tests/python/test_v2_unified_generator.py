@@ -1678,6 +1678,18 @@ class TestV2Slice2Numerical(unittest.TestCase):
         dense = select_config(caps, dataclasses.replace(spec, batch_hint=640))
         self.assertGreater(dense.batch_pack, 1)
 
+    def test_native_trig_removes_single_precision_packed_real_tables(self):
+        caps = HardwareCapabilities(supports_fast_trig=True, supports_tle_smem=True)
+        for length, direction, boundary in (
+            (105, "forward", "packed_r2c"), (512, "forward", "packed_r2c"),
+            (512, "inverse", "packed_c2r"),
+        ):
+            spec = TransformSpec("leaf_c2c", length, direction, real_boundary=boundary)
+            cfg = select_config(caps, spec)
+            generated = generate_kernel(spec, cfg, caps)
+            self.assertEqual(cfg.twiddle_mode, "fast_trig")
+            self.assertNotIn("roots_ptr", generated.metadata("kernel.py")["arg_names"])
+
     def test_long_real_forward_reuses_cta_exchange(self):
         caps = HardwareCapabilities(supports_tle_smem=True, supports_smem_swizzle=True)
         n = 1024
