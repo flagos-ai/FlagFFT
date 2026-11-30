@@ -2095,7 +2095,7 @@ def generate_kernel(
 
     if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
         outer_tag = "_one_outer" if spec.single_outer_batch else ""
-        alignment_tag = "_unaligned" if spec.unaligned_io else ""
+        alignment_tag = "_unaligned" if spec.packed_fourstep_axis else ""
         fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"
         body = body.replace(f"def {kernel_name}(", f"def {fused_name}(", 1)
         kernel_name = fused_name
@@ -2103,7 +2103,7 @@ def generate_kernel(
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
-        spec.unaligned_io
+        spec.packed_fourstep_axis
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES
         or cfg.io_layout in (
             "fourstep_real_row", "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",

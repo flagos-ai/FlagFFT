@@ -1643,7 +1643,7 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
                               {"factors", factorize_v2(length)}, {"n1", n1}, {"n2", n2},
                               {"io_layout", layout}, {"batch_hint", batch * inner},
                               {"single_outer_batch", single_outer_batch},
-                              {"unaligned_io", packed},
+                              {"packed_fourstep_axis", packed},
                               {"cooperative_register_budget", budget}},
                              device_arch, V2Mode::Slice2);
   };
@@ -1708,7 +1708,7 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
   const auto wave_width = device.value("warp_size", int64_t{32});
   const auto register_bytes = device.value("register_file_bytes_per_thread", int64_t{128});
   if (elem_bytes != 16 || wave_width < 64 || split.row_register_budget != 0 ||
-      register_bytes <= 0 || (!sparse && !binary)) return split;
+      register_bytes <= 0 || !sparse || binary) return split;
 
   const auto row = cooperative_axis_cost(split.row, split.row, 32);
   const auto col = cooperative_axis_cost(split.col, split.col, 32);
@@ -1721,7 +1721,7 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
     // register budget. The independent axes can retain the same split.
     split.row_register_budget = register_bytes / 2;
     split.col_register_budget = register_bytes / 2;
-  } else if (sparse && row.stages == 2 && row.common_factor == 1 &&
+  } else if (row.stages == 2 && row.common_factor == 1 &&
              row.largest_radix * elem_bytes <= 3 * register_bytes) {
     // Allow the row to reuse its table anchors without changing the column.
     split.row_register_budget = 3 * register_bytes / 4;

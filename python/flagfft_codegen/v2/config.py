@@ -230,7 +230,7 @@ class TransformSpec:
     apply_twiddle: bool = False
     batch_hint: int = 1
     single_outer_batch: bool = False
-    unaligned_io: bool = False
+    packed_fourstep_axis: bool = False
     cooperative_register_budget: int = 0
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
@@ -719,9 +719,11 @@ def _select_fourstep_config(
         else:
             twiddle = "recurrence"
     if caps.warp_size >= 64:
+        dense_packed = (spec.packed_fourstep_axis and is_power_of_two(spec.length)
+                        and spec.batch_hint >= 8 * caps.multiprocessor_count)
         reuse_table = (
             spec.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.algorithm == "coop_smem"
-            and spec.dtype == "complex128" and spec.single_outer_batch
+            and spec.dtype == "complex128" and (spec.single_outer_batch or dense_packed)
             and (is_power_of_two(spec.length) or spec.cooperative_register_budget > 0)
             and twiddle == "table"
         )
