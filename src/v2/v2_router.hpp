@@ -27,6 +27,7 @@ enum class V2Mode {
   Auto,      // Route qualified strangler slices (currently Slice 1) to V2; rest -> dev
   Slice1,    // Explicit Slice 1 (1D C2C/Z2Z Leaf) -> V2; rest -> dev
   Slice2,    // Slice 1 plus fused 1D FourStep and real boundary transforms
+  Slice3,    // Slice 2 plus fused 1D Prime transforms
   Fallback,  // Route ALL supported 1D/2D/3D plans through V2 universal fallback
 };
 
@@ -38,6 +39,7 @@ bool is_slice1_eligible(const FlagFFTPlanDesc &desc);
 
 // Validate pitches for large 1D real transforms, including custom distances.
 bool is_slice2_large_real_eligible(const FlagFFTPlanDesc &desc);
+bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc);
 
 struct V2CompiledPlan {
   std::shared_ptr<CompiledRawNode> forward;

@@ -71,7 +71,17 @@ KernelKindV2 = Literal[
     "c2r_hermitian_expand",
     "transpose2d",
     "transpose3d",
+    "prime_direct",
+    "prime_leaf",
+    "bluestein_prepare_row",
+    "bluestein_pointwise_col",
+    "bluestein_finish_row",
 ]
+
+PRIME_AXES = ("bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row")
+PRIME_KERNELS = ("prime_direct", "prime_leaf", *PRIME_AXES)
+PRIME_DIRECT_LIMIT = 64
+
 
 AlgorithmMode = Literal[
     "stockham", "dit_register", "dif_register", "wave_dif", "ct2d_register",
@@ -227,6 +237,7 @@ class TransformSpec:
     n2: int = 0
     perm: str = ""
     conv_length: int = 0
+    prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
     apply_twiddle: bool = False
     batch_hint: int = 1
     single_outer_batch: bool = False
@@ -258,6 +269,14 @@ class TransformSpec:
             raise ValueError("the cooperative register budget must be nonnegative")
         if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
             raise ValueError(f"invalid 3D permutation: {self.perm!r}")
+
+    @property
+    def prime_axis(self) -> int:
+        if self.kind == "prime_direct":
+            return next_power_of_two(self.length)
+        if self.kind == "prime_leaf":
+            return self.conv_length
+        return self.n2 if self.kind == "bluestein_pointwise_col" else self.n1
 
     @property
     def complex_bytes(self) -> int:
@@ -575,6 +594,8 @@ def validate_config(
         else:
             raise ValueError(f"unsupported algorithm {cfg.algorithm!r} for leaf_c2c")
 
+    elif spec.kind in PRIME_KERNELS:
+        _validate_prime_config(caps, spec, cfg)
     elif spec.kind == "stockham_stage":
         if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
@@ -584,6 +605,83 @@ def validate_config(
             raise ValueError(
                 f"invalid stage_span={spec.stage_span} for length={spec.length}, radix={spec.stage_radix}"
             )
+
+
+def _validate_prime_config(
+    caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
+) -> None:
+    if spec.prime_io not in ("complex", "real_forward", "real_inverse"):
+        raise ValueError("invalid prime transform boundary")
+    if (spec.prime_io == "real_forward" and spec.direction != "forward") or (
+        spec.prime_io == "real_inverse" and spec.direction != "inverse"
+    ):
+        raise ValueError("prime transform boundary requires a matching direction")
+    direct = spec.kind == "prime_direct"
+    if direct:
+        if spec.length > PRIME_DIRECT_LIMIT:
+            raise ValueError("prime DirectDFT exceeds the single-CTA bound")
+    else:
+        if not is_power_of_two(spec.conv_length) or spec.conv_length < 2 * spec.length - 1:
+            raise ValueError("invalid prime convolution length")
+        if spec.kind in PRIME_AXES and (
+            min(spec.n1, spec.n2) < 2 or not is_power_of_two(spec.n1)
+            or not is_power_of_two(spec.n2) or spec.n1 * spec.n2 != spec.conv_length
+        ):
+            raise ValueError("invalid Bluestein FourStep decomposition")
+        if spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
+            raise ValueError("prime FFT axis exceeds the single-CTA bound")
+    if spec.kind == "bluestein_pointwise_col" and cfg.batch_pack != 1:
+        raise ValueError("the pointwise CTA must own exactly one complete column")
+    if spec.kind in PRIME_AXES and spec.kind != "bluestein_pointwise_col" and cfg.batch_pack > spec.n2:
+        raise ValueError("prime row packing exceeds the FourStep row grid")
+    expected = ("direct", "register_permute") if direct else ("dif_register", "register_permute")
+    if (cfg.algorithm, cfg.exchange) != expected or cfg.twiddle_mode != "table":
+        raise ValueError("prime kernels require the table-backed register engine")
+    if cfg.reverse_fourstep_axis != "none" or cfg.reorder_output_in_wave or cfg.wave_radix:
+        raise ValueError("prime kernels require the paired DIF/DIT layout")
+    threads = caps.warp_size * cfg.num_warps
+    axis = spec.prime_axis
+    if direct:
+        # Products are reduced across the input axis before any output is written.
+        register_bytes = cfg.batch_pack * axis * axis * spec.complex_bytes * 2
+        shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
+    else:
+        # The two fused FFTs reuse their tile, with the pointwise boundary
+        # retaining a second complex tile's worth of live intermediates.
+        live_tiles = 2 if spec.kind in ("prime_leaf", "bluestein_pointwise_col") else 1
+        shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
+        register_bytes = (live_tiles + 1) * shared_bytes
+    if register_bytes > threads * caps.register_file_bytes_per_thread:
+        raise ValueError("prime kernel exceeds the CTA register budget")
+    if shared_bytes > caps.max_shared_memory_bytes:
+        raise ValueError("prime kernel exceeds the CTA shared-memory budget")
+
+
+class PrimeCapacityError(ValueError):
+    """No single-CTA configuration fits this device."""
+
+
+def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    direct = spec.kind == "prime_direct"
+    packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
+        direct and spec.batch_hint >= 4 * caps.multiprocessor_count
+    )
+    for pack in ((4, 2, 1) if packed else (1,)):
+        for warps in caps.legal_num_warps():
+            cfg = OptimizationConfig(
+                algorithm="direct" if direct else "dif_register",
+                exchange="register_permute",
+                io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar",
+                twiddle_mode="table",
+                num_warps=warps,
+                batch_pack=pack,
+            )
+            try:
+                _validate_prime_config(caps, spec, cfg)
+                return cfg
+            except ValueError:
+                continue
+    raise PrimeCapacityError("no legal single-CTA configuration for the prime kernel")
 
 
 def _choose_batch_pack(
@@ -833,7 +931,7 @@ def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
     *,
-    mode: Literal["fallback", "slice1", "slice2", "auto"] = "auto",
+    mode: Literal["fallback", "slice1", "slice2", "slice3", "auto"] = "auto",
     overrides: Mapping[str, Any] | None = None,
 ) -> OptimizationConfig:
     """Capability- and problem-feature-driven optimization selector.
@@ -842,7 +940,9 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if mode == "fallback":
+    if spec.kind in PRIME_KERNELS:
+        cfg = _select_prime_config(caps, spec)
+    elif mode == "fallback":
         cfg = fallback_config(caps, spec)
     else:
         cfg = _select_optimized(caps, spec)

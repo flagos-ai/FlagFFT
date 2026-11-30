@@ -20,6 +20,7 @@
 #include <cerrno>
 #include <charconv>
 #include <compare>
+#include <complex>
 #include <limits>
 #include <cmath>
 #include <cstdio>
@@ -29,6 +30,7 @@
 #include <iomanip>
 #include <nlohmann/json.hpp>
 #include <numeric>
+#include <numbers>
 #include <sstream>
 #include <stdexcept>
 #include <sys/file.h>
@@ -316,11 +318,17 @@ std::string build_device_json(const std::string &device_arch) {
   return dev.dump();
 }
 
+class PrimeCapacityError : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
+
 V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    const std::string &device_arch,
                                    V2Mode mode) {
   const std::string mode_str =
-      mode == V2Mode::Fallback || mode == V2Mode::Slice2 ? v2_mode_name(mode) : "auto";
+      mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3
+          ? v2_mode_name(mode) : "auto";
   const std::string device_json = build_device_json(device_arch);
   const std::string spec_str = spec_json.dump();
   const std::string cache_key =
@@ -358,6 +366,9 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
 
   const std::string stdout_json = run_capture_stdout(cmd.str());
   const json meta = json::parse(stdout_json);
+  if (meta.contains("prime_capacity_error")) {
+    throw PrimeCapacityError(meta.at("prime_capacity_error").get<std::string>());
+  }
 
   auto kernel = std::make_shared<JitKernel>();
   kernel->kernel_name = meta.at("kernel_name").get<std::string>();
@@ -688,6 +699,260 @@ class V2LeafNode final : public CompiledRawNode {
 };
 
 enum class FourStepIO { Complex, RealForward, RealInverse };
+
+constexpr int64_t kPrimeDirectLimit = 64;
+
+std::complex<double> prime_phase(int64_t index, int64_t length, int64_t sign) {
+  const long double angle = sign * std::numbers::pi_v<long double> *
+                            static_cast<long double>(index) / static_cast<long double>(length);
+  return {static_cast<double>(std::cos(angle)), static_cast<double>(std::sin(angle))};
+}
+
+template <typename Scalar, typename Value>
+DeviceAllocation upload_prime_table(int64_t count, Value value) {
+  std::vector<Scalar> host(static_cast<std::size_t>(2 * count));
+  for (int64_t i = 0; i < count; ++i) {
+    const auto z = value(i);
+    host[2 * i] = static_cast<Scalar>(z.real());
+    host[2 * i + 1] = static_cast<Scalar>(z.imag());
+  }
+  if constexpr (std::is_same_v<Scalar, float>) {
+    return DeviceAllocation::from_floats(host);
+  } else {
+    return DeviceAllocation::from_doubles(host);
+  }
+}
+
+struct PrimeTables {
+  DeviceAllocation roots_row;
+  DeviceAllocation roots_col;
+  DeviceAllocation chirp;
+  DeviceAllocation spectrum;
+  DeviceAllocation twiddle;
+  DeviceAllocation dft;
+
+  std::size_t bytes() const {
+    return roots_row.size() + roots_col.size() + chirp.size() +
+           spectrum.size() + twiddle.size() + dft.size();
+  }
+};
+
+// Unnormalized forward radix-2 host FFT used only during plan construction.
+void prime_host_fft(std::vector<std::complex<double>> &data) {
+  const auto n = static_cast<int64_t>(data.size());
+  for (int64_t j = 1, reversed = 0; j < n; ++j) {
+    int64_t bit = n / 2;
+    while ((reversed & bit) != 0) {
+      reversed ^= bit;
+      bit /= 2;
+    }
+    reversed ^= bit;
+    if (j < reversed) std::swap(data[j], data[reversed]);
+  }
+  for (int64_t span = 2; span <= n; span *= 2) {
+    for (int64_t j = 0; j < span / 2; ++j) {
+      const auto root = prime_phase(2 * j, span, -1);
+      for (int64_t start = 0; start < n; start += span) {
+        const auto left = start + j;
+        const auto right = left + span / 2;
+        const auto even = data[left];
+        const auto odd = data[right] * root;
+        data[left] = even + odd;
+        data[right] = even - odd;
+      }
+    }
+  }
+}
+
+template <typename Scalar>
+PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
+                               const std::string &direction, const std::string &dtype) {
+  const int64_t sign = direction == "inverse" ? 1 : -1;
+  PrimeTables tables;
+  if (m == 0) {
+    tables.dft = upload_prime_table<Scalar>(n * n, [&](int64_t i) {
+      return prime_phase(2 * ((i / n * (i % n)) % n), n, sign);
+    });
+    return tables;
+  }
+
+  std::vector<std::complex<double>> chirp(static_cast<std::size_t>(n));
+  std::vector<std::complex<double>> spectrum(static_cast<std::size_t>(m));
+  chirp[0] = spectrum[0] = {1.0, 0.0};
+  for (int64_t t = 1; t < n; ++t) {
+    chirp[t] = prime_phase((t * t) % (2 * n), n, sign);
+    spectrum[t] = spectrum[m - t] = std::conj(chirp[t]);
+  }
+  prime_host_fft(spectrum);
+  tables.chirp = upload_prime_table<Scalar>(n, [&](int64_t t) { return chirp[t]; });
+  const double scale = 1.0 / static_cast<double>(m);
+  tables.spectrum = upload_prime_table<Scalar>(m, [&](int64_t i) {
+    const auto natural = n2 == 1 ? i : (i % n2) * n1 + i / n2;
+    return spectrum[natural] * scale;
+  });
+  tables.roots_row = build_root_table(n1, "forward", dtype);
+  if (n2 > 1) {
+    if (n2 != n1) tables.roots_col = build_root_table(n2, "forward", dtype);
+    tables.twiddle = upload_prime_table<Scalar>(m, [&](int64_t i) {
+      return prime_phase(2 * (i / n2) * (i % n2), m, -1);
+    });
+  }
+  return tables;
+}
+
+class V2PrimeNode final : public CompiledRawNode {
+ public:
+  V2PrimeNode(int64_t n, int64_t m, int64_t n1, int64_t n2, int64_t batch,
+              int64_t elem_bytes, int64_t chunk, FourStepIO io,
+              std::vector<V2CompiledKernel> stages, PrimeTables tables)
+      : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
+        chunk_(chunk), io_(io), stages_(std::move(stages)), tables_(std::move(tables)) {}
+
+  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      const bool real_in = io_ == FourStepIO::RealForward;
+      const bool real_out = io_ == FourStepIO::RealInverse;
+      const int64_t half = n_ / 2 + 1;
+      auto in_dist = ctx.input_distance;
+      auto out_dist = ctx.output_distance;
+      if (input == output) {
+        if (real_in && in_dist == n_) in_dist = 2 * half;
+        if (real_out && out_dist == n_) out_dist = 2 * half;
+      }
+      const auto in_bytes = real_in ? elem_bytes_ / 2 : elem_bytes_;
+      const auto out_bytes = real_out ? elem_bytes_ / 2 : elem_bytes_;
+      if (input == output && ctx.batch > 1 && in_dist * in_bytes != out_dist * out_bytes) {
+        return FLAGFFT_NOT_SUPPORTED;
+      }
+
+      if (stages_.size() == 1) {
+        return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
+                              [&](auto src, auto dst, const auto &sub) {
+          launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
+                 sub.batch, in_dist, out_dist);
+          return FLAGFFT_SUCCESS;
+        });
+      }
+      const auto bytes = static_cast<std::size_t>(chunk_ * m_ * elem_bytes_);
+      auto work = workspace_.acquire(ctx.stream, {bytes});
+      const auto scratch = work.buffers[0].get();
+      return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
+                            [&](auto src, auto dst, const auto &sub) {
+        launch(0, sub.stream, src, scratch, ceil_div(n2_, pack(0)), sub.batch,
+               sub.batch, in_dist, out_dist);
+        launch(1, sub.stream, scratch, scratch, n1_, sub.batch, sub.batch, in_dist, out_dist);
+        launch(2, sub.stream, scratch, dst, ceil_div(n2_, pack(2)), sub.batch,
+               sub.batch, in_dist, out_dist);
+        return FLAGFFT_SUCCESS;
+      });
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] Prime execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    const auto kind = m_ == 0 ? "V2PrimeDirect" :
+                      n2_ == 1 ? "V2BluesteinLeaf" : "V2BluesteinFourStep";
+    std::ostringstream out;
+    out << kind << "(n=" << n_ << ", m=" << m_ << ", factors=" << n1_ << "x" << n2_
+        << ", persistent_bytes=" << tables_.bytes()
+        << ", batch_chunk=" << chunk_
+        << ", workspace_bytes=" << (n2_ > 1 ? chunk_ * m_ * elem_bytes_ : 0)
+        << ", launches_per_chunk=" << stages_.size()
+        << ", launches=" << stages_.size() * ceil_div(batch_, chunk_);
+    for (const auto &stage : stages_) out << ", [" << stage.describe() << "]";
+    out << ")";
+    return out.str();
+  }
+
+ private:
+  int64_t pack(std::size_t stage) const { return stages_[stage].kernel->batch_per_block; }
+
+  void launch(std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
+              adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
+              int64_t in_dist, int64_t out_dist) const {
+    std::vector<JitKernelArg> args{JitKernelArg::device(input), JitKernelArg::device(output)};
+    if (m_ == 0) {
+      args.push_back(JitKernelArg::device(tables_.dft.get()));
+    } else {
+      const auto roots = stage == 1 && tables_.roots_col.size() > 0 ?
+                         tables_.roots_col.get() : tables_.roots_row.get();
+      args.push_back(JitKernelArg::device(roots));
+      args.push_back(JitKernelArg::device(tables_.chirp.get()));
+      args.push_back(JitKernelArg::device(tables_.spectrum.get()));
+      args.push_back(JitKernelArg::device(tables_.twiddle.get()));
+    }
+    args.push_back(JitKernelArg::i32(static_cast<int32_t>(count)));
+    args.push_back(JitKernelArg::i64(in_dist));
+    args.push_back(JitKernelArg::i64(out_dist));
+    stages_[stage].kernel->launch(stream, args, gx, gy, 1);
+  }
+
+  int64_t n_, m_, n1_, n2_, batch_, elem_bytes_, chunk_;
+  FourStepIO io_;
+  std::vector<V2CompiledKernel> stages_;
+  PrimeTables tables_;
+  StreamWorkspace<1> workspace_;
+};
+
+std::shared_ptr<CompiledRawNode> compile_prime(
+    const FlagFFTPlanDesc &desc, FourStepIO io, const std::string &direction,
+    const std::string &dtype, int64_t budget) {
+  const int64_t n = desc.n[0];
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const char *boundary = io == FourStepIO::RealForward ? "real_forward" :
+                         io == FourStepIO::RealInverse ? "real_inverse" : "complex";
+  int64_t m = ceil_power_of_two(2 * n - 1);
+  int64_t n1 = m;
+  int64_t n2 = 1;
+  int64_t chunk = std::min(desc.batch, max_grid_blocks());
+  auto spec = json{{"length", n}, {"direction", direction}, {"dtype", dtype},
+                   {"batch_hint", desc.batch}, {"prime_io", boundary}};
+  const auto compile = [&](const char *kind) {
+    spec["kind"] = kind;
+    return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice3);
+  };
+  std::vector<V2CompiledKernel> stages;
+  if (n <= kPrimeDirectLimit) {
+    try {
+      stages.push_back(compile("prime_direct"));
+      m = n1 = 0;
+    } catch (const PrimeCapacityError &) {
+      // Try the Bluestein leaf if the DirectDFT reduction does not fit.
+    }
+  }
+  if (stages.empty()) {
+    spec["conv_length"] = m;
+    if (m <= kMaxPower2LeafLength) {
+      try {
+        stages.push_back(compile("prime_leaf"));
+      } catch (const PrimeCapacityError &) {
+        // Split the convolution into independently budgeted CTA axes.
+      }
+    }
+  }
+  if (stages.empty()) {
+    n1 = int64_t{1} << ((std::bit_width(static_cast<uint64_t>(m)) - 1) / 2);
+    n2 = m / n1;
+    if (n1 < 2 || n2 > kMaxPower2LeafLength) {
+      throw std::invalid_argument("prime convolution exceeds FourStep axis bounds");
+    }
+    chunk = std::min({chunk, kV2MaxGridYZ, max_grid_blocks() / std::max(n1, n2),
+                      budget / (m * elem_bytes)});
+    if (chunk < 1) throw std::invalid_argument("prime convolution exceeds workspace or grid budget");
+    spec["n1"] = n1;
+    spec["n2"] = n2;
+    stages.push_back(compile("bluestein_prepare_row"));
+    stages.push_back(compile("bluestein_pointwise_col"));
+    stages.push_back(compile("bluestein_finish_row"));
+  }
+  auto tables = dtype == "complex128" ? build_prime_tables<double>(n, m, n1, n2, direction, dtype) :
+                                       build_prime_tables<float>(n, m, n1, n2, direction, dtype);
+  return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
+                                      io, std::move(stages), std::move(tables));
+}
 
 class V2FusedFourStepNode final : public CompiledRawNode {
  public:
@@ -2010,8 +2275,9 @@ V2Mode current_v2_mode() {
   if (value == "auto") return V2Mode::Auto;
   if (value == "slice1") return V2Mode::Slice1;
   if (value == "slice2") return V2Mode::Slice2;
+  if (value == "slice3") return V2Mode::Slice3;
   if (value == "fallback") return V2Mode::Fallback;
-  throw std::runtime_error("FLAGFFT_V2_MODE must be off, auto, slice1, slice2, or fallback");
+  throw std::runtime_error("FLAGFFT_V2_MODE must be off, auto, slice1, slice2, slice3, or fallback");
 }
 
 std::string v2_mode_name(V2Mode mode) {
@@ -2024,6 +2290,8 @@ std::string v2_mode_name(V2Mode mode) {
       return "slice1";
     case V2Mode::Slice2:
       return "slice2";
+    case V2Mode::Slice3:
+      return "slice3";
     case V2Mode::Fallback:
       return "fallback";
   }
@@ -2050,6 +2318,25 @@ bool is_slice2_large_real_eligible(const FlagFFTPlanDesc &desc) {
          valid_side(desc.onembed, desc.odist, desc.real_output ? n : half);
 }
 
+bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
+  if (desc.rank != 1 || desc.n.size() != 1 || desc.n[0] < 2 ||
+      desc.batch <= 0 || desc.istride != 1 || desc.ostride != 1) return false;
+  const auto n = desc.n[0];
+  const auto half = n / 2 + 1;
+  const auto valid_side = [](const std::vector<int64_t> &embed, int64_t distance, int64_t extent) {
+    return embed.size() == 1 && embed[0] >= extent && embed[0] <= distance;
+  };
+  if (!valid_side(desc.inembed, desc.idist, desc.real_output ? half : n) ||
+      !valid_side(desc.onembed, desc.odist, desc.real_input ? half : n)) return false;
+  if (factorize_v2(n).empty()) return true;
+  if (n <= kPrimeDirectLimit && (n & 1)) {
+    bool prime = true;
+    for (int64_t d = 3; d <= n / d; d += 2) prime &= n % d != 0;
+    if (prime) return true;
+  }
+  return n % 2 && (desc.real_input || desc.real_output) && n <= kMaxPower2LeafLength;
+}
+
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
   if (mode == V2Mode::Off) {
     return std::nullopt;
@@ -2070,6 +2357,19 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
 
   V2CompiledPlan out;
   out.summary = "V2Router(mode=" + v2_mode_name(mode) + ")";
+  if (mode == V2Mode::Slice3) {
+    const int64_t budget = workspace_budget(kFusedFourStepWorkspaceBytes);
+    if (is_slice3_prime_eligible(desc)) {
+      const FourStepIO io = real_fwd ? FourStepIO::RealForward :
+                            real_inv ? FourStepIO::RealInverse : FourStepIO::Complex;
+      if (!real_inv) out.forward = compile_prime(desc, io, "forward", dtype, budget);
+      if (!real_fwd) out.inverse = compile_prime(desc, io, "inverse", dtype, budget);
+      return out;
+    }
+    auto inherited = try_compile_v2_plan(desc, V2Mode::Slice2);
+    if (inherited) inherited->summary = out.summary;
+    return inherited;
+  }
   if (mode == V2Mode::Slice2 && !is_slice1_eligible(desc)) {
     if (desc.rank != 1) return std::nullopt;
     const int64_t n = desc.n[0];

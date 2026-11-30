@@ -42,6 +42,7 @@ from .config import (
     FOURSTEP_ROW_LAYOUTS,
     FOURSTEP_TWIDDLE_GROUP_SIZE,
     PACKED_FOURSTEP_BOUNDARIES,
+    PRIME_KERNELS,
     SUPPORTED_CODELET_RADICES,
     OptimizationConfig,
     TransformSpec,
@@ -56,6 +57,7 @@ from .config import (
     next_power_of_two,
     validate_config,
 )
+from .prime import emit_prime
 from .primitives import (
     arg_signature,
     emit_codelet_call,
@@ -620,35 +622,15 @@ def _emit_wave_dif_leaf(
     return name, "\n".join(lines) + "\n", params, used_radices
 
 
-def _emit_dif_register_leaf(
-    spec: TransformSpec,
-    cfg: OptimizationConfig,
-) -> tuple[str, str, list[str], tuple[int, ...]]:
-    """Register-tiled power-of-two radix-4/2 DIF FFT (generalizes register DIF to any N)."""
+def _emit_dif_register_stages(
+    lines: list[str], spec: TransformSpec, cfg: OptimizationConfig,
+) -> None:
+    """Apply the register butterfly, leaving each tile in DIF digit order."""
     n = spec.length
     pack = cfg.leaf_pack
     sign = _sign(spec.direction)
     factors = _power2_radix4_factors(n)
     use_table = cfg.twiddle_mode in ("table", "table_recurrence")
-
-    params = _leaf_parameters(spec, cfg, use_table)
-
-    name = (
-        f"v2_dif_reg_{spec.direction}_n{n}_p{pack}_"
-        f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
-    )
-
-    lines = [
-        "@triton.jit",
-        f"def {name}({', '.join(params)}):",
-        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
-        f"    idx = tl.arange(0, {n})[None, :]",
-        "    valid = row < nbatch",
-    ]
-    io = _LeafIO(spec, cfg, lines)
-    lines.extend(io.bases())
-    io.load("idx", "valid", "real", "imag", "_in_pair")
-
     groups = 1
     for stage_idx, radix in enumerate(factors):
         if radix == 4:
@@ -778,6 +760,38 @@ def _emit_dif_register_leaf(
                 ]
             )
         groups *= radix
+
+
+
+def _emit_dif_register_leaf(
+    spec: TransformSpec,
+    cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Register-tiled power-of-two radix-4/2 DIF FFT (generalizes register DIF to any N)."""
+    n = spec.length
+    pack = cfg.leaf_pack
+    factors = _power2_radix4_factors(n)
+    use_table = cfg.twiddle_mode in ("table", "table_recurrence")
+
+    params = _leaf_parameters(spec, cfg, use_table)
+
+    name = (
+        f"v2_dif_reg_{spec.direction}_n{n}_p{pack}_"
+        f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    )
+
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    idx = tl.arange(0, {n})[None, :]",
+        "    valid = row < nbatch",
+    ]
+    io = _LeafIO(spec, cfg, lines)
+    lines.extend(io.bases())
+    io.load("idx", "valid", "real", "imag", "_in_pair")
+
+    _emit_dif_register_stages(lines, spec, cfg)
 
     # Digit-reverse to natural order:
     # If rank fits in <= 6 dims, permute in registers for coalesced store;
@@ -2100,6 +2114,11 @@ def generate_kernel(
             kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
         else:
             raise ValueError(f"unsupported leaf_c2c algorithm: {cfg.algorithm}")
+    elif spec.kind in PRIME_KERNELS:
+        kernel_name, body, params, radices = emit_prime(
+            spec, cfg, _emit_dif_register_stages, _power2_radix4_factors,
+            _radix_split_lines, _radix_join_expr,
+        )
     elif spec.kind == "stockham_stage":
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
     elif spec.kind == "direct_dft":
@@ -2154,6 +2173,8 @@ def generate_kernel(
         )) else arg_signature(p, spec)
         for p in params
     )
+    if spec.kind in PRIME_KERNELS:
+        signature = signature.replace(":16", "")
     requires_root_table = "roots_ptr" in params
     recurrence_stride = _fourstep_recurrence_stride(spec, cfg, radices)
     recurrence_crt_step = 0
@@ -2162,6 +2183,8 @@ def generate_kernel(
         recurrence_crt_step = a * pow(a, -1, b)
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
 
+    if spec.kind in PRIME_KERNELS:
+        batch_per_block = cfg.batch_pack
     if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
         batch_per_block = cfg.block_size
 

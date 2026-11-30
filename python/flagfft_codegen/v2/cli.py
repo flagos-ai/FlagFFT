@@ -33,7 +33,7 @@ from typing import Any
 
 from ..artifacts import write_text_atomic
 from .capabilities import HardwareCapabilities, capabilities_from_device
-from .config import TransformSpec, select_config
+from .config import PrimeCapacityError, TransformSpec, select_config
 from .generator import GeneratedKernelV2, generate_kernel
 
 
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--spec-json", required=True, help="JSON TransformSpec payload")
     parser.add_argument("--device-json", required=True, help="JSON device capabilities payload")
     parser.add_argument("--out-dir", required=True, help="Output cache directory")
-    parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "fallback"), default="auto")
+    parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "slice3", "fallback"), default="auto")
     parser.add_argument("--overrides-json", default="", help="Optional JSON OptimizationConfig overrides")
     parser.add_argument("--compile-script", default="", help="Optional standalone compile script")
     args = parser.parse_args(argv)
@@ -175,14 +175,17 @@ def main(argv: list[str] | None = None) -> None:
     if compile_script is None and caps.standalone_compile_backend:
         compile_script = _bundled_compile_script()
 
-    metadata = emit_v2_artifact(
-        spec=spec,
-        caps=caps,
-        out_dir=args.out_dir,
-        mode=args.mode,
-        overrides=overrides,
-        compile_script=compile_script,
-    )
+    try:
+        metadata = emit_v2_artifact(
+            spec=spec,
+            caps=caps,
+            out_dir=args.out_dir,
+            mode=args.mode,
+            overrides=overrides,
+            compile_script=compile_script,
+        )
+    except PrimeCapacityError as exc:
+        metadata = {"prime_capacity_error": str(exc)}
     print(json.dumps(metadata, sort_keys=True))
 
 

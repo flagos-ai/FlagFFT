@@ -81,13 +81,16 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
   const bool is_2d = is_supported_2d_desc(desc);
   const bool is_3d = is_supported_3d_desc(desc);
   const bool legacy_supported = is_supported_minimal_desc(desc) || is_2d || is_3d;
-  if (!legacy_supported && !v2::is_slice2_large_real_eligible(desc)) {
+  if (!legacy_supported && !v2::is_slice2_large_real_eligible(desc) &&
+      !v2::is_slice3_prime_eligible(desc)) {
     return FLAGFFT_NOT_SUPPORTED;
   }
 
   try {
     const auto v2_mode = v2::current_v2_mode();
-    if (!legacy_supported && v2_mode != v2::V2Mode::Slice2) return FLAGFFT_NOT_SUPPORTED;
+    if (!legacy_supported &&
+        !(v2_mode == v2::V2Mode::Slice2 && v2::is_slice2_large_real_eligible(desc)) &&
+        v2_mode != v2::V2Mode::Slice3) return FLAGFFT_NOT_SUPPORTED;
 
     flagfftResult device_result = adaptor::ensure_device(desc.device_index, desc.device_arch);
     if (device_result != FLAGFFT_SUCCESS) {
