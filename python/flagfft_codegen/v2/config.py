@@ -141,17 +141,35 @@ def cooperative_radices(length: int, radix_limit: int = 19, *, fused: bool = Fal
             candidates.append(tuple(sorted((radix, *tail), reverse=True)))
     if fused:
         return min(candidates, key=lambda rs: (
-            len(rs), next_power_of_two(length // min(rs)), sum(rs), rs,
+            len(rs), next_power_of_two(length // min(rs)),
+            sum(r for r in rs if any(
+                a >= 11 and a % 2 and a % 3 for a in COMPOSITE_CODELET_AXES.get(r, ())
+            )),
+            math.gcd(*rs) if len(rs) == 2 else 1,
+            sum(rs), rs,
         ), default=())
     # The fixed term approximates two component loads/stores and a barrier.
     return min(candidates, key=lambda rs: (sum(rs) + 5 * len(rs), max(rs), rs), default=())
 
 
+def cooperative_smem_pitch(spec: TransformSpec, pack: int) -> int:
+    pitch = next_power_of_two(spec.length)
+    if spec.io_layout == "fourstep_col" and pack > 1:
+        # The terminal lanes vary the transform slot first. Skew adjacent
+        # slots across 128 bytes of shared memory banks.
+        pitch += max(1, 256 // (spec.complex_bytes * pack))
+    return pitch
+
+
 def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: int, buffers: int) -> int:
-    return next_power_of_two(spec.length) * batch_pack * spec.complex_bytes * min(buffers, stage_count - 1)
+    return cooperative_smem_pitch(spec, batch_pack) * batch_pack * spec.complex_bytes * min(
+        buffers, stage_count - 1,
+    )
 
 def cooperative_pfa_active(factors: tuple[int, ...], cfg: OptimizationConfig) -> bool:
-    fused = cfg.io_layout != "contiguous" or cfg.real_boundary != "none"
+    # The input residues would make lanes stride across an otherwise
+    # contiguous column load.
+    fused = cfg.io_layout == "fourstep_row" or cfg.real_boundary != "none"
     return fused and cfg.use_pfa and len(factors) == 2 and math.gcd(*factors) == 1
 
 def choose_ct2d_split(length: int) -> tuple[int, int] | None:
@@ -553,13 +571,20 @@ def _select_fused_cooperative(
     )
     if smem_per_fft > caps.max_shared_memory_bytes:
         return cfg
-    target_threads = min(128, caps.max_threads_per_block)
+    wide_tile = fourstep and lanes > 128
+    target_threads = min(256 if wide_tile else 128, caps.max_threads_per_block)
     live_bytes = max(factors) * spec.complex_bytes
     lane_capacity = max(1, caps.register_file_bytes_per_thread // live_bytes)
+    register_pack = target_threads * lane_capacity // lanes
+    if wide_tile:
+        # Different stages own the largest radix and the widest lane tile.
+        # Bound each stage's live elements together for wide exchanges.
+        tile_bytes = max(next_power_of_two(spec.length // r) * r for r in factors) * spec.complex_bytes
+        register_pack = 2 * target_threads * caps.register_file_bytes_per_thread // tile_bytes
     max_pack = min(
         8 if fourstep else 4,
         max(1, caps.max_shared_memory_bytes // (2 * smem_per_fft)),
-        max(1, target_threads * lane_capacity // lanes),
+        max(1, register_pack),
     )
     if fourstep:
         other = spec.n1 if spec.io_layout == "fourstep_col" else spec.n2
@@ -571,8 +596,14 @@ def _select_fused_cooperative(
         pack = _choose_batch_pack(
             caps, spec, max_elements_per_block=max_pack * spec.length, max_pack=max_pack,
         )
+    # The shared-memory pitch includes the slot skew once a tile is packed.
+    stage_count = len(factors) + (spec.real_boundary == "packed_r2c")
+    while pack > 1 and cooperative_smem_bytes(spec, pack, stage_count, 1) > caps.max_shared_memory_bytes:
+        pack //= 2
     work = lanes * pack
     wanted_warps = math.ceil(work / (lane_capacity * caps.warp_size))
+    if wide_tile:
+        wanted_warps = min(wanted_warps, target_threads // caps.warp_size)
     if spec.real_boundary == "packed_r2c" and is_power_of_two(spec.length):
         # The final spectrum exchange has one lane per frequency, rather
         # than one lane per butterfly. Give it a wider coalesced CTA.
@@ -627,6 +658,12 @@ def _select_packed_real_config(
             swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
         )
     if cfg.algorithm == "coop_smem":
+        split = choose_ct2d_split(spec.length) if spec.real_boundary == "packed_c2r" else None
+        if split is not None and math.gcd(*split) == 1:
+            tile = math.prod(next_power_of_two(axis) for axis in split)
+            if tile <= 4 * caps.warp_size:
+                return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
+                               twiddle_mode="table", block_size=tile)
         cfg = _select_fused_cooperative(caps, spec, cfg)
     if cfg.algorithm == "wave_dif" and spec.real_boundary == "packed_r2c":
         cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)

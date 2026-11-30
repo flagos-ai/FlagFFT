@@ -47,6 +47,7 @@ from .config import (
     cooperative_pfa_active,
     cooperative_radix_limit,
     cooperative_radices,
+    cooperative_smem_pitch,
     factorize_radices,
     is_power_of_two,
     next_power_of_two,
@@ -1165,7 +1166,7 @@ def _emit_coop_smem_leaf(
     use_table = not pfa and cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
     params = _leaf_parameters(spec, cfg, use_table)
 
-    pitch = next_power_of_two(n)
+    pitch = cooperative_smem_pitch(spec, pack)
     pair_in_wave = cfg.real_pair_exchange == "wave"
     unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)

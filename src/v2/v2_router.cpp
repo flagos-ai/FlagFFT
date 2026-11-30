@@ -87,24 +87,31 @@ bool has_single_cta_leaf(int64_t length) {
 struct AxisCost {
   int64_t stages;
   int64_t lanes;
+  int64_t nested_prime_work;
+  int64_t common_factor;
   int64_t radix_sum;
   int64_t elements;
   auto operator<=>(const AxisCost &) const = default;
 };
 
 AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radix) {
-  if (remaining == 1) return {0, 1, 0, 0};
-  AxisCost best {kMaxPower2LeafLength, axis, 0, 0};
+  if (remaining == 1) return {0, 1, 0, 1, 0, 0};
+  AxisCost best {kMaxPower2LeafLength, axis, 0, 1, 0, 0};
   for (int64_t radix = 2; radix <= max_radix; ++radix) {
     if (remaining % radix != 0) continue;
     // The register codelets cover the supported primes and their two-axis
     // composites through radix 32.
-    if (factorize_v2(radix).empty()) continue;
-    const auto [stages, lanes, radix_sum, elements] =
-        cooperative_axis_cost(axis, remaining / radix, radix);
+    const auto factors = factorize_v2(radix);
+    if (factors.empty()) continue;
+    const auto tail = cooperative_axis_cost(axis, remaining / radix, radix);
     const auto padded = ceil_power_of_two(axis / radix);
-    best = std::min(best, AxisCost {stages + 1, std::max(lanes, padded),
-                                  radix_sum + radix, elements + radix * padded});
+    const bool nested_prime = factors.size() > 1 &&
+        std::any_of(factors.begin(), factors.end(),
+                    [](int64_t f) { return f >= 11 && f % 2 != 0 && f % 3 != 0; });
+    const auto common = tail.stages == 1 ? std::gcd(radix, remaining / radix) : int64_t{1};
+    best = std::min(best, AxisCost {tail.stages + 1, std::max(tail.lanes, padded),
+                                  tail.nested_prime_work + (nested_prime ? radix : 0), common,
+                                  tail.radix_sum + radix, tail.elements + radix * padded});
   }
   return best;
 }
@@ -113,14 +120,14 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
     int64_t n, bool fused = false, int64_t elem_bytes = 8) {
   int64_t best_n1 = 0;
   int64_t best_n2 = 0;
-  using SplitCost = std::tuple<int64_t, int64_t, int64_t, bool, int64_t, int64_t>;
-  SplitCost best {n, n, n, true, 0, n};
+  using SplitCost = std::tuple<int64_t, int64_t, int64_t, bool, int64_t, int64_t, int64_t>;
+  SplitCost best {n, n, n, true, n, 0, n};
   for (int64_t d = 2; d <= n / d; ++d) {
     if (n % d != 0) continue;
     int64_t q = n / d;
     if (fused ? (!has_single_cta_leaf(d) || !has_single_cta_leaf(q))
               : (factorize_v2(d).empty() || factorize_v2(q).empty())) continue;
-    SplitCost cost {0, 0, 0, false, 0, q - d};
+    SplitCost cost {0, 0, 0, false, 0, 0, q - d};
     if (fused) {
       const auto row = cooperative_axis_cost(d, d, 32);
       const auto col = cooperative_axis_cost(q, q, 32);
@@ -130,9 +137,10 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
       const int64_t sector_elements = 32 / elem_bytes;
       const int64_t extra_stores = n * (sector_elements - std::gcd(d, sector_elements)) /
                                    sector_elements;
+      const int64_t imbalance = n * (q - d) / d;
       cost = {std::max(row.stages, col.stages), std::max(row.lanes, col.lanes),
-              row.stages + col.stages, 2 * q > 3 * d,
-              q * row.elements + d * col.elements + extra_stores, q - d};
+              row.stages + col.stages, 2 * q > 3 * d, std::max(row.common_factor, col.common_factor),
+              q * row.elements + d * col.elements + imbalance + extra_stores / 4, q - d};
     }
     if (cost < best) {
       best = cost;
