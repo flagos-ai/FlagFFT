@@ -231,6 +231,8 @@ class _LeafIO:
             ]
         return [
             "    outer = tl.program_id(1).to(tl.int64)",
+            *(["    hermitian_ptr = in_ptr + outer * in_dist * 2"]
+              if self.cfg.io_layout == "fourstep_hermitian_row" else []),
             f"    in_base = outer * in_dist + {row}" +
             (f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""),
             f"    out_base = outer * out_dist + {row}",
@@ -263,13 +265,22 @@ class _LeafIO:
             return
         if cfg.io_layout == "fourstep_hermitian_row":
             n = spec.n1 * spec.n2
-            outer = "" if spec.single_outer_batch else "outer * in_dist + "
+            pointer = "in_ptr" if spec.single_outer_batch else "hermitian_ptr"
+            row = f"{self.row}.to(tl.int32)" if 2 * n < (1 << 31) else self.row
             lines.extend([
-                f"    {tmp}_k = {self.row} + ({index}) * {spec.n2}",
+                f"    {tmp}_k = {row} + ({index}) * {spec.n2}",
                 f"    {tmp}_reflect = {tmp}_k > {n // 2}",
             ])
-            idx = f"{outer}tl.where({tmp}_reflect, {n} - {tmp}_k, {tmp}_k)"
-            lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
+            idx = f"tl.where({tmp}_reflect, {n} - {tmp}_k, {tmp}_k)"
+            if spec.aligned_complex_edge:
+                offset = f"({idx}) * 2"
+                lines.append(
+                    f"    {r}, {i} = tl.split(tl.load({pointer} + tl.join({offset}, {offset} + 1), "
+                    f"mask=tl.join({mask}, {mask}), other=0.0))"
+                )
+            else:
+                kwargs["ptr_expr"] = pointer
+                lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
             edge = f"({tmp}_k == 0)" + (f" | ({tmp}_k == {n // 2})" if n % 2 == 0 else "")
             lines.append(f"    {i} = tl.where({edge}, 0.0, tl.where({tmp}_reflect, -{i}, {i}))")
             return
@@ -368,6 +379,12 @@ class _LeafIO:
             i = "_hermitian_i"
 
         def store_pair(offset: str, valid: str, real: str, imag: str) -> None:
+            if spec.aligned_complex_edge and cfg.io_layout == "fourstep_r2c_col":
+                lines.append(
+                    f"    tl.store(out_ptr + tl.join(({offset}) * 2, ({offset}) * 2 + 1), "
+                    f"tl.join({real}, {imag}), mask=tl.join({valid}, {valid}))"
+                )
+                return
             lines.extend(emit_complex_store(
                 "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
                 idx_expr=offset, mask_expr=valid, r_expr=real, i_expr=imag, tmp_prefix=tmp,
@@ -2096,6 +2113,8 @@ def generate_kernel(
     if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
         outer_tag = "_one_outer" if spec.single_outer_batch else ""
         alignment_tag = "_unaligned" if spec.packed_fourstep_axis else ""
+        if spec.aligned_complex_edge:
+            alignment_tag = "_aligned"
         fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"
         body = body.replace(f"def {kernel_name}(", f"def {fused_name}(", 1)
         kernel_name = fused_name
@@ -2115,7 +2134,11 @@ def generate_kernel(
     )
     signature = ",".join(
         ("*fp64" if spec.dtype == "complex128" else "*fp32")
-        if unaligned_chunk and p in ("in_ptr", "out_ptr") else arg_signature(p, spec)
+        if unaligned_chunk and p in ("in_ptr", "out_ptr")
+        and not (spec.aligned_complex_edge and (
+            (p == "in_ptr" and cfg.io_layout == "fourstep_hermitian_row")
+            or (p == "out_ptr" and cfg.io_layout == "fourstep_r2c_col")
+        )) else arg_signature(p, spec)
         for p in params
     )
     requires_root_table = "roots_ptr" in params

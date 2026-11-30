@@ -699,11 +699,12 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                       V2CompiledKernel row, V2CompiledKernel col,
                       DeviceAllocation row_roots, DeviceAllocation col_roots,
                       DeviceAllocation row_twiddles, FourStepIO io,
-                      std::optional<PackedBoundary> boundary)
+                      std::optional<PackedBoundary> boundary, std::optional<V2CompiledKernel> aligned_edge)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
-        row_twiddles_(std::move(row_twiddles)), io_(io), boundary_(std::move(boundary)) {
+        row_twiddles_(std::move(row_twiddles)), io_(io),
+        boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)) {
     int64_t grid_x = std::max(ceil_div(n2_, row_.kernel->batch_per_block),
                               ceil_div(n1_, col_.kernel->batch_per_block));
     if (boundary_) {
@@ -788,8 +789,12 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                    adaptor::DevicePtr scratch, adaptor::DevicePtr output,
                    int64_t in_dist, int64_t out_dist, int64_t count) const {
     const int64_t n = n1_ * n2_;
-    launch_leaf(row_, row_roots_, stream, input, scratch, n2_, in_dist, n, count, row_twiddles_.get());
-    launch_leaf(col_, col_roots_, stream, scratch, output, n1_, n, out_dist, count);
+    const auto &row = aligned_edge_ && io_ == FourStepIO::RealInverse && input % 16 == 0
+                          ? *aligned_edge_ : row_;
+    const auto &col = aligned_edge_ && io_ == FourStepIO::RealForward && output % 16 == 0
+                          ? *aligned_edge_ : col_;
+    launch_leaf(row, row_roots_, stream, input, scratch, n2_, in_dist, n, count, row_twiddles_.get());
+    launch_leaf(col, col_roots_, stream, scratch, output, n1_, n, out_dist, count);
   }
 
   int64_t n1_;
@@ -803,6 +808,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   DeviceAllocation row_twiddles_;
   FourStepIO io_;
   std::optional<PackedBoundary> boundary_;
+  std::optional<V2CompiledKernel> aligned_edge_;
   int64_t chunk_;
   StreamWorkspace<2> workspace_;
 };
@@ -1637,13 +1643,13 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
     bool packed = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   const bool single_outer_batch = batch == 1 && dtype == "complex128";
-  auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget) {
+  auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget, bool aligned = false) {
     return compile_v2_kernel({{"kind", "leaf_c2c"}, {"length", length},
                               {"direction", direction}, {"dtype", dtype},
                               {"factors", factorize_v2(length)}, {"n1", n1}, {"n2", n2},
                               {"io_layout", layout}, {"batch_hint", batch * inner},
                               {"single_outer_batch", single_outer_batch},
-                              {"packed_fourstep_axis", packed},
+                              {"packed_fourstep_axis", packed}, {"aligned_complex_edge", aligned},
                               {"cooperative_register_budget", budget}},
                              device_arch, V2Mode::Slice2);
   };
@@ -1653,6 +1659,11 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   const char *col_layout = direct ? (inverse ? "fourstep_c2r_col" : "fourstep_r2c_col") : "fourstep_col";
   auto row = compile_axis(n1, n2, row_layout, row_budget);
   auto col = compile_axis(n2, n1, col_layout, col_budget);
+  std::optional<V2CompiledKernel> aligned_edge;
+  if (direct && dtype == "complex128") {
+    aligned_edge = inverse ? compile_axis(n1, n2, row_layout, row_budget, true)
+                           : compile_axis(n2, n1, col_layout, col_budget, true);
+  }
   DeviceAllocation row_roots, col_roots, row_twiddles;
   if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype);
   if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype);
@@ -1677,7 +1688,8 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   }
   return std::make_shared<V2FusedFourStepNode>(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
-      std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary));
+      std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary),
+      std::move(aligned_edge));
 }
 
 FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
@@ -1708,7 +1720,7 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
   const auto wave_width = device.value("warp_size", int64_t{32});
   const auto register_bytes = device.value("register_file_bytes_per_thread", int64_t{128});
   if (elem_bytes != 16 || wave_width < 64 || split.row_register_budget != 0 ||
-      register_bytes <= 0 || !sparse || binary) return split;
+      register_bytes <= 0 || !sparse) return split;
 
   const auto row = cooperative_axis_cost(split.row, split.row, 32);
   const auto col = cooperative_axis_cost(split.col, split.col, 32);
@@ -1739,6 +1751,17 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
 
   const auto io = inverse ? FourStepIO::RealInverse : FourStepIO::RealForward;
   const std::string direction = inverse ? "inverse" : "forward";
+  const auto device = json::parse(adaptor::device_capabilities_json());
+  // One small tile per execution lane group approximates the work that
+  // can complete for less than another kernel dispatch.
+  const int64_t launch_latency_elements =
+      8 * device.value("warp_size", int64_t{32}) *
+      device.value("multiprocessor_count", int64_t{1});
+  const bool launch_bound = desc.batch <= launch_latency_elements / n;
+  if (launch_bound) {
+    const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
+    if (split.row != 0) return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io);
+  }
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto split = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
     if (split.row != 0) {
