@@ -246,7 +246,7 @@ class _LeafIO:
         if cfg.io_layout == "fourstep_real_row" or cfg.real_boundary == "packed_r2c_direct":
             lines.extend([
                 f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
-                f"    {i} = tl.zeros((), dtype={spec.real_dtype_str})",
+                f"    {i} = tl.zeros(({mask}).shape, dtype={spec.real_dtype_str})",
             ])
             return
         if cfg.real_boundary == "packed_r2c":
@@ -275,8 +275,8 @@ class _LeafIO:
             if spec.aligned_complex_edge:
                 offset = f"({idx}) * 2"
                 lines.append(
-                    f"    {r}, {i} = tl.split(tl.load({pointer} + tl.join({offset}, {offset} + 1), "
-                    f"mask=tl.join({mask}, {mask}), other=0.0))"
+                    f"    {r}, {i} = tl.split(tl.load({pointer} + tl.expand_dims({offset}, -1) "
+                    f"+ tl.arange(0, 2), mask=tl.expand_dims({mask}, -1), other=0.0))"
                 )
             else:
                 kwargs["ptr_expr"] = pointer
@@ -381,8 +381,8 @@ class _LeafIO:
         def store_pair(offset: str, valid: str, real: str, imag: str) -> None:
             if spec.aligned_complex_edge and cfg.io_layout == "fourstep_r2c_col":
                 lines.append(
-                    f"    tl.store(out_ptr + tl.join(({offset}) * 2, ({offset}) * 2 + 1), "
-                    f"tl.join({real}, {imag}), mask=tl.join({valid}, {valid}))"
+                    f"    tl.store(out_ptr + tl.expand_dims(({offset}) * 2, -1) + tl.arange(0, 2), "
+                    f"tl.join({real}, {imag}), mask=tl.expand_dims({valid}, -1))"
                 )
                 return
             lines.extend(emit_complex_store(

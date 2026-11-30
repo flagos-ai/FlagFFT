@@ -330,6 +330,11 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
         t = _to_tensor(x)
         return _SimTensor(list(t.data), tuple(shape), t.dtype)
 
+    def _expand_dims(x: Any, axis: int) -> _SimTensor:
+        t = _to_tensor(x)
+        axis %= len(t.shape) + 1
+        return _reshape(t, t.shape[:axis] + (1,) + t.shape[axis:])
+
     def _permute(x: Any, order: tuple[int, ...]) -> _SimTensor:
         t = _to_tensor(x)
         new_shape = tuple(t.shape[i] for i in order)
@@ -459,6 +464,7 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
 
     tl_mod.broadcast_to = _broadcast_to
     tl_mod.reshape = _reshape
+    tl_mod.expand_dims = _expand_dims
     tl_mod.permute = _permute
     tl_mod.trans = _trans
     tl_mod.split = _split
@@ -1569,7 +1575,7 @@ class TestV2Slice2Numerical(unittest.TestCase):
 
     def test_direct_real_fourstep_edges(self):
         caps = HardwareCapabilities(supports_tle_smem=True)
-        for n1, n2 in ((5, 7), (8, 9), (209, 221)):
+        for n1, n2, fold in ((5, 7, False), (8, 9, True), (7, 8, True), (209, 221, False)):
             n = n1 * n2
             half = n // 2 + 1
             for direction, row_layout, col_layout in (
@@ -1590,8 +1596,15 @@ class TestV2Slice2Numerical(unittest.TestCase):
                         (n1, n2, row_layout, src, scratch, in_dist, n),
                         (n2, n1, col_layout, scratch, dst, n, out_dist),
                     ):
-                        spec = TransformSpec("leaf_c2c", length, direction, "complex128",
-                                             n1=n1, n2=n2, io_layout=layout, batch_hint=count)
+                        fold_rows = fold and layout == "fourstep_hermitian_row"
+                        if fold_rows:
+                            count = n2 // 2 + 1
+                        spec = TransformSpec(
+                            "leaf_c2c", length, direction, "complex128",
+                            n1=n1, n2=n2, io_layout=layout, batch_hint=count,
+                            aligned_complex_edge=fold and layout in ("fourstep_hermitian_row", "fourstep_r2c_col"),
+                            fold_hermitian_rows=fold_rows,
+                        )
                         artifact = generate_kernel(spec, select_config(caps, spec), caps)
                         self.assertNotIn("tl.sin(", artifact.source)
                         self.assertNotIn("tl.cos(", artifact.source)

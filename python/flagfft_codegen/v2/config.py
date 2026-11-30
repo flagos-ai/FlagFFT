@@ -248,6 +248,12 @@ class TransformSpec:
             self.io_layout == "contiguous" or not 0 < 2 * self.n1 * self.n2 < (1 << 31)
         ):
             raise ValueError("single outer batch requires a bounded FourStep tile")
+        if self.aligned_complex_edge and (
+            self.dtype != "complex128" or self.io_layout not in ("fourstep_hermitian_row", "fourstep_r2c_col")
+        ):
+            raise ValueError("aligned complex edge requires a direct FP64 spectrum layout")
+        if self.fold_hermitian_rows and self.io_layout != "fourstep_hermitian_row":
+            raise ValueError("Hermitian row folding requires a direct inverse FourStep")
         if self.cooperative_register_budget < 0:
             raise ValueError("the cooperative register budget must be nonnegative")
         if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
@@ -652,7 +658,7 @@ def _select_fused_cooperative(
         max_pack = min(max_pack, next_power_of_two(other))
         grid_pack = max(1, spec.batch_hint // max(1, caps.multiprocessor_count // 2))
         if (spec.packed_fourstep_axis and spec.dtype == "complex128" and spec.single_outer_batch
-                and max(factors) * spec.complex_bytes > register_budget
+                and 2 * max(factors) * spec.complex_bytes > 3 * register_budget
                 and (caps.warp_size >= 64 or not is_power_of_two(spec.length))
                 and other >= caps.multiprocessor_count):
             # Give register-heavy sparse transforms more independent CTAs.

@@ -31,6 +31,7 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <sys/file.h>
 #include <tuple>
 #include <type_traits>
@@ -776,6 +777,8 @@ class V2FusedFourStepNode final : public CompiledRawNode {
         << ", input=j1*n2+j2, scratch=k1*n2+j2, output=k2*n1+k1"
         << ", row=[" << row_.describe() << "], col=[" << col_.describe() << "]";
     if (boundary_) oss << ", boundary=[" << boundary_->kernel.describe() << "]";
+    if (aligned_edge_) oss << ", aligned_edge=" << aligned_edge_->kernel->kernel_name;
+    if (row_count_ != n2_) oss << ", hermitian_rows=" << row_count_;
     oss << ", batch_chunk=" << chunk_
         << ", workspace_bytes=" << chunk_ * bytes_per_batch()
         << ", launches_per_chunk=" << launches << ", launches=" << launches * ceil_div(batch_, chunk_) << ")";
@@ -1734,10 +1737,11 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
   const auto row = cooperative_axis_cost(split.row, split.row, 32);
   const auto col = cooperative_axis_cost(split.col, split.col, 32);
   const int64_t limit = std::clamp(2 * register_bytes / elem_bytes, int64_t{2}, int64_t{32});
+  const bool low_row = cooperative_axis_cost(split.row, split.row, limit).stages < kMaxPower2LeafLength;
+  const bool low_col = cooperative_axis_cost(split.col, split.col, limit).stages < kMaxPower2LeafLength;
   const int64_t widest = std::max(row.largest_radix, col.largest_radix);
   if (widest * elem_bytes > 3 * register_bytes &&
-      cooperative_axis_cost(split.row, split.row, limit).stages < kMaxPower2LeafLength &&
-      cooperative_axis_cost(split.col, split.col, limit).stages < kMaxPower2LeafLength) {
+      low_row && low_col) {
     // Smaller codelets keep the live FP64 values within each wide wave's
     // register budget. The independent axes can retain the same split.
     split.row_register_budget = register_bytes / 2;
@@ -1746,6 +1750,9 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
              row.largest_radix * elem_bytes <= 3 * register_bytes) {
     // Allow the row to reuse its table anchors without changing the column.
     split.row_register_budget = 3 * register_bytes / 4;
+  }
+  if (low_col && col.largest_radix * elem_bytes > 3 * register_bytes) {
+    split.col_register_budget = register_bytes / 2;
   }
   return split;
 }
