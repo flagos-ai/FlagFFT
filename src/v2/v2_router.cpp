@@ -36,10 +36,6 @@
 #include <unistd.h>
 #include <unordered_map>
 
-#if defined(BACKEND_MACA)
-#include "triton_jit/jit_utils.h"
-#endif
-
 namespace flagfft::v2 {
 namespace {
 
@@ -357,10 +353,6 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
       << " --device-json " << shell_quote(device_json)
       << " --out-dir " << shell_quote(out_dir.string())
       << " --mode " << shell_quote(mode_str);
-#if defined(BACKEND_MACA)
-  cmd << " --compile-script "
-      << shell_quote((triton_jit::get_script_dir() / "standalone_compile.py").string());
-#endif
 
   const std::string stdout_json = run_capture_stdout(cmd.str());
   const json meta = json::parse(stdout_json);
@@ -374,11 +366,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   kernel->warp_size = meta.at("warp_size").get<int64_t>();
   kernel->batch_per_block = meta.at("batch_per_block").get<int64_t>();
   kernel->profile_id = meta.at("profile_id").get<std::string>();
-#if defined(BACKEND_MACA)
-  if (meta.contains("binary_dir")) {
-    kernel->binary_dir = meta.at("binary_dir").get<std::string>();
-  }
-#endif
+  kernel->binary_dir = meta.value("binary_dir", std::string{});
   kernel->compile();
 
   const json &cfg = meta.at("config");

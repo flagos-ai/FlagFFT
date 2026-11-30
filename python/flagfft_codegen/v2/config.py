@@ -907,7 +907,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     wave_radix=radix,
                 )
 
-        # 2. Register-tiled power-of-two DIF / DIT (unifies MACA DIF + portable CT)
+        # 2. Register-tiled power-of-two DIF / DIT
         if is_power_of_two(spec.length) and 2 <= spec.length <= MAX_POWER2_LEAF_LENGTH:
             # Radix-4 DIF reduces twiddle operations and works cleanly for
             # larger transforms and FP64 where register pressure dominates.

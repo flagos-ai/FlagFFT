@@ -604,6 +604,12 @@ class TestV2ArchitectureGates(unittest.TestCase):
                         self.FORBIDDEN_VENDOR_LITERALS,
                         f"forbidden vendor literal {node.value!r} in {py_file.name}:{node.lineno}",
                     )
+        for cpp_file in sorted((REPO_ROOT / "src" / "v2").glob("*")):
+            if cpp_file.suffix in (".cpp", ".hpp"):
+                self.assertNotRegex(
+                    cpp_file.read_text(),
+                    r"(?m)^\s*#\s*(?:if|elif)[^\n]*\b(?:FLAGFFT_)?BACKEND_[A-Z0-9_]+\b",
+                )
 
     def _assert_triton_source_hygiene(self, source: str, cfg: OptimizationConfig) -> None:
         tree = ast.parse(source)
@@ -701,6 +707,27 @@ class TestV2ArchitectureGates(unittest.TestCase):
             self.assertNotEqual(Path(first["module_path"]).parent, Path(second["module_path"]).parent)
             stored = json.loads(Path(first["module_path"]).with_suffix(".json").read_text())
             self.assertEqual(stored["num_stages"], 1)
+
+    def test_cli_uses_the_standalone_compilation_capability(self) -> None:
+        from flagfft_codegen.v2 import cli
+
+        with tempfile.TemporaryDirectory() as tmp:
+            for backend, explicit, expected in (
+                ("future_gpu", "", None),
+                ("maca", "", "/bundled/compiler.py"),
+                ("maca", "/chosen/compiler.py", "/chosen/compiler.py"),
+            ):
+                with self.subTest(backend=backend, explicit=explicit), patch.object(
+                    cli, "_bundled_compile_script", return_value="/bundled/compiler.py"
+                ) as bundled, patch.object(cli, "emit_v2_artifact", return_value={}) as emit:
+                    cli.main([
+                        "--spec-json", json.dumps({"kind": "leaf_c2c", "length": 16}),
+                        "--device-json", json.dumps({"backend": backend}),
+                        "--out-dir", tmp,
+                        "--compile-script", explicit,
+                    ])
+                    self.assertEqual(emit.call_args.kwargs["compile_script"], expected)
+                    self.assertEqual(bundled.called, expected == "/bundled/compiler.py")
 
     def test_complex128_phase_cast_precedes_float_multiplication(self) -> None:
         caps = HardwareCapabilities()

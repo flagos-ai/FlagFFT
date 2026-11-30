@@ -143,6 +143,17 @@ def emit_v2_artifact(
     return metadata
 
 
+def _bundled_compile_script() -> str:
+    repo = Path(__file__).resolve().parents[3]
+    script = repo / "deps" / "libtriton_jit" / "scripts" / "standalone_compile.py"
+    if script.is_file():
+        return str(script)
+    installed = importlib.util.find_spec("standalone_compile")
+    if installed is not None and installed.origin is not None:
+        return installed.origin
+    raise RuntimeError("the target requires the bundled standalone compiler")
+
+
 def main(argv: list[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description="FlagFFT V2 unified Triton code generator")
     parser.add_argument("--spec-json", required=True, help="JSON TransformSpec payload")
@@ -160,6 +171,9 @@ def main(argv: list[str] | None = None) -> None:
     device = json.loads(args.device_json)
     caps = capabilities_from_device(device)
     overrides = json.loads(args.overrides_json) if args.overrides_json else None
+    compile_script = args.compile_script or None
+    if compile_script is None and caps.standalone_compile_backend:
+        compile_script = _bundled_compile_script()
 
     metadata = emit_v2_artifact(
         spec=spec,
@@ -167,7 +181,7 @@ def main(argv: list[str] | None = None) -> None:
         out_dir=args.out_dir,
         mode=args.mode,
         overrides=overrides,
-        compile_script=args.compile_script or None,
+        compile_script=compile_script,
     )
     print(json.dumps(metadata, sort_keys=True))
 
