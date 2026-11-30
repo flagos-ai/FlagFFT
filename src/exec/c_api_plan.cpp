@@ -16,10 +16,9 @@
 
 #include "adaptor/adaptor.h"
 #include "c_api_internal.hpp"
-#include "flagfft/tune_json.hpp"
 #include "flagfft/maca_tail_policy.hpp"
+#include "flagfft/tune_json.hpp"
 #include "plan/rader_utils.hpp"
-
 
 namespace flagfft {
 namespace {
@@ -58,7 +57,6 @@ namespace {
     }
     return builder.build(request.requested_n, request);
   }
-
 
 }  // namespace
 
@@ -117,8 +115,7 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
       //   Col: C2C along n0 (batch*half_n1), row: C2C along n1 (batch*n0)
       // Both use "forward" for R2C, "inverse" for C2R
 
-      auto make_axis_request = [&](const FlagFFTPlanDesc &axis_desc,
-                                   const std::string &direction) {
+      auto make_axis_request = [&](const FlagFFTPlanDesc &axis_desc, const std::string &direction) {
         FFTRequest request = request_from_desc(axis_desc, direction, plan->desc.rank);
         // Preserve the parent real-transform kind for child axes whose
         // descriptors are C2C. The marker guides plan selection; the axis
@@ -357,20 +354,15 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
       }
       const char *graph_override = performance_env("FLAGFFT_HCU_3D_GRAPH");
       const char *large_graph_override = performance_env("FLAGFFT_HCU_3D_GRAPH_LARGE");
-      const int64_t graph_max_elements = large_graph_override != nullptr &&
-                                          std::string(large_graph_override) == "1"
-                                              ? 4 * 1024 * 1024
-                                              : 64 * 64 * 64;
-      const bool real_transform = plan->desc.type == FLAGFFT_R2C ||
-                                  plan->desc.type == FLAGFFT_D2Z ||
-                                  plan->desc.type == FLAGFFT_C2R ||
-                                  plan->desc.type == FLAGFFT_Z2D;
-      const bool hcu_prime_real_graph =
-          plan->executable.forward_request.device_type == "hcu" && real_transform &&
-          plan->desc.batch == 1 && three_dim->n0 == 16 && three_dim->n1 == 997 &&
-          three_dim->n2 == 64;
-      const int64_t total_elements =
-          plan->desc.batch * three_dim->n0 * three_dim->n1 * three_dim->n2;
+      const int64_t graph_max_elements =
+          large_graph_override != nullptr && std::string(large_graph_override) == "1" ? 4 * 1024 * 1024
+                                                                                      : 64 * 64 * 64;
+      const bool real_transform = plan->desc.type == FLAGFFT_R2C || plan->desc.type == FLAGFFT_D2Z ||
+                                  plan->desc.type == FLAGFFT_C2R || plan->desc.type == FLAGFFT_Z2D;
+      const bool hcu_prime_real_graph = plan->executable.forward_request.device_type == "hcu" &&
+                                        real_transform && plan->desc.batch == 1 && three_dim->n0 == 16 &&
+                                        three_dim->n1 == 997 && three_dim->n2 == 64;
+      const int64_t total_elements = plan->desc.batch * three_dim->n0 * three_dim->n1 * three_dim->n2;
       const bool graph_allowed = plan->executable.forward_request.device_type == "hcu" &&
                                  (total_elements <= graph_max_elements || hcu_prime_real_graph) &&
                                  std::getenv("FLAGFFT_PROFILE_KERNELS") == nullptr &&
@@ -404,16 +396,15 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     }
     const auto &multid_request = plan->executable.forward_request;
     const bool real_multid = plan->desc.type == FLAGFFT_R2C || plan->desc.type == FLAGFFT_D2Z ||
-                            plan->desc.type == FLAGFFT_C2R || plan->desc.type == FLAGFFT_Z2D;
+                             plan->desc.type == FLAGFFT_C2R || plan->desc.type == FLAGFFT_Z2D;
     const char *cuda_graph = std::getenv("FLAGFFT_CUDA_MULTID_GRAPH");
     const char *cuda_1d_graph = std::getenv("FLAGFFT_CUDA_1D_GRAPH");
     const bool graph_requested =
-        ((is_3d || (is_2d && real_multid)) &&
-         (cuda_graph == nullptr || std::string(cuda_graph) == "1")) ||
+        ((is_3d || (is_2d && real_multid)) && (cuda_graph == nullptr || std::string(cuda_graph) == "1")) ||
         (is_2d && !real_multid && cuda_graph != nullptr && std::string(cuda_graph) == "1") ||
         (!is_2d && !is_3d && cuda_1d_graph != nullptr && std::string(cuda_1d_graph) == "1");
-    if (multid_request.device_type == "cuda" && multid_request.device_arch == "sm_80" &&
-        graph_requested && std::getenv("FLAGFFT_PROFILE_KERNELS") == nullptr) {
+    if (multid_request.device_type == "cuda" && multid_request.device_arch == "sm_80" && graph_requested &&
+        std::getenv("FLAGFFT_PROFILE_KERNELS") == nullptr) {
       if (plan->executable.forward) {
         plan->executable.forward = std::make_shared<CompiledRawGraphNode>(plan->executable.forward);
       }
@@ -436,27 +427,25 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     }
     const auto &request = plan->executable.forward_request;
     const auto kind = plan->executable.root->kind;
-    const bool multi_launch_1d = !is_2d && !is_3d &&
+    const bool multi_launch_1d =
+        !is_2d && !is_3d &&
         (kind == PlanNodeKind::FourStep || kind == PlanNodeKind::Bluestein || kind == PlanNodeKind::Rader);
     const bool real_2d = is_2d && (plan->desc.type == FLAGFFT_R2C || plan->desc.type == FLAGFFT_C2R);
-    const bool real_1d = !is_2d && !is_3d &&
-        (plan->desc.type == FLAGFFT_R2C || plan->desc.type == FLAGFFT_C2R);
+    const bool real_1d =
+        !is_2d && !is_3d && (plan->desc.type == FLAGFFT_R2C || plan->desc.type == FLAGFFT_C2R);
     // Qualified with compact real rows at three input scales and a separate
     // mixed-radix/batch-tail case. Large and degenerate axes keep direct
     // execution unless graph replay is explicitly requested.
-    const bool small_real_2d = real_2d &&
-        plan->desc.n[0] >= 16 && plan->desc.n[0] <= 256 &&
-        plan->desc.n[1] >= 16 && plan->desc.n[1] <= 256;
-    if (request.device_type == "ix" && request.device_arch == "71" &&
-        request.input_dtype == "complex64" && request.output_dtype == "complex64" &&
-        (multi_launch_1d || real_1d || real_2d || is_3d)) {
+    const bool small_real_2d = real_2d && plan->desc.n[0] >= 16 && plan->desc.n[0] <= 256 &&
+                               plan->desc.n[1] >= 16 && plan->desc.n[1] <= 256;
+    if (request.device_type == "ix" && request.device_arch == "71" && request.input_dtype == "complex64" &&
+        request.output_dtype == "complex64" && (multi_launch_1d || real_1d || real_2d || is_3d)) {
       const char *setting = std::getenv("FLAGFFT_IX_PLAN_GRAPH");
       if (setting && std::string(setting) != "0" && std::string(setting) != "1") {
         throw std::runtime_error("FLAGFFT_IX_PLAN_GRAPH must be 0 or 1");
       }
       const bool enable_graph = setting ? std::string(setting) == "1" : small_real_2d;
-      if (enable_graph &&
-          std::getenv("FLAGFFT_PROFILE_KERNELS") == nullptr) {
+      if (enable_graph && std::getenv("FLAGFFT_PROFILE_KERNELS") == nullptr) {
         if (plan->executable.forward) {
           plan->executable.forward = std::make_shared<CompiledRawGraphNode>(plan->executable.forward);
         }

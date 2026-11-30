@@ -73,8 +73,10 @@ KernelKey KernelKey::fused_16_real_cube(std::string target, std::string directio
   return key;
 }
 
-KernelKey KernelKey::fused_32_column(std::string target, std::string direction,
-                                      std::string dtype, int64_t columns) {
+KernelKey KernelKey::fused_32_column(std::string target,
+                                     std::string direction,
+                                     std::string dtype,
+                                     int64_t columns) {
   KernelKey key;
   key.kind = KernelKind::Fused32Column;
   key.target = std::move(target);
@@ -84,8 +86,8 @@ KernelKey KernelKey::fused_32_column(std::string target, std::string direction,
   return key;
 }
 
-KernelKey KernelKey::fused_2d(std::string target, std::string direction,
-                             std::string dtype, int64_t length, bool transpose_output) {
+KernelKey KernelKey::fused_2d(
+    std::string target, std::string direction, std::string dtype, int64_t length, bool transpose_output) {
   KernelKey key;
   key.kind = KernelKind::Fused2D;
   key.target = std::move(target);
@@ -291,37 +293,65 @@ KernelKey KernelKey::leaf_rader_full(std::string target,
                                      int64_t num_warps,
                                      std::vector<int64_t> generic_radices,
                                      int64_t smem_size) {
-  KernelKey key = KernelKey::leaf(std::move(target), std::move(direction), std::move(dtype),
-                                  length, std::move(factors), lanes, num_warps,
-                                  std::move(generic_radices), smem_size);
+  KernelKey key = KernelKey::leaf(std::move(target),
+                                  std::move(direction),
+                                  std::move(dtype),
+                                  length,
+                                  std::move(factors),
+                                  lanes,
+                                  num_warps,
+                                  std::move(generic_radices),
+                                  smem_size);
   key.kind = KernelKind::LeafRaderFull;
   key.rader_n = prime_n;
   key.rader_m = length;
   return key;
 }
 
-KernelKey KernelKey::leaf_rader_prepare(std::string target, std::string direction,
-                                        std::string dtype, int64_t prime_n, int64_t length,
-                                        std::vector<int64_t> factors, int64_t lanes,
-                                        int64_t num_warps, std::vector<int64_t> generic_radices,
+KernelKey KernelKey::leaf_rader_prepare(std::string target,
+                                        std::string direction,
+                                        std::string dtype,
+                                        int64_t prime_n,
+                                        int64_t length,
+                                        std::vector<int64_t> factors,
+                                        int64_t lanes,
+                                        int64_t num_warps,
+                                        std::vector<int64_t> generic_radices,
                                         int64_t smem_size) {
-  KernelKey key = KernelKey::leaf_rader_full(std::move(target), std::move(direction),
-                                             std::move(dtype), prime_n, length,
-                                             std::move(factors), lanes, num_warps,
-                                             std::move(generic_radices), smem_size);
+  KernelKey key = KernelKey::leaf_rader_full(std::move(target),
+                                             std::move(direction),
+                                             std::move(dtype),
+                                             prime_n,
+                                             length,
+                                             std::move(factors),
+                                             lanes,
+                                             num_warps,
+                                             std::move(generic_radices),
+                                             smem_size);
   key.kind = KernelKind::LeafRaderPrepare;
   return key;
 }
 
-KernelKey KernelKey::leaf_rader_finish(std::string target, std::string direction,
-                                       std::string dtype, int64_t prime_n, int64_t length,
-                                       std::vector<int64_t> factors, int64_t lanes,
-                                       int64_t num_warps, std::vector<int64_t> generic_radices,
+KernelKey KernelKey::leaf_rader_finish(std::string target,
+                                       std::string direction,
+                                       std::string dtype,
+                                       int64_t prime_n,
+                                       int64_t length,
+                                       std::vector<int64_t> factors,
+                                       int64_t lanes,
+                                       int64_t num_warps,
+                                       std::vector<int64_t> generic_radices,
                                        int64_t smem_size) {
-  KernelKey key = KernelKey::leaf_rader_full(std::move(target), std::move(direction),
-                                             std::move(dtype), prime_n, length,
-                                             std::move(factors), lanes, num_warps,
-                                             std::move(generic_radices), smem_size);
+  KernelKey key = KernelKey::leaf_rader_full(std::move(target),
+                                             std::move(direction),
+                                             std::move(dtype),
+                                             prime_n,
+                                             length,
+                                             std::move(factors),
+                                             lanes,
+                                             num_warps,
+                                             std::move(generic_radices),
+                                             smem_size);
   key.kind = KernelKind::LeafRaderFinish;
   return key;
 }
@@ -685,9 +715,8 @@ KernelKey KernelKey::twiddle_reshape_pack(std::string target, std::string dtype,
   return key;
 }
 
-KernelKey KernelKey::npu_grouped_fft64(std::string target, std::string direction,
-                                       int64_t group, int64_t stride, int64_t mode,
-                                       int64_t length) {
+KernelKey KernelKey::npu_grouped_fft64(
+    std::string target, std::string direction, int64_t group, int64_t stride, int64_t mode, int64_t length) {
   KernelKey key;
   key.kind = KernelKind::NpuGroupedFFT64;
   key.target = std::move(target);
@@ -783,16 +812,13 @@ bool KernelKey::operator==(const KernelKey &other) const {
          transpose3d_n0 == other.transpose3d_n0 && transpose3d_n1 == other.transpose3d_n1 &&
          transpose3d_n2 == other.transpose3d_n2 && transpose3d_order == other.transpose3d_order &&
          fused_plane_n0 == other.fused_plane_n0 && fused_plane_n1 == other.fused_plane_n1 &&
-         fused_plane_middle == other.fused_plane_middle &&
-         perm_form == other.perm_form && permutation_span == other.permutation_span &&
-         permutation_batch == other.permutation_batch &&
-         ix_warp_fft_pack == other.ix_warp_fft_pack &&
-         npu_portable_leaf == other.npu_portable_leaf &&
-         npu_batch_pack == other.npu_batch_pack &&
-         hcu_full_smem == other.hcu_full_smem &&
+         fused_plane_middle == other.fused_plane_middle && perm_form == other.perm_form &&
+         permutation_span == other.permutation_span && permutation_batch == other.permutation_batch &&
+         ix_warp_fft_pack == other.ix_warp_fft_pack && npu_portable_leaf == other.npu_portable_leaf &&
+         npu_batch_pack == other.npu_batch_pack && hcu_full_smem == other.hcu_full_smem &&
          hcu_3d_middle_batch_pack == other.hcu_3d_middle_batch_pack &&
-         hcu_packed_max_pack == other.hcu_packed_max_pack &&
-         cuda_permute_span == other.cuda_permute_span && cuda_permute_batch == other.cuda_permute_batch;
+         hcu_packed_max_pack == other.hcu_packed_max_pack && cuda_permute_span == other.cuda_permute_span &&
+         cuda_permute_batch == other.cuda_permute_batch;
 }
 
 std::string KernelKey::repr() const {
@@ -811,14 +837,12 @@ std::string KernelKey::repr() const {
       << ";reshape_n2=" << reshape_n2 << ";transpose3d_n0=" << transpose3d_n0
       << ";transpose3d_n1=" << transpose3d_n1 << ";transpose3d_n2=" << transpose3d_n2
       << ";fused_plane_n0=" << fused_plane_n0 << ";fused_plane_n1=" << fused_plane_n1
-      << ";fused_plane_middle=" << fused_plane_middle
-      << ";order=" << transpose3d_order << ";perm_form=" << perm_form
-      << ";npu_portable_leaf=" << npu_portable_leaf
-      << ";npu_batch_pack=" << npu_batch_pack
-      << ";hcu_full_smem=" << hcu_full_smem
+      << ";fused_plane_middle=" << fused_plane_middle << ";order=" << transpose3d_order
+      << ";perm_form=" << perm_form << ";npu_portable_leaf=" << npu_portable_leaf
+      << ";npu_batch_pack=" << npu_batch_pack << ";hcu_full_smem=" << hcu_full_smem
       << ";hcu_3d_middle_batch_pack=" << hcu_3d_middle_batch_pack
-      << ";hcu_packed_max_pack=" << hcu_packed_max_pack
-      << ";cuda_permute_span=" << cuda_permute_span << ";cuda_permute_batch=" << cuda_permute_batch;
+      << ";hcu_packed_max_pack=" << hcu_packed_max_pack << ";cuda_permute_span=" << cuda_permute_span
+      << ";cuda_permute_batch=" << cuda_permute_batch;
   if (permutation_span > 0) out << ";permutation_span=" << permutation_span;
   if (permutation_batch > 0) out << ";permutation_batch=" << permutation_batch;
   if (ix_warp_fft_pack > 0) out << ";ix_warp_fft_pack=" << ix_warp_fft_pack;

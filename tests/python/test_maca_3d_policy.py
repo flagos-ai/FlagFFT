@@ -29,8 +29,13 @@ def test_maca_3d_packing_scope_and_override(monkeypatch):
         monkeypatch.delenv(name, raising=False)
     profile = set_profile(
         BackendProfile.from_device(
-            {"backend": "maca", "device_arch": "102", "warp_size": 64,
-             "max_threads_per_block": 512, "max_dynamic_shared_memory": 65536}
+            {
+                "backend": "maca",
+                "device_arch": "102",
+                "warp_size": 64,
+                "max_threads_per_block": 512,
+                "max_dynamic_shared_memory": 65536,
+            }
         )
     )
     short = LeafPlan(64, (4, 4, 4), 1, 16, 2, (), 64, dtype="complex64")
@@ -73,7 +78,9 @@ def test_maca_3d_packing_scope_and_override(monkeypatch):
                 except ValueError as error:
                     assert "must be 1, 2, 4 or 8" in str(error)
                 else:
-                    raise AssertionError("unsupported MACA 32-point FP64 pack was accepted")
+                    raise AssertionError(
+                        "unsupported MACA 32-point FP64 pack was accepted"
+                    )
             finally:
                 reset_maca_3d_c2c32_single_cube(single_cube)
             monkeypatch.delenv("FLAGFFT_MACA_3D_N32_FP64_PACK")
@@ -112,7 +119,9 @@ def test_maca_3d_packing_scope_and_override(monkeypatch):
             except ValueError as error:
                 assert "must be 1, 2, 4, 8, 16, 32 or auto" in str(error)
             else:
-                raise AssertionError("unsupported cube permuted-store pack was accepted")
+                raise AssertionError(
+                    "unsupported cube permuted-store pack was accepted"
+                )
             monkeypatch.delenv("FLAGFFT_MACA_3D_FINAL_STORE")
             monkeypatch.setenv("FLAGFFT_MACA_3D_PERMSTORE_PACK", "3")
             try:
@@ -120,13 +129,16 @@ def test_maca_3d_packing_scope_and_override(monkeypatch):
             except ValueError as error:
                 assert "must be 1, 2, 4, 8, 16, 32 or auto" in str(error)
             else:
-                raise AssertionError("unsupported MACA permuted-store pack was accepted")
+                raise AssertionError(
+                    "unsupported MACA permuted-store pack was accepted"
+                )
             monkeypatch.delenv("FLAGFFT_MACA_3D_PERMSTORE_PACK")
             # The 2048-point leaf consumes enough shared memory to cap its
             # permuted-store pack at one; the long-axis hybrid avoids that.
             assert permuted_store_batch_pack_for(long_middle) == 1
             assert _maca_knob("VEC_IO", "0") == "packed"
             from flagfft_codegen.kernels_leaf import _packed_maca_fp32_complex_io
+
             assert _packed_maca_fp32_complex_io("complex64")
             assert not _packed_maca_fp32_complex_io("complex128")
             monkeypatch.setenv("FLAGFFT_MACA_VEC_IO", "0")
@@ -159,9 +171,12 @@ def test_maca_3d_transpose_defaults(tmp_path, monkeypatch):
     from flagfft_codegen import emit
     from flagfft_codegen.target import set_codegen_target
 
-    for name in ("FLAGFFT_MACA_TRANSPOSE3D", "FLAGFFT_MACA_TRANSPOSE3D_FP64",
-                 "FLAGFFT_MACA_TRANSPOSE3D_WARPS",
-                 "FLAGFFT_MACA_TRANSPOSE3D_SLICE_GROUP"):
+    for name in (
+        "FLAGFFT_MACA_TRANSPOSE3D",
+        "FLAGFFT_MACA_TRANSPOSE3D_FP64",
+        "FLAGFFT_MACA_TRANSPOSE3D_WARPS",
+        "FLAGFFT_MACA_TRANSPOSE3D_SLICE_GROUP",
+    ):
         monkeypatch.delenv(name, raising=False)
     set_codegen_target("maca:102:64")
     try:
@@ -171,9 +186,7 @@ def test_maca_3d_transpose_defaults(tmp_path, monkeypatch):
         fp64 = emit._emit_tiled_transpose3d_jit_kernel(
             n0=256, n1=256, n2=256, order="021", dtype="complex128", out_dir=tmp_path
         )
-        assert fp32["kernel_name"].endswith(
-            "_t16_tile_pair_sliceg2seq_rowg2seq_rmajor"
-        )
+        assert fp32["kernel_name"].endswith("_t16_tile_pair_sliceg2seq_rowg2seq_rmajor")
         assert fp32["num_warps"] == 8
         assert fp64["kernel_name"].endswith("_t16_tile_vec")
         assert fp64["num_warps"] == 4
@@ -181,9 +194,7 @@ def test_maca_3d_transpose_defaults(tmp_path, monkeypatch):
         long_fp32 = emit._emit_tiled_transpose3d_jit_kernel(
             n0=128, n1=2048, n2=64, order="201", dtype="complex64", out_dir=tmp_path
         )
-        assert long_fp32["kernel_name"].endswith(
-            "_t16_tile_pair_sliceg2seq_rmajor"
-        )
+        assert long_fp32["kernel_name"].endswith("_t16_tile_pair_sliceg2seq_rmajor")
         long_fp64 = emit._emit_tiled_transpose3d_jit_kernel(
             n0=128, n1=2048, n2=64, order="201", dtype="complex128", out_dir=tmp_path
         )
@@ -211,8 +222,13 @@ def test_maca_leaf_warp_override_is_validated(monkeypatch):
 
     profile = set_profile(
         BackendProfile.from_device(
-            {"backend": "maca", "device_arch": "102", "warp_size": 64,
-             "max_threads_per_block": 512, "max_dynamic_shared_memory": 65536}
+            {
+                "backend": "maca",
+                "device_arch": "102",
+                "warp_size": 64,
+                "max_threads_per_block": 512,
+                "max_dynamic_shared_memory": 65536,
+            }
         )
     )
     plan = LeafPlan(256, (4, 4, 4, 4), 1, 64, 2, (), 256, dtype="complex64")
@@ -275,8 +291,13 @@ def test_maca_3d_c2c32_more_lanes_keeps_candidate_factors(monkeypatch):
 
     profile = set_profile(
         BackendProfile.from_device(
-            {"backend": "maca", "device_arch": "102", "warp_size": 64,
-             "max_threads_per_block": 512, "max_dynamic_shared_memory": 65536}
+            {
+                "backend": "maca",
+                "device_arch": "102",
+                "warp_size": 64,
+                "max_threads_per_block": 512,
+                "max_dynamic_shared_memory": 65536,
+            }
         )
     )
     plan = LeafPlan(32, (4, 4, 2), 1, 8, 2, (), 32, dtype="complex128")
@@ -284,9 +305,7 @@ def test_maca_3d_c2c32_more_lanes_keeps_candidate_factors(monkeypatch):
     set_codegen_target("maca:102:64")
     try:
         assert emitted_leaf_factors(plan, "strided") == (4, 4, 2)
-        kernel_name, source = _build_leaf_kernel_source_for_io(
-            plan, io_mode="strided"
-        )
+        kernel_name, source = _build_leaf_kernel_source_for_io(plan, io_mode="strided")
         assert "_kernel_4_4_2_l8_b128" in kernel_name
         assert "tl.arange(0, 128)" in source
 
@@ -302,8 +321,13 @@ def test_maca_pair64_1024_cube_transpose_screen(tmp_path, monkeypatch):
     from flagfft_codegen.target import set_codegen_target
 
     profile = BackendProfile.from_device(
-        {"backend": "maca", "device_arch": "102", "warp_size": 64,
-         "max_threads_per_block": 1024, "max_dynamic_shared_memory": 65536}
+        {
+            "backend": "maca",
+            "device_arch": "102",
+            "warp_size": 64,
+            "max_threads_per_block": 1024,
+            "max_dynamic_shared_memory": 65536,
+        }
     )
     token = set_profile(profile)
     set_codegen_target("maca:102:64")
@@ -311,7 +335,11 @@ def test_maca_pair64_1024_cube_transpose_screen(tmp_path, monkeypatch):
     monkeypatch.setenv("FLAGFFT_MACA_TRANSPOSE3D_WARPS", "16")
     try:
         candidate = _emit_tiled_transpose3d_jit_kernel(
-            n0=256, n1=256, n2=256, order="210", dtype="complex64",
+            n0=256,
+            n1=256,
+            n2=256,
+            order="210",
+            dtype="complex64",
             out_dir=tmp_path / "candidate",
         )
         assert candidate["kernel_name"].endswith("_t64_tile_pair_rmajor")
@@ -321,7 +349,11 @@ def test_maca_pair64_1024_cube_transpose_screen(tmp_path, monkeypatch):
 
         monkeypatch.setenv("FLAGFFT_MACA_TRANSPOSE3D", "pair64x16")
         rectangular = _emit_tiled_transpose3d_jit_kernel(
-            n0=256, n1=256, n2=256, order="210", dtype="complex64",
+            n0=256,
+            n1=256,
+            n2=256,
+            order="210",
+            dtype="complex64",
             out_dir=tmp_path / "rectangular",
         )
         assert rectangular["kernel_name"].endswith("_t64x16_tile_pair_rmajor")
@@ -330,8 +362,13 @@ def test_maca_pair64_1024_cube_transpose_screen(tmp_path, monkeypatch):
         profile.validate(rectangular["num_warps"])
 
         limited = BackendProfile.from_device(
-            {"backend": "maca", "device_arch": "102", "warp_size": 64,
-             "max_threads_per_block": 512, "max_dynamic_shared_memory": 65536}
+            {
+                "backend": "maca",
+                "device_arch": "102",
+                "warp_size": 64,
+                "max_threads_per_block": 512,
+                "max_dynamic_shared_memory": 65536,
+            }
         )
         try:
             limited.validate(candidate["num_warps"])
@@ -343,7 +380,11 @@ def test_maca_pair64_1024_cube_transpose_screen(tmp_path, monkeypatch):
         # A full-matrix environment must leave FP64 on its existing transpose
         # path and must not carry the 1024-thread launch into another dtype.
         control = _emit_tiled_transpose3d_jit_kernel(
-            n0=256, n1=256, n2=256, order="210", dtype="complex128",
+            n0=256,
+            n1=256,
+            n2=256,
+            order="210",
+            dtype="complex128",
             out_dir=tmp_path / "control",
         )
         assert control["kernel_name"].endswith("_t16_tile_vec")

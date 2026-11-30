@@ -120,12 +120,19 @@ def execute_source(values, n, dtype, *, inverse=False, tables=None):
     if tables is None:
         # Runtime uploads two full n*n real tables with the transform sign.
         tables = dft_tables(n, dtype, inverse=inverse)
-    table_r, table_i = [np.asarray(table, dtype=real_dtype).reshape(-1) for table in tables]
+    table_r, table_i = [
+        np.asarray(table, dtype=real_dtype).reshape(-1) for table in tables
+    ]
     assert table_r.size == table_i.size == n * n
     size = batch * (n if inverse else 2 * (n // 2 + 1))
     result = np.full(size, np.nan, dtype=real_dtype)
     writes = np.zeros(size, dtype=np.int32)
-    pointers = [Pointer(inputs), Pointer(result, writes=writes), Pointer(table_r), Pointer(table_i)]
+    pointers = [
+        Pointer(inputs),
+        Pointer(result, writes=writes),
+        Pointer(table_r),
+        Pointer(table_i),
+    ]
     # Simulate a rounded-up launch; the extra program must return before access.
     for pid in range(batch + 1):
         language.batch = pid
@@ -141,7 +148,9 @@ def assert_fft_close(actual, expected, dtype):
     # Relative to signal size, including for the small-amplitude input tests;
     # cancellation bins need an absolute allowance tied to the same scale.
     magnitude = np.max(np.abs(expected))
-    np.testing.assert_allclose(actual, expected, rtol=tolerance, atol=tolerance * magnitude)
+    np.testing.assert_allclose(
+        actual, expected, rtol=tolerance, atol=tolerance * magnitude
+    )
 
 
 @pytest.mark.parametrize("n", LENGTHS)
@@ -188,7 +197,9 @@ def test_c2r_matches_unnormalized_numpy_and_restores_hermitian(n, dtype, scale):
 @pytest.mark.parametrize("dtype", DTYPES)
 def test_c2r_ignores_endpoint_imaginary_even_when_nonfinite(n, dtype):
     rng = np.random.default_rng(n)
-    values = (rng.normal(size=(3, n // 2 + 1)) + 1j * rng.normal(size=(3, n // 2 + 1))).astype(dtype)
+    values = (
+        rng.normal(size=(3, n // 2 + 1)) + 1j * rng.normal(size=(3, n // 2 + 1))
+    ).astype(dtype)
     clean = values.copy()
     clean[:, 0].imag = 0
     values[:, 0].imag = [1e20, np.nan, np.inf]
@@ -229,7 +240,9 @@ def test_fp64_compensation_retains_small_terms(inverse):
 def test_source_uses_expected_accumulation_and_table_abi(dtype, inverse):
     from flagfft_codegen.kernels_real import _build_real_direct_dft_kernel_source
 
-    name, source, args = _build_real_direct_dft_kernel_source(23, dtype, inverse=inverse)
+    name, source, args = _build_real_direct_dft_kernel_source(
+        23, dtype, inverse=inverse
+    )
     ast.parse(source)
     assert ("direct_dft_c2r" if inverse else "direct_dft_r2c") in name
     assert args == ABI
@@ -247,12 +260,18 @@ def test_source_uses_expected_accumulation_and_table_abi(dtype, inverse):
 
 @pytest.fixture
 def maca_profile():
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
     from flagfft_codegen import target
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
-    profile_token = set_profile(BackendProfile.from_device(
-        {"backend": "maca", "warp_size": 64, "device_arch": "102"}, "legacy"
-    ))
+    profile_token = set_profile(
+        BackendProfile.from_device(
+            {"backend": "maca", "warp_size": 64, "device_arch": "102"}, "legacy"
+        )
+    )
     target_token = target._target.set("maca:80:64")
     try:
         yield
@@ -265,9 +284,19 @@ def emit_generated_kernel(tmp_path, kernel, direction, dtype, n=23):
     from flagfft_codegen.emit import emit_jit_kernel
 
     return emit_jit_kernel(
-        kernel=kernel, length=n, factors=(), lanes=1, num_warps=2,
-        generic_radices=(), smem_size=0, direction=direction, dtype=dtype,
-        prime_n=0, four_step_n1=0, four_step_n2=0, out_dir=tmp_path,
+        kernel=kernel,
+        length=n,
+        factors=(),
+        lanes=1,
+        num_warps=2,
+        generic_radices=(),
+        smem_size=0,
+        direction=direction,
+        dtype=dtype,
+        prime_n=0,
+        four_step_n1=0,
+        four_step_n2=0,
+        out_dir=tmp_path,
     )
 
 
@@ -276,8 +305,10 @@ def test_codegen_metadata_table_abi_and_distinct_modules(tmp_path, maca_profile)
     for n in [1, 2, 22, 23, 24]:
         for dtype in DTYPES:
             for kind, direction in [
-                ("direct_dft_r2c", "forward"), ("direct_dft_c2r", "inverse"),
-                ("direct_dft", "forward"), ("direct_dft", "inverse"),
+                ("direct_dft_r2c", "forward"),
+                ("direct_dft_c2r", "inverse"),
+                ("direct_dft", "forward"),
+                ("direct_dft", "inverse"),
             ]:
                 entry = emit_generated_kernel(tmp_path, kind, direction, dtype, n)
                 entries.append(entry)
@@ -292,20 +323,29 @@ def test_codegen_metadata_table_abi_and_distinct_modules(tmp_path, maca_profile)
                 assert entry["num_warps"] == (2 if dtype == "complex128" else 4)
                 path = Path(entry["module_path"])
                 tree = ast.parse(path.read_text())
-                function = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == entry["kernel_name"])
+                function = next(
+                    node
+                    for node in tree.body
+                    if isinstance(node, ast.FunctionDef)
+                    and node.name == entry["kernel_name"]
+                )
                 assert [arg.arg for arg in function.args.args] == ABI
                 assert json.loads(path.with_suffix(".json").read_text()) == entry
     assert len({entry["module_path"] for entry in entries}) == len(entries)
     assert len({entry["kernel_name"] for entry in entries}) == len(entries)
 
 
-@pytest.mark.parametrize("kind,direction", [("direct_dft_r2c", "inverse"), ("direct_dft_c2r", "forward")])
+@pytest.mark.parametrize(
+    "kind,direction", [("direct_dft_r2c", "inverse"), ("direct_dft_c2r", "forward")]
+)
 def test_codegen_rejects_wrong_real_direction(tmp_path, maca_profile, kind, direction):
     with pytest.raises(ValueError, match="direction"):
         emit_generated_kernel(tmp_path, kind, direction, "complex64")
 
 
-@pytest.mark.parametrize("n,dtype", [(0, "complex64"), (129, "complex64"), (23, "float32")])
+@pytest.mark.parametrize(
+    "n,dtype", [(0, "complex64"), (129, "complex64"), (23, "float32")]
+)
 def test_real_direct_dft_rejects_unsupported_input(n, dtype):
     from flagfft_codegen.kernels_real import _build_real_direct_dft_kernel_source
 
@@ -338,13 +378,18 @@ def test_tree_endpoint_nonfinite_and_roundtrip(tree_profile, n):
 def test_tree_is_explicit_adjacent_balanced_addition(tree_profile, n, inverse):
     from flagfft_codegen.kernels_real import _build_real_direct_dft_kernel_source
 
-    name, source, args = _build_real_direct_dft_kernel_source(n, "complex128", inverse=inverse)
+    name, source, args = _build_real_direct_dft_kernel_source(
+        n, "complex128", inverse=inverse
+    )
     assert name.endswith("_tree")
     assert args == ABI
     assert "tl.sum" not in source and "tl.range" not in source
     assert "tl.float32" not in source and "comp_r" not in source
     function = ast.parse(source).body[0]
-    assert not any(isinstance(node, (ast.For, ast.While, ast.AugAssign)) for node in ast.walk(function))
+    assert not any(
+        isinstance(node, (ast.For, ast.While, ast.AugAssign))
+        for node in ast.walk(function)
+    )
     assignments = {
         node.targets[0].id: node.value
         for node in function.body
@@ -360,38 +405,63 @@ def test_tree_is_explicit_adjacent_balanced_addition(tree_profile, n, inverse):
             for j in range(0, len(leaves) - 1, 2):
                 parent = f"tree_{component}_{level}_{j // 2}"
                 expression = assignments[parent]
-                assert isinstance(expression, ast.BinOp) and isinstance(expression.op, ast.Add)
-                assert isinstance(expression.left, ast.Name) and expression.left.id == leaves[j]
-                assert isinstance(expression.right, ast.Name) and expression.right.id == leaves[j + 1]
+                assert isinstance(expression, ast.BinOp) and isinstance(
+                    expression.op, ast.Add
+                )
+                assert (
+                    isinstance(expression.left, ast.Name)
+                    and expression.left.id == leaves[j]
+                )
+                assert (
+                    isinstance(expression.right, ast.Name)
+                    and expression.right.id == leaves[j + 1]
+                )
                 parents.append(parent)
             leaves = parents + (leaves[-1:] if len(leaves) % 2 else [])
         assert level == (n - 1).bit_length()
-        assert sum(key.startswith(f"tree_{component}_") for key in assignments) == 2 * n - 1
+        assert (
+            sum(key.startswith(f"tree_{component}_") for key in assignments)
+            == 2 * n - 1
+        )
         # R2C acc_i is subsequently replaced by the endpoint-zeroing where.
         assert any(
             isinstance(node, ast.Assign)
             and isinstance(node.targets[0], ast.Name)
             and node.targets[0].id == f"acc_{component}"
-            and isinstance(node.value, ast.Name) and node.value.id == leaves[0]
+            and isinstance(node.value, ast.Name)
+            and node.value.id == leaves[0]
             for node in function.body
         )
 
 
 @pytest.mark.parametrize("inverse", [False, True])
-@pytest.mark.parametrize("dtype,n", [("complex128", 23), ("complex128", 33), ("complex64", 23)])
+@pytest.mark.parametrize(
+    "dtype,n", [("complex128", 23), ("complex128", 33), ("complex64", 23)]
+)
 @pytest.mark.parametrize("backend", ["maca", "cuda"])
-def test_reduction_opt_in_scope_and_unchanged_fallback(monkeypatch, maca_profile, inverse, dtype, n, backend):
+def test_reduction_opt_in_scope_and_unchanged_fallback(
+    monkeypatch, maca_profile, inverse, dtype, n, backend
+):
     from flagfft_codegen import target
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
     from flagfft_codegen.kernels_real import _build_real_direct_dft_kernel_source
 
-    profile_token = set_profile(BackendProfile(backend=backend, device_arch="source-contract"))
+    profile_token = set_profile(
+        BackendProfile(backend=backend, device_arch="source-contract")
+    )
     token = target._target.set(f"{backend}:80:{64 if backend == 'maca' else 32}")
     try:
         baseline = _build_real_direct_dft_kernel_source(n, dtype, inverse=inverse)
         for mode in ("", "kahan", "TREE", "unknown", "tree "):
             monkeypatch.setenv(REDUCTION_ENV, mode)
-            assert _build_real_direct_dft_kernel_source(n, dtype, inverse=inverse) == baseline
+            assert (
+                _build_real_direct_dft_kernel_source(n, dtype, inverse=inverse)
+                == baseline
+            )
         monkeypatch.setenv(REDUCTION_ENV, "tree")
         result = _build_real_direct_dft_kernel_source(n, dtype, inverse=inverse)
         if backend == "maca" and dtype == "complex128" and n <= 32:
@@ -413,8 +483,10 @@ def test_tree_fp64_cancellation_error_bound(tree_profile, monkeypatch, n, invers
     tables = dft_tables(n, "complex128", inverse=inverse)
     rng = np.random.default_rng(n)
     count = n // 2 + 1 if inverse else n
-    real = rng.choice([-1., 1.], (2, count)) * np.exp2(rng.integers(-40, 41, (2, count)))
-    real[0, :3] = [1e16, 1., -1e16]
+    real = rng.choice([-1.0, 1.0], (2, count)) * np.exp2(
+        rng.integers(-40, 41, (2, count))
+    )
+    real[0, :3] = [1e16, 1.0, -1e16]
     if inverse:
         values = real.astype(np.complex128)
         values.imag = rng.normal(size=(2, count))
@@ -426,7 +498,7 @@ def test_tree_fp64_cancellation_error_bound(tree_profile, monkeypatch, n, invers
         terms = [full.real[:, None, :] * tables[0] - full.imag[:, None, :] * tables[1]]
     else:
         values = real
-        terms = [real[:, None, :] * table[:n // 2 + 1] for table in tables]
+        terms = [real[:, None, :] * table[: n // 2 + 1] for table in tables]
         terms[1][:, 0] = 0
         if n % 2 == 0:
             terms[1][:, -1] = 0
@@ -448,41 +520,60 @@ def test_tree_fp64_cancellation_error_bound(tree_profile, monkeypatch, n, invers
             for k in range(component.shape[1]):
                 summands = rounded_terms[row, k]
                 reference = math.fsum(summands)
-                bound = gamma * math.fsum(abs(value) for value in summands) + abs(np.spacing(reference))
+                bound = gamma * math.fsum(abs(value) for value in summands) + abs(
+                    np.spacing(reference)
+                )
                 assert abs(component[row, k] - reference) <= bound
 
 
-@pytest.mark.parametrize("kind,direction", [("direct_dft_r2c", "forward"), ("direct_dft_c2r", "inverse")])
-def test_tree_metadata_isolates_module_path_and_kernel_name(tmp_path, maca_profile, monkeypatch, kind, direction):
+@pytest.mark.parametrize(
+    "kind,direction", [("direct_dft_r2c", "forward"), ("direct_dft_c2r", "inverse")]
+)
+def test_tree_metadata_isolates_module_path_and_kernel_name(
+    tmp_path, maca_profile, monkeypatch, kind, direction
+):
     baseline = emit_generated_kernel(tmp_path, kind, direction, "complex128")
     monkeypatch.setenv(REDUCTION_ENV, "tree")
     tree = emit_generated_kernel(tmp_path, kind, direction, "complex128")
     assert tree["module_path"] != baseline["module_path"]
-    assert tree == {**baseline, "kernel_name": baseline["kernel_name"] + "_tree",
-                    "module_path": tree["module_path"]}
+    assert tree == {
+        **baseline,
+        "kernel_name": baseline["kernel_name"] + "_tree",
+        "module_path": tree["module_path"],
+    }
     source = Path(tree["module_path"]).read_text()
     assert f'def {tree["kernel_name"]}(' in source
-    assert json.loads(Path(tree["module_path"]).with_suffix(".json").read_text()) == tree
+    assert (
+        json.loads(Path(tree["module_path"]).with_suffix(".json").read_text()) == tree
+    )
     assert "_tree(" not in Path(baseline["module_path"]).read_text()
 
 
 @pytest.mark.parametrize("n", [23, 32])
 @pytest.mark.parametrize("inverse", [False, True])
-def test_tree_uses_contiguous_k_loads_of_bitwise_symmetric_fp64_tables(tree_profile, n, inverse):
+def test_tree_uses_contiguous_k_loads_of_bitwise_symmetric_fp64_tables(
+    tree_profile, n, inverse
+):
     from flagfft_codegen.kernels_real import _build_real_direct_dft_kernel_source
 
     # Mirror tables.cpp's FP64 formula: integer k*j, long-double angle/trig,
     # then rounding to double. Transposing indices preserves even signed zero.
     tables = dft_tables(n, "complex128", inverse=inverse)
     for table in tables:
-        np.testing.assert_array_equal(table.view(np.uint64), table.T.copy().view(np.uint64))
-    _, source, _ = _build_real_direct_dft_kernel_source(n, "complex128", inverse=inverse)
+        np.testing.assert_array_equal(
+            table.view(np.uint64), table.T.copy().view(np.uint64)
+        )
+    _, source, _ = _build_real_direct_dft_kernel_source(
+        n, "complex128", inverse=inverse
+    )
     for component in ("r", "i"):
         assert source.count(f"tl.load(dft_{component}_ptr + j * {n} + k,") == n
         assert f"dft_{component}_ptr + k * {n} + j" not in source
     rng = np.random.default_rng(n)
     if inverse:
-        values = rng.normal(size=(2, n // 2 + 1)) + 1j * rng.normal(size=(2, n // 2 + 1))
+        values = rng.normal(size=(2, n // 2 + 1)) + 1j * rng.normal(
+            size=(2, n // 2 + 1)
+        )
         expected = np.fft.irfft(values, n=n) * n
     else:
         values = rng.normal(size=(2, n))

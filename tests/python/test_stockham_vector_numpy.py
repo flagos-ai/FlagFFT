@@ -4,8 +4,8 @@ This checks signs, mirrored outputs, batch boundaries and masked tails without
 requiring an NPU. CANN lowering is covered by ascend_stockham_probe.py.
 """
 
-from pathlib import Path
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
@@ -64,27 +64,44 @@ def test_emitted_vector_stage_matches_numpy(radix, span, direction, block, batch
     n = radix * 35  # Deliberately leave a masked tail for both tile sizes.
     name, source = build_stockham_stage(n, radix, direction, "complex64", span, block)
     language = NumpyLanguage()
-    namespace = {"tl": language,
-        "_cmul": lambda xr, xi, wr, wi: (xr * wr - xi * wi, xr * wi + xi * wr)}
+    namespace = {
+        "tl": language,
+        "_cmul": lambda xr, xi, wr, wi: (xr * wr - xi * wi, xr * wi + xi * wr),
+    }
     exec(source.replace("@triton.jit\n", ""), namespace)
     rng = np.random.default_rng(20260921)
-    host = (rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))).astype(np.complex64)
+    host = (rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))).astype(
+        np.complex64
+    )
     sign = 1 if direction == "inverse" else -1
     table = np.exp(sign * 2j * np.pi * np.arange(n) / n).astype(np.complex64)
     output = np.full(batch * n, np.nan + 1j * np.nan, dtype=np.complex64)
     for pid in range((batch * (n // radix) + block - 1) // block):
         language.pid = pid
-        namespace[name](Pointer(host.reshape(-1).view(np.float32)),
-            Pointer(output.view(np.float32)), Pointer(table.view(np.float32)),
-            span, np.asarray(batch).view(Tensor))
+        namespace[name](
+            Pointer(host.reshape(-1).view(np.float32)),
+            Pointer(output.view(np.float32)),
+            Pointer(table.view(np.float32)),
+            span,
+            np.asarray(batch).view(Tensor),
+        )
 
     k = np.arange(n // radix)
     j = k % span
-    samples = host.reshape(batch, radix, -1) * table[
-        np.arange(radix)[:, None] * j * (n // (radix * span))]
-    transformed = np.fft.fft(samples, axis=1) if direction == "forward" else np.fft.ifft(samples, axis=1) * radix
+    samples = (
+        host.reshape(batch, radix, -1)
+        * table[np.arange(radix)[:, None] * j * (n // (radix * span))]
+    )
+    transformed = (
+        np.fft.fft(samples, axis=1)
+        if direction == "forward"
+        else np.fft.ifft(samples, axis=1) * radix
+    )
     expected = np.empty((batch, n), dtype=np.complex128)
     for digit in range(radix):
         expected[:, radix * k - (radix - 1) * j + digit * span] = transformed[:, digit]
     assert np.isfinite(output).all()
-    assert np.linalg.norm(output.reshape(batch, n) - expected) / np.linalg.norm(expected) < 3e-7
+    assert (
+        np.linalg.norm(output.reshape(batch, n) - expected) / np.linalg.norm(expected)
+        < 3e-7
+    )

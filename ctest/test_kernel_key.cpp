@@ -33,8 +33,8 @@ TEST(KernelKeyRepr, TiledTransposeDistinguishesDimensions) {
 }
 
 TEST(KernelKeyRepr, HcuPackedRowGroupingSeparatesCompiledEntries) {
-  auto single = flagfft::KernelKey::leaf("hcu:gfx936:64", "inverse", "complex128",
-      512, {8, 8, 8}, 64, 2, {}, 512);
+  auto single =
+      flagfft::KernelKey::leaf("hcu:gfx936:64", "inverse", "complex128", 512, {8, 8, 8}, 64, 2, {}, 512);
   single.kind = flagfft::KernelKind::LeafPackedC2R;
   single.hcu_packed_max_pack = 1;
   auto grouped = single;
@@ -155,32 +155,43 @@ TEST(CudaWideLeafPlan, BoundedByHardwareAndPrecision) {
   const char *previous = std::getenv("FLAGFFT_CUDA_WIDE_LEAF");
   struct Restore {
     std::optional<std::string> old;
-    ~Restore() { if (old) setenv("FLAGFFT_CUDA_WIDE_LEAF", old->c_str(), 1);
-                 else unsetenv("FLAGFFT_CUDA_WIDE_LEAF"); }
-  } restore{previous ? std::optional<std::string>(previous) : std::nullopt};
-  setenv("FLAGFFT_CUDA_WIDE_LEAF", "1", 1);
-  for (int64_t n : {4096,8192}) {
-    flagfft::FFTRequest request;
-    request.device_type = "cuda"; request.device_arch = "sm_80"; request.device_index = 0;
-    request.raw_dim = request.normalized_dim = 1; request.origin_rank = 1;
-    request.batch = 64; request.fft_length = request.requested_n = n;
-    request.input_shape = {64,n}; request.input_strides = {n,1};
-    request.input_dtype = request.output_dtype = "complex64";
-    request.direction = "forward"; request.input_layout = "contiguous";
-    flagfft::PlanBuilder builder;
-    auto leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(builder.build(n,request));
-    if (n == 8192 && flagfft::adaptor::max_dynamic_smem_bytes(0) < 128*1024) {
-      EXPECT_EQ(leaf,nullptr); continue;
+    ~Restore() {
+      if (old)
+        setenv("FLAGFFT_CUDA_WIDE_LEAF", old->c_str(), 1);
+      else
+        unsetenv("FLAGFFT_CUDA_WIDE_LEAF");
     }
-    ASSERT_NE(leaf,nullptr);
-    EXPECT_EQ(leaf->lanes,256); EXPECT_EQ(leaf->num_warps,8);
+  } restore {previous ? std::optional<std::string>(previous) : std::nullopt};
+  setenv("FLAGFFT_CUDA_WIDE_LEAF", "1", 1);
+  for (int64_t n : {4096, 8192}) {
+    flagfft::FFTRequest request;
+    request.device_type = "cuda";
+    request.device_arch = "sm_80";
+    request.device_index = 0;
+    request.raw_dim = request.normalized_dim = 1;
+    request.origin_rank = 1;
+    request.batch = 64;
+    request.fft_length = request.requested_n = n;
+    request.input_shape = {64, n};
+    request.input_strides = {n, 1};
+    request.input_dtype = request.output_dtype = "complex64";
+    request.direction = "forward";
+    request.input_layout = "contiguous";
+    flagfft::PlanBuilder builder;
+    auto leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(builder.build(n, request));
+    if (n == 8192 && flagfft::adaptor::max_dynamic_smem_bytes(0) < 128 * 1024) {
+      EXPECT_EQ(leaf, nullptr);
+      continue;
+    }
+    ASSERT_NE(leaf, nullptr);
+    EXPECT_EQ(leaf->lanes, 256);
+    EXPECT_EQ(leaf->num_warps, 8);
     request.input_dtype = request.output_dtype = "complex128";
     flagfft::PlanBuilder double_builder;
-    auto double_leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(double_builder.build(n,request));
+    auto double_leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(double_builder.build(n, request));
     EXPECT_TRUE(!double_leaf || double_leaf->lanes != 256);
   }
 }
-
 
 TEST(CudaMeasuredFourStep, MiddleBatchRangeHasNoPolicyGap) {
   for (const std::string dtype : {"complex64", "complex128"}) {
@@ -194,17 +205,25 @@ TEST(CudaMeasuredFourStep, MiddleBatchRangeHasNoPolicyGap) {
       request.input_dtype = request.output_dtype = dtype;
       request.direction = "forward";
       flagfft::PlanBuilder builder;
-      auto split = std::dynamic_pointer_cast<flagfft::FourStepPlanNode>(builder.build(8192,request));
-      ASSERT_NE(split,nullptr);
-      EXPECT_EQ(split->n1,128);
-      EXPECT_EQ(split->n2,64);
+      auto split = std::dynamic_pointer_cast<flagfft::FourStepPlanNode>(builder.build(8192, request));
+      ASSERT_NE(split, nullptr);
+      EXPECT_EQ(split->n1, 128);
+      EXPECT_EQ(split->n2, 64);
     }
   }
 }
 
 TEST(KernelKeyRepr, StaticPermutationSpanSeparatesCompiledLayouts) {
-  auto first = flagfft::KernelKey::leaf_permuted_store("ix:71:64", "forward", "complex64",
-                                                      256, {16,16}, 16, 2, {}, 256, "outer");
+  auto first = flagfft::KernelKey::leaf_permuted_store("ix:71:64",
+                                                       "forward",
+                                                       "complex64",
+                                                       256,
+                                                       {16, 16},
+                                                       16,
+                                                       2,
+                                                       {},
+                                                       256,
+                                                       "outer");
   const auto dynamic = first;
   first.permutation_span = 256;
   auto last = first;
@@ -217,12 +236,14 @@ TEST(KernelKeyRepr, StaticPermutationSpanSeparatesCompiledLayouts) {
 }
 
 TEST(KernelKeyRepr, WarpFFTLaunchAndLegacyLeavesCannotCollide) {
-  auto leaf = flagfft::KernelKey::leaf("ix:71:64","forward","complex64",256,{16,16},16,2,{},256);
-  auto four = leaf; four.ix_warp_fft_pack=4;
-  auto sixteen = leaf; sixteen.ix_warp_fft_pack=16;
-  EXPECT_FALSE(leaf==four);
-  EXPECT_FALSE(four==sixteen);
-  EXPECT_NE(leaf.repr(),four.repr());
-  EXPECT_NE(four.repr(),sixteen.repr());
-  EXPECT_EQ(leaf.repr().find(";ix_warp_fft_pack="),std::string::npos);
+  auto leaf = flagfft::KernelKey::leaf("ix:71:64", "forward", "complex64", 256, {16, 16}, 16, 2, {}, 256);
+  auto four = leaf;
+  four.ix_warp_fft_pack = 4;
+  auto sixteen = leaf;
+  sixteen.ix_warp_fft_pack = 16;
+  EXPECT_FALSE(leaf == four);
+  EXPECT_FALSE(four == sixteen);
+  EXPECT_NE(leaf.repr(), four.repr());
+  EXPECT_NE(four.repr(), sixteen.repr());
+  EXPECT_EQ(leaf.repr().find(";ix_warp_fft_pack="), std::string::npos);
 }

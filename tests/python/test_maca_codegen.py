@@ -146,12 +146,23 @@ def test_bluestein_boundary_leaf_matches_numpy(runtime, dtype, direction):
         name, source = _build_leaf_kernel_source_for_io(plan, io_mode=mode, prime_n=n)
         module = _module_source(source, tuple(sorted(codelet_radices_for(factors))))
         filename = f"<maca_{mode}_{dtype}>"
-        linecache.cache[filename] = (len(module), None, module.splitlines(True), filename)
+        linecache.cache[filename] = (
+            len(module),
+            None,
+            module.splitlines(True),
+            filename,
+        )
         scope = {"__name__": __name__}
         exec(compile(module, filename, "exec"), scope)
         metadata = _metadata(
-            module_path=Path(filename), kernel_name=name, arg_names=[],
-            plan=plan, kernel_type=kind, n1=0, n2=0, dtype=dtype,
+            module_path=Path(filename),
+            kernel_name=name,
+            arg_names=[],
+            plan=plan,
+            kernel_type=kind,
+            n1=0,
+            n2=0,
+            dtype=dtype,
         )
         kernels.append((scope[name], metadata["num_warps"]))
 
@@ -160,21 +171,27 @@ def test_bluestein_boundary_leaf_matches_numpy(runtime, dtype, direction):
     for stage in range(1, len(factors)):
         prefix = math.prod(factors[:stage])
         angle = (
-            -2 * np.pi * np.arange(factors[stage])[:, None]
+            -2
+            * np.pi
+            * np.arange(factors[stage])[:, None]
             * (np.arange(m // factors[stage])[None, :] % prefix)
             / (prefix * factors[stage])
         )
         for table in (np.cos(angle), np.sin(angle)):
-            tables.append(torch.tensor(table.reshape(-1), dtype=real_dtype, device="cuda"))
+            tables.append(
+                torch.tensor(table.reshape(-1), dtype=real_dtype, device="cuda")
+            )
 
     sign = 1 if direction == "inverse" else -1
     chirp = np.exp(sign * 1j * np.pi * np.arange(n, dtype=np.float64) ** 2 / n)
     b = np.zeros(m, dtype=np.complex128)
     b[:n] = np.conj(chirp)
-    b[m - n + 1:] = np.conj(chirp[1:][::-1])
+    b[m - n + 1 :] = np.conj(chirp[1:][::-1])
 
     def device_complex(values):
-        return torch.view_as_real(torch.from_numpy(np.asarray(values, dtype=dtype)).cuda())
+        return torch.view_as_real(
+            torch.from_numpy(np.asarray(values, dtype=dtype)).cuda()
+        )
 
     chirp_tensor = device_complex(chirp)
     b_fft = device_complex(np.fft.fft(b))
@@ -195,7 +212,9 @@ def test_bluestein_boundary_leaf_matches_numpy(runtime, dtype, direction):
         prepare, prepare_warps = kernels[0]
         finish, finish_warps = kernels[1]
         prepare[(1,)](source, chirp_tensor, work, *tables, 1, num_warps=prepare_warps)
-        finish[(1,)](work, b_fft, chirp_tensor, output, *tables, 1, num_warps=finish_warps)
+        finish[(1,)](
+            work, b_fft, chirp_tensor, output, *tables, 1, num_warps=finish_warps
+        )
         actual = torch.view_as_complex(output).cpu().numpy()
         expected = np.fft.fft(x) if direction == "forward" else np.fft.ifft(x) * n
         relative_error = np.linalg.norm(actual - expected) / np.linalg.norm(expected)

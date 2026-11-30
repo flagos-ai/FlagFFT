@@ -26,8 +26,8 @@ inline int capture_batch_chunk(int requested_batch,
   constexpr std::size_t max_chunk_bytes = 128ULL * 1024ULL * 1024ULL;
   const auto batch = static_cast<std::size_t>(requested_batch);
   const std::size_t bytes_per_batch = input_bytes / batch + output_bytes / batch;
-  const std::size_t max_batch = bytes_per_batch == 0
-      ? batch : std::max<std::size_t>(1, max_chunk_bytes / bytes_per_batch);
+  const std::size_t max_batch =
+      bytes_per_batch == 0 ? batch : std::max<std::size_t>(1, max_chunk_bytes / bytes_per_batch);
   return static_cast<int>(std::min(batch, max_batch));
 }
 

@@ -18,13 +18,18 @@ class Env {
     if (const char* old = std::getenv(name)) old_ = old;
   }
   ~Env() {
-    if (old_) setenv(name_, old_->c_str(), 1);
-    else unsetenv(name_);
+    if (old_)
+      setenv(name_, old_->c_str(), 1);
+    else
+      unsetenv(name_);
   }
   void set(const char* value) {
-    if (value) setenv(name_, value, 1);
-    else unsetenv(name_);
+    if (value)
+      setenv(name_, value, 1);
+    else
+      unsetenv(name_);
   }
+
  private:
   const char* name_;
   std::optional<std::string> old_;
@@ -32,10 +37,10 @@ class Env {
 
 class MacaTailPlans : public ::testing::Test {
  protected:
-  Env setting{"FLAGFFT_MACA_TAIL_PLAN"};
-  Env policy{"FLAGFFT_MACA_TAIL_POLICY"};
-  Env db{"FLAGFFT_TUNE_DISABLE"};
-  Env packed{"FLAGFFT_PACKED_REAL"};
+  Env setting {"FLAGFFT_MACA_TAIL_PLAN"};
+  Env policy {"FLAGFFT_MACA_TAIL_POLICY"};
+  Env db {"FLAGFFT_TUNE_DISABLE"};
+  Env packed {"FLAGFFT_PACKED_REAL"};
   void SetUp() override {
     setting.set(nullptr);
     // These tests describe the tuner candidate matrix and the unmodified
@@ -58,7 +63,9 @@ FFTRequest request_for(int64_t n, bool fp64) {
   return request_from_desc(desc, "forward");
 }
 
-std::string key(const PlanNodePtr& node) { return PlanKey::from_node(node).repr(); }
+std::string key(const PlanNodePtr& node) {
+  return PlanKey::from_node(node).repr();
+}
 
 std::string label(const PlanNodePtr& node) {
   if (auto bs = std::dynamic_pointer_cast<BluesteinPlanNode>(node))
@@ -107,13 +114,13 @@ struct Experiment {
   std::vector<std::string> names;
 };
 const std::vector<Experiment> experiments = {
-  {997, true, {"bs2000", "bs2048"}},
-  {1009, false, {"rader1008", "bs2048"}},
-  {1048576, true, {"ct512x2048", "ct1024x1024"}},
-  {663000, false, {"ct375x1768", "ct650x1020", "ct780x850"}},
-  {663000, true, {"ct375x1768", "ct650x1020", "ct780x850"}},
-  {328050, false, {"ct450x729", "ct486x675", "ct405x810"}},
-  {328050, true, {"ct450x729", "ct486x675", "ct405x810"}},
+    {    997,  true,                      {"bs2000", "bs2048"}},
+    {   1009, false,                   {"rader1008", "bs2048"}},
+    {1048576,  true,             {"ct512x2048", "ct1024x1024"}},
+    { 663000, false, {"ct375x1768", "ct650x1020", "ct780x850"}},
+    { 663000,  true, {"ct375x1768", "ct650x1020", "ct780x850"}},
+    { 328050, false,   {"ct450x729", "ct486x675", "ct405x810"}},
+    { 328050,  true,   {"ct450x729", "ct486x675", "ct405x810"}},
 };
 
 TEST_F(MacaTailPlans, AutomaticPolicyIsOnByDefaultForWhitelistedRoots) {
@@ -268,8 +275,10 @@ TEST_F(MacaTailPlans, RejectsUnsupportedOrAmbiguousExperiments) {
   packed.set("1");
   EXPECT_THROW(builder.build(997, request), std::runtime_error);
   packed.set("0");
-  for (const auto& unsupported : {request_for(997, false), request_for(1009, true),
-                                   request_for(1048576, false), request_for(1024, true)}) {
+  for (const auto& unsupported : {request_for(997, false),
+                                  request_for(1009, true),
+                                  request_for(1048576, false),
+                                  request_for(1024, true)}) {
     EXPECT_THROW(builder.build(unsupported.requested_n, unsupported), std::runtime_error);
   }
   request.output_dtype = "complex64";

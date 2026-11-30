@@ -165,7 +165,9 @@ std::vector<PlanCandidate> PlanBuilder::build_tune_candidates(int64_t n, int64_t
 std::vector<PlanCandidate> PlanBuilder::build_decomposition_tune_candidates(int64_t n,
                                                                             const FFTRequest& request,
                                                                             int64_t limit) {
-  const BackendPerformanceScope performance_policy(request.device_type, request.device_arch, request.input_dtype);
+  const BackendPerformanceScope performance_policy(request.device_type,
+                                                   request.device_arch,
+                                                   request.input_dtype);
   if (n <= 0) {
     throw std::runtime_error("FFT length must be positive");
   }
@@ -189,10 +191,9 @@ std::vector<PlanCandidate> PlanBuilder::build_decomposition_tune_candidates(int6
     }
     std::vector<PlanCandidate> candidates;
     for (const auto& experiment : experiments) {
-      auto node = detail::build_maca_tail_plan(n, experiment,
-                                              [&](int64_t length, bool heuristic) {
-                                                return build_auto_node(length, heuristic);
-                                              });
+      auto node = detail::build_maca_tail_plan(n, experiment, [&](int64_t length, bool heuristic) {
+        return build_auto_node(length, heuristic);
+      });
       double cost = 0;
       if (auto bs = std::dynamic_pointer_cast<BluesteinPlanNode>(node)) {
         cost = bluestein_cost(n, bs->conv_length);

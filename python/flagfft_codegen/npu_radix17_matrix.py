@@ -8,9 +8,11 @@ Recover the DC output from these cosine responses instead of padding a
 """
 
 
-def half_matrix_first_source(spec,n,columns=512,conjugate_output=False):
- m=n//17;c=columns;points=8*c
- body=f'''@triton.jit
+def half_matrix_first_source(spec, n, columns=512, conjugate_output=False):
+    m = n // 17
+    c = columns
+    points = 8 * c
+    body = f"""@triton.jit
 def {spec['name']}(X,TW,Y):
     batch=tl.program_id(1).to(tl.int64)
     digit=(tl.arange(0,16)+1)[:,None]
@@ -23,10 +25,11 @@ def {spec['name']}(X,TW,Y):
     co=al.extract_slice(value,[0,0],[8,{2*c}],[1,1])
     si=al.extract_slice(value,[8,0],[8,{2*c}],[1,1])
     x0=tl.load(X+batch*{2*n}+tl.program_id(0)*{2*c}+tl.arange(0,{2*c}),tl.program_id(0)*{2*c}+tl.arange(0,{2*c})<{2*m},0.)
-'''
- for j in range(8):body+=f'    a{j}=tl.reshape(al.extract_slice(co,[{j},0],[1,{2*c}],[1,1]),({2*c},))\n'
- body+='    dc=x0-2.*('+'+'.join(f'a{j}' for j in range(8))+')\n'
- body+=f'''    dr,di=tl.split(tl.reshape(dc,({c},2)))
+"""
+    for j in range(8):
+        body += f"    a{j}=tl.reshape(al.extract_slice(co,[{j},0],[1,{2*c}],[1,1]),({2*c},))\n"
+    body += "    dc=x0-2.*(" + "+".join(f"a{j}" for j in range(8)) + ")\n"
+    body += f"""    dr,di=tl.split(tl.reshape(dc,({c},2)))
     sample=tl.program_id(0)*{c}+tl.arange(0,{c})
     tl.store(Y+batch*{2*n}+sample,dr,sample<{m})
     tl.store(Y+batch*{2*n}+{n}+sample,di,sample<{m})
@@ -46,7 +49,11 @@ def {spec['name']}(X,TW,Y):
     tl.store(Y+batch*{2*n}+{n}+off,pi,sample[None,:]<{m})
     tl.store(Y+batch*{2*n}+noff,nr,sample[None,:]<{m})
     tl.store(Y+batch*{2*n}+{n}+noff,ni,sample[None,:]<{m})
-'''
- if conjugate_output:
-  body=body.replace(',di,sample',',-di,sample').replace(',pi,sample',',-pi,sample').replace(',ni,sample',',-ni,sample')
- return body
+"""
+    if conjugate_output:
+        body = (
+            body.replace(",di,sample", ",-di,sample")
+            .replace(",pi,sample", ",-pi,sample")
+            .replace(",ni,sample", ",-ni,sample")
+        )
+    return body

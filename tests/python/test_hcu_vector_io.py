@@ -19,17 +19,28 @@ from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
 @pytest.mark.parametrize("mode", ["contiguous", "four_step_row", "four_step_col"])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("setting", ["1", "packed", "fp32"])
-def test_pair_io_keeps_complex_components_and_tail_masks(monkeypatch, dtype, mode, direction, setting):
-    token = set_profile(BackendProfile(
-        backend="hcu", device_arch="gfx936", warp_size=64,
-        max_dynamic_shared_memory=65536, policy="native",
-    ))
+def test_pair_io_keeps_complex_components_and_tail_masks(
+    monkeypatch, dtype, mode, direction, setting
+):
+    token = set_profile(
+        BackendProfile(
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_dynamic_shared_memory=65536,
+            policy="native",
+        )
+    )
     try:
         monkeypatch.setenv("FLAGFFT_HCU_VECTOR_IO", setting)
-        plan = LeafPlan(128, (8, 4, 4), 1, 16, 1, (), 128,
-                        dtype=dtype, direction=direction)
+        plan = LeafPlan(
+            128, (8, 4, 4), 1, 16, 1, (), 128, dtype=dtype, direction=direction
+        )
         _, source = _build_leaf_kernel_source_for_io(
-            plan, io_mode=mode, four_step_n1=128, four_step_n2=96,
+            plan,
+            io_mode=mode,
+            four_step_n1=128,
+            four_step_n2=96,
         )
         compile(source, "<hcu-paired-io>", "exec")
         if setting == "packed" and dtype == "complex64":
@@ -40,7 +51,10 @@ def test_pair_io_keeps_complex_components_and_tail_masks(monkeypatch, dtype, mod
         elif setting != "1" and dtype == "complex128":
             monkeypatch.setenv("FLAGFFT_HCU_VECTOR_IO", "0")
             _, fallback = _build_leaf_kernel_source_for_io(
-                plan, io_mode=mode, four_step_n1=128, four_step_n2=96,
+                plan,
+                io_mode=mode,
+                four_step_n1=128,
+                four_step_n2=96,
             )
             assert source == fallback
         else:
@@ -56,17 +70,36 @@ def test_pair_io_keeps_complex_components_and_tail_masks(monkeypatch, dtype, mod
 
 def test_fp64_pair_layout_reserves_shared_memory_before_packing(tmp_path, monkeypatch):
     from flagfft_codegen.emit import emit_jit_kernel
-    token = set_profile(BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64,
-                                      max_dynamic_shared_memory=65536, policy="native"))
+
+    token = set_profile(
+        BackendProfile(
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_dynamic_shared_memory=65536,
+            policy="native",
+        )
+    )
     monkeypatch.setenv("FLAGFFT_HCU_FOURSTEP_SINGLE_BUFFER", "1")
     try:
         packs = []
         for setting in ("1", "0"):
             monkeypatch.setenv("FLAGFFT_HCU_VECTOR_IO", setting)
-            metadata = emit_jit_kernel(kernel="four_step_col", length=1024,
-                factors=(32, 32), lanes=32, num_warps=1, generic_radices=(32,),
-                smem_size=1024, direction="forward", dtype="complex128", prime_n=0,
-                four_step_n1=512, four_step_n2=1024, out_dir=tmp_path / setting)
+            metadata = emit_jit_kernel(
+                kernel="four_step_col",
+                length=1024,
+                factors=(32, 32),
+                lanes=32,
+                num_warps=1,
+                generic_radices=(32,),
+                smem_size=1024,
+                direction="forward",
+                dtype="complex128",
+                prime_n=0,
+                four_step_n1=512,
+                four_step_n2=1024,
+                out_dir=tmp_path / setting,
+            )
             packs.append(metadata["inner_pack"])
         assert packs == [2, 4]
         # TLE's two scalar FFT buffers plus a complex layout-exchange tile.

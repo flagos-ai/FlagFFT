@@ -1,8 +1,8 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 
-#include "flagfft_test.h"
 #include "exec/c_api_internal.hpp"
+#include "flagfft_test.h"
 #include "triton_jit/triton_kernel.h"
 
 #include <array>
@@ -19,12 +19,16 @@ struct RuntimeSetting {
   explicit RuntimeSetting(const char *value, const char *variable = "FLAGFFT_HCU_PREPARED_LAUNCH")
       : name(variable), existed(std::getenv(variable) != nullptr) {
     if (existed) previous = std::getenv(name.c_str());
-    if (value) setenv(name.c_str(), value, 1);
-    else unsetenv(name.c_str());
+    if (value)
+      setenv(name.c_str(), value, 1);
+    else
+      unsetenv(name.c_str());
   }
   ~RuntimeSetting() {
-    if (existed) setenv(name.c_str(), previous.c_str(), 1);
-    else unsetenv(name.c_str());
+    if (existed)
+      setenv(name.c_str(), previous.c_str(), 1);
+    else
+      unsetenv(name.c_str());
   }
 };
 
@@ -43,10 +47,10 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
     restored[slot].allocate(n * sizeof(Scalar));
   }
   flagfftHandle forward = nullptr, inverse = nullptr;
-  ASSERT_EQ(flagfftPlanMany(&forward, 1, &n, nullptr, 1, real_distance,
-                            nullptr, 1, half, forward_type, 1), FLAGFFT_SUCCESS);
-  ASSERT_EQ(flagfftPlanMany(&inverse, 1, &n, nullptr, 1, half,
-                            nullptr, 1, real_distance, inverse_type, 1), FLAGFFT_SUCCESS);
+  ASSERT_EQ(flagfftPlanMany(&forward, 1, &n, nullptr, 1, real_distance, nullptr, 1, half, forward_type, 1),
+            FLAGFFT_SUCCESS);
+  ASSERT_EQ(flagfftPlanMany(&inverse, 1, &n, nullptr, 1, half, nullptr, 1, real_distance, inverse_type, 1),
+            FLAGFFT_SUCCESS);
   auto fwd = std::dynamic_pointer_cast<flagfft::CompiledRawR2CLeafNode>(
       flagfft::checked_plan(forward)->executable.forward);
   auto inv = std::dynamic_pointer_cast<flagfft::CompiledRawC2RLeafNode>(
@@ -55,8 +59,12 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
   ASSERT_NE(inv, nullptr);
   flagfft::adaptor::Stream stream_a, stream_b;
   const std::array<int, 6> slots {0, 0, 1, 0, 1, 0};
-  const std::array<flagfftStream_t, 6> streams {
-      nullptr, stream_a.get(), stream_b.get(), stream_b.get(), stream_a.get(), stream_a.get()};
+  const std::array<flagfftStream_t, 6> streams {nullptr,
+                                                stream_a.get(),
+                                                stream_b.get(),
+                                                stream_b.get(),
+                                                stream_a.get(),
+                                                stream_a.get()};
   for (int step = 0; step < 6; ++step) {
     SCOPED_TRACE(step);
     const int slot = slots[step];
@@ -71,15 +79,15 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
       std::complex<long double> sum {};
       for (int j = 0; j < n; ++j) {
         const long double angle = -2 * pi * j * k / n;
-        sum += static_cast<long double>(input[j]) *
-               std::complex<long double>(std::cos(angle), std::sin(angle));
+        sum +=
+            static_cast<long double>(input[j]) * std::complex<long double>(std::cos(angle), std::sin(angle));
       }
       expected[k] = {static_cast<Scalar>(sum.real()), static_cast<Scalar>(sum.imag())};
     }
     real[slot].copy_from_host(input.data(), n * sizeof(Scalar));
     auto *input_ptr = static_cast<Scalar *>(real[slot].data());
-    auto *spectrum_ptr = alias ? reinterpret_cast<Complex *>(input_ptr)
-                               : static_cast<Complex *>(spectrum[slot].data());
+    auto *spectrum_ptr =
+        alias ? reinterpret_cast<Complex *>(input_ptr) : static_cast<Complex *>(spectrum[slot].data());
     auto *restored_ptr = alias ? input_ptr : static_cast<Scalar *>(restored[slot].data());
     ASSERT_EQ(flagfftSetStream(forward, streams[step]), FLAGFFT_SUCCESS);
     ASSERT_EQ(flagfftSetStream(inverse, streams[step]), FLAGFFT_SUCCESS);
@@ -87,8 +95,10 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
     const bool remove_handle = missing_prepared && step > 0;
     if (remove_handle) fwd->kernel->direct_launch.reset();
     const auto forward_result = [&]() {
-      if constexpr (fp64) return flagfftExecD2Z(forward, input_ptr, spectrum_ptr);
-      else return flagfftExecR2C(forward, input_ptr, spectrum_ptr);
+      if constexpr (fp64)
+        return flagfftExecD2Z(forward, input_ptr, spectrum_ptr);
+      else
+        return flagfftExecR2C(forward, input_ptr, spectrum_ptr);
     }();
     if (remove_handle) fwd->kernel->direct_launch = std::move(saved_forward);
     ASSERT_EQ(forward_result, FLAGFFT_SUCCESS);
@@ -100,8 +110,10 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
     auto saved_inverse = inv->kernel->direct_launch;
     if (remove_handle) inv->kernel->direct_launch.reset();
     const auto inverse_result = [&]() {
-      if constexpr (fp64) return flagfftExecZ2D(inverse, spectrum_ptr, restored_ptr);
-      else return flagfftExecC2R(inverse, spectrum_ptr, restored_ptr);
+      if constexpr (fp64)
+        return flagfftExecZ2D(inverse, spectrum_ptr, restored_ptr);
+      else
+        return flagfftExecC2R(inverse, spectrum_ptr, restored_ptr);
     }();
     if (remove_handle) inv->kernel->direct_launch = std::move(saved_inverse);
     ASSERT_EQ(inverse_result, FLAGFFT_SUCCESS);
@@ -141,7 +153,9 @@ TEST(HcuPreparedLaunch, MissingPreparedHandleRetainsGenericDispatch) {
 TEST(HcuPreparedLaunch, PreservesLaunchHooks) {
   RuntimeSetting prepared("1");
   struct ClearHooks {
-    ~ClearHooks() { triton_jit::clear_launch_hooks(); }
+    ~ClearHooks() {
+      triton_jit::clear_launch_hooks();
+    }
   } cleanup;
   int entered = 0, exited = 0;
   triton_jit::set_launch_enter_hook([&](const triton_jit::LaunchMetadata &metadata) {

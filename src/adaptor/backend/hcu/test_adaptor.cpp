@@ -142,10 +142,10 @@ void ref_set_stream(RefPlanHandle& plan, flagfftStream_t stream) {
 
 void ref_exec_c2c(RefPlanHandle& plan, flagfftComplex* idata, flagfftComplex* odata, int direction) {
   check_hipfft(hipfftExecC2C(to_hipfft(plan.get()),
-                           reinterpret_cast<hipfftComplex*>(idata),
-                           reinterpret_cast<hipfftComplex*>(odata),
-                           direction),
-              "hipfftExecC2C");
+                             reinterpret_cast<hipfftComplex*>(idata),
+                             reinterpret_cast<hipfftComplex*>(odata),
+                             direction),
+               "hipfftExecC2C");
 }
 
 void ref_exec_z2z(RefPlanHandle& plan,
@@ -153,38 +153,38 @@ void ref_exec_z2z(RefPlanHandle& plan,
                   flagfftDoubleComplex* odata,
                   int direction) {
   check_hipfft(hipfftExecZ2Z(to_hipfft(plan.get()),
-                           reinterpret_cast<hipfftDoubleComplex*>(idata),
-                           reinterpret_cast<hipfftDoubleComplex*>(odata),
-                           direction),
-              "hipfftExecZ2Z");
+                             reinterpret_cast<hipfftDoubleComplex*>(idata),
+                             reinterpret_cast<hipfftDoubleComplex*>(odata),
+                             direction),
+               "hipfftExecZ2Z");
 }
 
 void ref_exec_r2c(RefPlanHandle& plan, flagfftReal* idata, flagfftComplex* odata) {
   check_hipfft(hipfftExecR2C(to_hipfft(plan.get()),
-                           reinterpret_cast<hipfftReal*>(idata),
-                           reinterpret_cast<hipfftComplex*>(odata)),
-              "hipfftExecR2C");
+                             reinterpret_cast<hipfftReal*>(idata),
+                             reinterpret_cast<hipfftComplex*>(odata)),
+               "hipfftExecR2C");
 }
 
 void ref_exec_d2z(RefPlanHandle& plan, flagfftDoubleReal* idata, flagfftDoubleComplex* odata) {
   check_hipfft(hipfftExecD2Z(to_hipfft(plan.get()),
-                           reinterpret_cast<hipfftDoubleReal*>(idata),
-                           reinterpret_cast<hipfftDoubleComplex*>(odata)),
-              "hipfftExecD2Z");
+                             reinterpret_cast<hipfftDoubleReal*>(idata),
+                             reinterpret_cast<hipfftDoubleComplex*>(odata)),
+               "hipfftExecD2Z");
 }
 
 void ref_exec_c2r(RefPlanHandle& plan, flagfftComplex* idata, flagfftReal* odata) {
   check_hipfft(hipfftExecC2R(to_hipfft(plan.get()),
-                           reinterpret_cast<hipfftComplex*>(idata),
-                           reinterpret_cast<hipfftReal*>(odata)),
-              "hipfftExecC2R");
+                             reinterpret_cast<hipfftComplex*>(idata),
+                             reinterpret_cast<hipfftReal*>(odata)),
+               "hipfftExecC2R");
 }
 
 void ref_exec_z2d(RefPlanHandle& plan, flagfftDoubleComplex* idata, flagfftDoubleReal* odata) {
   check_hipfft(hipfftExecZ2D(to_hipfft(plan.get()),
-                           reinterpret_cast<hipfftDoubleComplex*>(idata),
-                           reinterpret_cast<hipfftDoubleReal*>(odata)),
-              "hipfftExecZ2D");
+                             reinterpret_cast<hipfftDoubleComplex*>(idata),
+                             reinterpret_cast<hipfftDoubleReal*>(odata)),
+               "hipfftExecZ2D");
 }
 
 // =========================================================================

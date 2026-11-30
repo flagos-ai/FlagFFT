@@ -15,7 +15,9 @@
 from tools import run_tests
 
 
-def test_fft_accuracy(fft_case, fft_build_dir, fft_backend, optest_record, pytestconfig, tmp_path):
+def test_fft_accuracy(
+    fft_case, fft_build_dir, fft_backend, optest_record, pytestconfig, tmp_path
+):
     capture = fft_build_dir / "ctest" / "numpy_fft_capture"
     assert capture.is_file(), f"Build the NumPy capture target first: {capture}"
 
@@ -29,7 +31,9 @@ def test_fft_accuracy(fft_case, fft_build_dir, fft_backend, optest_record, pytes
         backend=fft_backend,
     )
     accuracy = result["accuracy"]
-    optest_record.update(accuracy=accuracy, platform_accuracy=result["platform_accuracy"])
+    optest_record.update(
+        accuracy=accuracy, platform_accuracy=result["platform_accuracy"]
+    )
     assert accuracy["status"] == "Passed", (
         f"{fft_case['case_id']}: {accuracy['status']}: "
         f"{accuracy.get('error', accuracy.get('metric'))}"

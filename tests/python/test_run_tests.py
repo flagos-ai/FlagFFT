@@ -165,9 +165,24 @@ def test_optest_records_cases_on_the_scheduled_device(tmp_path):
     ):
         output = tmp_path / f"{phase}.json"
         result = subprocess.run(
-            [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider",
-             path, "-m", op, "--quick", "--record", "json", "--output", str(output),
-             option, argument],
+            [
+                sys.executable,
+                "-m",
+                "pytest",
+                "-q",
+                "-p",
+                "no:cacheprovider",
+                path,
+                "-m",
+                op,
+                "--quick",
+                "--record",
+                "json",
+                "--output",
+                str(output),
+                option,
+                argument,
+            ],
             cwd=ROOT,
             env=env,
             text=True,
@@ -179,7 +194,10 @@ def test_optest_records_cases_on_the_scheduled_device(tmp_path):
         if phase == "accuracy":
             assert len(data) == 4
             assert all(case["result"] == "passed" for case in data.values())
-            assert all(case["platform_accuracy"]["status"] == "Failed" for case in data.values())
+            assert all(
+                case["platform_accuracy"]["status"] == "Failed"
+                for case in data.values()
+            )
         else:
             assert data[op]["result"] == "passed"
             assert len(data[op]["details"]) == 2
@@ -213,7 +231,9 @@ def test_acceptance_has_30_ordered_operators_and_distinct_cases(operators, matri
         batch_key = (
             op["batch"]
             if op["rank"] == 1
-            else f"{op['rank']}d" if op["batch"] == "single" else f"{op['rank']}d_batch"
+            else f"{op['rank']}d"
+            if op["batch"] == "single"
+            else f"{op['rank']}d_batch"
         )
         assert {case["batch"] for case in op_cases} == set(matrix["batches"][batch_key])
         assert {case["dtype"] for case in op_cases} == set(op["dtypes"])
@@ -221,7 +241,9 @@ def test_acceptance_has_30_ordered_operators_and_distinct_cases(operators, matri
             api = RUN_TESTS.API_BY_PRECISION[op["api"]][dtype]
             dtype_cases = [case for case in op_cases if case["dtype"] == dtype]
             assert {case["api"] for case in dtype_cases} == {api}
-            assert {case["direction"] for case in dtype_cases} == set(RUN_TESTS.DIRECTIONS[api])
+            assert {case["direction"] for case in dtype_cases} == set(
+                RUN_TESTS.DIRECTIONS[api]
+            )
         assert {case["placement"] for case in op_cases} == {"out-of-place"}
 
 
@@ -275,7 +297,9 @@ def test_unsupported_fp64_is_omitted_from_case_totals(operators, matrix, backend
     op = operators[0]
     expanded = RUN_TESTS.expand_test_cases([op], matrix, "1d_ct_single")
     cases, omitted = RUN_TESTS.filter_unsupported_dtypes([op], expanded, backend)
-    assert omitted == {op["id"]: {"torch.float64": RUN_TESTS.UNSUPPORTED_FP64_BACKENDS[backend]}}
+    assert omitted == {
+        op["id"]: {"torch.float64": RUN_TESTS.UNSUPPORTED_FP64_BACKENDS[backend]}
+    }
     assert cases
     assert all(case["dtype"] == "torch.float32" for case in cases)
     assert len(cases) == len(expanded) // 2
@@ -343,8 +367,10 @@ def test_npu_sip_case_policy_limits(operators, matrix):
     assert all(case["api"] in ("c2c", "r2c", "c2r") for case in supported)
     assert any(case["rank"] == 2 and case["api"] == "r2c" for case in supported)
     assert any(case["rank"] == 3 and case["api"] == "c2r" for case in supported)
-    assert all(all(max(RUN_TESTS._prime_factors(n), default=1) <= 199 for n in case["shape"])
-               for case in supported)
+    assert all(
+        all(max(RUN_TESTS._prime_factors(n), default=1) <= 199 for n in case["shape"])
+        for case in supported
+    )
 
 
 def test_npu_sip_skips_intermittent_16384_batched_c2c_reference():
@@ -406,17 +432,30 @@ def test_reference_performance_skip_has_one_identity_across_scales(operators):
     op = next(op for op in operators if op["id"] == "2d_c2c")
     cases = []
     for scale in (0.5, 1.0, 2.0):
-        case = dict(op_id=op["id"], op_api="c2c", api="c2c", dtype="torch.float32",
-                    rank=2, algorithm="2d", batch_mode="single", shape=[32, 997], batch=1,
-                    placement="out-of-place", direction="forward", scale=scale,
-                    skip_reason="fixed SiP reference factor limit")
+        case = dict(
+            op_id=op["id"],
+            op_api="c2c",
+            api="c2c",
+            dtype="torch.float32",
+            rank=2,
+            algorithm="2d",
+            batch_mode="single",
+            shape=[32, 997],
+            batch=1,
+            placement="out-of-place",
+            direction="forward",
+            scale=scale,
+            skip_reason="fixed SiP reference factor limit",
+        )
         case["case_id"] = RUN_TESTS.case_name(case)
         cases.append(case)
     direct = RUN_TESTS.policy_skip_message(cases[0], "performance")
     expected = RUN_TESTS.case_name(cases[0], performance=True)
     assert direct["case_id"] == expected and "scale" not in direct
-    messages = [RUN_TESTS.policy_skip_message(case, "performance")
-                for case in RUN_TESTS.performance_cases(cases)]
+    messages = [
+        RUN_TESTS.policy_skip_message(case, "performance")
+        for case in RUN_TESTS.performance_cases(cases)
+    ]
     assert len(messages) == 1
     result = RUN_TESTS.aggregate_results(messages, [op], cases, False, True)
     performance = result[op["id"]]["performance"]
@@ -667,7 +706,8 @@ def test_generalization_matrices_cover_all_ops_with_unseen_shapes(
     assert len({case["case_id"] for case in cases}) == count
     assert {case["op_id"] for case in cases} == {op["id"] for op in operators}
     acceptance_shapes = {
-        tuple(case["shape"]) for case in RUN_TESTS.expand_all_test_cases(operators, matrix)
+        tuple(case["shape"])
+        for case in RUN_TESTS.expand_all_test_cases(operators, matrix)
     }
     assert not acceptance_shapes & {tuple(case["shape"]) for case in cases}
     assert all(not case["require_fourstep_plan"] for case in cases)
@@ -678,7 +718,8 @@ def test_generalization_matrices_cover_all_ops_with_unseen_shapes(
 def test_discovery_and_holdout_have_distinct_transform_shapes(operators):
     shapes = []
     for filename in (
-        "test_matrix_generalization.yaml", "test_matrix_generalization_holdout.yaml"
+        "test_matrix_generalization.yaml",
+        "test_matrix_generalization_holdout.yaml",
     ):
         candidate = RUN_TESTS.load_test_matrix(ROOT / "conf" / filename)
         cases = RUN_TESTS.expand_all_test_cases(operators, candidate)
@@ -718,12 +759,20 @@ def test_generalization_dry_run_selects_matrix_and_omits_npu_fp64(tmp_path, caps
     (build_dir / "CMakeCache.txt").write_text("BACKEND:STRING=NPU\n")
     path = ROOT / "conf" / "test_matrix_generalization.yaml"
     output_dir = tmp_path / "results"
-    assert RUN_TESTS.main(
-        [
-            "--dry-run", "--matrix-file", str(path),
-            "--build-dir", str(build_dir), "--output-dir", str(output_dir),
-        ]
-    ) == 0
+    assert (
+        RUN_TESTS.main(
+            [
+                "--dry-run",
+                "--matrix-file",
+                str(path),
+                "--build-dir",
+                str(build_dir),
+                "--output-dir",
+                str(output_dir),
+            ]
+        )
+        == 0
+    )
     output = capsys.readouterr().out
     payload = json.loads(output[output.index("{") :])
     assert payload["matrix_file"] == str(path)
@@ -733,9 +782,12 @@ def test_generalization_dry_run_selects_matrix_and_omits_npu_fp64(tmp_path, caps
     assert len(payload["cases"]) == 368
     assert len(payload["performance_cases"]) == 368
     assert {case["dtype"] for case in payload["cases"]} == {"torch.float32"}
-    assert {
-        case["batch"] for case in payload["cases"] if case["rank"] == 1
-    } == {1, 3, 16, 65}
+    assert {case["batch"] for case in payload["cases"] if case["rank"] == 1} == {
+        1,
+        3,
+        16,
+        65,
+    }
     assert not output_dir.exists()
 
 
@@ -770,23 +822,35 @@ def test_capture_command_uses_api_instead_of_id_prefix(tmp_path, operators, matr
     assert "--scale" not in perf_cmd
 
 
-def test_full_batch_capture_is_explicit_without_changing_bounded_default(tmp_path, operators, matrix):
+def test_full_batch_capture_is_explicit_without_changing_bounded_default(
+    tmp_path, operators, matrix
+):
     case = RUN_TESTS.expand_test_cases(operators, matrix, "3d")[0]
     for builder in (
-        lambda **kw: RUN_TESTS.build_accuracy_cmd(case,tmp_path/'capture',tmp_path,'flagfft',**kw),
-        lambda **kw: RUN_TESTS.build_stream_accuracy_cmd(case,tmp_path/'capture','flagfft',**kw),
+        lambda **kw: RUN_TESTS.build_accuracy_cmd(
+            case, tmp_path / "capture", tmp_path, "flagfft", **kw
+        ),
+        lambda **kw: RUN_TESTS.build_stream_accuracy_cmd(
+            case, tmp_path / "capture", "flagfft", **kw
+        ),
     ):
-        assert '--preserve-batch=1' not in builder()
-        assert '--preserve-batch=1' in builder(preserve_batch=True)
+        assert "--preserve-batch=1" not in builder()
+        assert "--preserve-batch=1" in builder(preserve_batch=True)
 
 
-@pytest.mark.parametrize('plan,error', [
-    ('=== FlagFFT Plan ===\nrank=3 n=[128,2048,64] batch=4 type=41\n',None),
-    ('=== FlagFFT Plan ===\nrank=3 n=[128,2048,64] batch=1 type=41\n','capture executed batch=1, requested batch=4'),
-    (None,'capture plan is missing the executed batch size'),
-])
-def test_preserved_batch_checks_the_actual_plan(plan,error):
-    assert RUN_TESTS.capture_batch_error({'batch':4},plan)==error
+@pytest.mark.parametrize(
+    "plan,error",
+    [
+        ("=== FlagFFT Plan ===\nrank=3 n=[128,2048,64] batch=4 type=41\n", None),
+        (
+            "=== FlagFFT Plan ===\nrank=3 n=[128,2048,64] batch=1 type=41\n",
+            "capture executed batch=1, requested batch=4",
+        ),
+        (None, "capture plan is missing the executed batch size"),
+    ],
+)
+def test_preserved_batch_checks_the_actual_plan(plan, error):
+    assert RUN_TESTS.capture_batch_error({"batch": 4}, plan) == error
 
 
 @pytest.mark.parametrize("api", ["c2r", "z2d"])
@@ -1477,7 +1541,10 @@ def test_failed_numeric_metrics_are_written_as_strict_json(tmp_path):
 def test_capture_rejects_extra_stdout_bytes(tmp_path, operators, matrix):
     case = RUN_TESTS.expand_test_cases([operators[0]], matrix, scales="1")[0]
     capture = fake_capture(tmp_path)
-    capture.write_text(capture.read_text() + '\nsys.stdout.buffer.write(b"unexpected compiler log")\nsys.stdout.buffer.flush()\n')
+    capture.write_text(
+        capture.read_text()
+        + '\nsys.stdout.buffer.write(b"unexpected compiler log")\nsys.stdout.buffer.flush()\n'
+    )
     record = RUN_TESTS.run_accuracy_case(
         case, capture, tmp_path / "output", 0, 20, tmp_path / "scratch"
     )
@@ -1486,32 +1553,47 @@ def test_capture_rejects_extra_stdout_bytes(tmp_path, operators, matrix):
 
 
 @pytest.mark.parametrize("timeout", [False, True])
-def test_fourstep_capture_preserves_compile_failure_and_timeout(tmp_path, operators, matrix, timeout):
-    case = next(c for c in RUN_TESTS.expand_all_test_cases(operators, matrix)
-                if c["algorithm"] == "fourstep" and c["dtype"] == "torch.float32")
+def test_fourstep_capture_preserves_compile_failure_and_timeout(
+    tmp_path, operators, matrix, timeout
+):
+    case = next(
+        c
+        for c in RUN_TESTS.expand_all_test_cases(operators, matrix)
+        if c["algorithm"] == "fourstep" and c["dtype"] == "torch.float32"
+    )
     executable = tmp_path / "failed_capture"
-    executable.write_text(f"#!{sys.executable}\nimport sys,time\n"
-                          "sys.stderr.write('compiler diagnostic before plan creation\\n')\n"
-                          "sys.stderr.flush()\n" +
-                          ("time.sleep(30)\n" if timeout else "sys.exit(1)\n"))
+    executable.write_text(
+        f"#!{sys.executable}\nimport sys,time\n"
+        "sys.stderr.write('compiler diagnostic before plan creation\\n')\n"
+        "sys.stderr.flush()\n" + ("time.sleep(30)\n" if timeout else "sys.exit(1)\n")
+    )
     executable.chmod(0o755)
-    result = RUN_TESTS.run_accuracy_capture(case, executable, tmp_path / "capture",
-                                           "flagfft", 0, 1)
+    result = RUN_TESTS.run_accuracy_capture(
+        case, executable, tmp_path / "capture", "flagfft", 0, 1
+    )
     assert result["status"] == ("Timeout" if timeout else "Error")
     assert "compiler diagnostic before plan creation" in result["error"]
     assert "without a FourStep node" not in result["error"]
-@pytest.mark.parametrize("execution_batch,report,expected", [(4,"1","Passed"),(1,"1","Failed"),(4,"0","Failed")])
-def test_full_batch_accuracy_requires_matching_execution_plan(monkeypatch,tmp_path,operators,matrix,
-                                                              execution_batch,report,expected):
-    monkeypatch.setenv("FLAGFFT_NUMPY_CAPTURE_FULL_BATCH","1")
-    monkeypatch.setenv("FAKE_CAPTURE_EXECUTION_BATCH",str(execution_batch))
-    monkeypatch.setenv("FAKE_CAPTURE_BATCH_REPORT",report)
-    case = dict(RUN_TESTS.expand_all_test_cases(operators,matrix)[0])
+
+
+@pytest.mark.parametrize(
+    "execution_batch,report,expected",
+    [(4, "1", "Passed"), (1, "1", "Failed"), (4, "0", "Failed")],
+)
+def test_full_batch_accuracy_requires_matching_execution_plan(
+    monkeypatch, tmp_path, operators, matrix, execution_batch, report, expected
+):
+    monkeypatch.setenv("FLAGFFT_NUMPY_CAPTURE_FULL_BATCH", "1")
+    monkeypatch.setenv("FAKE_CAPTURE_EXECUTION_BATCH", str(execution_batch))
+    monkeypatch.setenv("FAKE_CAPTURE_BATCH_REPORT", report)
+    case = dict(RUN_TESTS.expand_all_test_cases(operators, matrix)[0])
     case["batch"] = 4
     case["case_id"] = RUN_TESTS.case_name(case)
-    record=RUN_TESTS.run_accuracy_case(case,fake_capture(tmp_path),tmp_path/"out",0,30,tmp_path/"scratch")
-    assert record["accuracy"]["status"]==expected
-    if expected=="Passed":
-        assert record["accuracy"]["capture_batch"]=={"requested":4,"execution":4}
+    record = RUN_TESTS.run_accuracy_case(
+        case, fake_capture(tmp_path), tmp_path / "out", 0, 30, tmp_path / "scratch"
+    )
+    assert record["accuracy"]["status"] == expected
+    if expected == "Passed":
+        assert record["accuracy"]["capture_batch"] == {"requested": 4, "execution": 4}
     else:
         assert "requested full batch" in record["accuracy"]["error"]

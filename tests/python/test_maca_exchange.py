@@ -133,6 +133,7 @@ def test_joined_exchange_matches_original(
 @pytest.mark.parametrize("n,factors", [(1024, (16, 8, 8)), (2048, (16, 16, 8))])
 def test_direct_leaf_eliminates_all_gathers(monkeypatch, n, factors):
     import ast
+
     from flagfft_codegen.backend_profile import (
         BackendProfile,
         reset_profile,

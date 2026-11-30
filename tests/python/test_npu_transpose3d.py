@@ -5,14 +5,15 @@ import builtins
 import json
 import os
 import re
-from pathlib import Path
 import subprocess
 import sys
+from pathlib import Path
 
 import numpy as np
 import pytest
-
 from flagfft_codegen.kernels_npu_layout import build_npu_table_transpose3d_source
+
+
 class Index(np.ndarray):
     def to(self, dtype):
         return self.astype(dtype).view(Index)
@@ -33,7 +34,9 @@ class TableLanguage:
     int64 = np.int64
     arange = staticmethod(np.arange)
     reshape = staticmethod(np.reshape)
-    gather = staticmethod(lambda values, indices, axis: np.take_along_axis(values, indices, axis))
+    gather = staticmethod(
+        lambda values, indices, axis: np.take_along_axis(values, indices, axis)
+    )
 
     def program_id(self, axis):
         return np.asarray(self.ids[axis]).view(Index)
@@ -59,8 +62,16 @@ def native_table(order):
     return np.stack((index * 8, index * 8 + 4), axis=-1).astype(np.uint32).reshape(-1)
 
 
-@pytest.mark.parametrize("dims,batch", [((16, 16, 16), 3), ((17, 33, 65), 3),
-    ((1, 17, 5), 2), ((4, 7, 9), 5), ((5, 1, 31), 2)])
+@pytest.mark.parametrize(
+    "dims,batch",
+    [
+        ((16, 16, 16), 3),
+        ((17, 33, 65), 3),
+        ((1, 17, 5), 2),
+        ((4, 7, 9), 5),
+        ((5, 1, 31), 2),
+    ],
+)
 @pytest.mark.parametrize("order", ["012", "021", "102", "120", "201", "210"])
 @pytest.mark.parametrize("programs", [1, 3, 40])
 def test_table_transpose_bits_tails_and_extra_batch(dims, batch, order, programs):
@@ -71,9 +82,11 @@ def test_table_transpose_bits_tails_and_extra_batch(dims, batch, order, programs
     tree.body[0].decorator_list = []
     language = TableLanguage()
     language.grid = (blocks, 1, batch)
+
     def tensor_range(start, stop, step):
         for i in builtins.range(start, stop, step):
             yield np.asarray(i, dtype=np.int64).view(Index)
+
     namespace = {"tl": language, "range": tensor_range}
     exec(compile(tree, "generated_transpose3d", "exec"), namespace)
     marker = np.uint32(0x3FA3FFFF)
@@ -82,8 +95,12 @@ def test_table_transpose_bits_tails_and_extra_batch(dims, batch, order, programs
     for z in range(batch + 1):
         for x in range(blocks):
             language.ids = (x, 0, z)
-            namespace[name](Pointer(data.reshape(-1).view(np.float32)),
-                            Pointer(output.view(np.float32), 64), Pointer(index), batch)
+            namespace[name](
+                Pointer(data.reshape(-1).view(np.float32)),
+                Pointer(output.view(np.float32), 64),
+                Pointer(index),
+                batch,
+            )
     expected = data.transpose(0, *[int(axis) + 1 for axis in order], 4).copy()
     np.testing.assert_array_equal(output[64:-64], expected.reshape(-1))
     assert np.all(output[:64] == marker) and np.all(output[-64:] == marker)
@@ -91,23 +108,62 @@ def test_table_transpose_bits_tails_and_extra_batch(dims, batch, order, programs
     assert "(c >> 1)" not in source and "(c & 1)" not in source
 
 
-@pytest.mark.parametrize("dims,order", [((0, 2, 3), "021"), ((2, -1, 3), "021"),
-    ((2, 3, 4), "112"), ((2**32, 2**32, 2), "021")])
+@pytest.mark.parametrize(
+    "dims,order",
+    [
+        ((0, 2, 3), "021"),
+        ((2, -1, 3), "021"),
+        ((2, 3, 4), "112"),
+        ((2**32, 2**32, 2), "021"),
+    ],
+)
 def test_unsupported_table_contract_rejected(dims, order):
     with pytest.raises(ValueError):
         build_npu_table_transpose3d_source(*dims, order)
 
 
-@pytest.mark.parametrize("backend,dtype", [("npu", "complex64"), ("cuda", "complex64"),
-    ("ix", "complex64"), ("maca", "complex64"), ("npu", "complex128")])
+@pytest.mark.parametrize(
+    "backend,dtype",
+    [
+        ("npu", "complex64"),
+        ("cuda", "complex64"),
+        ("ix", "complex64"),
+        ("maca", "complex64"),
+        ("npu", "complex128"),
+    ],
+)
 def test_cli_table_transpose_scope(tmp_path, backend, dtype):
     repo = Path(__file__).resolve().parents[2]
-    command = [sys.executable, "-m", "flagfft_codegen.jit_source", "--kernel", "transpose3d",
-        "--npu-table-transpose3d", "--transpose3d-n0", "17", "--transpose3d-n1", "33",
-        "--transpose3d-n2", "65", "--transpose3d-order", "021",
-        "--target", f"{backend}:source-contract:1", "--dtype", dtype, "--out-dir", str(tmp_path)]
-    result = subprocess.run(command, text=True, capture_output=True,
-        env=dict(os.environ, PYTHONPATH=str(repo / "python"), PYTHONDONTWRITEBYTECODE="1"))
+    command = [
+        sys.executable,
+        "-m",
+        "flagfft_codegen.jit_source",
+        "--kernel",
+        "transpose3d",
+        "--npu-table-transpose3d",
+        "--transpose3d-n0",
+        "17",
+        "--transpose3d-n1",
+        "33",
+        "--transpose3d-n2",
+        "65",
+        "--transpose3d-order",
+        "021",
+        "--target",
+        f"{backend}:source-contract:1",
+        "--dtype",
+        dtype,
+        "--out-dir",
+        str(tmp_path),
+    ]
+    result = subprocess.run(
+        command,
+        text=True,
+        capture_output=True,
+        env=dict(
+            os.environ, PYTHONPATH=str(repo / "python"), PYTHONDONTWRITEBYTECODE="1"
+        ),
+    )
     if backend != "npu" or dtype != "complex64":
         assert result.returncode != 0 and "NPU FP32" in result.stderr
         return
@@ -119,7 +175,9 @@ def test_cli_table_transpose_scope(tmp_path, backend, dtype):
     compile(Path(meta["module_path"]).read_text(), meta["module_path"], "exec")
 
 
-@pytest.mark.parametrize("dims,width", [((16, 32, 65), "int32"), ((65536, 65536, 1), "int64")])
+@pytest.mark.parametrize(
+    "dims,width", [((16, 32, 65), "int32"), ((65536, 65536, 1), "int64")]
+)
 def test_local_coordinates_widen_without_narrowing_batch(dims, width):
     _, source, blocks = build_npu_table_transpose3d_source(*dims, "021")
     assert re.search(r"tile0 = .*\.to\(tl\." + width + r"\)", source)
@@ -147,7 +205,9 @@ def test_last_tile_uses_wide_addresses_without_a_large_allocation():
     language.ids = (tiles - 1, 0, 0)
 
     def word_bits(offsets):
-        return ((np.asarray(offsets, dtype=np.uint64) * 2654435761) & 0xFFFFFFFF).astype(np.uint32)
+        return (
+            (np.asarray(offsets, dtype=np.uint64) * 2654435761) & 0xFFFFFFFF
+        ).astype(np.uint32)
 
     class SparseWords:
         def __init__(self):
@@ -157,12 +217,16 @@ def test_last_tile_uses_wide_addresses_without_a_large_allocation():
             return word_bits(offsets).view(np.float32)
 
         def __setitem__(self, offsets, values):
-            self.written.update(zip(map(int, offsets), map(int, values.view(np.uint32))))
+            self.written.update(
+                zip(map(int, offsets), map(int, values.view(np.uint32)))
+            )
 
     namespace = {"tl": language}
     exec(compile(tree, "wide_generated_transpose3d", "exec"), namespace)
     output = SparseWords()
-    namespace[name](Pointer(SparseWords()), Pointer(output), Pointer(native_table("021")), 1)
+    namespace[name](
+        Pointer(SparseWords()), Pointer(output), Pointer(native_table("021")), 1
+    )
     expected = {}
     for i in range(65520, 65536):
         for j in range(65520, 65536):

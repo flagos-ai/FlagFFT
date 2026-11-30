@@ -126,10 +126,17 @@ static void ref_plan_multid_batch(RefPlanHandle& plan, std::vector<int> shape, f
     return static_cast<int>(value);
   };
   cufftHandle handle = 0;
-  const auto result = cufftPlanMany(&handle, static_cast<int>(shape.size()), shape.data(),
-                                   input_embed.data(), 1, distance(input_embed),
-                                   output_embed.data(), 1, distance(output_embed),
-                                   to_cufft_type(type), plan.batch());
+  const auto result = cufftPlanMany(&handle,
+                                    static_cast<int>(shape.size()),
+                                    shape.data(),
+                                    input_embed.data(),
+                                    1,
+                                    distance(input_embed),
+                                    output_embed.data(),
+                                    1,
+                                    distance(output_embed),
+                                    to_cufft_type(type),
+                                    plan.batch());
   if (result != CUFFT_SUCCESS && handle != 0) cufftDestroy(handle);
   check_cufft(result, "cufftPlanMany(multidimensional batch)");
   plan.replace(from_cufft(handle));

@@ -33,14 +33,13 @@ namespace {
 
   void check_sip(AsdSip::AspbStatus status, const char* context) {
     if (status == AsdSip::ACL_SUCCESS) return;
-    throw std::runtime_error(std::string(context) + " failed with SiP status=" +
-                             std::to_string(status));
+    throw std::runtime_error(std::string(context) + " failed with SiP status=" + std::to_string(status));
   }
 
   void check_acl(aclError status, const char* context) {
     if (status == ACL_SUCCESS) return;
-    std::string message = std::string(context) + " failed with aclError=" +
-                          std::to_string(static_cast<int>(status));
+    std::string message =
+        std::string(context) + " failed with aclError=" + std::to_string(static_cast<int>(status));
     if (const char* detail = aclGetRecentErrMsg(); detail != nullptr && *detail != '\0') {
       message += ": ";
       message += detail;
@@ -50,10 +49,14 @@ namespace {
 
   AsdSip::asdFftType sip_type(flagfftType type) {
     switch (type) {
-      case FLAGFFT_C2C: return AsdSip::ASCEND_FFT_C2C;
-      case FLAGFFT_R2C: return AsdSip::ASCEND_FFT_R2C;
-      case FLAGFFT_C2R: return AsdSip::ASCEND_FFT_C2R;
-      default: throw std::runtime_error("SiP FFT reference supports FP32 C2C/R2C/C2R only");
+      case FLAGFFT_C2C:
+        return AsdSip::ASCEND_FFT_C2C;
+      case FLAGFFT_R2C:
+        return AsdSip::ASCEND_FFT_R2C;
+      case FLAGFFT_C2R:
+        return AsdSip::ASCEND_FFT_C2R;
+      default:
+        throw std::runtime_error("SiP FFT reference supports FP32 C2C/R2C/C2R only");
     }
   }
 
@@ -99,16 +102,23 @@ namespace {
       strides[i] = stride;
       stride *= shape[i];
     }
-    aclTensor* tensor = aclCreateTensor(shape.data(), shape.size(), dtype, strides.data(), 0,
-                                        ACL_FORMAT_ND, shape.data(), shape.size(), data);
+    aclTensor* tensor = aclCreateTensor(shape.data(),
+                                        shape.size(),
+                                        dtype,
+                                        strides.data(),
+                                        0,
+                                        ACL_FORMAT_ND,
+                                        shape.data(),
+                                        shape.size(),
+                                        data);
     if (tensor == nullptr) throw std::runtime_error("aclCreateTensor failed for SiP FFT reference");
     return tensor;
   }
 
   void bind_tensors(SipPlan& plan, void* input, void* output) {
     if (input == output) throw std::runtime_error("SiP FFT reference requires out-of-place buffers");
-    if (plan.input_tensor != nullptr && plan.output_tensor != nullptr &&
-        plan.input_ptr == input && plan.output_ptr == output) {
+    if (plan.input_tensor != nullptr && plan.output_tensor != nullptr && plan.input_ptr == input &&
+        plan.output_ptr == output) {
       return;
     }
     if (plan.input_tensor != nullptr) (void)aclDestroyTensor(plan.input_tensor);
@@ -126,8 +136,7 @@ namespace {
     plan.output_ptr = output;
   }
 
-  void make_plan(RefPlanHandle& target, std::vector<int64_t> dimensions,
-                 flagfftType type, int batch) {
+  void make_plan(RefPlanHandle& target, std::vector<int64_t> dimensions, flagfftType type, int batch) {
     if (batch <= 0 || dimensions.empty() || dimensions.size() > 3 ||
         std::any_of(dimensions.begin(), dimensions.end(), [](int64_t n) { return n <= 0; })) {
       throw std::runtime_error("invalid SiP FFT reference shape or batch");
@@ -147,29 +156,37 @@ namespace {
     const auto direction = sip_direction(target.direction());
     switch (dimensions.size()) {
       case 1:
-        check_sip(AsdSip::asdFftMakePlan1D(plan->handle, dimensions[0], fft_type,
-                                            direction, batch, AsdSip::ASCEND_FFT_HORIZONTAL),
+        check_sip(AsdSip::asdFftMakePlan1D(plan->handle,
+                                           dimensions[0],
+                                           fft_type,
+                                           direction,
+                                           batch,
+                                           AsdSip::ASCEND_FFT_HORIZONTAL),
                   "asdFftMakePlan1D");
         break;
       case 2:
-        check_sip(AsdSip::asdFftMakePlan2D(plan->handle, dimensions[0], dimensions[1],
-                                            fft_type, direction, batch), "asdFftMakePlan2D");
+        check_sip(
+            AsdSip::asdFftMakePlan2D(plan->handle, dimensions[0], dimensions[1], fft_type, direction, batch),
+            "asdFftMakePlan2D");
         break;
       case 3:
-        check_sip(AsdSip::asdFftMakePlan3D(plan->handle, dimensions[0], dimensions[1],
-                                            dimensions[2], fft_type, direction, batch),
+        check_sip(AsdSip::asdFftMakePlan3D(plan->handle,
+                                           dimensions[0],
+                                           dimensions[1],
+                                           dimensions[2],
+                                           fft_type,
+                                           direction,
+                                           batch),
                   "asdFftMakePlan3D");
         break;
     }
     std::size_t workspace_size = 0;
-    check_sip(AsdSip::asdFftGetWorkspaceSize(plan->handle, workspace_size),
-              "asdFftGetWorkspaceSize");
+    check_sip(AsdSip::asdFftGetWorkspaceSize(plan->handle, workspace_size), "asdFftGetWorkspaceSize");
     if (workspace_size != 0) {
       check_acl(aclrtMalloc(&plan->workspace, workspace_size, ACL_MEM_MALLOC_HUGE_FIRST),
                 "aclrtMalloc(SiP workspace)");
     }
-    check_sip(AsdSip::asdFftSetWorkspace(plan->handle, plan->workspace),
-              "asdFftSetWorkspace");
+    check_sip(AsdSip::asdFftSetWorkspace(plan->handle, plan->workspace), "asdFftSetWorkspace");
     target.replace(reinterpret_cast<std::uintptr_t>(plan.release()));
   }
 
@@ -265,15 +282,13 @@ void ref_set_stream(RefPlanHandle& plan, flagfftStream_t stream) {
   check_sip(AsdSip::asdFftSetStream(as_plan(plan).handle, stream), "asdFftSetStream");
 }
 
-void ref_exec_c2c(RefPlanHandle& plan, flagfftComplex* idata,
-                  flagfftComplex* odata, int direction) {
+void ref_exec_c2c(RefPlanHandle& plan, flagfftComplex* idata, flagfftComplex* odata, int direction) {
   SipPlan& sip = as_plan(plan);
   if (sip.type != FLAGFFT_C2C || sip.direction != direction) {
     throw std::runtime_error("SiP C2C execution does not match its plan");
   }
   bind_tensors(sip, idata, odata);
-  check_sip(AsdSip::asdFftExecC2C(sip.handle, sip.input_tensor, sip.output_tensor),
-            "asdFftExecC2C");
+  check_sip(AsdSip::asdFftExecC2C(sip.handle, sip.input_tensor, sip.output_tensor), "asdFftExecC2C");
 }
 
 void ref_exec_z2z(RefPlanHandle&, flagfftDoubleComplex*, flagfftDoubleComplex*, int) {
@@ -284,8 +299,7 @@ void ref_exec_r2c(RefPlanHandle& plan, flagfftReal* idata, flagfftComplex* odata
   SipPlan& sip = as_plan(plan);
   if (sip.type != FLAGFFT_R2C) throw std::runtime_error("SiP R2C execution does not match its plan");
   bind_tensors(sip, idata, odata);
-  check_sip(AsdSip::asdFftExecR2C(sip.handle, sip.input_tensor, sip.output_tensor),
-            "asdFftExecR2C");
+  check_sip(AsdSip::asdFftExecR2C(sip.handle, sip.input_tensor, sip.output_tensor), "asdFftExecR2C");
 }
 
 void ref_exec_d2z(RefPlanHandle&, flagfftDoubleReal*, flagfftDoubleComplex*) {
@@ -296,8 +310,7 @@ void ref_exec_c2r(RefPlanHandle& plan, flagfftComplex* idata, flagfftReal* odata
   SipPlan& sip = as_plan(plan);
   if (sip.type != FLAGFFT_C2R) throw std::runtime_error("SiP C2R execution does not match its plan");
   bind_tensors(sip, idata, odata);
-  check_sip(AsdSip::asdFftExecC2R(sip.handle, sip.input_tensor, sip.output_tensor),
-            "asdFftExecC2R");
+  check_sip(AsdSip::asdFftExecC2R(sip.handle, sip.input_tensor, sip.output_tensor), "asdFftExecC2R");
 }
 
 void ref_exec_z2d(RefPlanHandle&, flagfftDoubleComplex*, flagfftDoubleReal*) {

@@ -21,31 +21,29 @@
 
 namespace flagfft {
 namespace {
-bool has_prime_factor_above(int64_t value, int cap) {
-  if (value <= 1 || cap <= 0) return false;
-  for (int64_t divisor = 2; divisor <= value / divisor; ++divisor) {
-    if (value % divisor != 0) continue;
-    if (divisor > cap) return true;
-    do { value /= divisor; } while (value % divisor == 0);
+  bool has_prime_factor_above(int64_t value, int cap) {
+    if (value <= 1 || cap <= 0) return false;
+    for (int64_t divisor = 2; divisor <= value / divisor; ++divisor) {
+      if (value % divisor != 0) continue;
+      if (divisor > cap) return true;
+      do {
+        value /= divisor;
+      } while (value % divisor == 0);
+    }
+    return value > cap;
   }
-  return value > cap;
-}
 }  // namespace
 
 bool PlanBuilder::RequestContext::operator==(const RequestContext &other) const {
   return input_dtype == other.input_dtype && output_dtype == other.output_dtype &&
          real_transform_kind == other.real_transform_kind &&
-         origin_real_transform_kind == other.origin_real_transform_kind &&
-         device_type == other.device_type && device_index == other.device_index &&
-         device_arch == other.device_arch &&
-         npu_performance == other.npu_performance &&
-         hcu_performance == other.hcu_performance &&
+         origin_real_transform_kind == other.origin_real_transform_kind && device_type == other.device_type &&
+         device_index == other.device_index && device_arch == other.device_arch &&
+         npu_performance == other.npu_performance && hcu_performance == other.hcu_performance &&
          musa_1d_fourstep_split == other.musa_1d_fourstep_split && origin_rank == other.origin_rank &&
-         requested_n == other.requested_n &&
-         batch == other.batch &&
+         requested_n == other.requested_n && batch == other.batch &&
          maca_3d_c2c32_single_cube == other.maca_3d_c2c32_single_cube &&
-         ix_short_single == other.ix_short_single &&
-         ix_ct_batch == other.ix_ct_batch &&
+         ix_short_single == other.ix_short_single && ix_ct_batch == other.ix_ct_batch &&
          ix_fourstep_preset == other.ix_fourstep_preset &&
          hcu_fourstep_radix_cap == other.hcu_fourstep_radix_cap &&
          hcu_fp64_convolution_radix_cap == other.hcu_fp64_convolution_radix_cap &&
@@ -58,7 +56,9 @@ bool PlanBuilder::RequestContext::operator==(const RequestContext &other) const 
 }
 
 PlanBuilder::RequestContext PlanBuilder::make_request_context(const FFTRequest &request) const {
-  const BackendPerformanceScope performance_policy(request.device_type, request.device_arch, request.input_dtype);
+  const BackendPerformanceScope performance_policy(request.device_type,
+                                                   request.device_arch,
+                                                   request.input_dtype);
   RequestContext context;
   context.input_dtype = request.input_dtype;
   context.output_dtype = request.output_dtype;
@@ -78,14 +78,16 @@ PlanBuilder::RequestContext PlanBuilder::make_request_context(const FFTRequest &
       throw std::runtime_error("FLAGFFT_HCU_FOURSTEP_RADIX_CAP must be auto, 8, 16 or fp64");
     }
     const bool wide = request.input_dtype == "complex128" || request.input_dtype == "float64";
-    context.hcu_fourstep_radix_cap = value == "fp64" ? (wide ? 16 : 0)
-        : value == "auto" ? 0 : std::stoi(value);
+    context.hcu_fourstep_radix_cap = value == "fp64"   ? (wide ? 16 : 0)
+                                     : value == "auto" ? 0
+                                                       : std::stoi(value);
     const char *preserve = performance_env("FLAGFFT_HCU_FOURSTEP_PRESERVE_SPLIT");
     const std::string preserve_value = preserve ? preserve : "0";
     if (preserve_value != "0" && preserve_value != "1" && preserve_value != "irreducible") {
       throw std::runtime_error("FLAGFFT_HCU_FOURSTEP_PRESERVE_SPLIT must be 0, 1 or irreducible");
     }
-    context.hcu_preserve_fourstep_split = preserve_value == "1" ||
+    context.hcu_preserve_fourstep_split =
+        preserve_value == "1" ||
         (preserve_value == "irreducible" &&
          has_prime_factor_above(request.requested_n, context.hcu_fourstep_radix_cap));
     const char *convolution = performance_env("FLAGFFT_HCU_FP64_CONV_RADIX_CAP");
@@ -93,8 +95,7 @@ PlanBuilder::RequestContext PlanBuilder::make_request_context(const FFTRequest &
     if (convolution_value != "auto" && convolution_value != "8" && convolution_value != "16") {
       throw std::runtime_error("FLAGFFT_HCU_FP64_CONV_RADIX_CAP must be auto, 8 or 16");
     }
-    context.hcu_fp64_convolution_radix_cap =
-        convolution_value == "auto" ? 0 : std::stoi(convolution_value);
+    context.hcu_fp64_convolution_radix_cap = convolution_value == "auto" ? 0 : std::stoi(convolution_value);
     const char *balance = performance_env("FLAGFFT_HCU_CONV_BALANCE");
     const std::string balance_value = balance ? balance : "0";
     if (balance_value != "0" && balance_value != "1" && balance_value != "fp64") {
@@ -108,11 +109,11 @@ PlanBuilder::RequestContext PlanBuilder::make_request_context(const FFTRequest &
     context.hcu_physical_wave_cost = wave_cost_value == "1" || (wave_cost_value == "fp64" && wide);
     const char *stage_traffic = performance_env("FLAGFFT_HCU_STAGE_TRAFFIC_COST");
     const std::string stage_traffic_value = stage_traffic ? stage_traffic : "0";
-    if (stage_traffic_value != "0" && stage_traffic_value != "1" &&
-        stage_traffic_value != "fp32" && stage_traffic_value != "fp64")
+    if (stage_traffic_value != "0" && stage_traffic_value != "1" && stage_traffic_value != "fp32" &&
+        stage_traffic_value != "fp64")
       throw std::runtime_error("FLAGFFT_HCU_STAGE_TRAFFIC_COST must be 0, 1, fp32 or fp64");
-    context.hcu_stage_traffic_cost = stage_traffic_value == "1" ||
-        (stage_traffic_value == "fp64" && wide) || (stage_traffic_value == "fp32" && !wide);
+    context.hcu_stage_traffic_cost = stage_traffic_value == "1" || (stage_traffic_value == "fp64" && wide) ||
+                                     (stage_traffic_value == "fp32" && !wide);
     const char *prime_cost = performance_env("FLAGFFT_HCU_PRIME_COST_COMPARISON");
     if (prime_cost && std::string(prime_cost) != "0" && std::string(prime_cost) != "1")
       throw std::runtime_error("FLAGFFT_HCU_PRIME_COST_COMPARISON must be 0 or 1");
@@ -155,7 +156,9 @@ const PlanBuilder::RequestContext &PlanBuilder::request_context() const {
 }
 
 PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
-  const BackendPerformanceScope performance_policy(request.device_type, request.device_arch, request.input_dtype);
+  const BackendPerformanceScope performance_policy(request.device_type,
+                                                   request.device_arch,
+                                                   request.input_dtype);
   set_request_context(request);
   if (n <= 0) {
     throw std::runtime_error("FFT length must be positive");
@@ -163,10 +166,9 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
   // Explicit split screening at a public 1D root or its packed real child.
   // A convolution child is built with build_auto_node and cannot consume it.
   const char *ix_split = std::getenv("FLAGFFT_IX_FOURSTEP_SPLIT");
-  if (request.device_type == "ix" && request.device_arch == "71" &&
-      request.origin_rank <= 1 && request.raw_dim == 1 && request.requested_n == n &&
-      request.input_dtype == "complex64" && request.output_dtype == "complex64" &&
-      ix_split && *ix_split) {
+  if (request.device_type == "ix" && request.device_arch == "71" && request.origin_rank <= 1 &&
+      request.raw_dim == 1 && request.requested_n == n && request.input_dtype == "complex64" &&
+      request.output_dtype == "complex64" && ix_split && *ix_split) {
     const std::string spec(ix_split);
     const auto separator = spec.find(':');
     if (separator == std::string::npos) {
@@ -191,35 +193,35 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
       if (!should_use_leaf(n1, row) || !should_use_leaf(n2, col)) {
         throw std::runtime_error("FLAGFFT_IX_FOURSTEP_SPLIT requires two supported leaf lengths");
       }
-      return std::make_shared<FourStepPlanNode>(n, n1, n2,
-                                               make_leaf_plan(n1, row), make_leaf_plan(n2, col));
+      return std::make_shared<FourStepPlanNode>(n, n1, n2, make_leaf_plan(n1, row), make_leaf_plan(n2, col));
     }
   }
   // Allow a root 1D batched transform on MUSA to screen alternative four-step
   // decompositions without changing child plans.
   const char *musa_fourstep_split = std::getenv("FLAGFFT_MUSA_1D_FOURSTEP_SPLIT");
   const bool musa_1d_c2c_root = !request.real_transform &&
-      (request.input_dtype == "complex64" || request.input_dtype == "complex128") &&
-      request.input_dtype == request.output_dtype;
-  const bool musa_1d_real_root = request.real_transform &&
+                                (request.input_dtype == "complex64" || request.input_dtype == "complex128") &&
+                                request.input_dtype == request.output_dtype;
+  const bool musa_1d_real_root =
+      request.real_transform &&
       (request.real_transform_kind == "r2c" || request.real_transform_kind == "d2z" ||
        request.real_transform_kind == "c2r" || request.real_transform_kind == "z2d");
-  const bool musa_default_131072_split = request.device_type == "musa" &&
-      request.device_arch == "31" && request.raw_dim == 1 && request.origin_rank == 1 &&
-      request.batch > 1 && request.requested_n == n && n == 131072 &&
-      (musa_1d_c2c_root || musa_1d_real_root);
-  const bool musa_default_1024_split = request.device_type == "musa" &&
-      request.device_arch == "31" && request.raw_dim == 1 && request.origin_rank == 1 &&
-      request.batch > 1 && request.requested_n == n && n == 1024 &&
-      (musa_1d_c2c_root || musa_1d_real_root);
-  const bool musa_default_8192_split = request.device_type == "musa" &&
-      request.device_arch == "31" && request.raw_dim == 1 && request.origin_rank == 1 &&
-      request.batch > 1 && request.requested_n == n && n == 8192 &&
-      (musa_1d_c2c_root || musa_1d_real_root);
-  const bool musa_default_300000_c2c_split =
-      request.device_type == "musa" && request.device_arch == "31" && request.raw_dim == 1 &&
-      request.origin_rank == 1 && request.batch > 1 && request.requested_n == n && n == 300000 &&
-      musa_1d_c2c_root;
+  const bool musa_default_131072_split = request.device_type == "musa" && request.device_arch == "31" &&
+                                         request.raw_dim == 1 && request.origin_rank == 1 &&
+                                         request.batch > 1 && request.requested_n == n && n == 131072 &&
+                                         (musa_1d_c2c_root || musa_1d_real_root);
+  const bool musa_default_1024_split = request.device_type == "musa" && request.device_arch == "31" &&
+                                       request.raw_dim == 1 && request.origin_rank == 1 &&
+                                       request.batch > 1 && request.requested_n == n && n == 1024 &&
+                                       (musa_1d_c2c_root || musa_1d_real_root);
+  const bool musa_default_8192_split = request.device_type == "musa" && request.device_arch == "31" &&
+                                       request.raw_dim == 1 && request.origin_rank == 1 &&
+                                       request.batch > 1 && request.requested_n == n && n == 8192 &&
+                                       (musa_1d_c2c_root || musa_1d_real_root);
+  const bool musa_default_300000_c2c_split = request.device_type == "musa" && request.device_arch == "31" &&
+                                             request.raw_dim == 1 && request.origin_rank == 1 &&
+                                             request.batch > 1 && request.requested_n == n && n == 300000 &&
+                                             musa_1d_c2c_root;
   const bool musa_packed_fp32_c2r_child_root =
       request.device_type == "musa" && request.device_arch == "31" && request.raw_dim == 1 &&
       request.origin_rank == 1 && request.batch > 1 && request.packed_real_child &&
@@ -242,10 +244,10 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
       request.device_type == "musa" && request.device_arch == "31" && request.raw_dim == 1 &&
       request.origin_rank == 1 && request.batch > 1 && request.requested_n == n && n == 350000 &&
       musa_1d_c2c_root && request.input_dtype == "complex128";
-  const bool musa_default_600000_c2c_split =
-      request.device_type == "musa" && request.device_arch == "31" && request.raw_dim == 1 &&
-      request.origin_rank == 1 && request.batch > 1 && request.requested_n == n && n == 600000 &&
-      musa_1d_c2c_root;
+  const bool musa_default_600000_c2c_split = request.device_type == "musa" && request.device_arch == "31" &&
+                                             request.raw_dim == 1 && request.origin_rank == 1 &&
+                                             request.batch > 1 && request.requested_n == n && n == 600000 &&
+                                             musa_1d_c2c_root;
   const bool musa_root_fourstep_split =
       request.device_type == "musa" && request.device_arch == "31" && request.raw_dim == 1 &&
       request.origin_rank == 1 && request.batch > 1 && request.requested_n == n &&
@@ -307,8 +309,11 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
         throw std::runtime_error("FLAGFFT_MUSA_1D_FOURSTEP_SPLIT n1 must divide the requested length");
       }
       const int64_t n2 = n / n1;
-      return std::make_shared<FourStepPlanNode>(n, n1, n2,
-                                                build_auto_node(n1, false), build_auto_node(n2, false));
+      return std::make_shared<FourStepPlanNode>(n,
+                                                n1,
+                                                n2,
+                                                build_auto_node(n1, false),
+                                                build_auto_node(n2, false));
     }
   }
   // Opt in to an explicit HCU single C2R split while screening alternative
@@ -318,8 +323,7 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
       request.device_type == "hcu" && request.raw_dim == 1 && request.origin_rank == 1 &&
       request.requested_n == n && request.real_transform &&
       (request.real_transform_kind == "c2r" || request.real_transform_kind == "z2d" ||
-       request.origin_real_transform_kind == "c2r" ||
-       request.origin_real_transform_kind == "z2d");
+       request.origin_real_transform_kind == "c2r" || request.origin_real_transform_kind == "z2d");
   const char *hcu_c2r_split = performance_env("FLAGFFT_HCU_C2R_FOURSTEP_SPLIT");
   if (hcu_single_c2r_root && hcu_c2r_split != nullptr && *hcu_c2r_split != '\0') {
     const std::string spec(hcu_c2r_split);
@@ -342,8 +346,11 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
         throw std::runtime_error("FLAGFFT_HCU_C2R_FOURSTEP_SPLIT n1 must divide the requested length");
       }
       const int64_t n2 = n / n1;
-      return std::make_shared<FourStepPlanNode>(n, n1, n2,
-                                                build_auto_node(n1, false), build_auto_node(n2, false));
+      return std::make_shared<FourStepPlanNode>(n,
+                                                n1,
+                                                n2,
+                                                build_auto_node(n1, false),
+                                                build_auto_node(n2, false));
     }
   }
   if (hcu_single_c2r_root && n == 340200) {
@@ -351,14 +358,18 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
     // 504x675 pair and improves both HCU C2R precisions.
     constexpr int64_t n1 = 567;
     constexpr int64_t n2 = 600;
-    return std::make_shared<FourStepPlanNode>(n, n1, n2,
-                                              build_auto_node(n1, false), build_auto_node(n2, false));
+    return std::make_shared<FourStepPlanNode>(n,
+                                              n1,
+                                              n2,
+                                              build_auto_node(n1, false),
+                                              build_auto_node(n2, false));
   }
   // An opt-in split lets Ascend qualify the existing generic FourStep path
   // with Stockham/Bluestein children before changing its automatic policy.
   // Scope the override to the requested 1D root, never a convolution child.
   const char *npu_split = performance_env("FLAGFFT_NPU_FOURSTEP_SPLIT");
-  if (request.device_type == "npu" && request.origin_rank == 1 && npu_split != nullptr && *npu_split != '\0') {
+  if (request.device_type == "npu" && request.origin_rank == 1 && npu_split != nullptr &&
+      *npu_split != '\0') {
     const std::string spec(npu_split);
     const auto separator = spec.find(':');
     if (separator == std::string::npos) {
@@ -386,12 +397,17 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
         if (!should_use_leaf(n1, row_factors) || !should_use_leaf(n2, col_factors)) {
           throw std::runtime_error("FLAGFFT_NPU_FOURSTEP_LEAF requires two supported leaf lengths");
         }
-        return std::make_shared<FourStepPlanNode>(n, n1, n2,
+        return std::make_shared<FourStepPlanNode>(n,
+                                                  n1,
+                                                  n2,
                                                   make_leaf_plan(n1, row_factors),
                                                   make_leaf_plan(n2, col_factors));
       }
-      return std::make_shared<FourStepPlanNode>(n, n1, n2,
-                                                build_auto_node(n1, false), build_auto_node(n2, false));
+      return std::make_shared<FourStepPlanNode>(n,
+                                                n1,
+                                                n2,
+                                                build_auto_node(n1, false),
+                                                build_auto_node(n2, false));
     }
   }
   // Let 2D axis plans reuse the existing FourStep plan and fused-leaf
@@ -489,41 +505,53 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
         }
         return build_auto_node(length, false);
       };
-      return std::make_shared<FourStepPlanNode>(n, n1,
-                                                n2, build_3d_child(n1), build_3d_child(n2));
+      return std::make_shared<FourStepPlanNode>(n, n1, n2, build_3d_child(n1), build_3d_child(n2));
     }
   }
-  const bool npu_fourstep_operator = request.device_type == "npu" &&
-                                     request.raw_dim == 1 && request.origin_rank == 1 &&
-                                     request.requested_n == n &&
-                                     (request.input_dtype == "complex64" ||
-                                      request.output_dtype == "complex64");
+  const bool npu_fourstep_operator =
+      request.device_type == "npu" && request.raw_dim == 1 && request.origin_rank == 1 &&
+      request.requested_n == n && (request.input_dtype == "complex64" || request.output_dtype == "complex64");
   if (npu_fourstep_operator) {
     // Keep the existing 1D FourStep operator family on a FourStep plan root
     // for every transform type and batch mode. These splits also avoid making
     // the full root a Bluestein convolution for the largest awkward lengths.
     int64_t n1 = 0;
     switch (n) {
-      case 16384: n1 = 128; break;
-      case 46189: n1 = 209; break;
-      case 185640: n1 = 420; break;
-      case 340200: n1 = 567; break;
-      case 524288: n1 = 512; break;
-      case 663000: n1 = 663; break;
-      default: break;
+      case 16384:
+        n1 = 128;
+        break;
+      case 46189:
+        n1 = 209;
+        break;
+      case 185640:
+        n1 = 420;
+        break;
+      case 340200:
+        n1 = 567;
+        break;
+      case 524288:
+        n1 = 512;
+        break;
+      case 663000:
+        n1 = 663;
+        break;
+      default:
+        break;
     }
     if (n1 != 0) {
       const int64_t n2 = n / n1;
-      return std::make_shared<FourStepPlanNode>(n, n1, n2,
-                                                build_auto_node(n1, false), build_auto_node(n2, false));
+      return std::make_shared<FourStepPlanNode>(n,
+                                                n1,
+                                                n2,
+                                                build_auto_node(n1, false),
+                                                build_auto_node(n2, false));
     }
   }
   const auto experiments = detail::maca_tail_plans(n, request, false);
   if (!experiments.empty()) {
-    return detail::build_maca_tail_plan(n, experiments.front(),
-                                        [&](int64_t length, bool heuristic) {
-                                          return build_auto_node(length, heuristic);
-                                        });
+    return detail::build_maca_tail_plan(n, experiments.front(), [&](int64_t length, bool heuristic) {
+      return build_auto_node(length, heuristic);
+    });
   }
   const char *maca_batch_setting = std::getenv("FLAGFFT_MACA_1D_BATCH");
   const bool maca_batch_c2c = request.device_type == "maca" && request.device_arch == "102" &&
@@ -535,13 +563,15 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
     // The measured batch splits distribute the C550 column stage more evenly.
     const int64_t n1 = n == 16384 ? 256 : 884;
     const int64_t n2 = n / n1;
-    return std::make_shared<FourStepPlanNode>(n, n1, n2,
-                                              build_auto_node(n1, false), build_auto_node(n2, false));
+    return std::make_shared<FourStepPlanNode>(n,
+                                              n1,
+                                              n2,
+                                              build_auto_node(n1, false),
+                                              build_auto_node(n2, false));
   }
   const auto &context = request_context();
-  if (context.hcu_preserve_fourstep_split && context.hcu_fourstep_radix_cap &&
-      context.origin_rank == 1 && n == context.requested_n && n >= 65536 &&
-      factorize_supported_radices(n).remainder == 1) {
+  if (context.hcu_preserve_fourstep_split && context.hcu_fourstep_radix_cap && context.origin_rank == 1 &&
+      n == context.requested_n && n >= 65536 && factorize_supported_radices(n).remainder == 1) {
     // Choose the memory decomposition with the original cost model, then
     // bound register butterflies independently. A separate builder keeps
     // capped and uncapped node/cost caches isolated without mutating env.
@@ -555,8 +585,11 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
       const auto row_factors = select_leaf_factors(pair->n1);
       const auto col_factors = select_leaf_factors(pair->n2);
       if (should_use_leaf(pair->n1, row_factors) && should_use_leaf(pair->n2, col_factors)) {
-        return std::make_shared<FourStepPlanNode>(n, pair->n1, pair->n2,
-            make_leaf_plan(pair->n1, row_factors), make_leaf_plan(pair->n2, col_factors));
+        return std::make_shared<FourStepPlanNode>(n,
+                                                  pair->n1,
+                                                  pair->n2,
+                                                  make_leaf_plan(pair->n1, row_factors),
+                                                  make_leaf_plan(pair->n2, col_factors));
       }
     }
   }
@@ -564,7 +597,9 @@ PlanNodePtr PlanBuilder::build(int64_t n, const FFTRequest &request) {
 }
 
 double PlanBuilder::cost_for(int64_t n, const FFTRequest &request) {
-  const BackendPerformanceScope performance_policy(request.device_type, request.device_arch, request.input_dtype);
+  const BackendPerformanceScope performance_policy(request.device_type,
+                                                   request.device_arch,
+                                                   request.input_dtype);
   set_request_context(request);
   return cost_for(n);
 }

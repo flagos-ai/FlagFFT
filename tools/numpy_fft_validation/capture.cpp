@@ -17,9 +17,9 @@
 
 #include "adaptor/adaptor.h"
 #include "adaptor/test_adaptor.h"
+#include "batch_capture.hpp"
 #include "flagfft.h"
 #include "stdout_channel.hpp"
-#include "batch_capture.hpp"
 
 #include <algorithm>
 #include <cerrno>
@@ -255,13 +255,13 @@ Layout make_layout(const Spec& spec) {
 }
 
 std::vector<std::uint8_t> prepare_in_place_input(const Spec& spec,
-                                                const Layout& layout,
-                                                const std::vector<std::uint8_t>& input) {
+                                                 const Layout& layout,
+                                                 const std::vector<std::uint8_t>& input) {
   std::vector<std::uint8_t> storage(layout.allocation_bytes);
   std::memcpy(storage.data(), input.data(), layout.input_bytes);
   if (spec.shape.size() > 1 && is_real_forward(spec.type)) {
-    const std::size_t rows = static_cast<std::size_t>(spec.batch) *
-                             layout.transform_elements / static_cast<std::size_t>(spec.shape.back());
+    const std::size_t rows = static_cast<std::size_t>(spec.batch) * layout.transform_elements /
+                             static_cast<std::size_t>(spec.shape.back());
     const std::size_t n = static_cast<std::size_t>(spec.shape.back());
     const std::size_t padded = 2 * (n / 2 + 1);
     for (std::size_t row = rows; row-- > 0;) {
@@ -281,8 +281,8 @@ std::vector<std::uint8_t> compact_in_place_output(const Spec& spec,
                                                   const std::vector<std::uint8_t>& storage) {
   std::vector<std::uint8_t> output(layout.output_bytes);
   if (spec.shape.size() > 1 && is_real_inverse(spec.type)) {
-    const std::size_t rows = static_cast<std::size_t>(spec.batch) *
-                             layout.transform_elements / static_cast<std::size_t>(spec.shape.back());
+    const std::size_t rows = static_cast<std::size_t>(spec.batch) * layout.transform_elements /
+                             static_cast<std::size_t>(spec.shape.back());
     const std::size_t n = static_cast<std::size_t>(spec.shape.back());
     const std::size_t padded = 2 * (n / 2 + 1);
     for (std::size_t row = 0; row < rows; ++row) {
@@ -453,8 +453,10 @@ int chunk_batch_size(const Spec& spec, const Layout& full_layout) {
     }
     if (value == "1") return spec.batch;
   }
-  return flagfft::validation::capture_batch_chunk(
-      spec.batch, full_layout.input_bytes, full_layout.output_bytes, spec.preserve_batch);
+  return flagfft::validation::capture_batch_chunk(spec.batch,
+                                                  full_layout.input_bytes,
+                                                  full_layout.output_bytes,
+                                                  spec.preserve_batch);
 }
 
 void check_flagfft(flagfftResult result, const std::string& context) {
@@ -475,11 +477,22 @@ FlagPlan make_flag_plan(const Spec& spec, const Layout& layout) {
     const int idist = is_real_inverse(spec.type) ? half : full;
     const int odist = is_real_forward(spec.type) ? half : full;
     const int padded = n[0] * 2 * (n[1] / 2 + 1);
-    const int plan_idist = spec.placement == Placement::kInPlace && is_real_forward(spec.type) ? padded : idist;
-    const int plan_odist = spec.placement == Placement::kInPlace && is_real_inverse(spec.type) ? padded : odist;
-    check_flagfft(
-        flagfftPlanMany(&plan.handle, 2, n, nullptr, 1, plan_idist, nullptr, 1, plan_odist, spec.type, spec.batch),
-        "flagfftPlanMany(rank=2)");
+    const int plan_idist =
+        spec.placement == Placement::kInPlace && is_real_forward(spec.type) ? padded : idist;
+    const int plan_odist =
+        spec.placement == Placement::kInPlace && is_real_inverse(spec.type) ? padded : odist;
+    check_flagfft(flagfftPlanMany(&plan.handle,
+                                  2,
+                                  n,
+                                  nullptr,
+                                  1,
+                                  plan_idist,
+                                  nullptr,
+                                  1,
+                                  plan_odist,
+                                  spec.type,
+                                  spec.batch),
+                  "flagfftPlanMany(rank=2)");
   } else {
     int n[3] = {spec.shape[0], spec.shape[1], spec.shape[2]};
     const int full = static_cast<int>(layout.transform_elements);
@@ -487,9 +500,21 @@ FlagPlan make_flag_plan(const Spec& spec, const Layout& layout) {
     const int idist = is_real_inverse(spec.type) ? half : full;
     const int odist = is_real_forward(spec.type) ? half : full;
     const int padded = n[0] * n[1] * 2 * (n[2] / 2 + 1);
-    const int plan_idist = spec.placement == Placement::kInPlace && is_real_forward(spec.type) ? padded : idist;
-    const int plan_odist = spec.placement == Placement::kInPlace && is_real_inverse(spec.type) ? padded : odist;
-    check_flagfft(flagfftPlanMany(&plan.handle, 3, n, nullptr, 1, plan_idist, nullptr, 1, plan_odist, spec.type, spec.batch),
+    const int plan_idist =
+        spec.placement == Placement::kInPlace && is_real_forward(spec.type) ? padded : idist;
+    const int plan_odist =
+        spec.placement == Placement::kInPlace && is_real_inverse(spec.type) ? padded : odist;
+    check_flagfft(flagfftPlanMany(&plan.handle,
+                                  3,
+                                  n,
+                                  nullptr,
+                                  1,
+                                  plan_idist,
+                                  nullptr,
+                                  1,
+                                  plan_odist,
+                                  spec.type,
+                                  spec.batch),
                   "flagfftPlanMany(rank=3)");
   }
   return plan;
@@ -497,8 +522,8 @@ FlagPlan make_flag_plan(const Spec& spec, const Layout& layout) {
 
 RefPlanHandle make_reference_plan(const Spec& spec) {
   RefPlanHandle plan;
-  const bool cuda_inplace_multid = flagfft::test_adaptor::backend_name() == "cuda" &&
-      spec.shape.size() > 1 && spec.placement == Placement::kInPlace;
+  const bool cuda_inplace_multid = flagfft::test_adaptor::backend_name() == "cuda" && spec.shape.size() > 1 &&
+                                   spec.placement == Placement::kInPlace;
   plan.configure_case(spec.direction, cuda_inplace_multid ? 1 : spec.batch);
   if (spec.shape.size() == 1) {
     flagfft::test_adaptor::ref_plan_1d(plan, spec.shape[0], spec.type, spec.batch);
@@ -599,10 +624,10 @@ void execute_reference(
     RefPlanHandle& plan, const Spec& spec, const Layout& layout, void* input, void* output) {
   // CUDA and SiP can execute a native dense multidimensional batch. Other
   // platform adaptors retain the per-transform reference fallback.
-  const bool cuda_native_batch = flagfft::test_adaptor::backend_name() == "cuda" &&
-                                 spec.placement == Placement::kOutOfPlace;
-  if (spec.shape.size() == 1 || spec.batch == 1 ||
-      cuda_native_batch || flagfft::test_adaptor::backend_name() == "npu-sip") {
+  const bool cuda_native_batch =
+      flagfft::test_adaptor::backend_name() == "cuda" && spec.placement == Placement::kOutOfPlace;
+  if (spec.shape.size() == 1 || spec.batch == 1 || cuda_native_batch ||
+      flagfft::test_adaptor::backend_name() == "npu-sip") {
     execute_reference_one(plan, spec, input, output);
     return;
   }
@@ -642,8 +667,7 @@ void write_plan_description(flagfftHandle plan, const Spec& spec) {
   output << description;
 }
 
-void run_implementation(const Spec& spec, Implementation implementation,
-                        std::ostream* binary_stdout) {
+void run_implementation(const Spec& spec, Implementation implementation, std::ostream* binary_stdout) {
   const Layout full_layout = make_layout(spec);
   if (!spec.input_from_stdin) {
     validate_file_size(spec.input, full_layout.input_bytes);
@@ -702,8 +726,7 @@ void run_implementation(const Spec& spec, Implementation implementation,
       execute_reference(reference_plan, chunk_spec, chunk_layout, host_input.data(), host_output.data());
       stream.sync();
     } else {
-      Memory device_input(implementation == Implementation::kFlagFFT &&
-                                  spec.placement == Placement::kInPlace
+      Memory device_input(implementation == Implementation::kFlagFFT && spec.placement == Placement::kInPlace
                               ? chunk_layout.allocation_bytes
                               : chunk_layout.input_bytes);
       std::optional<Memory> device_output;

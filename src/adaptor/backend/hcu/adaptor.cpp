@@ -24,63 +24,63 @@
 namespace flagfft::adaptor {
 namespace {
 
-void check(hipError_t result, const std::string &context) {
-  if (result == hipSuccess) {
-    return;
+  void check(hipError_t result, const std::string &context) {
+    if (result == hipSuccess) {
+      return;
+    }
+    std::ostringstream out;
+    out << context << " failed";
+    const char *name = hipGetErrorName(result);
+    const char *message = hipGetErrorString(result);
+    if (name != nullptr) {
+      out << " (" << name << ")";
+    }
+    if (message != nullptr) {
+      out << ": " << message;
+    }
+    throw std::runtime_error(out.str());
   }
-  std::ostringstream out;
-  out << context << " failed";
-  const char *name = hipGetErrorName(result);
-  const char *message = hipGetErrorString(result);
-  if (name != nullptr) {
-    out << " (" << name << ")";
+
+  void *as_device_ptr(DevicePtr ptr) {
+    return reinterpret_cast<void *>(ptr);
   }
-  if (message != nullptr) {
-    out << ": " << message;
+
+  hipStream_t as_stream(StreamHandle stream) {
+    return reinterpret_cast<hipStream_t>(stream);
   }
-  throw std::runtime_error(out.str());
-}
 
-void *as_device_ptr(DevicePtr ptr) {
-  return reinterpret_cast<void *>(ptr);
-}
-
-hipStream_t as_stream(StreamHandle stream) {
-  return reinterpret_cast<hipStream_t>(stream);
-}
-
-hipEvent_t as_event(void *event) {
-  return reinterpret_cast<hipEvent_t>(event);
-}
-
-hipGraph_t as_graph(void *graph) {
-  return reinterpret_cast<hipGraph_t>(graph);
-}
-
-hipGraphExec_t as_graph_exec(void *exec) {
-  return reinterpret_cast<hipGraphExec_t>(exec);
-}
-
-int ensure_current_device() {
-  int device = 0;
-  check(hipGetDevice(&device), "hipGetDevice");
-  return device;
-}
-
-hipDeviceProp_t device_properties(int device_index) {
-  hipDeviceProp_t properties {};
-  check(hipGetDeviceProperties(&properties, device_index), "hipGetDeviceProperties");
-  return properties;
-}
-
-std::string architecture_from_properties(const hipDeviceProp_t &properties) {
-  std::string arch(properties.gcnArchName);
-  const std::size_t suffix = arch.find(':');
-  if (suffix != std::string::npos) {
-    arch.resize(suffix);
+  hipEvent_t as_event(void *event) {
+    return reinterpret_cast<hipEvent_t>(event);
   }
-  return arch;
-}
+
+  hipGraph_t as_graph(void *graph) {
+    return reinterpret_cast<hipGraph_t>(graph);
+  }
+
+  hipGraphExec_t as_graph_exec(void *exec) {
+    return reinterpret_cast<hipGraphExec_t>(exec);
+  }
+
+  int ensure_current_device() {
+    int device = 0;
+    check(hipGetDevice(&device), "hipGetDevice");
+    return device;
+  }
+
+  hipDeviceProp_t device_properties(int device_index) {
+    hipDeviceProp_t properties {};
+    check(hipGetDeviceProperties(&properties, device_index), "hipGetDeviceProperties");
+    return properties;
+  }
+
+  std::string architecture_from_properties(const hipDeviceProp_t &properties) {
+    std::string arch(properties.gcnArchName);
+    const std::size_t suffix = arch.find(':');
+    if (suffix != std::string::npos) {
+      arch.resize(suffix);
+    }
+    return arch;
+  }
 
 }  // namespace
 
@@ -179,10 +179,7 @@ Memory Memory::from_doubles(const std::vector<double> &values) {
   return allocation;
 }
 
-void copy_device_to_device(DevicePtr destination,
-                           DevicePtr source,
-                           std::size_t bytes,
-                           StreamHandle stream) {
+void copy_device_to_device(DevicePtr destination, DevicePtr source, std::size_t bytes, StreamHandle stream) {
   if (bytes == 0) {
     return;
   }
@@ -227,8 +224,7 @@ CudaGraph::~CudaGraph() {
 
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_device();
-  check(hipStreamBeginCapture(as_stream(stream), hipStreamCaptureModeRelaxed),
-        "hipStreamBeginCapture");
+  check(hipStreamBeginCapture(as_stream(stream), hipStreamCaptureModeRelaxed), "hipStreamBeginCapture");
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
@@ -290,8 +286,7 @@ void EventTimer::stop(StreamHandle stream) {
 float EventTimer::elapsed_ms() {
   check(hipEventSynchronize(as_event(stop_)), "hipEventSynchronize(stop)");
   float milliseconds = 0.0F;
-  check(hipEventElapsedTime(&milliseconds, as_event(start_), as_event(stop_)),
-        "hipEventElapsedTime");
+  check(hipEventElapsedTime(&milliseconds, as_event(start_), as_event(stop_)), "hipEventElapsedTime");
   return milliseconds;
 }
 
@@ -356,17 +351,17 @@ std::string device_capabilities_json() {
   }
   const hipDeviceProp_t properties = device_properties(index);
   nlohmann::json result = {
-      {"schema_version", 1},
-      {"source", "driver_query"},
-      {"backend", backend_name()},
-      {"device_index", index},
-      {"device_name", properties.name},
-      {"device_arch", arch},
-      {"warp_size", properties.warpSize},
-      {"max_threads_per_block", properties.maxThreadsPerBlock},
-      {"shared_memory_per_block", static_cast<int64_t>(properties.sharedMemPerBlock)},
-      {"max_dynamic_shared_memory", max_dynamic_smem_bytes(index)},
-      {"multiprocessor_count", properties.multiProcessorCount},
+      {           "schema_version",                                                  1},
+      {                   "source",                                     "driver_query"},
+      {                  "backend",                                     backend_name()},
+      {             "device_index",                                              index},
+      {              "device_name",                                    properties.name},
+      {              "device_arch",                                               arch},
+      {                "warp_size",                                properties.warpSize},
+      {    "max_threads_per_block",                      properties.maxThreadsPerBlock},
+      {  "shared_memory_per_block", static_cast<int64_t>(properties.sharedMemPerBlock)},
+      {"max_dynamic_shared_memory",                      max_dynamic_smem_bytes(index)},
+      {     "multiprocessor_count",                     properties.multiProcessorCount},
   };
   return result.dump();
 }

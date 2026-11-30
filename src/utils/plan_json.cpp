@@ -24,11 +24,9 @@ TuneFingerprints tune_fingerprints() {
   TuneFingerprints fps;
   fps.planner = "planner-schema-3-exact-batch-candidates";
   const char *policy = std::getenv("FLAGFFT_EXECUTION_POLICY");
-  const std::string default_policy = adaptor::backend_name() == "ix"
-                                         ? "balanced"
-                                         : (adaptor::backend_name() == "hcu" ? "native" : "legacy");
-  fps.codegen = std::string("codegen-schema-5-hardware-profile-") +
-                (policy ? policy : default_policy);
+  const std::string default_policy =
+      adaptor::backend_name() == "ix" ? "balanced" : (adaptor::backend_name() == "hcu" ? "native" : "legacy");
+  fps.codegen = std::string("codegen-schema-5-hardware-profile-") + (policy ? policy : default_policy);
   fps.runtime = "runtime-schema-5-rader-dc-reuse";
   fps.benchmark = "benchmark-schema-2-api-dispatch";
   if (adaptor::backend_name() == "maca") {

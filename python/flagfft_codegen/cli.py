@@ -23,6 +23,7 @@ import os
 import sys
 from pathlib import Path
 
+from .artifacts import write_text_atomic
 from .emit import (
     _emit_bluestein_jit_kernel,
     _emit_r2c_pointwise_jit_kernel,
@@ -32,35 +33,35 @@ from .emit import (
     _emit_tiled_transpose_jit_kernel,
     emit_jit_kernel,
 )
-from .metadata import _csv_ints
+from .kernels_npu_grouped import emit_npu_grouped_fft64
+from .kernels_npu_layout import emit_npu_table_transpose3d
+from .kernels_npu_stockham_aiv import emit_npu_stockham_aiv
+from .kernels_small_2d import emit_fused_2d_kernel
 from .kernels_small_3d import (
-    emit_fused_32_column_kernel,
     emit_fused_16_cube_kernel,
-    emit_fused_16_real_cube_kernel,
     emit_fused_16_plane_kernel,
+    emit_fused_16_real_cube_kernel,
+    emit_fused_16_real_plane_kernel,
+    emit_fused_32_column_kernel,
+    emit_fused_32_plane_kernel,
     emit_fused_32_real_plane_kernel,
     emit_fused_rect_plane_kernel,
-    emit_fused_16_real_plane_kernel,
-    emit_fused_32_plane_kernel,
 )
-from .kernels_small_2d import emit_fused_2d_kernel
-from .kernels_npu_layout import emit_npu_table_transpose3d
-from .kernels_npu_grouped import emit_npu_grouped_fft64
-from .kernels_npu_stockham_aiv import emit_npu_stockham_aiv
-from .artifacts import write_text_atomic
+from .maca_tail_policy import set_maca_tail_mode, variant_suffix
+from .metadata import _csv_ints
 from .registry import (
-    HCU_3D_CT,
     BLUESTEIN,
     BLUESTEIN_FOUR_STEP,
     BLUESTEIN_LEAF,
     DIRECT_DFT,
+    HCU_3D_CT,
     KERNEL_NAMES,
+    NPU_GROUPED_FFT,
     RADER,
     REAL_POINTWISE,
-    NPU_GROUPED_FFT,
     RESHAPE,
-    SMALL_3D,
     SMALL_2D,
+    SMALL_3D,
     STOCKHAM,
     TRANSPOSE,
     TRANSPOSE3D,
@@ -68,14 +69,13 @@ from .registry import (
 )
 from .target import (
     set_codegen_target,
-    set_maca_1d_single_default,
     set_maca_1d_batch_default,
-    set_musa_1d_batch_default,
+    set_maca_1d_single_default,
     set_maca_2d_single_default,
-    set_maca_3d_default,
     set_maca_3d_c2c32_single_cube,
+    set_maca_3d_default,
+    set_musa_1d_batch_default,
 )
-from .maca_tail_policy import set_maca_tail_mode, variant_suffix
 
 
 def _toolchain_version() -> str:
@@ -101,7 +101,9 @@ def _maca_environment_fingerprint(environment: dict[str, str] | None = None) -> 
     import hashlib
 
     values = os.environ if environment is None else environment
-    overrides = {key: value for key, value in values.items() if key.startswith("FLAGFFT_MACA_")}
+    overrides = {
+        key: value for key, value in values.items() if key.startswith("FLAGFFT_MACA_")
+    }
     if not overrides:
         return ""
     payload = json.dumps(overrides, sort_keys=True).encode()
@@ -141,7 +143,7 @@ def main() -> None:
     )
     parser.add_argument("--four-step-n1", type=int, default=0)
     parser.add_argument("--four-step-n2", type=int, default=0)
-    parser.add_argument("--npu-structured-pack", type=int, choices=(1,2,4,8,16,32))
+    parser.add_argument("--npu-structured-pack", type=int, choices=(1, 2, 4, 8, 16, 32))
     parser.add_argument("--npu-structured-global-inverse", action="store_true")
     parser.add_argument("--npu-structured-fft", action="store_true")
     parser.add_argument("--npu-frequency-dft", action="store_true")
@@ -157,43 +159,102 @@ def main() -> None:
     parser.add_argument("--npu-vector-dif-natural-prefix", action="store_true")
     parser.add_argument("--npu-vector-dif-terminal-pair", action="store_true")
     parser.add_argument("--npu-vector-dif-dense-late-pair", action="store_true")
-    parser.add_argument("--npu-vector-dif-late-pair-batch", type=int, choices=(1,8), default=1)
+    parser.add_argument(
+        "--npu-vector-dif-late-pair-batch", type=int, choices=(1, 8), default=1
+    )
     parser.add_argument("--npu-vector-dif-power-middle-radix8", action="store_true")
-    parser.add_argument("--npu-vector-dif-matrix-chain-columns", type=int, choices=(0,128,256), default=0)
+    parser.add_argument(
+        "--npu-vector-dif-matrix-chain-columns",
+        type=int,
+        choices=(0, 128, 256),
+        default=0,
+    )
     parser.add_argument("--npu-vector-dif-power-first-phase", action="store_true")
-    parser.add_argument("--npu-vector-dif-power-first-batch", type=int, choices=(1,8,16), default=1)
+    parser.add_argument(
+        "--npu-vector-dif-power-first-batch", type=int, choices=(1, 8, 16), default=1
+    )
     parser.add_argument("--npu-vector-dif-power-cube-finish", action="store_true")
-    parser.add_argument("--npu-vector-dif-power-cube-batch", type=int, choices=(1,8,32), default=1)
+    parser.add_argument(
+        "--npu-vector-dif-power-cube-batch", type=int, choices=(1, 8, 32), default=1
+    )
     parser.add_argument("--npu-vector-dif-phase", type=int)
     parser.add_argument("--npu-vector-dif-aligned", action="store_true")
     parser.add_argument("--npu-vector-dif-flat-power2", action="store_true")
-    parser.add_argument("--npu-vector-dif-workspace-padding", type=int, choices=[0,512], default=0)
+    parser.add_argument(
+        "--npu-vector-dif-workspace-padding", type=int, choices=[0, 512], default=0
+    )
     parser.add_argument("--npu-vector-dif-terminal8", action="store_true")
     parser.add_argument("--npu-vector-dif-cube-prefix", action="store_true")
     parser.add_argument("--npu-vector-dif-vector-first17", action="store_true")
     parser.add_argument("--npu-vector-dif-vector-second15", action="store_true")
     parser.add_argument("--npu-vector-dif-batch-pack", action="store_true")
-    parser.add_argument("--npu-vector-dif-prefix-pitch", type=int, choices=(1,32), default=1)
+    parser.add_argument(
+        "--npu-vector-dif-prefix-pitch", type=int, choices=(1, 32), default=1
+    )
     parser.add_argument("--npu-vector-dif-dense-prefix", action="store_true")
-    parser.add_argument("--npu-vector-dif-dense-prefix-columns", type=int, choices=(16,32,64), default=32)
-    parser.add_argument("--npu-vector-dif-dense-prefix-frequencies", type=int, choices=(32,64,128), default=32)
+    parser.add_argument(
+        "--npu-vector-dif-dense-prefix-columns",
+        type=int,
+        choices=(16, 32, 64),
+        default=32,
+    )
+    parser.add_argument(
+        "--npu-vector-dif-dense-prefix-frequencies",
+        type=int,
+        choices=(32, 64, 128),
+        default=32,
+    )
     parser.add_argument("--npu-vector-dif-global-inverse", action="store_true")
-    parser.add_argument("--npu-vector-dif-matrix-first17",action="store_true")
-    parser.add_argument("--npu-vector-dif-codelet-reuse",action="store_true")
-    parser.add_argument("--npu-vector-dif-finish-batch4",action="store_true")
-    parser.add_argument("--npu-vector-dif-vector-basis",action="store_true")
+    parser.add_argument("--npu-vector-dif-matrix-first17", action="store_true")
+    parser.add_argument("--npu-vector-dif-codelet-reuse", action="store_true")
+    parser.add_argument("--npu-vector-dif-finish-batch4", action="store_true")
+    parser.add_argument("--npu-vector-dif-vector-basis", action="store_true")
     parser.add_argument("--npu-matrix-fourstep-wide", action="store_true")
-    parser.add_argument("--npu-matrix-fourstep-phase", choices=("pack0","cube0","pack1","cube1","transpose","pack0_real","cube0_real","cube1_half","transpose_half","transpose_real","cube0_pack1","cube1_finish_real","cube0_real_pack1","cube1_finish","pack_inverse","cube0_inverse_half_pack","cube1_inverse_half_real","cube0_complex_half_pack","cube1_complex_half_finish","cube1_complex_half_finish_narrow","cube0_complex_direct_pack","cube0_complex_direct_combined"))
-    parser.add_argument("--npu-matrix-phase", choices=('pack','cube'))
+    parser.add_argument(
+        "--npu-matrix-fourstep-phase",
+        choices=(
+            "pack0",
+            "cube0",
+            "pack1",
+            "cube1",
+            "transpose",
+            "pack0_real",
+            "cube0_real",
+            "cube1_half",
+            "transpose_half",
+            "transpose_real",
+            "cube0_pack1",
+            "cube1_finish_real",
+            "cube0_real_pack1",
+            "cube1_finish",
+            "pack_inverse",
+            "cube0_inverse_half_pack",
+            "cube1_inverse_half_real",
+            "cube0_complex_half_pack",
+            "cube1_complex_half_finish",
+            "cube1_complex_half_finish_narrow",
+            "cube0_complex_direct_pack",
+            "cube0_complex_direct_combined",
+        ),
+    )
+    parser.add_argument("--npu-matrix-phase", choices=("pack", "cube"))
     parser.add_argument("--npu-packed-real", action="store_true")
     parser.add_argument("--npu-fft-output-stride", type=int, default=1)
-    parser.add_argument("--npu-vector-transpose", action="store_true",
-                        help="Use the replacement body for an eligible native NPU 2D transpose")
-    parser.add_argument("--npu-table-transpose3d", action="store_true",
-                        help="Replace a native NPU 3D tile with the same permutation table")
+    parser.add_argument(
+        "--npu-vector-transpose",
+        action="store_true",
+        help="Use the replacement body for an eligible native NPU 2D transpose",
+    )
+    parser.add_argument(
+        "--npu-table-transpose3d",
+        action="store_true",
+        help="Replace a native NPU 3D tile with the same permutation table",
+    )
     parser.add_argument("--permutation-span", type=int, default=0)
     parser.add_argument("--permutation-batch", type=int, default=0)
-    parser.add_argument("--ix-warp-fft-pack", type=int, choices=(0,1,2,4,8,16,32), default=0)
+    parser.add_argument(
+        "--ix-warp-fft-pack", type=int, choices=(0, 1, 2, 4, 8, 16, 32), default=0
+    )
     parser.add_argument(
         "--perm-form",
         choices=(
@@ -241,36 +302,78 @@ def main() -> None:
         action="store_true",
         help="enable the measured MACA rank-1 batch-1 code-generation defaults",
     )
-    parser.add_argument("--maca-1d-batch", action="store_true",
-                        help="enable measured MACA rank-1 batch-64 code-generation defaults")
-    parser.add_argument("--musa-1d-batch", action="store_true",
-                        help="enable scoped MUSA rank-1 batched-leaf packing")
-    parser.add_argument("--ix-ct-single", action="store_true",
-                        help="enable the scoped IX FP32 portable single policy")
-    parser.add_argument("--ix-ct-batch", action="store_true",
-                        help="enable the scoped IX FP32 batch-64 CT leaf policy")
-    parser.add_argument("--ix-real-single-pack", action="store_true",
-                        help="use one transform per block for IX N=210 real single")
-    parser.add_argument("--ix-prime-3d", action="store_true",
-                        help="enable parent-qualified IX prime-axis 3D defaults")
-    parser.add_argument("--ix-fourstep-preset", type=int, choices=range(14), default=0,
-                        help="public-request IX performance preset transported by the native planner")
-    parser.add_argument("--ix-ct-single-tle", type=int, choices=(0, 1, 2), default=0,
-                        help="IX TLE single preset: 0=off, 1=mixed, 2=1048576")
-    parser.add_argument("--maca-tail-mode",
-                        choices=("off", "p4w4", "real-direct", "batch-vecio",
-                                 "batch-real-pack2", "batch-c2c-pack2", "batch-prime-vecio",
-                                 "batch-c2c-tree", "batch-prime-rader-vecio"),
-                        default="off")
+    parser.add_argument(
+        "--maca-1d-batch",
+        action="store_true",
+        help="enable measured MACA rank-1 batch-64 code-generation defaults",
+    )
+    parser.add_argument(
+        "--musa-1d-batch",
+        action="store_true",
+        help="enable scoped MUSA rank-1 batched-leaf packing",
+    )
+    parser.add_argument(
+        "--ix-ct-single",
+        action="store_true",
+        help="enable the scoped IX FP32 portable single policy",
+    )
+    parser.add_argument(
+        "--ix-ct-batch",
+        action="store_true",
+        help="enable the scoped IX FP32 batch-64 CT leaf policy",
+    )
+    parser.add_argument(
+        "--ix-real-single-pack",
+        action="store_true",
+        help="use one transform per block for IX N=210 real single",
+    )
+    parser.add_argument(
+        "--ix-prime-3d",
+        action="store_true",
+        help="enable parent-qualified IX prime-axis 3D defaults",
+    )
+    parser.add_argument(
+        "--ix-fourstep-preset",
+        type=int,
+        choices=range(14),
+        default=0,
+        help="public-request IX performance preset transported by the native planner",
+    )
+    parser.add_argument(
+        "--ix-ct-single-tle",
+        type=int,
+        choices=(0, 1, 2),
+        default=0,
+        help="IX TLE single preset: 0=off, 1=mixed, 2=1048576",
+    )
+    parser.add_argument(
+        "--maca-tail-mode",
+        choices=(
+            "off",
+            "p4w4",
+            "real-direct",
+            "batch-vecio",
+            "batch-real-pack2",
+            "batch-c2c-pack2",
+            "batch-prime-vecio",
+            "batch-c2c-tree",
+            "batch-prime-rader-vecio",
+        ),
+        default="off",
+    )
     parser.add_argument(
         "--maca-2d-single",
         action="store_true",
         help="enable the MACA rank-2 FP32 batch-1 code-generation policy",
     )
-    parser.add_argument("--maca-3d", action="store_true",
-                        help="enable scoped MACA rank-3 axis packing")
-    parser.add_argument("--maca-3d-c2c32-single-cube", action="store_true",
-                        help="enable the MACA single-cube FP64 C2C 32^3 packing policy")
+    parser.add_argument(
+        "--maca-3d", action="store_true", help="enable scoped MACA rank-3 axis packing"
+    )
+    parser.add_argument(
+        "--maca-3d-c2c32-single-cube",
+        action="store_true",
+        help="enable the MACA single-cube FP64 C2C 32^3 packing policy",
+    )
     parser.add_argument(
         "--compile-script",
         type=Path,
@@ -290,7 +393,8 @@ def main() -> None:
     if args.npu_vector_transpose and args.kernel != "tiled_transpose":
         parser.error("--npu-vector-transpose requires --kernel tiled_transpose")
     if args.npu_table_transpose3d and (
-        args.kernel != "transpose3d" or not args.target.startswith("npu:")
+        args.kernel != "transpose3d"
+        or not args.target.startswith("npu:")
         or args.dtype != "complex64"
     ):
         parser.error("--npu-table-transpose3d requires an NPU FP32 transpose3d target")
@@ -300,16 +404,24 @@ def main() -> None:
     set_maca_1d_single_default(args.maca_1d_single)
     set_maca_1d_batch_default(args.maca_1d_batch)
     set_musa_1d_batch_default(args.musa_1d_batch)
-    from .target import (set_ix_ct_single_default, set_ix_ct_batch_default,
-                         set_ix_ct_single_tle_default, set_ix_real_single_pack)
+    from .target import (
+        set_ix_ct_batch_default,
+        set_ix_ct_single_default,
+        set_ix_ct_single_tle_default,
+        set_ix_real_single_pack,
+    )
+
     set_ix_ct_single_default(args.ix_ct_single)
     from .target import set_ix_warp_fft_pack
+
     set_ix_warp_fft_pack(args.ix_warp_fft_pack)
     set_ix_ct_batch_default(args.ix_ct_batch)
     set_ix_real_single_pack(args.ix_real_single_pack)
     from .target import set_ix_prime_3d
+
     set_ix_prime_3d(args.ix_prime_3d)
     from .target import set_ix_fourstep_preset
+
     set_ix_fourstep_preset(args.ix_fourstep_preset)
     set_ix_ct_single_tle_default(args.ix_ct_single_tle)
     set_maca_tail_mode(args.maca_tail_mode)
@@ -337,13 +449,20 @@ def main() -> None:
     set_profile(profile)
     from .kernels_common import _ix_large_fourstep_default_for
     from .target import set_ix_large_fourstep_default
+
     ix_large_fourstep = _ix_large_fourstep_default_for(
-        args.kernel,args.four_step_n1,args.four_step_n2,args.dtype)
+        args.kernel, args.four_step_n1, args.four_step_n2, args.dtype
+    )
     set_ix_large_fourstep_default(ix_large_fourstep)
     profile_dir = profile.fingerprint
     if profile.backend == "ix":
         overrides = {k: v for k, v in os.environ.items() if k.startswith("FLAGFFT_IX_")}
-        profile_dir += "-" + hashlib.sha256(json.dumps(overrides, sort_keys=True).encode()).hexdigest()[:12]
+        profile_dir += (
+            "-"
+            + hashlib.sha256(
+                json.dumps(overrides, sort_keys=True).encode()
+            ).hexdigest()[:12]
+        )
         profile_dir += "-ct-single" if args.ix_ct_single else "-ct-single-off"
         if args.ix_ct_batch:
             profile_dir += "-ct-batch"
@@ -366,9 +485,7 @@ def main() -> None:
         profile_dir += (
             "-maca-1d-single" if args.maca_1d_single else "-maca-1d-single-off"
         )
-        profile_dir += (
-            "-maca-1d-batch" if args.maca_1d_batch else "-maca-1d-batch-off"
-        )
+        profile_dir += "-maca-1d-batch" if args.maca_1d_batch else "-maca-1d-batch-off"
         profile_dir += (
             "-maca-2d-single" if args.maca_2d_single else "-maca-2d-single-off"
         )
@@ -414,10 +531,14 @@ def main() -> None:
         profile_dir += f"-hcu-vector-io-{vector_io}"
         hcu_store_mode = os.getenv("FLAGFFT_HCU_3D_STORE_MODE", "auto")
         if hcu_store_mode not in {"auto", "grouped", "smem", "wide", "cyclic"}:
-            parser.error("FLAGFFT_HCU_3D_STORE_MODE must be auto, grouped, smem, wide or cyclic")
+            parser.error(
+                "FLAGFFT_HCU_3D_STORE_MODE must be auto, grouped, smem, wide or cyclic"
+            )
         hcu_transpose_mode = os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_MODE", "auto")
         if hcu_transpose_mode not in {"auto", "packed", "flat", "resource"}:
-            parser.error("FLAGFFT_HCU_3D_TRANSPOSE_MODE must be auto, packed, flat or resource")
+            parser.error(
+                "FLAGFFT_HCU_3D_TRANSPOSE_MODE must be auto, packed, flat or resource"
+            )
         pair_store = os.getenv("FLAGFFT_HCU_3D_PAIR_STORE", "1")
         permuted_pack = os.getenv("FLAGFFT_HCU_3D_PACK", "auto")
         fp64_tile = os.getenv("FLAGFFT_HCU_3D_FP64_TILE", "auto")
@@ -439,7 +560,9 @@ def main() -> None:
         r2c_leaf_swizzle = os.getenv("FLAGFFT_HCU_3D_R2C_LEAF_SWIZZLE", "auto")
         factors_256 = os.getenv("FLAGFFT_HCU_3D_256_FACTORS", "auto")
         factors_2048 = os.getenv("FLAGFFT_HCU_3D_2048_FACTORS", "auto")
-        r2c_fp64_factors_2048 = os.getenv("FLAGFFT_HCU_3D_R2C_FP64_2048_FACTORS", "auto")
+        r2c_fp64_factors_2048 = os.getenv(
+            "FLAGFFT_HCU_3D_R2C_FP64_2048_FACTORS", "auto"
+        )
         if pair_store not in {"0", "1"}:
             parser.error("FLAGFFT_HCU_3D_PAIR_STORE must be 0 or 1")
         if permuted_pack not in {"auto", "1", "2", "4", "8", "16", "32"}:
@@ -451,11 +574,11 @@ def main() -> None:
         if transpose_pair not in {"0", "1"}:
             parser.error("FLAGFFT_HCU_3D_TRANSPOSE_PAIR must be 0 or 1")
         if transpose_tile not in {"auto", "16", "32", "64", "resource"}:
-            parser.error("FLAGFFT_HCU_3D_TRANSPOSE_TILE must be auto, 16, 32, 64 or resource")
-        if transpose_slice_group not in {"auto", "1", "2"}:
             parser.error(
-                "FLAGFFT_HCU_3D_TRANSPOSE_SLICE_GROUP must be auto, 1 or 2"
+                "FLAGFFT_HCU_3D_TRANSPOSE_TILE must be auto, 16, 32, 64 or resource"
             )
+        if transpose_slice_group not in {"auto", "1", "2"}:
+            parser.error("FLAGFFT_HCU_3D_TRANSPOSE_SLICE_GROUP must be auto, 1 or 2")
         if full_smem not in {"0", "1"}:
             parser.error("FLAGFFT_HCU_3D_FULL_SMEM must be 0 or 1")
         if u64_load not in {"0", "1"}:
@@ -464,9 +587,13 @@ def main() -> None:
         if first_pack not in valid_packs:
             parser.error("FLAGFFT_HCU_3D_FIRST_PACK must be auto, 1, 2, 4, 8, 16 or 32")
         if middle_pack not in valid_packs:
-            parser.error("FLAGFFT_HCU_3D_MIDDLE_PACK must be auto, 1, 2, 4, 8, 16 or 32")
+            parser.error(
+                "FLAGFFT_HCU_3D_MIDDLE_PACK must be auto, 1, 2, 4, 8, 16 or 32"
+            )
         if middle_batch_pack not in {"auto", "1", "2", "4", "8", "16", "32"}:
-            parser.error("FLAGFFT_HCU_3D_MIDDLE_BATCH_PACK must be auto, 1, 2, 4, 8, 16 or 32")
+            parser.error(
+                "FLAGFFT_HCU_3D_MIDDLE_BATCH_PACK must be auto, 1, 2, 4, 8, 16 or 32"
+            )
         if final_warps not in {"auto", "1", "2", "4", "8"}:
             parser.error("FLAGFFT_HCU_3D_FINAL_WARPS must be auto, 1, 2, 4 or 8")
         if final_pack not in {"auto", "1", "2", "4", "8", "16", "32"}:
@@ -500,15 +627,17 @@ def main() -> None:
                 "FLAGFFT_HCU_3D_R2C_FP64_2048_FACTORS must be auto, 16,16,8, "
                 "8,16,16 or 16,8,16"
             )
-        profile_dir += (f"-hcu-3d-pair-store-{pair_store}-pack-{permuted_pack}"
-                        f"-fp64-tile-{fp64_tile}-warps-{fused_warps}"
-                        f"-transpose-pair-{transpose_pair}-transpose-tile-{transpose_tile}"
-                        f"-full-{full_smem}-key-{int(args.hcu_3d_full_smem)}"
-                        f"-u64-load-{u64_load}-first-pack-{first_pack}-middle-pack-{middle_pack}"
-                        f"-mbp-{middle_batch_pack}"
-                        f"-final-warps-{final_warps}-final-pack-{final_pack}"
-                        f"-swz-{smem_swizzle}-{swizzle_shift}"
-                        f"-r2c-leaf-swizzle-{r2c_leaf_swizzle}")
+        profile_dir += (
+            f"-hcu-3d-pair-store-{pair_store}-pack-{permuted_pack}"
+            f"-fp64-tile-{fp64_tile}-warps-{fused_warps}"
+            f"-transpose-pair-{transpose_pair}-transpose-tile-{transpose_tile}"
+            f"-full-{full_smem}-key-{int(args.hcu_3d_full_smem)}"
+            f"-u64-load-{u64_load}-first-pack-{first_pack}-middle-pack-{middle_pack}"
+            f"-mbp-{middle_batch_pack}"
+            f"-final-warps-{final_warps}-final-pack-{final_pack}"
+            f"-swz-{smem_swizzle}-{swizzle_shift}"
+            f"-r2c-leaf-swizzle-{r2c_leaf_swizzle}"
+        )
         if transpose_slice_group != "auto":
             profile_dir += f"-sg{transpose_slice_group}"
         if factors_256 != "auto":
@@ -516,9 +645,13 @@ def main() -> None:
         # Experimental policies must neither overwrite each other's artifacts
         # nor exceed the filesystem's 255-byte component limit. Include all
         # HCU overrides, including modes resolved inside the emitters.
-        overrides = {k: v for k, v in os.environ.items() if k.startswith("FLAGFFT_HCU_")}
+        overrides = {
+            k: v for k, v in os.environ.items() if k.startswith("FLAGFFT_HCU_")
+        }
         identity = json.dumps([profile_dir, overrides], sort_keys=True).encode()
-        profile_dir = profile.fingerprint + "-hcu-" + hashlib.sha256(identity).hexdigest()[:20]
+        profile_dir = (
+            profile.fingerprint + "-hcu-" + hashlib.sha256(identity).hexdigest()[:20]
+        )
     args.out_dir = args.out_dir / profile_dir
     if profile.backend == "hcu" and hcu_store_mode != "auto":
         # A separate component also keeps long, existing HCU profile names
@@ -526,10 +659,15 @@ def main() -> None:
         args.out_dir = args.out_dir / ("store-" + hcu_store_mode)
     if profile.backend == "hcu" and hcu_transpose_mode != "auto":
         args.out_dir = args.out_dir / ("transpose-" + hcu_transpose_mode)
-    if profile.backend == "hcu" and os.getenv("FLAGFFT_HCU_3D_DIRECT_STORE", "0") == "1":
+    if (
+        profile.backend == "hcu"
+        and os.getenv("FLAGFFT_HCU_3D_DIRECT_STORE", "0") == "1"
+    ):
         args.out_dir = args.out_dir / "direct-store"
     if profile.backend == "hcu" and os.getenv("FLAGFFT_HCU_3D_WARP_FFT", "0") == "1":
-        args.out_dir = args.out_dir / ("wave-fft-" + os.getenv("FLAGFFT_HCU_3D_WARP_PACK", "auto"))
+        args.out_dir = args.out_dir / (
+            "wave-fft-" + os.getenv("FLAGFFT_HCU_3D_WARP_PACK", "auto")
+        )
     # Legacy tree and explicit resource overrides must not overwrite a module
     # emitted earlier by the same executable, even when tail mode is off.
     if variant_suffix(root=True):
@@ -544,30 +682,67 @@ def main() -> None:
         )
 
     if args.npu_frequency_dft:
-        if (not args.target.startswith('npu:') or args.dtype!='complex64' or args.kernel!='leaf'):
-            parser.error('Frequency DFT requires an NPU FP32 leaf')
+        if (
+            not args.target.startswith("npu:")
+            or args.dtype != "complex64"
+            or args.kernel != "leaf"
+        ):
+            parser.error("Frequency DFT requires an NPU FP32 leaf")
         from .kernels_npu_frequency_dft import emit_frequency_dft
-        metadata=emit_frequency_dft(args.length,args.direction,args.out_dir)
+
+        metadata = emit_frequency_dft(args.length, args.direction, args.out_dir)
     elif args.npu_packed_mixed_axis:
-        if (not args.target.startswith('npu:') or args.dtype!='complex64'
-                or args.kernel not in ('four_step_row','four_step_col')):
-            parser.error('Packed mixed axis requires an NPU FP32 four-step axis')
+        if (
+            not args.target.startswith("npu:")
+            or args.dtype != "complex64"
+            or args.kernel not in ("four_step_row", "four_step_col")
+        ):
+            parser.error("Packed mixed axis requires an NPU FP32 four-step axis")
         from .kernels_npu_mixed_axis import emit_mixed_axis
-        metadata=emit_mixed_axis(args.factors,args.four_step_n1,args.four_step_n2,
-            args.kernel=='four_step_row',args.direction,args.out_dir)
+
+        metadata = emit_mixed_axis(
+            args.factors,
+            args.four_step_n1,
+            args.four_step_n2,
+            args.kernel == "four_step_row",
+            args.direction,
+            args.out_dir,
+        )
     elif args.npu_structured_fft:
-        if (not args.target.startswith('npu:') or args.dtype!='complex64'
-                or args.kernel not in ('leaf','four_step_row','four_step_col')):
-            parser.error('Structured FFT requires an NPU FP32 leaf or four-step axis')
+        if (
+            not args.target.startswith("npu:")
+            or args.dtype != "complex64"
+            or args.kernel not in ("leaf", "four_step_row", "four_step_col")
+        ):
+            parser.error("Structured FFT requires an NPU FP32 leaf or four-step axis")
         from .kernels_npu_structured import emit_structured
-        axis_length = args.four_step_n1 if args.kernel=='four_step_row' else args.four_step_n2
-        metadata=emit_structured(length=args.length,direction=args.direction,out_dir=args.out_dir,
-            first=None if args.kernel=='leaf' else args.kernel=='four_step_row',
-            n1=args.four_step_n1,n2=args.four_step_n2,
-            tile=args.npu_structured_pack or min(8,max(1,(4096 if args.npu_structured_recursive else 2048)//
-                (max(1,axis_length) if args.npu_structured_recursive else
-                 max(args.four_step_n1 or 1,args.four_step_n2 or 1)))),
-            recursive=args.npu_structured_recursive,global_inverse=args.npu_structured_global_inverse)
+
+        axis_length = (
+            args.four_step_n1 if args.kernel == "four_step_row" else args.four_step_n2
+        )
+        metadata = emit_structured(
+            length=args.length,
+            direction=args.direction,
+            out_dir=args.out_dir,
+            first=None if args.kernel == "leaf" else args.kernel == "four_step_row",
+            n1=args.four_step_n1,
+            n2=args.four_step_n2,
+            tile=args.npu_structured_pack
+            or min(
+                8,
+                max(
+                    1,
+                    (4096 if args.npu_structured_recursive else 2048)
+                    // (
+                        max(1, axis_length)
+                        if args.npu_structured_recursive
+                        else max(args.four_step_n1 or 1, args.four_step_n2 or 1)
+                    ),
+                ),
+            ),
+            recursive=args.npu_structured_recursive,
+            global_inverse=args.npu_structured_global_inverse,
+        )
     elif spec.family == BLUESTEIN:
         metadata = _emit_bluestein_jit_kernel(
             kernel=args.kernel,
@@ -597,34 +772,102 @@ def main() -> None:
             out_dir=args.out_dir,
         )
     elif args.npu_vector_dif_phase is not None:
-        if not args.target.startswith('npu:') or args.dtype!='complex64':
-            parser.error('Vector DIF requires NPU FP32')
+        if not args.target.startswith("npu:") or args.dtype != "complex64":
+            parser.error("Vector DIF requires NPU FP32")
         from .kernels_npu_dif import emit_vector_dif
-        metadata=emit_vector_dif(args.factors,args.direction,args.npu_vector_dif_phase,args.out_dir,aligned=args.npu_vector_dif_aligned,cube_prefix=args.npu_vector_dif_cube_prefix,flat_power2=args.npu_vector_dif_flat_power2,vector_first17=args.npu_vector_dif_vector_first17,batch_pack=args.npu_vector_dif_batch_pack,vector_second15=args.npu_vector_dif_vector_second15,terminal8=args.npu_vector_dif_terminal8,coarse=args.npu_vector_dif_coarse,global_inverse=args.npu_vector_dif_global_inverse,matrix_first17=args.npu_vector_dif_matrix_first17,prefix_pitch=args.npu_vector_dif_prefix_pitch,dense_prefix=args.npu_vector_dif_dense_prefix,coarse_single=args.npu_vector_dif_coarse_single,codelet_reuse=args.npu_vector_dif_codelet_reuse,coarse_gt=args.npu_vector_dif_coarse_gt,coarse_dense=args.npu_vector_dif_coarse_dense,natural_prefix=args.npu_vector_dif_natural_prefix,terminal_pair=args.npu_vector_dif_terminal_pair,dense_late_pair=args.npu_vector_dif_dense_late_pair,late_pair_batch=args.npu_vector_dif_late_pair_batch,power_cube_finish=args.npu_vector_dif_power_cube_finish,power_cube_batch=args.npu_vector_dif_power_cube_batch,power_middle_radix8=args.npu_vector_dif_power_middle_radix8,power_first_batch=args.npu_vector_dif_power_first_batch,power_first_phase=args.npu_vector_dif_power_first_phase,matrix_chain_columns=args.npu_vector_dif_matrix_chain_columns,workspace_padding=args.npu_vector_dif_workspace_padding,finish_batch4=args.npu_vector_dif_finish_batch4,vector_basis=args.npu_vector_dif_vector_basis,dense_prefix_columns=args.npu_vector_dif_dense_prefix_columns,dense_prefix_frequencies=args.npu_vector_dif_dense_prefix_frequencies)
+
+        metadata = emit_vector_dif(
+            args.factors,
+            args.direction,
+            args.npu_vector_dif_phase,
+            args.out_dir,
+            aligned=args.npu_vector_dif_aligned,
+            cube_prefix=args.npu_vector_dif_cube_prefix,
+            flat_power2=args.npu_vector_dif_flat_power2,
+            vector_first17=args.npu_vector_dif_vector_first17,
+            batch_pack=args.npu_vector_dif_batch_pack,
+            vector_second15=args.npu_vector_dif_vector_second15,
+            terminal8=args.npu_vector_dif_terminal8,
+            coarse=args.npu_vector_dif_coarse,
+            global_inverse=args.npu_vector_dif_global_inverse,
+            matrix_first17=args.npu_vector_dif_matrix_first17,
+            prefix_pitch=args.npu_vector_dif_prefix_pitch,
+            dense_prefix=args.npu_vector_dif_dense_prefix,
+            coarse_single=args.npu_vector_dif_coarse_single,
+            codelet_reuse=args.npu_vector_dif_codelet_reuse,
+            coarse_gt=args.npu_vector_dif_coarse_gt,
+            coarse_dense=args.npu_vector_dif_coarse_dense,
+            natural_prefix=args.npu_vector_dif_natural_prefix,
+            terminal_pair=args.npu_vector_dif_terminal_pair,
+            dense_late_pair=args.npu_vector_dif_dense_late_pair,
+            late_pair_batch=args.npu_vector_dif_late_pair_batch,
+            power_cube_finish=args.npu_vector_dif_power_cube_finish,
+            power_cube_batch=args.npu_vector_dif_power_cube_batch,
+            power_middle_radix8=args.npu_vector_dif_power_middle_radix8,
+            power_first_batch=args.npu_vector_dif_power_first_batch,
+            power_first_phase=args.npu_vector_dif_power_first_phase,
+            matrix_chain_columns=args.npu_vector_dif_matrix_chain_columns,
+            workspace_padding=args.npu_vector_dif_workspace_padding,
+            finish_batch4=args.npu_vector_dif_finish_batch4,
+            vector_basis=args.npu_vector_dif_vector_basis,
+            dense_prefix_columns=args.npu_vector_dif_dense_prefix_columns,
+            dense_prefix_frequencies=args.npu_vector_dif_dense_prefix_frequencies,
+        )
     elif args.npu_matrix_fourstep_phase:
-        if not args.target.startswith('npu:') or args.dtype!='complex64':
-            parser.error('Matrix four-step requires NPU FP32')
+        if not args.target.startswith("npu:") or args.dtype != "complex64":
+            parser.error("Matrix four-step requires NPU FP32")
         from .kernels_npu_matrix_fourstep import emit_matrix_fourstep
-        metadata=emit_matrix_fourstep(args.four_step_n1,args.four_step_n2,args.npu_matrix_fourstep_phase,args.direction,args.out_dir,wide=args.npu_matrix_fourstep_wide)
+
+        metadata = emit_matrix_fourstep(
+            args.four_step_n1,
+            args.four_step_n2,
+            args.npu_matrix_fourstep_phase,
+            args.direction,
+            args.out_dir,
+            wide=args.npu_matrix_fourstep_wide,
+        )
     elif args.npu_matrix_phase:
-        if spec.family != NPU_GROUPED_FFT or not args.target.startswith('npu:') or args.dtype!='complex64':
-            parser.error('Matrix FFT requires an NPU FP32 grouped FFT key')
+        if (
+            spec.family != NPU_GROUPED_FFT
+            or not args.target.startswith("npu:")
+            or args.dtype != "complex64"
+        ):
+            parser.error("Matrix FFT requires an NPU FP32 grouped FFT key")
         from .kernels_npu_matrix import emit_matrix
-        metadata=emit_matrix(args.length,args.npu_fft_mode,args.direction,args.npu_matrix_phase,args.out_dir)
+
+        metadata = emit_matrix(
+            args.length,
+            args.npu_fft_mode,
+            args.direction,
+            args.npu_matrix_phase,
+            args.out_dir,
+        )
     elif args.npu_tensor_shape:
-        if spec.family != NPU_GROUPED_FFT or not args.target.startswith('npu:') or args.dtype!='complex64':
-            parser.error('Tensor FFT requires an NPU FP32 grouped FFT key')
+        if (
+            spec.family != NPU_GROUPED_FFT
+            or not args.target.startswith("npu:")
+            or args.dtype != "complex64"
+        ):
+            parser.error("Tensor FFT requires an NPU FP32 grouped FFT key")
         from .kernels_npu_tensor import emit_npu_tensor
-        metadata=emit_npu_tensor(args.npu_tensor_shape,args.npu_fft_mode,args.direction,args.out_dir)
+
+        metadata = emit_npu_tensor(
+            args.npu_tensor_shape, args.npu_fft_mode, args.direction, args.out_dir
+        )
     elif spec.family == NPU_GROUPED_FFT:
         if not args.target.startswith("npu:") or args.dtype != "complex64":
             parser.error("npu_grouped_fft64 requires an NPU FP32 target")
         metadata = emit_npu_grouped_fft64(
-            group=args.npu_fft_group, stride=args.npu_fft_stride,
-            mode=args.npu_fft_mode, direction=args.direction, out_dir=args.out_dir,
+            group=args.npu_fft_group,
+            stride=args.npu_fft_stride,
+            mode=args.npu_fft_mode,
+            direction=args.direction,
+            out_dir=args.out_dir,
             radix4_pair=args.npu_fft_radix4_pair,
             length=args.length if args.length is not None else 64,
-            structured=args.npu_power2,output_stride=args.npu_fft_output_stride,packed_real=args.npu_packed_real,
+            structured=args.npu_power2,
+            output_stride=args.npu_fft_output_stride,
+            packed_real=args.npu_packed_real,
             recursive=args.npu_recursive_power2,
         )
     elif spec.family == TRANSPOSE:
@@ -651,8 +894,11 @@ def main() -> None:
                 "--kernel transpose3d requires --transpose3d-n0, --transpose3d-n1, "
                 "--transpose3d-n2 and --transpose3d-order"
             )
-        transpose3d_emitter = (emit_npu_table_transpose3d if args.npu_table_transpose3d
-                               else _emit_tiled_transpose3d_jit_kernel)
+        transpose3d_emitter = (
+            emit_npu_table_transpose3d
+            if args.npu_table_transpose3d
+            else _emit_tiled_transpose3d_jit_kernel
+        )
         metadata = transpose3d_emitter(
             n0=args.transpose3d_n0,
             n1=args.transpose3d_n1,
@@ -663,10 +909,17 @@ def main() -> None:
         )
     elif spec.family == HCU_3D_CT:
         from .kernels_hcu_3d_ct import emit_ct_kernel
+
         metadata = emit_ct_kernel(
-            n0=args.transpose3d_n0, n1=args.transpose3d_n1, n2=args.transpose3d_n2,
-            h0=args.four_step_n1, h1=args.four_step_n2, direction=args.direction,
-            first=args.kernel == "hcu_3d_ct_first", dtype=args.dtype, out_dir=args.out_dir,
+            n0=args.transpose3d_n0,
+            n1=args.transpose3d_n1,
+            n2=args.transpose3d_n2,
+            h0=args.four_step_n1,
+            h1=args.four_step_n2,
+            direction=args.direction,
+            first=args.kernel == "hcu_3d_ct_first",
+            dtype=args.dtype,
+            out_dir=args.out_dir,
         )
     elif spec.family == SMALL_2D:
         metadata = emit_fused_2d_kernel(
@@ -679,27 +932,39 @@ def main() -> None:
     elif spec.family == SMALL_3D:
         if args.kernel == "fused_32_column":
             metadata = emit_fused_32_column_kernel(
-                dtype=args.dtype, direction=args.direction, out_dir=args.out_dir,
+                dtype=args.dtype,
+                direction=args.direction,
+                out_dir=args.out_dir,
             )
         elif args.kernel == "fused_16_real_cube":
             metadata = emit_fused_16_real_cube_kernel(
-                dtype=args.dtype, direction=args.direction, out_dir=args.out_dir,
+                dtype=args.dtype,
+                direction=args.direction,
+                out_dir=args.out_dir,
             )
         elif args.kernel == "fused_16_cube":
             metadata = emit_fused_16_cube_kernel(
-                dtype=args.dtype, direction=args.direction, out_dir=args.out_dir,
+                dtype=args.dtype,
+                direction=args.direction,
+                out_dir=args.out_dir,
             )
         elif args.kernel == "fused_32_real_plane":
             metadata = emit_fused_32_real_plane_kernel(
-                dtype=args.dtype, direction=args.direction, out_dir=args.out_dir,
+                dtype=args.dtype,
+                direction=args.direction,
+                out_dir=args.out_dir,
             )
         elif args.kernel == "fused_32_plane":
             metadata = emit_fused_32_plane_kernel(
-                dtype=args.dtype, direction=args.direction, out_dir=args.out_dir,
+                dtype=args.dtype,
+                direction=args.direction,
+                out_dir=args.out_dir,
             )
         elif args.kernel == "fused_16_real_plane":
             metadata = emit_fused_16_real_plane_kernel(
-                dtype=args.dtype, direction=args.direction, out_dir=args.out_dir,
+                dtype=args.dtype,
+                direction=args.direction,
+                out_dir=args.out_dir,
             )
         elif args.kernel == "fused_rect_plane":
             metadata = emit_fused_rect_plane_kernel(
@@ -712,7 +977,9 @@ def main() -> None:
             )
         else:
             metadata = emit_fused_16_plane_kernel(
-                dtype=args.dtype, direction=args.direction, out_dir=args.out_dir,
+                dtype=args.dtype,
+                direction=args.direction,
+                out_dir=args.out_dir,
                 plane_size=args.length or 16,
             )
     elif spec.family == REAL_POINTWISE:
@@ -731,7 +998,9 @@ def main() -> None:
         if spec.family == STOCKHAM and args.npu_stockham_aiv:
             factors = args.factors or ()
             if len(factors) not in (1, 2, 3):
-                parser.error("--npu-stockham-aiv requires --factors radix[,span[,tile]]")
+                parser.error(
+                    "--npu-stockham-aiv requires --factors radix[,span[,tile]]"
+                )
             metadata = emit_npu_stockham_aiv(
                 length=args.length,
                 radix=factors[0],
@@ -776,10 +1045,13 @@ def main() -> None:
             smem_size=args.smem_size,
             direction=args.direction,
             dtype=args.dtype,
-            prime_n=(args.rader_n if args.kernel in {"leaf_rader_full",
-                                                    "leaf_rader_prepare",
-                                                    "leaf_rader_finish"}
-                     else args.bluestein_n) or 0,
+            prime_n=(
+                args.rader_n
+                if args.kernel
+                in {"leaf_rader_full", "leaf_rader_prepare", "leaf_rader_finish"}
+                else args.bluestein_n
+            )
+            or 0,
             four_step_n1=args.four_step_n1,
             four_step_n2=args.four_step_n2,
             perm_form=args.perm_form,
@@ -846,7 +1118,7 @@ def main() -> None:
     )
     write_text_atomic(
         Path(metadata["module_path"]).with_suffix(".json"),
-        json.dumps(metadata, sort_keys=True)
+        json.dumps(metadata, sort_keys=True),
     )
     print(json.dumps(metadata, sort_keys=True))
 

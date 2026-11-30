@@ -22,14 +22,18 @@ from .artifacts import write_text_atomic
 from .kernels_common import _npu_backend_active
 from .metadata import _module_source, _signature
 
-
 # Ascend ACL limits one launch to 65535 blocks. Use one program per output
 # tile up to that limit; smaller matrices launch exactly their tile count.
 NPU_TRANSPOSE3D_PROGRAM_BUDGET = 65535
 
 
-def build_npu_table_transpose3d_source(n0: int, n1: int, n2: int, order: str,
-                                     programs: int = NPU_TRANSPOSE3D_PROGRAM_BUDGET):
+def build_npu_table_transpose3d_source(
+    n0: int,
+    n1: int,
+    n2: int,
+    order: str,
+    programs: int = NPU_TRANSPOSE3D_PROGRAM_BUDGET,
+):
     """Keep the native 16³ tile and byte-offset permutation table contract.
 
     AoS GM addresses and masks retain their affine scalar coordinate. Rebuilding
@@ -37,8 +41,14 @@ def build_npu_table_transpose3d_source(n0: int, n1: int, n2: int, order: str,
     current Ascend compiler. Outer batch addressing remains 64 bit.
     """
     dims = (n0, n1, n2)
-    if min(dims) <= 0 or order not in {"012", "021", "102", "120", "201", "210"} or programs <= 0:
-        raise ValueError("NPU transpose3d requires positive dimensions and a supported order")
+    if (
+        min(dims) <= 0
+        or order not in {"012", "021", "102", "120", "201", "210"}
+        or programs <= 0
+    ):
+        raise ValueError(
+            "NPU transpose3d requires positive dimensions and a supported order"
+        )
     if 2 * math.prod(dims) > 2**63 - 1:
         raise ValueError("NPU transpose3d matrix exceeds signed 64-bit addressing")
     tile = 16
@@ -46,7 +56,9 @@ def build_npu_table_transpose3d_source(n0: int, n1: int, n2: int, order: str,
     output = tuple(dims[axis] for axis in axes)
     tiles = tuple((dim + tile - 1) // tile for dim in output)
     total_tiles = math.prod(tiles)
-    coordinate_type = "int32" if 2 * math.prod(d + tile for d in dims) < 2**31 else "int64"
+    coordinate_type = (
+        "int32" if 2 * math.prod(d + tile for d in dims) < 2**31 else "int64"
+    )
     tile_type = "int32" if total_tiles < 2**31 else "int64"
     starts = [f"tile{axes.index(axis)} * {tile}" for axis in range(3)]
     name = f"npu_table_transpose3d_n{n0}_{n1}_{n2}_o{order}_p{programs}"
@@ -94,8 +106,9 @@ def _program_budget() -> int:
     return value
 
 
-def emit_npu_table_transpose3d(*, n0: int, n1: int, n2: int, order: str,
-                             dtype: str, out_dir: Path) -> dict:
+def emit_npu_table_transpose3d(
+    *, n0: int, n1: int, n2: int, order: str, dtype: str, out_dir: Path
+) -> dict:
     if not _npu_backend_active() or dtype != "complex64":
         raise ValueError("Table transpose3d requires an NPU FP32 target")
     name, source, blocks = build_npu_table_transpose3d_source(
@@ -109,12 +122,23 @@ def emit_npu_table_transpose3d(*, n0: int, n1: int, n2: int, order: str,
     write_text_atomic(module_path, _module_source(source))
     names = ["in_ptr", "out_ptr", "idx_ptr", "nbatch"]
     metadata = {
-        "module_path": str(module_path), "kernel_name": name,
-        "signature": _signature(names, dtype), "arg_names": names,
-        "num_warps": int(warps), "num_stages": 1, "batch_per_block": 1,
-        "kernel_type": "transpose3d", "dtype": dtype, "tile_size": 16,
-        "transpose3d_n0": n0, "transpose3d_n1": n1, "transpose3d_n2": n2,
-        "transpose3d_order": order, "grid_x_override": blocks,
+        "module_path": str(module_path),
+        "kernel_name": name,
+        "signature": _signature(names, dtype),
+        "arg_names": names,
+        "num_warps": int(warps),
+        "num_stages": 1,
+        "batch_per_block": 1,
+        "kernel_type": "transpose3d",
+        "dtype": dtype,
+        "tile_size": 16,
+        "transpose3d_n0": n0,
+        "transpose3d_n1": n1,
+        "transpose3d_n2": n2,
+        "transpose3d_order": order,
+        "grid_x_override": blocks,
     }
-    write_text_atomic(module_path.with_suffix(".json"), json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        module_path.with_suffix(".json"), json.dumps(metadata, sort_keys=True)
+    )
     return metadata

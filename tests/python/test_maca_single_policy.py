@@ -83,12 +83,22 @@ def test_maca_1d_batch_policy_matches_leaf_launch_and_respects_override(monkeypa
     policy_token = set_maca_1d_batch_default(True)
     try:
         plan = LeafPlan(16, (16,), 1, 1, 2, (), 0)
-        for kernel, mode in (("leaf", "contiguous"), ("leaf_r2c", "contiguous_r2c"),
-                             ("leaf_c2r", "contiguous_c2r")):
+        for kernel, mode in (
+            ("leaf", "contiguous"),
+            ("leaf_r2c", "contiguous_r2c"),
+            ("leaf_c2r", "contiguous_c2r"),
+        ):
             name, source = _build_leaf_kernel_source_for_io(plan, io_mode=mode)
-            meta = _metadata(module_path=Path("unused.py"), kernel_name=name,
-                             arg_names=[], plan=plan, kernel_type=kernel,
-                             n1=0, n2=0, dtype=plan.dtype)
+            meta = _metadata(
+                module_path=Path("unused.py"),
+                kernel_name=name,
+                arg_names=[],
+                plan=plan,
+                kernel_type=kernel,
+                n1=0,
+                n2=0,
+                dtype=plan.dtype,
+            )
             assert "batch_id = pid * 1" in source
             assert meta["batch_per_block"] == 1
 
@@ -97,9 +107,16 @@ def test_maca_1d_batch_policy_matches_leaf_launch_and_respects_override(monkeypa
         assert _maca_knob("EXCHANGE") == ""
         monkeypatch.setenv("FLAGFFT_MACA_BATCH_PACK", "4")
         name, source = _build_leaf_kernel_source_for_io(plan, io_mode="contiguous")
-        meta = _metadata(module_path=Path("unused.py"), kernel_name=name,
-                         arg_names=[], plan=plan, kernel_type="leaf",
-                         n1=0, n2=0, dtype=plan.dtype)
+        meta = _metadata(
+            module_path=Path("unused.py"),
+            kernel_name=name,
+            arg_names=[],
+            plan=plan,
+            kernel_type="leaf",
+            n1=0,
+            n2=0,
+            dtype=plan.dtype,
+        )
         assert "batch_id = pid * 4" in source
         assert meta["batch_per_block"] == 4
     finally:
@@ -111,8 +128,15 @@ def test_maca_1d_batch_four_step_pack_is_resource_bounded(monkeypatch):
     from dataclasses import replace
 
     from flagfft_codegen.backend_profile import reset_profile, set_profile
-    from flagfft_codegen.kernels_common import LeafPlan, _maca_knob, four_step_row_inner_pack_for
-    from flagfft_codegen.target import reset_maca_1d_batch_default, set_maca_1d_batch_default
+    from flagfft_codegen.kernels_common import (
+        LeafPlan,
+        _maca_knob,
+        four_step_row_inner_pack_for,
+    )
+    from flagfft_codegen.target import (
+        reset_maca_1d_batch_default,
+        set_maca_1d_batch_default,
+    )
 
     monkeypatch.delenv("FLAGFFT_MACA_EXCHANGE", raising=False)
     monkeypatch.delenv("FLAGFFT_MACA_INNER_PACK", raising=False)

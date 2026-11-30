@@ -25,7 +25,9 @@ def test_fft_performance(
 
     capture = fft_build_dir / "ctest" / "numpy_fft_capture"
     cli = fft_build_dir / "flagfft-cli"
-    assert capture.is_file() and cli.is_file(), f"Build both FlagFFT test targets in {fft_build_dir}"
+    assert (
+        capture.is_file() and cli.is_file()
+    ), f"Build both FlagFFT test targets in {fft_build_dir}"
     timeout = pytestconfig.getoption("--fft-case-timeout")
 
     # OpTest launches this suite in a separate process. Check the native
@@ -45,7 +47,9 @@ def test_fft_performance(
         if reference["status"] != "Passed":
             break
     optest_record["platform_accuracy"] = reference_checks
-    baseline_valid = all(reference["status"] == "Passed" for reference in reference_checks)
+    baseline_valid = all(
+        reference["status"] == "Passed" for reference in reference_checks
+    )
     result = run_tests.run_performance_case(
         fft_case,
         fft_build_dir,
@@ -59,9 +63,9 @@ def test_fft_performance(
         backend=fft_backend,
     )["performance"]
     optest_record["performance"] = result
-    assert result["status"] == "Passed", (
-        f"{fft_case['case_id']}: {result['status']}: {result.get('error', result)}"
-    )
+    assert (
+        result["status"] == "Passed"
+    ), f"{fft_case['case_id']}: {result['status']}: {result.get('error', result)}"
     optest_record["measurement"] = {
         "shape_detail": [
             fft_case["shape"],
@@ -74,4 +78,6 @@ def test_fft_performance(
         "speedup": result["speedup"] if baseline_valid else None,
     }
     if not baseline_valid:
-        optest_record["baseline_skip_reason"] = "Platform FFT reference did not pass NumPy validation"
+        optest_record[
+            "baseline_skip_reason"
+        ] = "Platform FFT reference did not pass NumPy validation"

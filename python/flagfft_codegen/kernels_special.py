@@ -20,6 +20,7 @@ import os
 from textwrap import dedent
 from typing import Literal
 
+from .backend_profile import current_profile
 from .kernels_common import (
     _dtype_suffix,
     _maca_backend_active,
@@ -28,7 +29,6 @@ from .kernels_common import (
     lane_block_for,
 )
 from .maca_tail_policy import resource_default
-from .backend_profile import current_profile
 
 
 def _build_direct_dft_kernel_source(
@@ -44,18 +44,33 @@ def _build_direct_dft_kernel_source(
         if dtype != "complex64":
             raise ValueError("the Ascend Cube DFT kernel requires complex64 input")
         if cube_transposed and n != 64:
-            raise ValueError("the transposed Ascend Cube DFT kernel supports length 64 only")
+            raise ValueError(
+                "the transposed Ascend Cube DFT kernel supports length 64 only"
+            )
         if not cube_transposed and not 16 <= n <= 64:
-            raise ValueError("the Ascend Cube DFT kernel supports lengths from 16 through 64")
+            raise ValueError(
+                "the Ascend Cube DFT kernel supports lengths from 16 through 64"
+            )
         return _build_cube_dft_kernel_source(
             n, strided=strided, transpose_output=cube_transposed
         )
-    if (not strided and dtype == "complex64" and 2 <= n <= 32 and
-            _npu_backend_active() and os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PREFETCH") == "1"
-            and direct_dft_batch_tile(n, dtype=dtype) in (8, 16, 32)):
+    if (
+        not strided
+        and dtype == "complex64"
+        and 2 <= n <= 32
+        and _npu_backend_active()
+        and os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PREFETCH") == "1"
+        and direct_dft_batch_tile(n, dtype=dtype) in (8, 16, 32)
+    ):
         from .kernels_npu_direct_prefetch import build_prefetched_direct_dft
-        return build_prefetched_direct_dft(n, "c2c", direction, direct_dft_batch_tile(n, dtype=dtype),
-            pair=os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PAIR") == "1")
+
+        return build_prefetched_direct_dft(
+            n,
+            "c2c",
+            direction,
+            direct_dft_batch_tile(n, dtype=dtype),
+            pair=os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PAIR") == "1",
+        )
     block = lane_block_for(n)
     acc_dtype = "tl.float64" if dtype == "complex128" else "tl.float32"
     suffix = _dtype_suffix(dtype)
@@ -66,12 +81,21 @@ def _build_direct_dft_kernel_source(
         else f"{prefix}_kernel_n{n}_{suffix}_b{block}"
     )
     tree = (
-        dtype == "complex128" and n <= 32 and _maca_backend_active()
-        and os.environ.get("FLAGFFT_MACA_REAL_DFT_REDUCTION",
-                           resource_default("REAL_DFT_REDUCTION") or "kahan") == "tree"
+        dtype == "complex128"
+        and n <= 32
+        and _maca_backend_active()
+        and os.environ.get(
+            "FLAGFFT_MACA_REAL_DFT_REDUCTION",
+            resource_default("REAL_DFT_REDUCTION") or "kahan",
+        )
+        == "tree"
     )
-    tree = tree or (dtype == "complex128" and n <= 32 and current_profile().backend == "cuda"
-                    and os.getenv("FLAGFFT_CUDA_DIRECT_DFT_TREE") == "1")
+    tree = tree or (
+        dtype == "complex128"
+        and n <= 32
+        and current_profile().backend == "cuda"
+        and os.getenv("FLAGFFT_CUDA_DIRECT_DFT_TREE") == "1"
+    )
     if tree:
         kernel_name += "_tree"
     in_placeholder = "base + j * outer_stride" if strided else f"pid_batch * {n} + j"
@@ -135,19 +159,23 @@ def _build_direct_dft_kernel_source(
                 {accumulation}
         """
     statements = [line for line in dedent(base_init).splitlines() if line]
-    statements.extend([
-        f"k = tl.arange(0, {block})",
-        f"mask = k < {n}",
-        f"acc_r = tl.zeros(({block},), dtype={acc_dtype})",
-        f"acc_i = tl.zeros(({block},), dtype={acc_dtype})",
-    ])
+    statements.extend(
+        [
+            f"k = tl.arange(0, {block})",
+            f"mask = k < {n}",
+            f"acc_r = tl.zeros(({block},), dtype={acc_dtype})",
+            f"acc_i = tl.zeros(({block},), dtype={acc_dtype})",
+        ]
+    )
     statements.extend(dedent(compensation_init).strip("\n").splitlines())
     statements.extend(dedent(loop).strip("\n").splitlines())
-    statements.extend([
-        f"dst = out_ptr + ({out_placeholder}) * 2",
-        "tl.store(dst, acc_r, mask=mask)",
-        "tl.store(dst + 1, acc_i, mask=mask)",
-    ])
+    statements.extend(
+        [
+            f"dst = out_ptr + ({out_placeholder}) * 2",
+            "tl.store(dst, acc_r, mask=mask)",
+            "tl.store(dst + 1, acc_i, mask=mask)",
+        ]
+    )
     batch_tile = direct_dft_batch_tile(n, strided=strided, dtype=dtype)
     if batch_tile > 1:
         kernel_name += f"_bt{batch_tile}"
@@ -162,20 +190,24 @@ def _build_direct_dft_kernel_source(
             f"acc_i = tl.zeros(({bt}, {block}), dtype={acc_dtype})",
         ]
         for j in range(n):
-            statements.extend([
-                f"xr = tl.load(in_ptr + (batch * {n} + {j}) * 2, mask=bmask, other=0.0)",
-                f"xi = tl.load(in_ptr + (batch * {n} + {j}) * 2 + 1, mask=bmask, other=0.0)",
-                f"wr = tl.load(dft_r_ptr + {j} * {n} + k, mask=mask, other=0.0)",
-                f"wi = tl.load(dft_i_ptr + {j} * {n} + k, mask=mask, other=0.0)",
-                "acc_r += xr[:, None] * wr[None, :] - xi[:, None] * wi[None, :]",
-                "acc_i += xr[:, None] * wi[None, :] + xi[:, None] * wr[None, :]",
-            ])
-        statements.extend([
-            "store_mask = bmask[:, None] & mask[None, :]",
-            f"dst = out_ptr + (batch[:, None] * {n} + k[None, :]) * 2",
-            "tl.store(dst, acc_r, mask=store_mask)",
-            "tl.store(dst + 1, acc_i, mask=store_mask)",
-        ])
+            statements.extend(
+                [
+                    f"xr = tl.load(in_ptr + (batch * {n} + {j}) * 2, mask=bmask, other=0.0)",
+                    f"xi = tl.load(in_ptr + (batch * {n} + {j}) * 2 + 1, mask=bmask, other=0.0)",
+                    f"wr = tl.load(dft_r_ptr + {j} * {n} + k, mask=mask, other=0.0)",
+                    f"wi = tl.load(dft_i_ptr + {j} * {n} + k, mask=mask, other=0.0)",
+                    "acc_r += xr[:, None] * wr[None, :] - xi[:, None] * wi[None, :]",
+                    "acc_i += xr[:, None] * wi[None, :] + xi[:, None] * wr[None, :]",
+                ]
+            )
+        statements.extend(
+            [
+                "store_mask = bmask[:, None] & mask[None, :]",
+                f"dst = out_ptr + (batch[:, None] * {n} + k[None, :]) * 2",
+                "tl.store(dst, acc_r, mask=store_mask)",
+                "tl.store(dst + 1, acc_i, mask=store_mask)",
+            ]
+        )
     else:
         statements = [
             "pid_batch = tl.program_id(0)",
@@ -189,11 +221,7 @@ def _build_direct_dft_kernel_source(
     body = "\n".join(f"    {line}" if line else line for line in statements)
     source = (
         "@triton.jit\n"
-        f"def {kernel_name}(\n"
-        + "\n".join(params)
-        + "\n):\n"
-        + body
-        + "\n"
+        f"def {kernel_name}(\n" + "\n".join(params) + "\n):\n" + body + "\n"
     )
     return (
         kernel_name,
@@ -247,13 +275,21 @@ def _build_cube_dft_kernel_source(
                 tl.store(dst + 1, tl.trans(acc_i), mask=store_mask)
             """
         )
-        return kernel_name, source, ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"]
+        return (
+            kernel_name,
+            source,
+            ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"],
+        )
 
     if not 16 <= n <= 64:
-        raise ValueError("the Ascend Cube DFT kernel supports lengths from 16 through 64")
+        raise ValueError(
+            "the Ascend Cube DFT kernel supports lengths from 16 through 64"
+        )
     output_tile = 1 << (n - 1).bit_length()
     reduction_tiles = (n + 15) // 16
-    kernel_name = f"direct_dft_cube{'_strided' if strided else ''}_kernel_n{n}_complex64_b16"
+    kernel_name = (
+        f"direct_dft_cube{'_strided' if strided else ''}_kernel_n{n}_complex64_b16"
+    )
     base = (
         "            batch_index = line // outer_stride\n"
         f"            base = batch_index * ({n} * outer_stride) + "
@@ -329,7 +365,9 @@ def _build_cube_dft_2d_kernel_source(
     """
     del direction  # Direction and normalization are baked into the DFT tables.
     if n != 64 or dtype != "complex64":
-        raise ValueError("the Ascend 2D Cube DFT kernel supports complex64 length 64 only")
+        raise ValueError(
+            "the Ascend 2D Cube DFT kernel supports complex64 length 64 only"
+        )
 
     axis = "col" if column else "row"
     kernel_name = f"direct_dft_cube_2d_{axis}_kernel_n64_complex64_t16"
@@ -390,7 +428,11 @@ def _build_cube_dft_2d_kernel_source(
                 tl.store(out_ptr + dst + 1, acc_i, mask=line_mask[:, None])
             """
         )
-    return kernel_name, source, ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"]
+    return (
+        kernel_name,
+        source,
+        ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"],
+    )
 
 
 __all__ = [

@@ -11,9 +11,9 @@ import argparse
 import json
 import math
 import os
-from pathlib import Path
 import re
 import sys
+from pathlib import Path
 
 
 def number(value):
@@ -50,7 +50,9 @@ def source_commit(environment, warnings):
         for line in environment.read_text().splitlines():
             match = re.fullmatch(
                 r"\s*(?:(?:source_?commit|git_commit|commit)\s*[=:]\s*)?"
-                r"([0-9a-fA-F]{40})\s*", line, re.IGNORECASE
+                r"([0-9a-fA-F]{40})\s*",
+                line,
+                re.IGNORECASE,
             )
             if match:
                 return match[1].lower()
@@ -86,7 +88,11 @@ def summarize(suites):
             if environment is None:
                 warnings.append(f"{path}: no environment.txt within suite")
             parts = path.relative_to(suite).parts
-            variant_parts = parts[:parts.index("acceptance")] if "acceptance" in parts else parts[:-2]
+            variant_parts = (
+                parts[: parts.index("acceptance")]
+                if "acceptance" in parts
+                else parts[:-2]
+            )
             variant = "/".join(variant_parts) or "default"
             for case_id, case in sorted(performance.get("cases", {}).items()):
                 if not isinstance(case, dict):
@@ -105,34 +111,50 @@ def summarize(suites):
                 matching_accuracy = [
                     {"case_id": aid, "status": a.get("status")}
                     for aid, a in sorted(accuracy.get("cases", {}).items())
-                    if isinstance(a, dict) and (aid == case_id or aid.rsplit("__s", 1)[0] == case_id)
+                    if isinstance(a, dict)
+                    and (aid == case_id or aid.rsplit("__s", 1)[0] == case_id)
                 ]
-                rows.append({
-                    "suite": suite.name,
-                    "variant": variant,
-                    "case_id": case_id,
-                    "flagfft_us": ff * 1000 if ff is not None else None,
-                    "ref_us": ref * 1000 if ref is not None else None,
-                    "speedup": speedup,
-                    "performance_status": case.get("status"),
-                    "meets_0_8": speedup >= 0.8 if usable else None,
-                    "accuracy": {
-                        "status": accuracy.get("status", "Missing"),
-                        **{k: accuracy.get(k) for k in (
-                            "reference", "total", "completed", "passed", "failed",
-                            "errors", "skipped", "missing"
-                        )},
-                        "matching_cases": matching_accuracy,
-                    },
-                    "source_commit": commit,
-                    "environment_file": str(environment) if environment else None,
-                    "performance_file": str(path),
-                    "accuracy_file": str(accuracy_path),
-                })
-        suite_summaries.append({
-            "suite": suite.name, "path": str(suite),
-            "performance_files": files, "cases": len(rows) - start,
-        })
+                rows.append(
+                    {
+                        "suite": suite.name,
+                        "variant": variant,
+                        "case_id": case_id,
+                        "flagfft_us": ff * 1000 if ff is not None else None,
+                        "ref_us": ref * 1000 if ref is not None else None,
+                        "speedup": speedup,
+                        "performance_status": case.get("status"),
+                        "meets_0_8": speedup >= 0.8 if usable else None,
+                        "accuracy": {
+                            "status": accuracy.get("status", "Missing"),
+                            **{
+                                k: accuracy.get(k)
+                                for k in (
+                                    "reference",
+                                    "total",
+                                    "completed",
+                                    "passed",
+                                    "failed",
+                                    "errors",
+                                    "skipped",
+                                    "missing",
+                                )
+                            },
+                            "matching_cases": matching_accuracy,
+                        },
+                        "source_commit": commit,
+                        "environment_file": str(environment) if environment else None,
+                        "performance_file": str(path),
+                        "accuracy_file": str(accuracy_path),
+                    }
+                )
+        suite_summaries.append(
+            {
+                "suite": suite.name,
+                "path": str(suite),
+                "performance_files": files,
+                "cases": len(rows) - start,
+            }
+        )
     return {
         "threshold": 0.8,
         "threshold_semantics": "usable ref/FlagFFT timing >= 0.8; accuracy reported separately; null = unknown",

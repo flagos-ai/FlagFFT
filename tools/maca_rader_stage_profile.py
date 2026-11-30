@@ -18,7 +18,9 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shape", type=int, required=True)
     parser.add_argument("--batch", type=int, default=64)
-    parser.add_argument("--dtype", choices=("complex64", "complex128"), default="complex64")
+    parser.add_argument(
+        "--dtype", choices=("complex64", "complex128"), default="complex64"
+    )
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--iters", type=int, default=100)
     args = parser.parse_args()
@@ -44,18 +46,38 @@ def main():
 
     arguments = {
         "rader_prepare": (input_data, indices, work_data, n, m, args.batch),
-        "rader_pointwise": (fft_data, b_fft, work_data, input_data, output_data,
-                            n, m, args.batch),
-        "rader_finalize": (input_data, fft_data, indices, output_data,
-                           n, m, args.batch),
+        "rader_pointwise": (
+            fft_data,
+            b_fft,
+            work_data,
+            input_data,
+            output_data,
+            n,
+            m,
+            args.batch,
+        ),
+        "rader_finalize": (
+            input_data,
+            fft_data,
+            indices,
+            output_data,
+            n,
+            m,
+            args.batch,
+        ),
     }
     for kind, argv in arguments.items():
         name, source, _ = _rader_kernel_source(kind, n, m, args.dtype)
         module_source = _module_source(source)
         filename = f"<maca_rader_profile_{kind}>"
         import linecache
-        linecache.cache[filename] = (len(module_source), None,
-                                    module_source.splitlines(True), filename)
+
+        linecache.cache[filename] = (
+            len(module_source),
+            None,
+            module_source.splitlines(True),
+            filename,
+        )
         scope = {"__name__": f"maca_rader_profile_{kind}"}
         exec(compile(module_source, filename, "exec"), scope)
         kernel = scope[name]
@@ -75,15 +97,20 @@ def main():
             launch()
         stop.record()
         torch.cuda.synchronize()
-        print(json.dumps({
-            "kernel": kind,
-            "shape": n,
-            "batch": args.batch,
-            "dtype": args.dtype,
-            "grid": list(grid),
-            "ms": start.elapsed_time(stop) / args.iters,
-            "correctness_checked": False,
-        }), flush=True)
+        print(
+            json.dumps(
+                {
+                    "kernel": kind,
+                    "shape": n,
+                    "batch": args.batch,
+                    "dtype": args.dtype,
+                    "grid": list(grid),
+                    "ms": start.elapsed_time(stop) / args.iters,
+                    "correctness_checked": False,
+                }
+            ),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

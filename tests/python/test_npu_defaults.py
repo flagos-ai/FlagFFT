@@ -1,13 +1,12 @@
 """CPU checks for target-local Ascend defaults, overrides and cache identity."""
-from pathlib import Path
 import os
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
-
-PROGRAM = r'''
+PROGRAM = r"""
 #include "flagfft/npu_defaults.hpp"
 #include <cassert>
 #include <future>
@@ -79,7 +78,7 @@ int main(int argc, char **argv) {
   }
   std::cout << "ok\n";
 }
-'''
+"""
 
 
 @pytest.fixture(scope="module")
@@ -92,28 +91,60 @@ def native_probe(tmp_path_factory):
     source = temp / "probe.cpp"
     binary = temp / "probe"
     source.write_text(PROGRAM)
-    subprocess.run([compiler, "-std=c++17", "-pthread", "-I", str(root / "src/utils/include"),
-                    str(source), "-o", str(binary)], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-pthread",
+            "-I",
+            str(root / "src/utils/include"),
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     return binary
 
 
-@pytest.mark.parametrize("mode,overrides", [
-    ("defaults", {}),
-    ("override", {"FLAGFFT_NPU_VECTOR_DIF": "0", "FLAGFFT_NPU_GRAPH": "0",
-                  "FLAGFFT_NPU_DIF_TRANSPOSE_TILE": "32"}),
-    ("rollback", {"FLAGFFT_NPU_OPTIMIZED_DEFAULTS": "0"}),
-    ("rollback", {"FLAGFFT_NPU_OPTIMIZED_DEFAULTS": "0", "FLAGFFT_NPU_VECTOR_DIF": "1"}),
-    ("invalid", {"FLAGFFT_NPU_OPTIMIZED_DEFAULTS": "invalid"}),
-])
+@pytest.mark.parametrize(
+    "mode,overrides",
+    [
+        ("defaults", {}),
+        (
+            "override",
+            {
+                "FLAGFFT_NPU_VECTOR_DIF": "0",
+                "FLAGFFT_NPU_GRAPH": "0",
+                "FLAGFFT_NPU_DIF_TRANSPOSE_TILE": "32",
+            },
+        ),
+        ("rollback", {"FLAGFFT_NPU_OPTIMIZED_DEFAULTS": "0"}),
+        (
+            "rollback",
+            {"FLAGFFT_NPU_OPTIMIZED_DEFAULTS": "0", "FLAGFFT_NPU_VECTOR_DIF": "1"},
+        ),
+        ("invalid", {"FLAGFFT_NPU_OPTIMIZED_DEFAULTS": "invalid"}),
+    ],
+)
 def test_native_defaults(native_probe, mode, overrides):
-    environment = {k: v for k, v in os.environ.items() if not k.startswith("FLAGFFT_NPU_")}
+    environment = {
+        k: v for k, v in os.environ.items() if not k.startswith("FLAGFFT_NPU_")
+    }
     environment.update(overrides)
-    result = subprocess.run([str(native_probe), mode], env=environment,
-                            check=True, capture_output=True, text=True)
+    result = subprocess.run(
+        [str(native_probe), mode],
+        env=environment,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     assert result.stdout.strip() == "ok"
 
 
-PLANNER_PROGRAM = r'''
+PLANNER_PROGRAM = r"""
 #include "flagfft/core.hpp"
 #include <cassert>
 #include <cstdlib>
@@ -163,13 +194,20 @@ int main() {
   assert(!flagfft::npu_performance_defaults_active);
   std::cout << "planner ok\n";
 }
-'''
+"""
 
 PLANNER_SOURCES = [
-    "src/exec/c_api_internal.cpp", "src/utils/base.cpp", "src/utils/plan_key.cpp",
-    "src/plan/nodes.cpp", "src/plan/builder_context.cpp", "src/plan/factorization.cpp",
-    "src/plan/rader_utils.cpp", "src/plan/cost_model.cpp", "src/plan/auto_candidates.cpp",
-    "src/plan/tune_candidates.cpp", "src/codegen/request_policy.cpp",
+    "src/exec/c_api_internal.cpp",
+    "src/utils/base.cpp",
+    "src/utils/plan_key.cpp",
+    "src/plan/nodes.cpp",
+    "src/plan/builder_context.cpp",
+    "src/plan/factorization.cpp",
+    "src/plan/rader_utils.cpp",
+    "src/plan/cost_model.cpp",
+    "src/plan/auto_candidates.cpp",
+    "src/plan/tune_candidates.cpp",
+    "src/codegen/request_policy.cpp",
 ]
 
 
@@ -183,9 +221,15 @@ def test_planner_defaults_and_cache(tmp_path):
     source.write_text(PLANNER_PROGRAM)
     command = [compiler, "-std=c++20", "-O0"]
     for include in ["include", "src", "src/utils/include"]:
-        command.extend(["-I", str(root/include)])
-    command.extend([str(source), *(str(root/p) for p in PLANNER_SOURCES), "-o", str(binary)])
+        command.extend(["-I", str(root / include)])
+    command.extend(
+        [str(source), *(str(root / p) for p in PLANNER_SOURCES), "-o", str(binary)]
+    )
     subprocess.run(command, check=True, capture_output=True, text=True)
-    environment = {k: v for k, v in os.environ.items() if not k.startswith("FLAGFFT_NPU_")}
-    result = subprocess.run([str(binary)], env=environment, check=True, capture_output=True, text=True)
+    environment = {
+        k: v for k, v in os.environ.items() if not k.startswith("FLAGFFT_NPU_")
+    }
+    result = subprocess.run(
+        [str(binary)], env=environment, check=True, capture_output=True, text=True
+    )
     assert result.stdout.strip() == "planner ok"

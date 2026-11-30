@@ -782,21 +782,28 @@ def load_operators(path: Path) -> list[dict[str, Any]]:
         if op_id in seen:
             raise ValueError(f"duplicate operator ID: {op_id}")
         seen.add(op_id)
-        if (op.get("api") not in OP_APIS or type(op.get("rank")) is not int or
-                op["rank"] not in (1, 2, 3)):
+        if (
+            op.get("api") not in OP_APIS
+            or type(op.get("rank")) is not int
+            or op["rank"] not in (1, 2, 3)
+        ):
             raise ValueError(f"{op_id}: invalid logical api or rank")
         dtypes = op.get("dtypes")
         if not isinstance(dtypes, list) or tuple(dtypes) != FLAGGEMS_DTYPES:
             raise ValueError(f"{op_id}: dtypes must be {list(FLAGGEMS_DTYPES)}")
         if op["rank"] == 1:
-            if op.get("algorithm") not in ("ct", "fourstep", "prime") or op.get("batch") not in ("single", "batch"):
+            if op.get("algorithm") not in ("ct", "fourstep", "prime") or op.get(
+                "batch"
+            ) not in ("single", "batch"):
                 raise ValueError(
                     f"{op_id}: 1D requires algorithm ct/fourstep/prime and batch single/batch"
                 )
             expected = f"1d_{op['algorithm']}_{op['batch']}_{op['api']}"
         else:
             if op.get("batch") not in ("single", "batch") or "algorithm" in op:
-                raise ValueError(f"{op_id}: multidimensional ops require batch single/batch")
+                raise ValueError(
+                    f"{op_id}: multidimensional ops require batch single/batch"
+                )
             batch_suffix = "" if op["batch"] == "single" else "_batch"
             expected = f"{op['rank']}d{batch_suffix}_{op['api']}"
         if op_id != expected or not isinstance(op.get("sizes"), str):
@@ -839,7 +846,9 @@ def load_test_matrix(path: Path) -> dict[str, Any]:
     batches = matrix.get("batches")
     batch_modes = {"single", "batch", "2d", "2d_batch", "3d", "3d_batch"}
     if not isinstance(batches, dict) or set(batches) != batch_modes:
-        raise ValueError("batches must define single, batch, 2d, 2d_batch, 3d, 3d_batch")
+        raise ValueError(
+            "batches must define single, batch, 2d, 2d_batch, 3d, 3d_batch"
+        )
     for mode, values in batches.items():
         if not isinstance(values, list) or not values:
             raise ValueError(f"batches.{mode} must be a nonempty list")
@@ -962,7 +971,10 @@ def expand_test_cases(
                     for placement in placements:
                         for scale in scale_values:
                             for direction in DIRECTIONS[api]:
-                                if directions is not None and direction not in directions:
+                                if (
+                                    directions is not None
+                                    and direction not in directions
+                                ):
                                     continue
                                 case = {
                                     "op_id": op["id"],
@@ -984,7 +996,9 @@ def expand_test_cases(
                                     case["require_fourstep_plan"] = False
                                 case["case_id"] = case_name(case)
                                 if case["case_id"] in seen:
-                                    raise ValueError(f"duplicate case: {case['case_id']}")
+                                    raise ValueError(
+                                        f"duplicate case: {case['case_id']}"
+                                    )
                                 seen.add(case["case_id"])
                                 cases.append(case)
     return cases
@@ -1006,8 +1020,12 @@ def performance_cases(cases: list[dict]) -> list[dict]:
 
 
 def build_accuracy_cmd(
-    case: dict, capture_bin: Path, case_dir: Path, implementation: str,
-    *, preserve_batch: bool = False,
+    case: dict,
+    capture_bin: Path,
+    case_dir: Path,
+    implementation: str,
+    *,
+    preserve_batch: bool = False,
 ) -> list[str]:
     """File-mode capture command, kept for the standalone profiling tools.
 
@@ -1030,7 +1048,11 @@ def build_accuracy_cmd(
 
 
 def build_stream_accuracy_cmd(
-    case: dict, capture_bin: Path, implementation: str, *, preserve_batch: bool = False,
+    case: dict,
+    capture_bin: Path,
+    implementation: str,
+    *,
+    preserve_batch: bool = False,
 ) -> list[str]:
     """Streaming capture command: input on stdin, output on stdout.
 
@@ -1133,9 +1155,7 @@ def filter_unsupported_dtypes(
         if (reason := dtype_skip_reason(dtype, backend)) is not None
     }
     runnable = [
-        case
-        for case in cases
-        if case["dtype"] not in omitted.get(case["op_id"], {})
+        case for case in cases if case["dtype"] not in omitted.get(case["op_id"], {})
     ]
     return runnable, omitted
 
@@ -1170,7 +1190,12 @@ def case_skip_reason(case: dict, backend: str) -> str | None:
         return "SiP FFT does not support in-place transforms."
     if rank not in (1, 2, 3) or len(shape) != rank:
         return f"SiP FFT does not implement rank-{rank} plans."
-    if rank == 1 and shape == (16384,) and int(case["batch"]) == 64 and case["api"] == "c2c":
+    if (
+        rank == 1
+        and shape == (16384,)
+        and int(case["batch"]) == 64
+        and case["api"] == "c2c"
+    ):
         return (
             "SiP C2C n=16384 batch=64 produced intermittent incorrect batch outputs in repeated "
             "CANN 9 runs; platform accuracy and performance are not a reliable baseline."
@@ -1241,7 +1266,10 @@ def probe_env(build_dir: Path, gpu_id: int | None = None) -> None:
             "python": platform.python_version(),
             "numpy": np.__version__,
             "git_commit": source_commit,
-            "capture_full_batch": os.environ.get("FLAGFFT_NUMPY_CAPTURE_FULL_BATCH", "0") == "1",
+            "capture_full_batch": os.environ.get(
+                "FLAGFFT_NUMPY_CAPTURE_FULL_BATCH", "0"
+            )
+            == "1",
             "backend": detect_backend(build_dir),
         }
     )
@@ -1441,7 +1469,8 @@ def run_accuracy_capture(
     implementation: str,
     gpu_id: int | None,
     timeout: int,
-    *, preserve_batch: bool = False,
+    *,
+    preserve_batch: bool = False,
 ) -> dict:
     """Run one native capture and judge its streamed output against NumPy.
 
@@ -1452,7 +1481,9 @@ def run_accuracy_capture(
     limits = accuracy_limit(case["api"], product(case["shape"]))
     case_scratch.mkdir(parents=True, exist_ok=True)
     log_path = case_scratch / f"{implementation}.log"
-    command = build_stream_accuracy_cmd(case, capture_bin, implementation, preserve_batch=preserve_batch)
+    command = build_stream_accuracy_cmd(
+        case, capture_bin, implementation, preserve_batch=preserve_batch
+    )
     result: dict[str, Any] = {
         "status": "Error",
         "reference": "numpy.fft",
@@ -1485,7 +1516,8 @@ def run_accuracy_capture(
                 start_new_session=own_session,
             )
             watchdog = threading.Timer(
-                timeout, lambda: (timed_out.set(), kill_test_process(process, own_session))
+                timeout,
+                lambda: (timed_out.set(), kill_test_process(process, own_session)),
             )
             watchdog.daemon = True
             watchdog.start()
@@ -1513,7 +1545,9 @@ def run_accuracy_capture(
                     case["batch"],
                 )
                 if process.stdout.read(1):
-                    raise ValueError("capture emitted bytes beyond the expected binary output")
+                    raise ValueError(
+                        "capture emitted bytes beyond the expected binary output"
+                    )
             finally:
                 stop.set()
                 close_quietly(process.stdout)
@@ -1573,13 +1607,21 @@ def run_accuracy_capture(
     for line in lines:
         if line.startswith("[capture-batch] "):
             try:
-                fields = dict(item.split("=",1) for item in line.split()[1:])
-                result["capture_batch"] = {key:int(value) for key,value in fields.items()}
-            except (ValueError,TypeError):
+                fields = dict(item.split("=", 1) for item in line.split()[1:])
+                result["capture_batch"] = {
+                    key: int(value) for key, value in fields.items()
+                }
+            except (ValueError, TypeError):
                 pass
-    if os.environ.get("FLAGFFT_NUMPY_CAPTURE_FULL_BATCH") == "1" and result["status"] == "Passed":
+    if (
+        os.environ.get("FLAGFFT_NUMPY_CAPTURE_FULL_BATCH") == "1"
+        and result["status"] == "Passed"
+    ):
         captured = result.get("capture_batch", {})
-        if captured.get("execution") != case["batch"] or captured.get("requested") != case["batch"]:
+        if (
+            captured.get("execution") != case["batch"]
+            or captured.get("requested") != case["batch"]
+        ):
             result["status"] = "Failed"
             result["error"] = "capture did not verify the requested full batch"
     if implementation == "flagfft":
@@ -2464,7 +2506,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--shapes", help="Exact configured shapes, comma-separated, e.g. 256,64x64"
     )
     parser.add_argument(
-        "--directions", help="Comma-separated forward,inverse; only legal API directions are selected"
+        "--directions",
+        help="Comma-separated forward,inverse; only legal API directions are selected",
     )
     parser.add_argument(
         "--max-cases",
@@ -2533,15 +2576,26 @@ def main(argv: list[str] | None = None) -> int:
     combinations = resolve_combination_names(args.combination)
     directions = None
     if args.directions is not None:
-        directions = {part.strip() for part in args.directions.split(",") if part.strip()}
+        directions = {
+            part.strip() for part in args.directions.split(",") if part.strip()
+        }
         if not directions or directions - {"forward", "inverse"}:
             raise ValueError("--directions must select forward and/or inverse")
     expanded_cases = expand_test_cases(
-        ops, matrix, args.combination, args.scales, parse_shape_filter(args.shapes), directions
+        ops,
+        matrix,
+        args.combination,
+        args.scales,
+        parse_shape_filter(args.shapes),
+        directions,
     )
     if directions is not None and not expanded_cases:
-        raise ValueError("no cases match the selected operators, shapes, scales and directions")
-    expanded_cases, omitted_dtypes = filter_unsupported_dtypes(ops, expanded_cases, backend)
+        raise ValueError(
+            "no cases match the selected operators, shapes, scales and directions"
+        )
+    expanded_cases, omitted_dtypes = filter_unsupported_dtypes(
+        ops, expanded_cases, backend
+    )
     case_reasons = {
         case["case_id"]: case_skip_reason(case, backend)
         for case in expanded_cases
@@ -2570,7 +2624,9 @@ def main(argv: list[str] | None = None) -> int:
     reference_skipped_cases = [case for case in cases if case.get("skip_reason")]
     active_ids = {case["op_id"] for case in all_cases}
     ops = [op for op in ops if op["id"] in active_ids]
-    omitted_dtypes = {op_id: reason for op_id, reason in omitted_dtypes.items() if op_id in active_ids}
+    omitted_dtypes = {
+        op_id: reason for op_id, reason in omitted_dtypes.items() if op_id in active_ids
+    }
     if not all_cases:
         raise ValueError("no test cases selected")
     perf_cases = performance_cases(all_cases)
@@ -2579,7 +2635,9 @@ def main(argv: list[str] | None = None) -> int:
         f"from {len(ops)} operators"
     )
     if omitted_dtypes:
-        pwarn(f"Backend {backend} omitted FP64 from {len(omitted_dtypes)} operators; it is not counted")
+        pwarn(
+            f"Backend {backend} omitted FP64 from {len(omitted_dtypes)} operators; it is not counted"
+        )
     if reference_skipped_cases:
         pwarn(
             f"Reference library policy skipped {len(reference_skipped_cases)} "

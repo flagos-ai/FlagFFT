@@ -42,11 +42,15 @@ def cuda_source_profile():
 
 @pytest.fixture
 def maca_source_profile(cuda_source_profile):
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
-    token = set_profile(BackendProfile(
-        backend="maca", device_arch="source-contract", warp_size=64
-    ))
+    token = set_profile(
+        BackendProfile(backend="maca", device_arch="source-contract", warp_size=64)
+    )
     yield
     reset_profile(token)
 
@@ -121,15 +125,18 @@ def test_fused_32_real_plane_kernel_source(tmp_path, dtype, direction) -> None:
         assert "dst = plane * 1024 + idx" in source
 
 
-
 @pytest.mark.parametrize(
     ("dtype", "direction", "expected_real_kind"),
     [("complex64", "forward", "r2c"), ("complex128", "inverse", "c2r")],
 )
-def test_fused_32_real_plane_codegen(dtype, direction, expected_real_kind, tmp_path) -> None:
+def test_fused_32_real_plane_codegen(
+    dtype, direction, expected_real_kind, tmp_path
+) -> None:
     from flagfft_codegen.kernels_small_3d import emit_fused_32_real_plane_kernel
 
-    metadata = emit_fused_32_real_plane_kernel(dtype=dtype, direction=direction, out_dir=tmp_path)
+    metadata = emit_fused_32_real_plane_kernel(
+        dtype=dtype, direction=direction, out_dir=tmp_path
+    )
     source = Path(metadata["module_path"]).read_text()
     assert metadata["kernel_name"] == "fused_32_real_plane_fft_kernel"
     assert metadata["num_warps"] == 8
@@ -146,10 +153,14 @@ def test_fused_32_real_plane_codegen(dtype, direction, expected_real_kind, tmp_p
     ("dtype", "direction", "expected_real_kind"),
     [("complex64", "forward", "r2c"), ("complex128", "inverse", "c2r")],
 )
-def test_fused_16_real_plane_codegen(dtype, direction, expected_real_kind, tmp_path) -> None:
+def test_fused_16_real_plane_codegen(
+    dtype, direction, expected_real_kind, tmp_path
+) -> None:
     from flagfft_codegen.kernels_small_3d import emit_fused_16_real_plane_kernel
 
-    metadata = emit_fused_16_real_plane_kernel(dtype=dtype, direction=direction, out_dir=tmp_path)
+    metadata = emit_fused_16_real_plane_kernel(
+        dtype=dtype, direction=direction, out_dir=tmp_path
+    )
     source = Path(metadata["module_path"]).read_text()
     assert metadata["kernel_name"] == "fused_16_real_plane_fft_kernel"
     assert metadata["num_warps"] == 4
@@ -169,7 +180,9 @@ def test_fused_16_real_plane_codegen(dtype, direction, expected_real_kind, tmp_p
 def test_fused_32_plane_codegen(dtype, direction, tmp_path) -> None:
     from flagfft_codegen.kernels_small_3d import emit_fused_32_plane_kernel
 
-    metadata = emit_fused_32_plane_kernel(dtype=dtype, direction=direction, out_dir=tmp_path)
+    metadata = emit_fused_32_plane_kernel(
+        dtype=dtype, direction=direction, out_dir=tmp_path
+    )
     source = Path(metadata["module_path"]).read_text()
     assert metadata["kernel_name"] == "fused_32_plane_fft_kernel"
     assert metadata["kernel_type"] == "fused_32_plane"
@@ -199,13 +212,18 @@ def test_leaf_kernel_source_generation_uses_plan_fields(kernels) -> None:
 
 
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
-@pytest.mark.parametrize("io_mode,kernel_type", [
-    ("permuted_store", "leaf_permuted_store"),
-    ("strided_permuted_store", "leaf_strided_permuted_store"),
-    ("permuted_store_r2c", "leaf_r2c_permuted_store"),
-    ("permuted_r2c", "leaf_r2c"),
-])
-@pytest.mark.parametrize("factors,lanes,warps", [((16, 16), 16, 1), ((4, 4, 4, 4), 64, 2)])
+@pytest.mark.parametrize(
+    "io_mode,kernel_type",
+    [
+        ("permuted_store", "leaf_permuted_store"),
+        ("strided_permuted_store", "leaf_strided_permuted_store"),
+        ("permuted_store_r2c", "leaf_r2c_permuted_store"),
+        ("permuted_r2c", "leaf_r2c"),
+    ],
+)
+@pytest.mark.parametrize(
+    "factors,lanes,warps", [((16, 16), 16, 1), ((4, 4, 4, 4), 64, 2)]
+)
 def test_permuted_store_launch_grid_matches_generated_batch_pack(
     tmp_path, dtype, io_mode, kernel_type, factors, lanes, warps
 ) -> None:
@@ -245,7 +263,9 @@ def test_permuted_store_launch_grid_matches_generated_batch_pack(
 
 
 @pytest.mark.parametrize("order", ["021", "210", "201", "120"])
-@pytest.mark.parametrize("mode", ["v1", "tile16", "tile32", "tile64", "tile16vec", "tile32vec"])
+@pytest.mark.parametrize(
+    "mode", ["v1", "tile16", "tile32", "tile64", "tile16vec", "tile32vec"]
+)
 def test_cuda_fp64_transpose_tile_selection(tmp_path, monkeypatch, order, mode) -> None:
     from flagfft_codegen.emit import _emit_tiled_transpose3d_jit_kernel
 
@@ -271,9 +291,13 @@ def test_cuda_2d_transpose_layout_selection(tmp_path, monkeypatch, dtype, mode) 
     monkeypatch.setenv("FLAGFFT_CUDA_2D_TRANSPOSE", mode)
     if mode == "packed" and dtype == "complex128":
         with pytest.raises(ValueError, match="requires complex64"):
-            _emit_tiled_transpose_jit_kernel(n0=2048, n1=2048, dtype=dtype, out_dir=tmp_path)
+            _emit_tiled_transpose_jit_kernel(
+                n0=2048, n1=2048, dtype=dtype, out_dir=tmp_path
+            )
         return
-    metadata = _emit_tiled_transpose_jit_kernel(n0=2048, n1=2048, dtype=dtype, out_dir=tmp_path)
+    metadata = _emit_tiled_transpose_jit_kernel(
+        n0=2048, n1=2048, dtype=dtype, out_dir=tmp_path
+    )
     source = Path(metadata["module_path"]).read_text()
     compile(source, metadata["module_path"], "exec")
     assert metadata["tile_size"] == 32
@@ -283,28 +307,47 @@ def test_cuda_2d_transpose_layout_selection(tmp_path, monkeypatch, dtype, mode) 
 
 @pytest.mark.parametrize("pack", [4, 8, 16])
 @pytest.mark.parametrize("pad", [0, 1])
-def test_cuda_permuted_store_resource_and_grid_agree(tmp_path, monkeypatch, pack, pad) -> None:
+def test_cuda_permuted_store_resource_and_grid_agree(
+    tmp_path, monkeypatch, pack, pad
+) -> None:
     from flagfft_codegen.kernels_common import LeafPlan
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
     from flagfft_codegen.metadata import _metadata
 
     monkeypatch.setenv("FLAGFFT_CUDA_PERMSTORE_PACK", str(pack))
     monkeypatch.setenv("FLAGFFT_CUDA_PERMSTORE_PAD", str(pad))
-    plan = LeafPlan(length=256, factors=(16, 16), remainder=1, lanes=16, num_warps=1,
-                    generic_radices=(), smem_size=256, dtype="complex128")
-    name, source = _build_leaf_kernel_source_for_io(plan, io_mode="permuted_store", perm_form="outer")
-    meta = _metadata(module_path=tmp_path / 'unused.py', kernel_name=name,
-                     arg_names=['in_ptr', 'out_ptr', 'nbatch', 'perm_span'], plan=plan,
-                     kernel_type='leaf_permuted_store', n1=0, n2=0, dtype=plan.dtype)
+    plan = LeafPlan(
+        length=256,
+        factors=(16, 16),
+        remainder=1,
+        lanes=16,
+        num_warps=1,
+        generic_radices=(),
+        smem_size=256,
+        dtype="complex128",
+    )
+    name, source = _build_leaf_kernel_source_for_io(
+        plan, io_mode="permuted_store", perm_form="outer"
+    )
+    meta = _metadata(
+        module_path=tmp_path / "unused.py",
+        kernel_name=name,
+        arg_names=["in_ptr", "out_ptr", "nbatch", "perm_span"],
+        plan=plan,
+        kernel_type="leaf_permuted_store",
+        n1=0,
+        n2=0,
+        dtype=plan.dtype,
+    )
     # A requested pack can be capped by the shared-memory budget. Source and
     # launch metadata must use that same capped value.
-    selected = meta['batch_per_block']
+    selected = meta["batch_per_block"]
     assert selected == (pack if not pad else min(pack, 8))
-    assert f'batch_id = pid * {selected}' in source
+    assert f"batch_id = pid * {selected}" in source
     slots = (256 + pad) * selected
     allocation = 1 << (slots - 1).bit_length()
-    assert f'tle.gpu.alloc([{allocation}]' in source
-    assert meta['num_warps'] == max(1, 16 * selected // 32)
+    assert f"tle.gpu.alloc([{allocation}]" in source
+    assert meta["num_warps"] == max(1, 16 * selected // 32)
 
 
 @pytest.mark.parametrize("pack", [1, 4])
@@ -330,7 +373,9 @@ def test_maca_packed_permuted_store_is_fp32_only(
     )
     token = set_profile(profile)
     monkeypatch.setenv("FLAGFFT_MACA_VEC_IO", "packed")
-    monkeypatch.setattr(kernels_leaf, "permuted_store_batch_pack_for", lambda _plan, **kwargs: pack)
+    monkeypatch.setattr(
+        kernels_leaf, "permuted_store_batch_pack_for", lambda _plan, **kwargs: pack
+    )
     plan = kernels.LeafPlan(
         length=256,
         factors=(4, 4, 4, 4),
@@ -354,9 +399,17 @@ def test_maca_packed_permuted_store_is_fp32_only(
         if pack > 1:
             assert "perm_group_pair_out = tl.trans(perm_group_pair_raw)" in source
             assert "perm_group_pair_flat0 = " in source
-            assert "perm_group_join_0_0 = tl.join(perm_group_pair_flat0, perm_group_pair_flat2)" in source
-            assert "perm_group_join_0_1 = tl.join(perm_group_pair_flat1, perm_group_pair_flat3)" in source
-            assert "perm_group_addr = perm_group_base[:, None] * perm_k_stride" in source
+            assert (
+                "perm_group_join_0_0 = tl.join(perm_group_pair_flat0, perm_group_pair_flat2)"
+                in source
+            )
+            assert (
+                "perm_group_join_0_1 = tl.join(perm_group_pair_flat1, perm_group_pair_flat3)"
+                in source
+            )
+            assert (
+                "perm_group_addr = perm_group_base[:, None] * perm_k_stride" in source
+            )
             assert "perm_pair0 = tl.trans(tl.reshape" not in source
             assert "zr0 = tl.trans(tl.reshape(r0" not in source
             assert "tl.store(perm_group_ptr, perm_group_pair_out" in source
@@ -367,9 +420,7 @@ def test_maca_packed_permuted_store_is_fp32_only(
         assert "tl.store(out_ptr + perm_addr0 * 2 + 1" in source
 
 
-def test_permuted_store_pack_masks_only_final_stage_lanes(
-    kernels, monkeypatch
-) -> None:
+def test_permuted_store_pack_masks_only_final_stage_lanes(kernels, monkeypatch) -> None:
     from flagfft_codegen import kernels_leaf
     from flagfft_codegen.backend_profile import (
         BackendProfile,
@@ -387,7 +438,9 @@ def test_permuted_store_pack_masks_only_final_stage_lanes(
         }
     )
     token = set_profile(profile)
-    monkeypatch.setattr(kernels_leaf, "permuted_store_batch_pack_for", lambda _plan, **kwargs: 2)
+    monkeypatch.setattr(
+        kernels_leaf, "permuted_store_batch_pack_for", lambda _plan, **kwargs: 2
+    )
     plan = kernels.LeafPlan(
         length=2048,
         factors=(16, 8, 16),
@@ -407,6 +460,8 @@ def test_permuted_store_pack_masks_only_final_stage_lanes(
 
     assert "lane_mask = base_lane_mask & (lane < 128)" in source
     assert "perm_lane_mask = lane_only < 128" in source
+
+
 def test_inverse_leaf_kernel_source_is_directional(kernels) -> None:
     forward = kernels.LeafPlan(
         length=8,
@@ -461,7 +516,7 @@ def test_packed_c2r_leaf_fuses_preprocess_into_contiguous_input(dtype, kernels) 
     )
     args = _leaf_kernel_params_for_io(plan, io_mode="packed_c2r")
 
-    assert kernel_name == f"packed_c2r_leaf_kernel_8_4_4_l16_b32"
+    assert kernel_name == "packed_c2r_leaf_kernel_8_4_4_l16_b32"
     assert args[:3] == ["in_ptr", "out_ptr", "packed_twiddle_ptr"]
     assert args[-2:] == ["input_distance", "nbatch"]
     assert "batch_id = pid *" in source
@@ -1014,7 +1069,11 @@ def test_ascend_cube_dft_kernel_source(kernels) -> None:
     assert "line = line_block * 16 + tl.arange(0, 16)" in source
     assert args == ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"]
 
-    transposed_name, transposed_source, transposed_args = kernels._build_direct_dft_kernel_source(
+    (
+        transposed_name,
+        transposed_source,
+        transposed_args,
+    ) = kernels._build_direct_dft_kernel_source(
         64, "forward", "complex64", cube_transposed=True
     )
     assert transposed_name.startswith("direct_dft_cube_transposed_kernel_n64")
@@ -1024,14 +1083,23 @@ def test_ascend_cube_dft_kernel_source(kernels) -> None:
     assert "line_offset = line % 64" in transposed_source
     assert transposed_args == ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"]
 
-    strided_name, strided_source, strided_args = kernels._build_direct_dft_kernel_source(
+    (
+        strided_name,
+        strided_source,
+        strided_args,
+    ) = kernels._build_direct_dft_kernel_source(
         64, "forward", "complex64", strided=True, cube=True
     )
     assert strided_name.startswith("direct_dft_cube_strided_kernel_n64")
     assert "j[None, :] * outer_stride" in strided_source
     assert "out[None, :] * outer_stride" in strided_source
     assert strided_args == [
-        "in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "outer_stride", "nbatch"
+        "in_ptr",
+        "out_ptr",
+        "dft_r_ptr",
+        "dft_i_ptr",
+        "outer_stride",
+        "nbatch",
     ]
 
     cube48_name, cube48_source, cube48_args = kernels._build_direct_dft_kernel_source(
@@ -1045,16 +1113,23 @@ def test_ascend_cube_dft_kernel_source(kernels) -> None:
     assert "j[:, None] * 48 + out[None, :]" in cube48_source
     assert cube48_args == ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"]
 
-    cube48_strided_name, cube48_strided_source, cube48_strided_args = (
-        kernels._build_direct_dft_kernel_source(
-            48, "inverse", "complex64", strided=True, cube=True
-        )
+    (
+        cube48_strided_name,
+        cube48_strided_source,
+        cube48_strided_args,
+    ) = kernels._build_direct_dft_kernel_source(
+        48, "inverse", "complex64", strided=True, cube=True
     )
     assert cube48_strided_name.startswith("direct_dft_cube_strided_kernel_n48")
     assert "batch_index * (48 * outer_stride)" in cube48_strided_source
     assert "j[None, :] * outer_stride" in cube48_strided_source
     assert cube48_strided_args == [
-        "in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "outer_stride", "nbatch"
+        "in_ptr",
+        "out_ptr",
+        "dft_r_ptr",
+        "dft_i_ptr",
+        "outer_stride",
+        "nbatch",
     ]
 
 
@@ -1075,14 +1150,22 @@ def test_ascend_cube_2d_tiled_matmul_sources(kernels) -> None:
     )
     assert col_name.startswith("direct_dft_cube_2d_col_kernel_n64")
     assert "batch_index = block_x // 4" in col_source
-    assert "x_offset = batch_index * 4096 + inner[:, None] * 64 + cols[None, :]" in col_source
+    assert (
+        "x_offset = batch_index * 4096 + inner[:, None] * 64 + cols[None, :]"
+        in col_source
+    )
     assert "tl.dot(wr, xr) - tl.dot(wi, xi)" in col_source
-    assert "dst = (batch_index * 4096 + rows[:, None] * 64 + cols[None, :]) * 2" in col_source
+    assert (
+        "dst = (batch_index * 4096 + rows[:, None] * 64 + cols[None, :]) * 2"
+        in col_source
+    )
     assert "tl.store(out_ptr + dst, acc_r" in col_source
     assert "tl.store(out_ptr + dst + 1, acc_i" in col_source
-    assert row_args == col_args == [
-        "in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"
-    ]
+    assert (
+        row_args
+        == col_args
+        == ["in_ptr", "out_ptr", "dft_r_ptr", "dft_i_ptr", "nbatch"]
+    )
 
 
 def test_strided_leaf_kernel_source_generation(kernels) -> None:
@@ -1135,11 +1218,14 @@ def test_tiled_transpose_uses_register_transpose(kernels) -> None:
     assert "safe_col[:, None] * 64 + safe_row[None, :]" in source
 
 
-@pytest.mark.parametrize("backend,dtype,packed", [
-    ("maca", "complex64", True),
-    ("maca", "complex128", False),
-    ("cuda", "complex64", False),
-])
+@pytest.mark.parametrize(
+    "backend,dtype,packed",
+    [
+        ("maca", "complex64", True),
+        ("maca", "complex128", False),
+        ("cuda", "complex64", False),
+    ],
+)
 def test_maca_packed_transpose_scope(monkeypatch, tmp_path, backend, dtype, packed):
     from flagfft_codegen import emit
 
@@ -1181,13 +1267,17 @@ def test_hcu_tiled_transpose3d_can_store_complex_pairs(kernels) -> None:
     )
     assert kernel_name.endswith("_tile_pair")
     assert "dst_pair = tl.join(dst_r, dst_i)" in source
-    assert "tl.store(out_ptr + pair_base, dst_pair, mask=store_mask[:, :, None])" in source
+    assert (
+        "tl.store(out_ptr + pair_base, dst_pair, mask=store_mask[:, :, None])" in source
+    )
 
 
 def test_fused_16_cube_codegen_resolves_template_parameters(tmp_path) -> None:
     from flagfft_codegen.kernels_small_3d import emit_fused_16_cube_kernel
 
-    metadata = emit_fused_16_cube_kernel(dtype="complex64", direction="forward", out_dir=tmp_path)
+    metadata = emit_fused_16_cube_kernel(
+        dtype="complex64", direction="forward", out_dir=tmp_path
+    )
     source = Path(metadata["module_path"]).read_text()
 
     assert source.count("tl.static_range(4)") == 3
@@ -1216,11 +1306,17 @@ def test_fused_rect_plane_codegen_emits_16x64_strided_batches(tmp_path) -> None:
 
 def test_hcu_tiled_transpose3d_tile_override(tmp_path, monkeypatch) -> None:
     from flagfft_codegen import emit
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
     monkeypatch.setattr(emit, "_transpose3d_v2_supported", lambda: False)
     monkeypatch.setenv("FLAGFFT_HCU_3D_TRANSPOSE_TILE", "64")
-    token = set_profile(BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64))
+    token = set_profile(
+        BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64)
+    )
     try:
         metadata = emit._emit_tiled_transpose3d_jit_kernel(
             n0=128, n1=2048, n2=64, order="210", dtype="complex64", out_dir=tmp_path
@@ -1235,20 +1331,34 @@ def test_hcu_long_c2c_transpose_slice_group_is_sequential_and_narrow(
     tmp_path, monkeypatch
 ) -> None:
     from flagfft_codegen import emit
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
     monkeypatch.setattr(emit, "_transpose3d_v2_supported", lambda: False)
     monkeypatch.setenv("FLAGFFT_HCU_3D_TRANSPOSE_SLICE_GROUP", "2")
     monkeypatch.delenv("FLAGFFT_HCU_3D_TRANSPOSE_TILE", raising=False)
     monkeypatch.delenv("FLAGFFT_HCU_3D_TRANSPOSE_PAIR", raising=False)
-    token = set_profile(BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64))
+    token = set_profile(
+        BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64)
+    )
     try:
         long_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=128, n1=64, n2=2048, order="210", dtype="complex64",
+            n0=128,
+            n1=64,
+            n2=2048,
+            order="210",
+            dtype="complex64",
             out_dir=tmp_path / "long",
         )
         prime_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=16, n1=64, n2=997, order="210", dtype="complex64",
+            n0=16,
+            n1=64,
+            n2=997,
+            order="210",
+            dtype="complex64",
             out_dir=tmp_path / "prime",
         )
     finally:
@@ -1265,25 +1375,53 @@ def test_hcu_long_c2c_transpose_slice_group_is_sequential_and_narrow(
     assert prime_metadata["kernel_name"].endswith("_t16_tile")
 
 
-def test_hcu_selected_middle_transposes_default_to_tile16(tmp_path, monkeypatch) -> None:
+def test_hcu_selected_middle_transposes_default_to_tile16(
+    tmp_path, monkeypatch
+) -> None:
     from flagfft_codegen import emit
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
     monkeypatch.setattr(emit, "_transpose3d_v2_supported", lambda: False)
     monkeypatch.delenv("FLAGFFT_HCU_3D_TRANSPOSE_TILE", raising=False)
-    token = set_profile(BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64))
+    token = set_profile(
+        BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64)
+    )
     try:
         prime_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=16, n1=64, n2=997, order="210", dtype="complex64", out_dir=tmp_path / "prime"
+            n0=16,
+            n1=64,
+            n2=997,
+            order="210",
+            dtype="complex64",
+            out_dir=tmp_path / "prime",
         )
         real_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=16, n1=33, n2=997, order="210", dtype="complex64", out_dir=tmp_path / "real"
+            n0=16,
+            n1=33,
+            n2=997,
+            order="210",
+            dtype="complex64",
+            out_dir=tmp_path / "real",
         )
         long_c2r_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=128, n1=33, n2=2048, order="210", dtype="complex64", out_dir=tmp_path / "long_c2r"
+            n0=128,
+            n1=33,
+            n2=2048,
+            order="210",
+            dtype="complex64",
+            out_dir=tmp_path / "long_c2r",
         )
         long_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=128, n1=64, n2=2048, order="210", dtype="complex64", out_dir=tmp_path / "long"
+            n0=128,
+            n1=64,
+            n2=2048,
+            order="210",
+            dtype="complex64",
+            out_dir=tmp_path / "long",
         )
     finally:
         reset_profile(token)
@@ -1294,12 +1432,20 @@ def test_hcu_selected_middle_transposes_default_to_tile16(tmp_path, monkeypatch)
     assert "t32_tile" in long_metadata["kernel_name"]
 
 
-def test_hcu_c2r_cube_middle_pack8_is_narrow_and_overridable(tmp_path, monkeypatch) -> None:
+def test_hcu_c2r_cube_middle_pack8_is_narrow_and_overridable(
+    tmp_path, monkeypatch
+) -> None:
     from flagfft_codegen import emit
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
     monkeypatch.delenv("FLAGFFT_HCU_3D_MIDDLE_PACK", raising=False)
-    token = set_profile(BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64))
+    token = set_profile(
+        BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64)
+    )
     kwargs = dict(
         kernel="leaf_strided_permuted_store",
         length=256,
@@ -1381,16 +1527,20 @@ def test_hcu_c2r_cube_perm_form_is_supported_by_jit_cli(
     assert all(len(path.name.encode()) < 80 for path in tmp_path.iterdir())
 
 
-
-def test_tiled_transpose3d_pair_slice_group_emits_sequential_2d_register_tiles() -> None:
+def test_tiled_transpose3d_pair_slice_group_emits_sequential_2d_register_tiles() -> (
+    None
+):
     from flagfft_codegen.kernels_layout import (
         _build_tiled_transpose3d_pair_slice_group_kernel_source,
     )
 
-    kernel_name, source, _, grid_x = (
-        _build_tiled_transpose3d_pair_slice_group_kernel_source(
-            256, 256, 256, "021", tile=16, slice_group=2, tile_traversal="row"
-        )
+    (
+        kernel_name,
+        source,
+        _,
+        grid_x,
+    ) = _build_tiled_transpose3d_pair_slice_group_kernel_source(
+        256, 256, 256, "021", tile=16, slice_group=2, tile_traversal="row"
     )
 
     assert kernel_name.endswith("_t16_tile_pair_sliceg2seq_rmajor")
@@ -1404,11 +1554,20 @@ def test_tiled_transpose3d_pair_slice_row_group_emits_independent_tiles() -> Non
         _build_tiled_transpose3d_pair_slice_row_group_kernel_source,
     )
 
-    kernel_name, source, _, grid_x = (
-        _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
-            256, 256, 256, "021", tile=16, slice_group=2, row_group=2,
-            tile_traversal="row",
-        )
+    (
+        kernel_name,
+        source,
+        _,
+        grid_x,
+    ) = _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
+        256,
+        256,
+        256,
+        "021",
+        tile=16,
+        slice_group=2,
+        row_group=2,
+        tile_traversal="row",
     )
 
     assert kernel_name.endswith("_t16_tile_pair_sliceg2seq_rowg2seq_rmajor")
@@ -1418,11 +1577,20 @@ def test_tiled_transpose3d_pair_slice_row_group_emits_independent_tiles() -> Non
     assert "tile_row_group = tile_in_slice % 8" in source
     assert grid_x == 128 * 8 * 16
 
-    _, _, _, grid_x_group4 = (
-        _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
-            256, 256, 256, "021", tile=16, slice_group=2, row_group=4,
-            tile_traversal="row",
-        )
+    (
+        _,
+        _,
+        _,
+        grid_x_group4,
+    ) = _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
+        256,
+        256,
+        256,
+        "021",
+        tile=16,
+        slice_group=2,
+        row_group=4,
+        tile_traversal="row",
     )
     assert grid_x_group4 == 128 * 4 * 16
 
@@ -1441,9 +1609,7 @@ def test_maca_pair16_slice_row_group_codegen_is_opt_in(
     )
     source = Path(metadata["module_path"]).read_text()
 
-    assert metadata["kernel_name"].endswith(
-        "_t16_tile_pair_sliceg2seq_rowg2seq_rmajor"
-    )
+    assert metadata["kernel_name"].endswith("_t16_tile_pair_sliceg2seq_rowg2seq_rmajor")
     assert metadata["num_warps"] == 8
     assert metadata["grid_x_override"] == 16384
     assert "for row_group_offset in tl.static_range(0, 2):" in source
@@ -1468,9 +1634,7 @@ def test_maca_pair16_row_group_only_codegen_screen(
     )
     source = Path(metadata["module_path"]).read_text()
 
-    assert metadata["kernel_name"].endswith(
-        "_t16_tile_pair_sliceg1seq_rowg2seq_rmajor"
-    )
+    assert metadata["kernel_name"].endswith("_t16_tile_pair_sliceg1seq_rowg2seq_rmajor")
     assert metadata["num_warps"] == 8
     assert metadata["grid_x_override"] == 32768
     assert "for slice_group_offset in tl.static_range(0, 1):" in source
@@ -1528,9 +1692,7 @@ def test_maca_256_cube_pair_slice_group_is_scoped_to_pair16_eight_warps(
     long_metadata = emit._emit_tiled_transpose3d_jit_kernel(
         n0=128, n1=2048, n2=64, order="201", dtype="complex64", out_dir=tmp_path
     )
-    assert long_metadata["kernel_name"].endswith(
-        "_t16_tile_pair_sliceg2seq_rmajor"
-    )
+    assert long_metadata["kernel_name"].endswith("_t16_tile_pair_sliceg2seq_rmajor")
     assert long_metadata["grid_x_override"] == 32768
 
 
@@ -1599,24 +1761,50 @@ def test_tiled_transpose3d_tile_selected_only_for_validated_backends(
 
 def test_hcu_fp64_3d_transpose_uses_register_tile(tmp_path, monkeypatch) -> None:
     from flagfft_codegen import emit
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
     monkeypatch.setattr(emit, "_transpose3d_v2_supported", lambda: False)
     monkeypatch.delenv("FLAGFFT_HCU_3D_FP64_TILE", raising=False)
-    token = set_profile(BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64))
+    token = set_profile(
+        BackendProfile(backend="hcu", device_arch="gfx936", warp_size=64)
+    )
     try:
         prime_c2c_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=16, n1=64, n2=997, order="210", dtype="complex128", out_dir=tmp_path / "prime_c2c"
+            n0=16,
+            n1=64,
+            n2=997,
+            order="210",
+            dtype="complex128",
+            out_dir=tmp_path / "prime_c2c",
         )
         prime_real_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=16, n1=33, n2=997, order="210", dtype="complex128", out_dir=tmp_path / "prime_real"
+            n0=16,
+            n1=33,
+            n2=997,
+            order="210",
+            dtype="complex128",
+            out_dir=tmp_path / "prime_real",
         )
         cube_metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=256, n1=256, n2=256, order="210", dtype="complex128", out_dir=tmp_path / "cube"
+            n0=256,
+            n1=256,
+            n2=256,
+            order="210",
+            dtype="complex128",
+            out_dir=tmp_path / "cube",
         )
         monkeypatch.setenv("FLAGFFT_HCU_3D_FP64_TILE", "1")
         metadata = emit._emit_tiled_transpose3d_jit_kernel(
-            n0=128, n1=64, n2=2048, order="210", dtype="complex128", out_dir=tmp_path / "tiled"
+            n0=128,
+            n1=64,
+            n2=2048,
+            order="210",
+            dtype="complex128",
+            out_dir=tmp_path / "tiled",
         )
     finally:
         reset_profile(token)
@@ -1656,9 +1844,15 @@ def test_tiled_transpose3d_falls_back_to_v1_for_unvalidated_backends(
     assert "t32_tile" not in metadata["kernel_name"]
 
 
-def test_tiled_transpose3d_uses_portable_tile_on_ascend(kernels, tmp_path, monkeypatch) -> None:
+def test_tiled_transpose3d_uses_portable_tile_on_ascend(
+    kernels, tmp_path, monkeypatch
+) -> None:
     from flagfft_codegen import emit
-    from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
 
     monkeypatch.setattr(emit, "_transpose3d_v2_supported", lambda: False)
     token = set_profile(
@@ -1768,7 +1962,10 @@ def test_large_mixed_thread_local_leaf_is_generated(
     assert row_source.count("tle.gpu.alloc") == 2
     assert row_source.count("ld.global.v2.f32") == register_radix
     assert f"inner_tw_idx1 = 1 + {register_radix} * fft_thread" in row_source
-    assert "tl.load(tw1_r_ptr + inner_tw_idx1, mask=input_lane_mask, other=0.0)" in row_source
+    assert (
+        "tl.load(tw1_r_ptr + inner_tw_idx1, mask=input_lane_mask, other=0.0)"
+        in row_source
+    )
     assert "outer_tw_r = tl.load(twiddle_ptr + outer_base_offset" in row_source
     assert "sin.approx.f32" not in row_source
     assert "mask=output_lane_mask" in row_source
@@ -2093,7 +2290,9 @@ def test_jit_r2c_pointwise_source_metadata(jit_source, tmp_path) -> None:
     assert (tmp_path / "flagfft_jit_c2r_packed_preprocess_n18_f64.py").is_file()
 
 
-def test_npu_256_real_pointwise_layout_is_tunable(jit_source, tmp_path, monkeypatch) -> None:
+def test_npu_256_real_pointwise_layout_is_tunable(
+    jit_source, tmp_path, monkeypatch
+) -> None:
     kernels = (
         "real_to_complex",
         "r2c_half_pack",
@@ -2221,11 +2420,17 @@ def test_maca_portable_exchange_indexes_the_register_layout(
         reset_profile(token)
 
     lines = source.splitlines()
-    start = next(i for i, line in enumerate(lines) if "exchange_pos = tl.arange" in line)
-    end = next(
-        i for i, line in enumerate(lines[start:], start) if "exchange_src = tl.where" in line
+    start = next(
+        i for i, line in enumerate(lines) if "exchange_pos = tl.arange" in line
     )
-    block = [line[4:] if line.startswith("    ") else line for line in lines[start : end + 1]]
+    end = next(
+        i
+        for i, line in enumerate(lines[start:], start)
+        if "exchange_src = tl.where" in line
+    )
+    block = [
+        line[4:] if line.startswith("    ") else line for line in lines[start : end + 1]
+    ]
 
     class _Tl:
         arange = staticmethod(np.arange)
@@ -2237,335 +2442,646 @@ def test_maca_portable_exchange_indexes_the_register_layout(
     lane_pack = int(inner_pack)
     valid = namespace["exchange_valid"]
     source_index = namespace["exchange_src"]
-    assert np.array_equal(source_index[valid] // lane_pack, namespace["exchange_codelet"][valid])
-    assert np.array_equal(source_index[valid] % lane_pack, namespace["exchange_slot"][valid])
+    assert np.array_equal(
+        source_index[valid] // lane_pack, namespace["exchange_codelet"][valid]
+    )
+    assert np.array_equal(
+        source_index[valid] % lane_pack, namespace["exchange_slot"][valid]
+    )
 
 
 @pytest.mark.parametrize("pack", [1, 4])
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
-def test_cuda_permuted_store_vector_preserves_mask_and_pair_address(monkeypatch, pack, dtype):
+def test_cuda_permuted_store_vector_preserves_mask_and_pair_address(
+    monkeypatch, pack, dtype
+):
     from flagfft_codegen.kernels_leaf import _emit_permuted_store
 
     monkeypatch.setenv("FLAGFFT_CUDA_PERMSTORE_VEC_STORE", "1")
-    lines = _emit_permuted_store("    ", 1, (16, 16), pack, 16, dtype, compact_length=129)
+    lines = _emit_permuted_store(
+        "    ", 1, (16, 16), pack, 16, dtype, compact_length=129
+    )
     source = "\n".join(lines)
     compile("def generated():\n" + source, "<permuted-store>", "exec")
-    assert ("st.global.v2.f64" if dtype == "complex128" else "st.global.v2.f32") in source
+    assert (
+        "st.global.v2.f64" if dtype == "complex128" else "st.global.v2.f32"
+    ) in source
     assert "out_ptr + perm_addr1 * 2" in source
     assert "< 129" in source
     assert "is_pure=False" in source
     assert ("tl.trans" in source) == (pack > 1)
     monkeypatch.delenv("FLAGFFT_CUDA_PERMSTORE_VEC_STORE")
     assert "st.global.v2" not in "\n".join(
-        _emit_permuted_store("    ", 1, (16, 16), pack, 16, dtype, compact_length=129))
+        _emit_permuted_store("    ", 1, (16, 16), pack, 16, dtype, compact_length=129)
+    )
 
 
-@pytest.mark.parametrize('dtype', ['complex64', 'complex128'])
-def test_cuda_single_buffer_rejects_multigroup_and_fused_convolution(monkeypatch, dtype):
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_cuda_single_buffer_rejects_multigroup_and_fused_convolution(
+    monkeypatch, dtype
+):
     from flagfft_codegen.kernels_common import LeafPlan, _use_single_smem_buffer
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
 
-    monkeypatch.setenv('FLAGFFT_CUDA_LEAF_SINGLE_BUFFER', '1')
-    safe = LeafPlan(length=2048, factors=(16, 16, 8), remainder=1, lanes=128, num_warps=4,
-                    generic_radices=(), smem_size=2048, dtype=dtype)
+    monkeypatch.setenv("FLAGFFT_CUDA_LEAF_SINGLE_BUFFER", "1")
+    safe = LeafPlan(
+        length=2048,
+        factors=(16, 16, 8),
+        remainder=1,
+        lanes=128,
+        num_warps=4,
+        generic_radices=(),
+        smem_size=2048,
+        dtype=dtype,
+    )
     assert _use_single_smem_buffer(safe)
     _, source = _build_leaf_kernel_source_for_io(safe, io_mode="contiguous")
-    assert 'smem_a_r = tle.gpu.alloc' not in source
-    assert 'smem_b_r = tle.gpu.alloc' in source
-    assert 'tl.debug_barrier()' in source
-    unsafe = LeafPlan(length=2048, factors=(8, 8, 32), remainder=1, lanes=64, num_warps=2,
-                      generic_radices=(), smem_size=2048, dtype=dtype)
+    assert "smem_a_r = tle.gpu.alloc" not in source
+    assert "smem_b_r = tle.gpu.alloc" in source
+    assert "tl.debug_barrier()" in source
+    unsafe = LeafPlan(
+        length=2048,
+        factors=(8, 8, 32),
+        remainder=1,
+        lanes=64,
+        num_warps=2,
+        generic_radices=(),
+        smem_size=2048,
+        dtype=dtype,
+    )
     assert not _use_single_smem_buffer(unsafe)
-    assert not _use_single_smem_buffer(safe, io_mode='bluestein_full_leaf')
+    assert not _use_single_smem_buffer(safe, io_mode="bluestein_full_leaf")
 
 
-@pytest.mark.parametrize('shift', [3, 4, 5])
+@pytest.mark.parametrize("shift", [3, 4, 5])
 def test_cuda_shared_swizzle_is_bijective_and_applied_to_both_sides(monkeypatch, shift):
     from flagfft_codegen.kernels_common import LeafPlan
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
-    monkeypatch.setenv('FLAGFFT_CUDA_SMEM_SWIZZLE', str(shift))
-    plan = LeafPlan(length=256, factors=(16, 16), remainder=1, lanes=16, num_warps=1,
-                    generic_radices=(), smem_size=256, dtype='complex128')
-    _, source = _build_leaf_kernel_source_for_io(plan, io_mode='permuted_store', perm_form='outer')
-    assert f'dst0 ^ (dst0 >> {shift})' in source
-    assert f'logical_phys0 ^ (logical_phys0 >> {shift})' in source
+
+    monkeypatch.setenv("FLAGFFT_CUDA_SMEM_SWIZZLE", str(shift))
+    plan = LeafPlan(
+        length=256,
+        factors=(16, 16),
+        remainder=1,
+        lanes=16,
+        num_warps=1,
+        generic_radices=(),
+        smem_size=256,
+        dtype="complex128",
+    )
+    _, source = _build_leaf_kernel_source_for_io(
+        plan, io_mode="permuted_store", perm_form="outer"
+    )
+    assert f"dst0 ^ (dst0 >> {shift})" in source
+    assert f"logical_phys0 ^ (logical_phys0 >> {shift})" in source
     assert len({i ^ (i >> shift) for i in range(256)}) == 256
 
 
 def test_cuda_short_cooperative_parallelizes_all_radix_groups(monkeypatch):
     from flagfft_codegen.kernels_common import LeafPlan, cooperative_stage_lanes_for
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
-    plan = LeafPlan(length=76, factors=(19, 2, 2), remainder=1, lanes=2, num_warps=1,
-                    generic_radices=(19,), smem_size=128)
-    monkeypatch.delenv('FLAGFFT_CUDA_SHORT_COOPERATIVE', raising=False)
+
+    plan = LeafPlan(
+        length=76,
+        factors=(19, 2, 2),
+        remainder=1,
+        lanes=2,
+        num_warps=1,
+        generic_radices=(19,),
+        smem_size=128,
+    )
+    monkeypatch.delenv("FLAGFFT_CUDA_SHORT_COOPERATIVE", raising=False)
     assert cooperative_stage_lanes_for(plan) == (2, 2, 2)
-    monkeypatch.setenv('FLAGFFT_CUDA_SHORT_COOPERATIVE', '1')
+    monkeypatch.setenv("FLAGFFT_CUDA_SHORT_COOPERATIVE", "1")
     assert cooperative_stage_lanes_for(plan) == (4, 38, 38)
-    _, source = _build_leaf_kernel_source_for_io(plan, io_mode='contiguous_r2c')
-    compile(source, '<short-cooperative>', 'exec')
-    assert 'tl.range(0, 19)' not in source
-    assert 'lane < 38' in source
+    _, source = _build_leaf_kernel_source_for_io(plan, io_mode="contiguous_r2c")
+    compile(source, "<short-cooperative>", "exec")
+    assert "tl.range(0, 19)" not in source
+    assert "lane < 38" in source
 
 
-@pytest.mark.parametrize('mode', ['contiguous', 'bluestein_full_leaf'])
+@pytest.mark.parametrize("mode", ["contiguous", "bluestein_full_leaf"])
 def test_cuda_tensor_exchange_emits_no_explicit_shared_allocations(monkeypatch, mode):
     from flagfft_codegen.kernels_common import LeafPlan, cooperative_stage_lanes_for
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
-    monkeypatch.setenv('FLAGFFT_CUDA_PORTABLE_LEAF', '1')
-    plan = LeafPlan(length=2048, factors=(16, 16, 8), remainder=1, lanes=128, num_warps=4,
-                    generic_radices=(), smem_size=2048, dtype='complex128')
+
+    monkeypatch.setenv("FLAGFFT_CUDA_PORTABLE_LEAF", "1")
+    plan = LeafPlan(
+        length=2048,
+        factors=(16, 16, 8),
+        remainder=1,
+        lanes=128,
+        num_warps=4,
+        generic_radices=(),
+        smem_size=2048,
+        dtype="complex128",
+    )
     assert cooperative_stage_lanes_for(plan) == (128, 128, 256)
     _, source = _build_leaf_kernel_source_for_io(plan, io_mode=mode, prime_n=997)
-    compile(source, '<cuda-tensor-exchange>', 'exec')
-    assert 'tle.gpu.alloc' not in source
-    assert 'tl.gather' in source
+    compile(source, "<cuda-tensor-exchange>", "exec")
+    assert "tle.gpu.alloc" not in source
+    assert "tl.gather" in source
 
 
 def test_cuda_permutation_constants_preserve_runtime_argument_order(monkeypatch):
     from flagfft_codegen.kernels_common import LeafPlan
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
-    plan = LeafPlan(length=256, factors=(16, 16), remainder=1, lanes=16, num_warps=2,
-                    generic_radices=(), smem_size=256, dtype='complex128')
-    monkeypatch.setenv('FLAGFFT_CUDA_PERMUTE_SPAN', '65536')
-    monkeypatch.setenv('FLAGFFT_CUDA_PERMUTE_BATCH', '262144')
-    _, source = _build_leaf_kernel_source_for_io(plan, io_mode='permuted_store', perm_form='outer')
-    compile(source, '<specialized-permutation>', 'exec')
-    assert '    perm_span,\n    nbatch\n):' in source
-    assert source.index('    perm_span = 65536') < source.index('    pid = tl.program_id')
-    assert '    nbatch = 262144' in source
-    monkeypatch.setenv('FLAGFFT_CUDA_PERMUTE_BATCH', '0')
-    with pytest.raises(ValueError, match='positive span and batch'):
-        _build_leaf_kernel_source_for_io(plan, io_mode='permuted_store', perm_form='outer')
+
+    plan = LeafPlan(
+        length=256,
+        factors=(16, 16),
+        remainder=1,
+        lanes=16,
+        num_warps=2,
+        generic_radices=(),
+        smem_size=256,
+        dtype="complex128",
+    )
+    monkeypatch.setenv("FLAGFFT_CUDA_PERMUTE_SPAN", "65536")
+    monkeypatch.setenv("FLAGFFT_CUDA_PERMUTE_BATCH", "262144")
+    _, source = _build_leaf_kernel_source_for_io(
+        plan, io_mode="permuted_store", perm_form="outer"
+    )
+    compile(source, "<specialized-permutation>", "exec")
+    assert "    perm_span,\n    nbatch\n):" in source
+    assert source.index("    perm_span = 65536") < source.index(
+        "    pid = tl.program_id"
+    )
+    assert "    nbatch = 262144" in source
+    monkeypatch.setenv("FLAGFFT_CUDA_PERMUTE_BATCH", "0")
+    with pytest.raises(ValueError, match="positive span and batch"):
+        _build_leaf_kernel_source_for_io(
+            plan, io_mode="permuted_store", perm_form="outer"
+        )
 
 
 def test_cuda_double_direct_tree_is_explicit_and_preserves_f64(monkeypatch):
-    from flagfft_codegen.kernels_special import _build_direct_dft_kernel_source
     from flagfft_codegen.kernels_real import _build_real_direct_dft_kernel_source
-    monkeypatch.delenv('FLAGFFT_CUDA_DIRECT_DFT_TREE', raising=False)
-    _, original, _ = _build_direct_dft_kernel_source(23, 'forward', 'complex128')
-    assert 'comp_r' in original
-    monkeypatch.setenv('FLAGFFT_CUDA_DIRECT_DFT_TREE', '1')
-    _, source, _ = _build_direct_dft_kernel_source(23, 'forward', 'complex128')
-    assert 'tl.float64' in source and 'comp_r' not in source
-    assert 'tl.sum' in source
+    from flagfft_codegen.kernels_special import _build_direct_dft_kernel_source
+
+    monkeypatch.delenv("FLAGFFT_CUDA_DIRECT_DFT_TREE", raising=False)
+    _, original, _ = _build_direct_dft_kernel_source(23, "forward", "complex128")
+    assert "comp_r" in original
+    monkeypatch.setenv("FLAGFFT_CUDA_DIRECT_DFT_TREE", "1")
+    _, source, _ = _build_direct_dft_kernel_source(23, "forward", "complex128")
+    assert "tl.float64" in source and "comp_r" not in source
+    assert "tl.sum" in source
     for inverse in [False, True]:
-        _, real, _ = _build_real_direct_dft_kernel_source(23, 'complex128', inverse=inverse)
-        compile(real, '<real-dft-tree>', 'exec')
-        assert 'tree_r_' in real and 'comp_r' not in real
+        _, real, _ = _build_real_direct_dft_kernel_source(
+            23, "complex128", inverse=inverse
+        )
+        compile(real, "<real-dft-tree>", "exec")
+        assert "tree_r_" in real and "comp_r" not in real
 
 
-@pytest.mark.parametrize('n,factors', [(4096,(16,16,16)), (8192,(16,16,32))])
+@pytest.mark.parametrize("n,factors", [(4096, (16, 16, 16)), (8192, (16, 16, 32))])
 def test_cuda_wide_leaf_preserves_complete_fft_groups(n, factors, tmp_path):
     from flagfft_codegen.kernels_common import LeafPlan, cooperative_stage_lanes_for
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
     from flagfft_codegen.metadata import _metadata
-    plan = LeafPlan(length=n,factors=factors,remainder=1,lanes=256,num_warps=8,
-                    generic_radices=(),smem_size=n,dtype='complex64')
-    assert cooperative_stage_lanes_for(plan) == (256,256,256)
-    name,source = _build_leaf_kernel_source_for_io(plan,io_mode='contiguous')
-    compile(source,'<cuda-wide-leaf>','exec')
-    assert all(n % (256*radix) == 0 for radix in factors)
-    meta=_metadata(module_path=tmp_path/'unused.py',kernel_name=name,
-        arg_names=['in_ptr','out_ptr','nbatch'],plan=plan,kernel_type='leaf',n1=0,n2=0,dtype=plan.dtype)
-    assert meta['num_warps'] == 8
-    assert meta['batch_per_block'] == 1
-    assert f'tle.gpu.alloc([{n}]' in source
+
+    plan = LeafPlan(
+        length=n,
+        factors=factors,
+        remainder=1,
+        lanes=256,
+        num_warps=8,
+        generic_radices=(),
+        smem_size=n,
+        dtype="complex64",
+    )
+    assert cooperative_stage_lanes_for(plan) == (256, 256, 256)
+    name, source = _build_leaf_kernel_source_for_io(plan, io_mode="contiguous")
+    compile(source, "<cuda-wide-leaf>", "exec")
+    assert all(n % (256 * radix) == 0 for radix in factors)
+    meta = _metadata(
+        module_path=tmp_path / "unused.py",
+        kernel_name=name,
+        arg_names=["in_ptr", "out_ptr", "nbatch"],
+        plan=plan,
+        kernel_type="leaf",
+        n1=0,
+        n2=0,
+        dtype=plan.dtype,
+    )
+    assert meta["num_warps"] == 8
+    assert meta["batch_per_block"] == 1
+    assert f"tle.gpu.alloc([{n}]" in source
 
 
-@pytest.mark.parametrize('mode', ['four_step_row','four_step_col'])
-def test_cuda_fourstep_pack4_matches_launch_and_source(monkeypatch,tmp_path,mode):
-    from flagfft_codegen.backend_profile import BackendProfile,set_profile,reset_profile
+@pytest.mark.parametrize("mode", ["four_step_row", "four_step_col"])
+def test_cuda_fourstep_pack4_matches_launch_and_source(monkeypatch, tmp_path, mode):
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
     from flagfft_codegen.kernels_common import LeafPlan
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
     from flagfft_codegen.metadata import _metadata
-    token=set_profile(BackendProfile.from_device({'backend':'cuda','device_arch':'sm_80','warp_size':32,
-        'max_threads_per_block':1024,'max_dynamic_shared_memory':163840},'legacy'))
-    monkeypatch.setenv('FLAGFFT_CUDA_FOURSTEP_PACK4','1')
+
+    token = set_profile(
+        BackendProfile.from_device(
+            {
+                "backend": "cuda",
+                "device_arch": "sm_80",
+                "warp_size": 32,
+                "max_threads_per_block": 1024,
+                "max_dynamic_shared_memory": 163840,
+            },
+            "legacy",
+        )
+    )
+    monkeypatch.setenv("FLAGFFT_CUDA_FOURSTEP_PACK4", "1")
     try:
-        plan=LeafPlan(128,(8,4,4),1,16,1,(),128)
-        n1,n2=(128,64) if mode=='four_step_row' else (64,128)
-        name,source=_build_leaf_kernel_source_for_io(plan,io_mode=mode,four_step_n1=n1,four_step_n2=n2)
-        metadata=_metadata(module_path=tmp_path/'unused.py',kernel_name=name,arg_names=['in_ptr','out_ptr','nbatch'],
-            plan=plan,kernel_type=mode,n1=n1,n2=n2,dtype=plan.dtype)
-        assert 'four_step_inner_base = tl.program_id(0) * 4' in source
-        assert metadata['inner_pack'] == 4
-        assert metadata['num_warps'] == 4
+        plan = LeafPlan(128, (8, 4, 4), 1, 16, 1, (), 128)
+        n1, n2 = (128, 64) if mode == "four_step_row" else (64, 128)
+        name, source = _build_leaf_kernel_source_for_io(
+            plan, io_mode=mode, four_step_n1=n1, four_step_n2=n2
+        )
+        metadata = _metadata(
+            module_path=tmp_path / "unused.py",
+            kernel_name=name,
+            arg_names=["in_ptr", "out_ptr", "nbatch"],
+            plan=plan,
+            kernel_type=mode,
+            n1=n1,
+            n2=n2,
+            dtype=plan.dtype,
+        )
+        assert "four_step_inner_base = tl.program_id(0) * 4" in source
+        assert metadata["inner_pack"] == 4
+        assert metadata["num_warps"] == 4
     finally:
         reset_profile(token)
 
 
-@pytest.mark.parametrize('mode', [
-    'bluestein_four_step_prepare_row', 'bluestein_four_step_pointwise_row',
-    'bluestein_four_step_finish_col', 'bluestein_four_step_prepare_row_r2c',
-    'bluestein_four_step_prepare_row_c2r', 'bluestein_four_step_finish_col_r2c',
-    'bluestein_four_step_finish_col_c2r'])
-@pytest.mark.parametrize('dtype', ['complex64','complex128'])
-def test_cuda_register_bluestein_keeps_boundary_abi(monkeypatch,tmp_path,mode,dtype):
-    from flagfft_codegen.backend_profile import BackendProfile,set_profile,reset_profile
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "bluestein_four_step_prepare_row",
+        "bluestein_four_step_pointwise_row",
+        "bluestein_four_step_finish_col",
+        "bluestein_four_step_prepare_row_r2c",
+        "bluestein_four_step_prepare_row_c2r",
+        "bluestein_four_step_finish_col_r2c",
+        "bluestein_four_step_finish_col_c2r",
+    ],
+)
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_cuda_register_bluestein_keeps_boundary_abi(monkeypatch, tmp_path, mode, dtype):
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
     from flagfft_codegen.kernels_common import LeafPlan
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
     from flagfft_codegen.metadata import _metadata
-    token=set_profile(BackendProfile.from_device({'backend':'cuda','device_arch':'sm_80','warp_size':32,
-        'max_threads_per_block':1024,'max_dynamic_shared_memory':163840},'legacy'))
-    plan=LeafPlan(1024,(32,32),1,32,1,(),1024,dtype=dtype)
-    kwargs=dict(io_mode=mode,prime_n=524287,four_step_n1=1024,four_step_n2=1024)
+
+    token = set_profile(
+        BackendProfile.from_device(
+            {
+                "backend": "cuda",
+                "device_arch": "sm_80",
+                "warp_size": 32,
+                "max_threads_per_block": 1024,
+                "max_dynamic_shared_memory": 163840,
+            },
+            "legacy",
+        )
+    )
+    plan = LeafPlan(1024, (32, 32), 1, 32, 1, (), 1024, dtype=dtype)
+    kwargs = dict(io_mode=mode, prime_n=524287, four_step_n1=1024, four_step_n2=1024)
     try:
-        monkeypatch.delenv('FLAGFFT_CUDA_BLUESTEIN_REGISTER',raising=False)
-        default_name,default_source=_build_leaf_kernel_source_for_io(plan,**kwargs)
-        monkeypatch.setenv('FLAGFFT_CUDA_BLUESTEIN_REGISTER','1')
-        name,source=_build_leaf_kernel_source_for_io(plan,**kwargs)
-        assert 'thread_local' not in default_name and 'thread_local' in name
-        compile(source,'<cuda-register-bluestein>','exec')
+        monkeypatch.delenv("FLAGFFT_CUDA_BLUESTEIN_REGISTER", raising=False)
+        default_name, default_source = _build_leaf_kernel_source_for_io(plan, **kwargs)
+        monkeypatch.setenv("FLAGFFT_CUDA_BLUESTEIN_REGISTER", "1")
+        name, source = _build_leaf_kernel_source_for_io(plan, **kwargs)
+        assert "thread_local" not in default_name and "thread_local" in name
+        compile(source, "<cuda-register-bluestein>", "exec")
         # The executor's pointer and twiddle order must remain unchanged.
-        signature=lambda text: text.split('@triton.jit',1)[1].split('):',1)[0].split('(',1)[1]
-        assert signature(default_source)==signature(source)
-        meta=_metadata(module_path=tmp_path/'unused.py',kernel_name=name,
-            arg_names=['in_ptr','out_ptr','nbatch'],plan=plan,kernel_type=mode,n1=1024,n2=1024,dtype=dtype)
-        assert meta['inner_pack']==4 and meta['num_warps']==4
-        if 'prepare' in mode:
-            assert 'prime_mask0' in source and 'chirp_r0' in source
-        elif 'pointwise' in mode:
-            assert 'i0 = -point_i0' in source
+        signature = (
+            lambda text: text.split("@triton.jit", 1)[1]
+            .split("):", 1)[0]
+            .split("(", 1)[1]
+        )
+        assert signature(default_source) == signature(source)
+        meta = _metadata(
+            module_path=tmp_path / "unused.py",
+            kernel_name=name,
+            arg_names=["in_ptr", "out_ptr", "nbatch"],
+            plan=plan,
+            kernel_type=mode,
+            n1=1024,
+            n2=1024,
+            dtype=dtype,
+        )
+        assert meta["inner_pack"] == 4 and meta["num_warps"] == 4
+        if "prepare" in mode:
+            assert "prime_mask0" in source and "chirp_r0" in source
+        elif "pointwise" in mode:
+            assert "i0 = -point_i0" in source
         else:
-            assert 'scaled_i0 = -i0 / 1048576' in source
-            assert 'mask=prime_mask0' in source
+            assert "scaled_i0 = -i0 / 1048576" in source
+            assert "mask=prime_mask0" in source
     finally:
         reset_profile(token)
 
 
-@pytest.mark.parametrize('factors', [(16,16),(16,32),(32,16)])
-@pytest.mark.parametrize('direction', ['forward','inverse'])
-def test_cuda_power2_register_routes_match_numpy(factors,direction):
-    import numpy as np
+@pytest.mark.parametrize("factors", [(16, 16), (16, 32), (32, 16)])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_cuda_power2_register_routes_match_numpy(factors, direction):
     from pathlib import Path
+
+    import numpy as np
     from flagfft_codegen import kernels_leaf as leaf
+
     # Execute the emitted register arithmetic on CPU arrays, including its
     # radix-32 input permutation and the exchange between the two codelets.
-    env={}
-    code=(Path(leaf.__file__).parent/'codelet/radix16.py').read_text().replace('@triton.jit','')
-    exec(code,env)
+    env = {}
+    code = (
+        (Path(leaf.__file__).parent / "codelet/radix16.py")
+        .read_text()
+        .replace("@triton.jit", "")
+    )
+    exec(code, env)
+
     def codelet(values):
-        radix=len(values)
-        order=[2*(i%16)+i//16 for i in range(radix)] if radix==32 else list(range(radix))
-        scope=dict(env,_cmul=lambda ar,ai,br,bi:(ar*br-ai*bi,ar*bi+ai*br))
-        for i,j in enumerate(order):scope['r'+str(i)],scope['i'+str(i)]=values[j].real.copy(),values[j].imag.copy()
-        lines=leaf._emit_radix16_codelet_call('',direction) if radix==16 else leaf._emit_local_radix32_codelet_call('',direction)
-        exec('\n'.join(lines),scope)
-        return np.stack([scope['r'+str(i)]+1j*scope['i'+str(i)] for i in range(radix)])
-    register,cross=factors
-    rng=np.random.default_rng(25)
-    values=rng.normal(size=register*cross)+1j*rng.normal(size=register*cross)
-    first=codelet(values.reshape(register,cross))
-    sign=-1 if direction=='forward' else 1
-    first *= np.exp(sign*2j*np.pi*np.arange(register)[:,None]*np.arange(cross)[None,:]/len(values))
-    result=codelet(first.T).reshape(-1)
-    expected=np.fft.fft(values) if direction=='forward' else np.fft.ifft(values)*len(values)
-    np.testing.assert_allclose(result,expected,rtol=1e-12,atol=1e-12)
+        radix = len(values)
+        order = (
+            [2 * (i % 16) + i // 16 for i in range(radix)]
+            if radix == 32
+            else list(range(radix))
+        )
+        scope = dict(
+            env, _cmul=lambda ar, ai, br, bi: (ar * br - ai * bi, ar * bi + ai * br)
+        )
+        for i, j in enumerate(order):
+            scope["r" + str(i)], scope["i" + str(i)] = (
+                values[j].real.copy(),
+                values[j].imag.copy(),
+            )
+        lines = (
+            leaf._emit_radix16_codelet_call("", direction)
+            if radix == 16
+            else leaf._emit_local_radix32_codelet_call("", direction)
+        )
+        exec("\n".join(lines), scope)
+        return np.stack(
+            [scope["r" + str(i)] + 1j * scope["i" + str(i)] for i in range(radix)]
+        )
+
+    register, cross = factors
+    rng = np.random.default_rng(25)
+    values = rng.normal(size=register * cross) + 1j * rng.normal(size=register * cross)
+    first = codelet(values.reshape(register, cross))
+    sign = -1 if direction == "forward" else 1
+    first *= np.exp(
+        sign
+        * 2j
+        * np.pi
+        * np.arange(register)[:, None]
+        * np.arange(cross)[None, :]
+        / len(values)
+    )
+    result = codelet(first.T).reshape(-1)
+    expected = (
+        np.fft.fft(values)
+        if direction == "forward"
+        else np.fft.ifft(values) * len(values)
+    )
+    np.testing.assert_allclose(result, expected, rtol=1e-12, atol=1e-12)
 
 
-@pytest.mark.parametrize('factors', [(16,16),(16,32),(32,16)])
-@pytest.mark.parametrize('mode', ['four_step_row','four_step_col','four_step_real_row','four_step_hermitian_row','four_step_r2c_col','four_step_c2r_col'])
-def test_cuda_power2_register_source_masks_short_physical_lanes(monkeypatch,tmp_path,factors,mode):
-    from flagfft_codegen.backend_profile import BackendProfile,set_profile,reset_profile
+@pytest.mark.parametrize("factors", [(16, 16), (16, 32), (32, 16)])
+@pytest.mark.parametrize(
+    "mode",
+    [
+        "four_step_row",
+        "four_step_col",
+        "four_step_real_row",
+        "four_step_hermitian_row",
+        "four_step_r2c_col",
+        "four_step_c2r_col",
+    ],
+)
+def test_cuda_power2_register_source_masks_short_physical_lanes(
+    monkeypatch, tmp_path, factors, mode
+):
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
     from flagfft_codegen.kernels_common import LeafPlan
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
     from flagfft_codegen.metadata import _metadata
-    token=set_profile(BackendProfile.from_device({'backend':'cuda','device_arch':'sm_80','warp_size':32,
-        'max_threads_per_block':1024,'max_dynamic_shared_memory':163840},'legacy'))
-    monkeypatch.setenv('FLAGFFT_CUDA_POWER2_REGISTER','1')
-    n=__import__('math').prod(factors)
-    plan=LeafPlan(n,factors,1,32,2,(),n,dtype='complex128')
+
+    token = set_profile(
+        BackendProfile.from_device(
+            {
+                "backend": "cuda",
+                "device_arch": "sm_80",
+                "warp_size": 32,
+                "max_threads_per_block": 1024,
+                "max_dynamic_shared_memory": 163840,
+            },
+            "legacy",
+        )
+    )
+    monkeypatch.setenv("FLAGFFT_CUDA_POWER2_REGISTER", "1")
+    n = __import__("math").prod(factors)
+    plan = LeafPlan(n, factors, 1, 32, 2, (), n, dtype="complex128")
     try:
-        name,source=_build_leaf_kernel_source_for_io(plan,io_mode=mode,four_step_n1=n,four_step_n2=n)
-        compile(source,'<cuda-power2-register>','exec')
-        assert 'thread_local' in name
-        assert f'input_lane_mask = lane_mask & (fft_thread < {factors[1]})' in source
-        metadata=_metadata(module_path=tmp_path/'unused.py',kernel_name=name,arg_names=['in_ptr','out_ptr','nbatch'],
-            plan=plan,kernel_type=mode,n1=n,n2=n,dtype=plan.dtype)
-        assert metadata['inner_pack']==4 and metadata['num_warps']==4
-        assert metadata['tle_fused_twiddle']
+        name, source = _build_leaf_kernel_source_for_io(
+            plan, io_mode=mode, four_step_n1=n, four_step_n2=n
+        )
+        compile(source, "<cuda-power2-register>", "exec")
+        assert "thread_local" in name
+        assert f"input_lane_mask = lane_mask & (fft_thread < {factors[1]})" in source
+        metadata = _metadata(
+            module_path=tmp_path / "unused.py",
+            kernel_name=name,
+            arg_names=["in_ptr", "out_ptr", "nbatch"],
+            plan=plan,
+            kernel_type=mode,
+            n1=n,
+            n2=n,
+            dtype=plan.dtype,
+        )
+        assert metadata["inner_pack"] == 4 and metadata["num_warps"] == 4
+        assert metadata["tle_fused_twiddle"]
     finally:
         reset_profile(token)
 
 
-@pytest.mark.parametrize('dtype', ['complex64','complex128'])
-@pytest.mark.parametrize('mode', ['contiguous','permuted_store'])
-def test_cuda_wide_stages_preserve_single_group_overwrite(monkeypatch,tmp_path,dtype,mode):
-    from flagfft_codegen.backend_profile import BackendProfile,set_profile,reset_profile
-    from flagfft_codegen.kernels_common import LeafPlan,cooperative_stage_lanes_for
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize("mode", ["contiguous", "permuted_store"])
+def test_cuda_wide_stages_preserve_single_group_overwrite(
+    monkeypatch, tmp_path, dtype, mode
+):
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
+    from flagfft_codegen.kernels_common import LeafPlan, cooperative_stage_lanes_for
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
     from flagfft_codegen.metadata import _metadata
-    token=set_profile(BackendProfile.from_device({'backend':'cuda','device_arch':'sm_80','warp_size':32,
-        'max_threads_per_block':1024,'max_dynamic_shared_memory':163840},'legacy'))
-    plan=LeafPlan(2048,(16,16,8),1,128,4,(),2048,dtype=dtype)
-    monkeypatch.setenv('FLAGFFT_CUDA_WIDE_STAGE','1')
-    monkeypatch.setenv('FLAGFFT_CUDA_LEAF_SINGLE_BUFFER','1')
+
+    token = set_profile(
+        BackendProfile.from_device(
+            {
+                "backend": "cuda",
+                "device_arch": "sm_80",
+                "warp_size": 32,
+                "max_threads_per_block": 1024,
+                "max_dynamic_shared_memory": 163840,
+            },
+            "legacy",
+        )
+    )
+    plan = LeafPlan(2048, (16, 16, 8), 1, 128, 4, (), 2048, dtype=dtype)
+    monkeypatch.setenv("FLAGFFT_CUDA_WIDE_STAGE", "1")
+    monkeypatch.setenv("FLAGFFT_CUDA_LEAF_SINGLE_BUFFER", "1")
     try:
-        assert cooperative_stage_lanes_for(plan)==(128,128,256)
-        name,source=_build_leaf_kernel_source_for_io(plan,io_mode=mode)
-        compile(source,'<cuda-wide-stage>','exec')
-        assert 'smem_a_r = tle.gpu.alloc' not in source
-        meta=_metadata(module_path=tmp_path/'unused.py',kernel_name=name,
-            arg_names=['in_ptr','out_ptr','nbatch'],plan=plan,
-            kernel_type='leaf' if mode=='contiguous' else 'leaf_permuted_store',n1=0,n2=0,dtype=dtype)
-        assert meta['num_warps']>=8
+        assert cooperative_stage_lanes_for(plan) == (128, 128, 256)
+        name, source = _build_leaf_kernel_source_for_io(plan, io_mode=mode)
+        compile(source, "<cuda-wide-stage>", "exec")
+        assert "smem_a_r = tle.gpu.alloc" not in source
+        meta = _metadata(
+            module_path=tmp_path / "unused.py",
+            kernel_name=name,
+            arg_names=["in_ptr", "out_ptr", "nbatch"],
+            plan=plan,
+            kernel_type="leaf" if mode == "contiguous" else "leaf_permuted_store",
+            n1=0,
+            n2=0,
+            dtype=dtype,
+        )
+        assert meta["num_warps"] >= 8
     finally:
         reset_profile(token)
 
 
-@pytest.mark.parametrize('dtype', ['complex64','complex128'])
-@pytest.mark.parametrize('n,factors,lanes', [(128,(8,4,4),16),(4096,(16,16,16),256)])
-def test_cuda_fused_real_leaf_uses_barrier_before_shared_reconstruction(monkeypatch,dtype,n,factors,lanes):
-    from flagfft_codegen.backend_profile import BackendProfile,set_profile,reset_profile
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize(
+    "n,factors,lanes", [(128, (8, 4, 4), 16), (4096, (16, 16, 16), 256)]
+)
+def test_cuda_fused_real_leaf_uses_barrier_before_shared_reconstruction(
+    monkeypatch, dtype, n, factors, lanes
+):
+    from flagfft_codegen.backend_profile import (
+        BackendProfile,
+        reset_profile,
+        set_profile,
+    )
     from flagfft_codegen.kernels_common import LeafPlan
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
-    token=set_profile(BackendProfile.from_device({'backend':'cuda','device_arch':'sm_80','warp_size':32,
-        'max_threads_per_block':1024,'max_dynamic_shared_memory':163840},'legacy'))
-    monkeypatch.setenv('FLAGFFT_CUDA_FUSED_PACKED_REAL','1')
-    plan=LeafPlan(n,factors,1,lanes,8 if lanes==256 else 1,(),n,dtype=dtype)
+
+    token = set_profile(
+        BackendProfile.from_device(
+            {
+                "backend": "cuda",
+                "device_arch": "sm_80",
+                "warp_size": 32,
+                "max_threads_per_block": 1024,
+                "max_dynamic_shared_memory": 163840,
+            },
+            "legacy",
+        )
+    )
+    monkeypatch.setenv("FLAGFFT_CUDA_FUSED_PACKED_REAL", "1")
+    plan = LeafPlan(n, factors, 1, lanes, 8 if lanes == 256 else 1, (), n, dtype=dtype)
     try:
-        for mode in ['packed_r2c','packed_c2r']:
-            _,source=_build_leaf_kernel_source_for_io(plan,io_mode=mode)
-            compile(source,'<cuda-fused-packed>', 'exec')
-            if mode=='packed_r2c':
-                assert source.rfind('tl.debug_barrier()') < source.index('packed_ar = tl.load')
-                assert 'packed_r = tle.gpu.alloc' in source
-                assert 'tl.gather(packed_r' not in source
-                assert 'packed_nyquist' in source
+        for mode in ["packed_r2c", "packed_c2r"]:
+            _, source = _build_leaf_kernel_source_for_io(plan, io_mode=mode)
+            compile(source, "<cuda-fused-packed>", "exec")
+            if mode == "packed_r2c":
+                assert source.rfind("tl.debug_barrier()") < source.index(
+                    "packed_ar = tl.load"
+                )
+                assert "packed_r = tle.gpu.alloc" in source
+                assert "tl.gather(packed_r" not in source
+                assert "packed_nyquist" in source
             else:
-                assert 'packed_sum_r' in source and 'packed_prod_i' in source
-                assert 'input_distance' in source
+                assert "packed_sum_r" in source and "packed_prod_i" in source
+                assert "input_distance" in source
     finally:
         reset_profile(token)
 
-@pytest.mark.parametrize('mode',['bluestein_full_leaf','rader_full_leaf'])
+
+@pytest.mark.parametrize("mode", ["bluestein_full_leaf", "rader_full_leaf"])
 def test_fused_convolution_multigroup_second_fft_uses_distinct_buffers(mode):
     from flagfft_codegen.kernels_leaf import _emit_stage_block
-    first='\n'.join(_emit_stage_block(0,(8,16,16),2048,128,128,
-        io_mode=mode,bluestein_pass=1,bluestein_intermediate_buffer='smem_b',prime_n=1009))
-    second='\n'.join(_emit_stage_block(1,(8,16,16),2048,128,128,
-        io_mode=mode,bluestein_pass=1,bluestein_intermediate_buffer='smem_b',prime_n=1009))
-    assert 'tl.load(tle.gpu.local_ptr(smem_b_r' in first
-    assert 'tl.store(tle.gpu.local_ptr(smem_a_r' in first
-    assert 'tl.load(tle.gpu.local_ptr(smem_a_r' in second
-    assert 'tl.store(tle.gpu.local_ptr(smem_b_r' in second
+
+    first = "\n".join(
+        _emit_stage_block(
+            0,
+            (8, 16, 16),
+            2048,
+            128,
+            128,
+            io_mode=mode,
+            bluestein_pass=1,
+            bluestein_intermediate_buffer="smem_b",
+            prime_n=1009,
+        )
+    )
+    second = "\n".join(
+        _emit_stage_block(
+            1,
+            (8, 16, 16),
+            2048,
+            128,
+            128,
+            io_mode=mode,
+            bluestein_pass=1,
+            bluestein_intermediate_buffer="smem_b",
+            prime_n=1009,
+        )
+    )
+    assert "tl.load(tle.gpu.local_ptr(smem_b_r" in first
+    assert "tl.store(tle.gpu.local_ptr(smem_a_r" in first
+    assert "tl.load(tle.gpu.local_ptr(smem_a_r" in second
+    assert "tl.store(tle.gpu.local_ptr(smem_b_r" in second
+
 
 @pytest.mark.parametrize("tile", [256, 512, 1024, 2048])
-@pytest.mark.parametrize("kernel", ["real_to_complex", "r2c_half_pack", "compact_to_hermitian_full", "complex_to_real"])
-def test_npu_real_boundary_launch_extent(jit_source, tmp_path, monkeypatch, tile, kernel):
+@pytest.mark.parametrize(
+    "kernel",
+    [
+        "real_to_complex",
+        "r2c_half_pack",
+        "compact_to_hermitian_full",
+        "complex_to_real",
+    ],
+)
+def test_npu_real_boundary_launch_extent(
+    jit_source, tmp_path, monkeypatch, tile, kernel
+):
     monkeypatch.setenv("FLAGFFT_NPU_REAL_BOUNDARY_TILE", str(tile))
     metadata = jit_source._emit_r2c_pointwise_jit_kernel(
-        kernel=kernel, n=46189, dtype="complex64", out_dir=tmp_path,
-        target="npu:Ascend910B4:1")
+        kernel=kernel,
+        n=46189,
+        dtype="complex64",
+        out_dir=tmp_path,
+        target="npu:Ascend910B4:1",
+    )
     columns = 23095 if kernel == "r2c_half_pack" else 46189
     assert metadata["grid_x_override"] == (columns + tile - 1) // tile
     assert metadata["rows_per_block"] == 1
 
 
 @pytest.mark.parametrize("kernel", ["r2c_packed_postprocess", "c2r_packed_preprocess"])
-@pytest.mark.parametrize("n,setting,groups", [(65534, None, 1), (65536, None, 2),
-                                           (65536, "1", 1), (65536, "2", 2)])
-def test_npu_paired_boundary_group_grid(jit_source, tmp_path, monkeypatch, kernel, n, setting, groups):
+@pytest.mark.parametrize(
+    "n,setting,groups",
+    [(65534, None, 1), (65536, None, 2), (65536, "1", 1), (65536, "2", 2)],
+)
+def test_npu_paired_boundary_group_grid(
+    jit_source, tmp_path, monkeypatch, kernel, n, setting, groups
+):
     monkeypatch.setenv("FLAGFFT_NPU_REAL_BOUNDARY_TILE", "2048")
     monkeypatch.setenv("FLAGFFT_NPU_PAIRED_REAL_BOUNDARY", "1")
     if setting is None:
@@ -2573,7 +3089,13 @@ def test_npu_paired_boundary_group_grid(jit_source, tmp_path, monkeypatch, kerne
     else:
         monkeypatch.setenv("FLAGFFT_NPU_REAL_BOUNDARY_GROUP", setting)
     metadata = jit_source._emit_r2c_pointwise_jit_kernel(
-        kernel=kernel, n=n, dtype="complex64", out_dir=tmp_path,
-        target="npu:Ascend910B4:1")
+        kernel=kernel,
+        n=n,
+        dtype="complex64",
+        out_dir=tmp_path,
+        target="npu:Ascend910B4:1",
+    )
     columns = n // 4 + 1 - int(n % 4 == 0 and (n // 4) % (2048 * groups) == 0)
-    assert metadata["grid_x_override"] == (columns + 2048 * groups - 1) // (2048 * groups)
+    assert metadata["grid_x_override"] == (columns + 2048 * groups - 1) // (
+        2048 * groups
+    )

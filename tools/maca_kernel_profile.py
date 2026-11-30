@@ -13,9 +13,7 @@ uninitialised because their values do not change the memory access pattern.
 import argparse
 import json
 import math
-import os
 import sys
-import time
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -43,8 +41,6 @@ def build(args):
         LeafPlan,
         codelet_radices_for,
         emitted_leaf_factors,
-        four_step_col_inner_pack_for,
-        four_step_row_inner_pack_for,
         lane_block_for,
     )
     from flagfft_codegen.kernels_leaf import (
@@ -112,7 +108,9 @@ def build(args):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--kernel", choices=("four_step_row", "four_step_col"), required=True)
+    parser.add_argument(
+        "--kernel", choices=("four_step_row", "four_step_col"), required=True
+    )
     parser.add_argument("--n1", type=int, required=True)
     parser.add_argument("--n2", type=int, required=True)
     parser.add_argument("--factors", required=True)
@@ -125,8 +123,11 @@ def main():
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=30)
     parser.add_argument("--json", action="store_true")
-    parser.add_argument("--compile-only", action="store_true",
-                        help="compile and report resources without launching the kernel")
+    parser.add_argument(
+        "--compile-only",
+        action="store_true",
+        help="compile and report resources without launching the kernel",
+    )
     args = parser.parse_args()
     if args.warmup < 0 or args.iters < 1:
         parser.error("warmup must be nonnegative and iters must be positive")
@@ -148,10 +149,13 @@ def main():
     scalars = [args.batch for _ in params]
 
     argv = [
-        x if name.endswith("in_ptr") else
-        y if name.endswith("out_ptr") else
-        tensors[i] if name.endswith("_ptr") else
-        scalars[i]
+        x
+        if name.endswith("in_ptr")
+        else y
+        if name.endswith("out_ptr")
+        else tensors[i]
+        if name.endswith("_ptr")
+        else scalars[i]
         for i, name in enumerate(params)
     ]
     compiled = kernel.warmup(*argv, grid=grid, num_warps=num_warps)

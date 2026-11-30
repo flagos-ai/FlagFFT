@@ -10,6 +10,7 @@ inline constexpr uint32_t kNpuStockhamIndexVectors = 5;
 inline constexpr uint32_t kNpuStockhamComplexAlignment = 4;
 inline constexpr uint64_t npu_stockham_batch_group(uint64_t extent) {
   return extent > 0 && extent < kNpuStockhamTile && extent % kNpuStockhamComplexAlignment == 0
-      ? kNpuStockhamTile / extent : 1;
+             ? kNpuStockhamTile / extent
+             : 1;
 }
-}
+}  // namespace flagfft::adaptor::npu

@@ -44,7 +44,9 @@ class BinaryStdoutChannel {
 #endif
   }
 
-  std::ostream& stream() { return output_; }
+  std::ostream& stream() {
+    return output_;
+  }
 
  private:
   [[noreturn]] static void fail(const char* operation) {

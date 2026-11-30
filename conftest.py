@@ -36,9 +36,13 @@ def pytest_addoption(parser):
     group.addoption("--output", type=Path)
     group.addoption("--ref", choices=("cpu",), default="cpu")
     group.addoption("--quick", action="store_true")
-    group.addoption("--level", choices=("core", "comprehensive"), default="comprehensive")
     group.addoption(
-        "--fft-case-timeout", type=int, default=os.environ.get("FLAGFFT_CASE_TIMEOUT", "200")
+        "--level", choices=("core", "comprehensive"), default="comprehensive"
+    )
+    group.addoption(
+        "--fft-case-timeout",
+        type=int,
+        default=os.environ.get("FLAGFFT_CASE_TIMEOUT", "200"),
     )
     group.addoption(
         "--fft-warmup", type=int, default=os.environ.get("FLAGFFT_BENCH_WARMUP", "10")
@@ -59,7 +63,9 @@ def pytest_configure(config):
         or config.getoption("--fft-warmup") < 0
         or config.getoption("--fft-iters") <= 0
     ):
-        raise pytest.UsageError("FFT case timeout and iterations must be positive and warmup nonnegative")
+        raise pytest.UsageError(
+            "FFT case timeout and iterations must be positive and warmup nonnegative"
+        )
 
 
 def _build_dir():
@@ -71,7 +77,10 @@ def _is_benchmark(path):
 
 
 def pytest_ignore_collect(collection_path, config):
-    if config.getoption("--record") == "json" or config.getoption("--collect-marks") is not None:
+    if (
+        config.getoption("--record") == "json"
+        or config.getoption("--collect-marks") is not None
+    ):
         # These suites have their own entry points. During an OpTest run only
         # collect operator cases under tests/, regardless of the vendor SDK.
         return collection_path in {ROOT / "tests" / "python", ROOT / "tests" / "npu"}
@@ -99,7 +108,8 @@ def pytest_generate_tests(metafunc):
     reduced = config.getoption("--quick")
     if is_benchmark:
         reduced = (
-            config.getoption("--level") == "core" and os.environ.get("FLAGFFT_OPTEST_FULL") != "1"
+            config.getoption("--level") == "core"
+            and os.environ.get("FLAGFFT_OPTEST_FULL") != "1"
         )
     if reduced:
         cases = list(_representative_cases(cases))
@@ -118,7 +128,9 @@ def pytest_generate_tests(metafunc):
         if reason := run_tests.case_skip_reason(case, backend):
             case["skip_reason"] = reason
         params.append(
-            pytest.param(case, id=case["case_id"], marks=getattr(pytest.mark, case["op_id"]))
+            pytest.param(
+                case, id=case["case_id"], marks=getattr(pytest.mark, case["op_id"])
+            )
         )
     metafunc.parametrize("fft_case", params)
 
@@ -132,14 +144,22 @@ def fft_build_dir():
 def fft_backend(fft_build_dir):
     backend = run_tests.detect_backend(fft_build_dir)
     if backend == "unknown":
-        pytest.fail(f"Cannot identify the FlagFFT backend in {fft_build_dir}", pytrace=False)
+        pytest.fail(
+            f"Cannot identify the FlagFFT backend in {fft_build_dir}", pytrace=False
+        )
 
     # The native runtimes may also read the older aliases set by run_tests.py.
     # Copy the scheduler's assignment without renumbering the device.
     aliases = {
-        "ix": (("IX_VISIBLE_DEVICES",), ("ILUVATAR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES")),
+        "ix": (
+            ("IX_VISIBLE_DEVICES",),
+            ("ILUVATAR_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"),
+        ),
         "ppu": (("PPU_VISIBLE_DEVICES",), ("CUDA_VISIBLE_DEVICES",)),
-        "maca": (("MC_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"), ("MACA_VISIBLE_DEVICES",)),
+        "maca": (
+            ("MC_VISIBLE_DEVICES", "CUDA_VISIBLE_DEVICES"),
+            ("MACA_VISIBLE_DEVICES",),
+        ),
         "npu": (("ASCEND_VISIBLE_DEVICES",), ("ASCEND_RT_VISIBLE_DEVICES",)),
     }
     with pytest.MonkeyPatch.context() as env:
@@ -150,7 +170,10 @@ def fft_backend(fft_build_dir):
                     for target in targets:
                         env.setenv(target, os.environ[source])
                     break
-        if backend in {"ix", "hcu"} and "FLAGFFT_NUMPY_CAPTURE_FULL_BATCH" not in os.environ:
+        if (
+            backend in {"ix", "hcu"}
+            and "FLAGFFT_NUMPY_CAPTURE_FULL_BATCH" not in os.environ
+        ):
             env.setenv("FLAGFFT_NUMPY_CAPTURE_FULL_BATCH", "1")
         yield backend
 
@@ -168,7 +191,10 @@ def pytest_collection_finish(session):
         return
     operator_ids = {op["id"] for op in run_tests.load_operators(OPERATOR_FILE)}
     marks = [
-        {"test_case": item.nodeid, "marks": sorted({m.name for m in item.iter_markers()} & operator_ids)}
+        {
+            "test_case": item.nodeid,
+            "marks": sorted({m.name for m in item.iter_markers()} & operator_ids),
+        }
         for item in session.items
         if "fft_case" in item.fixturenames
     ]
@@ -179,7 +205,10 @@ def pytest_collection_finish(session):
 @pytest.hookimpl(hookwrapper=True)
 def pytest_runtest_makereport(item, call):
     outcome = yield
-    if item.config.getoption("--record") != "json" or "fft_case" not in item.fixturenames:
+    if (
+        item.config.getoption("--record") != "json"
+        or "fft_case" not in item.fixturenames
+    ):
         return
     report = outcome.get_result()
     if report.when != "call" and report.passed:
@@ -190,7 +219,15 @@ def pytest_runtest_makereport(item, call):
         "case_id": case["case_id"],
         "params": {
             name: case[name]
-            for name in ("op_id", "dtype", "shape", "batch", "direction", "placement", "scale")
+            for name in (
+                "op_id",
+                "dtype",
+                "shape",
+                "batch",
+                "direction",
+                "placement",
+                "scale",
+            )
             if name in case
         },
         **item.stash.get(CASE_RECORD, {}),
@@ -246,7 +283,10 @@ def pytest_sessionfinish(session, exitstatus):
     results = {nodeid: record for nodeid, (_, record) in records.items()}
     phases = {is_benchmark for is_benchmark, _ in records.values()}
     if phases == {False, True}:
-        pytest.exit("Record FlagFFT accuracy and performance in separate pytest commands", returncode=4)
+        pytest.exit(
+            "Record FlagFFT accuracy and performance in separate pytest commands",
+            returncode=4,
+        )
     if phases == {True}:
         results = _performance_report(results)
 

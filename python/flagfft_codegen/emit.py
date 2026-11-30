@@ -21,18 +21,18 @@ import importlib.util
 import json
 import os
 import sys
+from functools import wraps
 from pathlib import Path
 from textwrap import dedent
 from typing import Any
-from functools import wraps
-from .maca_tail_policy import maca_tail_kernel_scope, rader_vector_io_default, variant_suffix
-from .artifacts import write_text_atomic
 
+from .artifacts import write_text_atomic
+from .backend_profile import current_profile
 from .kernels_common import (
     LeafPlan,
+    _declared_backend,
     _dtype_suffix,
     _hcu_backend_active,
-    _declared_backend,
     _ix_backend_active,
     _maca_backend_active,
     _maca_knob,
@@ -44,13 +44,12 @@ from .kernels_common import (
     lane_block_for,
 )
 from .kernels_layout import (
-    _build_complex_pair_transpose_kernel_source,
     _build_packed_transpose_kernel_source,
     _build_reshape_pack_kernel_source,
     _build_tiled_transpose3d_kernel_source,
-    _build_tiled_transpose3d_slice_group_kernel_source,
     _build_tiled_transpose3d_pair_slice_group_kernel_source,
     _build_tiled_transpose3d_pair_slice_row_group_kernel_source,
+    _build_tiled_transpose3d_slice_group_kernel_source,
     _build_tiled_transpose3d_tile_kernel_source,
     _build_tiled_transpose3d_v2_kernel_source,
     _build_tiled_transpose_kernel_source,
@@ -60,20 +59,27 @@ from .kernels_layout import (
 )
 from .kernels_leaf import _build_leaf_kernel_source_for_io
 from .kernels_real import (
-    _npu_packed_boundary_groups,
-    _npu_packed_boundary_direct_midpoint,
     _build_c2r_packed_preprocess_kernel_source,
-    _build_real_pair_kernel_source,
     _build_compact_to_hermitian_full_kernel_source,
     _build_complex_to_real_kernel_source,
     _build_r2c_half_pack_kernel_source,
     _build_r2c_packed_postprocess_kernel_source,
+    _build_real_direct_dft_kernel_source,
+    _build_real_pair_kernel_source,
     _build_real_to_complex_kernel_source,
+    _npu_packed_boundary_direct_midpoint,
+    _npu_packed_boundary_groups,
 )
-from .kernels_special import _build_cube_dft_2d_kernel_source, _build_direct_dft_kernel_source
-from .kernels_real import _build_real_direct_dft_kernel_source
+from .kernels_special import (
+    _build_cube_dft_2d_kernel_source,
+    _build_direct_dft_kernel_source,
+)
 from .kernels_stockham import build_stockham_stage
-from .backend_profile import current_profile
+from .maca_tail_policy import (
+    maca_tail_kernel_scope,
+    rader_vector_io_default,
+    variant_suffix,
+)
 from .metadata import _metadata, _module_source, _signature
 from .registry import (
     DIRECT_DFT,
@@ -318,9 +324,13 @@ def _emit_bluestein_jit_kernel(
         "dtype": dtype,
         "bluestein_n": int(n),
         "bluestein_m": int(m),
-        "block": 512 if current_profile().backend == "npu" and dtype == "complex64" else _BLUESTEIN_BLOCK,
+        "block": 512
+        if current_profile().backend == "npu" and dtype == "complex64"
+        else _BLUESTEIN_BLOCK,
     }
-    write_text_atomic(out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True)
+    )
     return metadata
 
 
@@ -329,22 +339,27 @@ def _rader_kernel_source(
 ) -> tuple[str, str, list[str]]:
     zero = _zero_other(dtype)
     div_cast = "tl.cast(m, tl.float64)" if dtype == "complex128" else "m"
-    vector_io = (dtype in {"complex64", "complex128"} and _maca_backend_active() and
-                 os.environ.get("FLAGFFT_MACA_RADER_VEC_IO",
-                                "1" if rader_vector_io_default() else "0") == "1")
+    vector_io = (
+        dtype in {"complex64", "complex128"}
+        and _maca_backend_active()
+        and os.environ.get(
+            "FLAGFFT_MACA_RADER_VEC_IO", "1" if rader_vector_io_default() else "0"
+        )
+        == "1"
+    )
     prepare_load = (
         "pair = tl.load(src[:, None] + tl.arange(0, 2)[None, :], "
         "mask=mask[:, None], other=0.0)\n"
         "                    xr, xi = tl.split(pair)"
-        if vector_io else
-        f"xr = tl.load(src, mask=mask, other={zero})\n"
+        if vector_io
+        else f"xr = tl.load(src, mask=mask, other={zero})\n"
         f"                    xi = tl.load(src + 1, mask=mask, other={zero})"
     )
     finalize_store = (
         "tl.store(dst[:, None] + tl.arange(0, 2)[None, :], "
         "tl.join(yr, yi), mask=mask[:, None])"
-        if vector_io else
-        "tl.store(dst, yr, mask=mask)\n"
+        if vector_io
+        else "tl.store(dst, yr, mask=mask)\n"
         "                    tl.store(dst + 1, yi, mask=mask)"
     )
     if kind == "rader_prepare":
@@ -491,7 +506,9 @@ def _emit_rader_jit_kernel(
         "rader_m": int(m),
         "block": _RADER_BLOCK,
     }
-    write_text_atomic(out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True)
+    )
     return metadata
 
 
@@ -537,7 +554,9 @@ def _emit_reshape_jit_kernel(
     }
     if npu_tiled_reshape_pack(n1, n2, dtype):
         metadata["grid_x_override"] = npu_reshape_pack_grid(n1, n2)
-    write_text_atomic(out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True)
+    )
     return metadata
 
 
@@ -566,14 +585,30 @@ def _emit_r2c_pointwise_jit_kernel(
             rows_per_program = int(rows_text)
             num_warps = int(warps_text)
         except ValueError as exc:
-            raise ValueError("NPU 256-point real pointwise rows/warps must be integers") from exc
+            raise ValueError(
+                "NPU 256-point real pointwise rows/warps must be integers"
+            ) from exc
         if rows_per_program not in {1, 2, 4, 8}:
-            raise ValueError("NPU 256-point real pointwise rows must be one of 1, 2, 4, 8")
+            raise ValueError(
+                "NPU 256-point real pointwise rows must be one of 1, 2, 4, 8"
+            )
         if num_warps not in {4, 8, 16, 32}:
-            raise ValueError("NPU 256-point real pointwise warps must be one of 4, 8, 16, 32")
+            raise ValueError(
+                "NPU 256-point real pointwise warps must be one of 4, 8, 16, 32"
+            )
         elements_per_program *= rows_per_program
-    if kernel in {"r2c_pair_pack", "r2c_pair_unpack", "c2r_pair_pack", "c2r_pair_unpack"}:
-        kernel_name, kernel_source, arg_names, rows_per_block = _build_real_pair_kernel_source(n, dtype, kernel)
+    if kernel in {
+        "r2c_pair_pack",
+        "r2c_pair_unpack",
+        "c2r_pair_pack",
+        "c2r_pair_unpack",
+    }:
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            rows_per_block,
+        ) = _build_real_pair_kernel_source(n, dtype, kernel)
     elif kernel == "real_to_complex":
         (
             kernel_name,
@@ -608,7 +643,9 @@ def _emit_r2c_pointwise_jit_kernel(
             kernel_source,
             arg_names,
             rows_per_block,
-        ) = _build_compact_to_hermitian_full_kernel_source(n, dtype, elements_per_program)
+        ) = _build_compact_to_hermitian_full_kernel_source(
+            n, dtype, elements_per_program
+        )
     elif kernel == "complex_to_real":
         (
             kernel_name,
@@ -632,18 +669,32 @@ def _emit_r2c_pointwise_jit_kernel(
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     arg_names = list(getattr(module, kernel_name).arg_names)
-    grid_columns = (n // 2 + 1 if kernel in {"r2c_half_pack", "r2c_packed_postprocess"}
-                    else n // 2 if kernel == "c2r_packed_preprocess" else n)
-    if (target.startswith("npu:") and dtype == "complex64" and n >= 512
-            and kernel in {"r2c_packed_postprocess", "c2r_packed_preprocess"}
-            and os.getenv("FLAGFFT_NPU_PAIRED_REAL_BOUNDARY", "0") == "1"):
-        grid_columns = n // 4 + 1 - int(_npu_packed_boundary_direct_midpoint(n, True, elements_per_program))
+    grid_columns = (
+        n // 2 + 1
+        if kernel in {"r2c_half_pack", "r2c_packed_postprocess"}
+        else n // 2
+        if kernel == "c2r_packed_preprocess"
+        else n
+    )
+    if (
+        target.startswith("npu:")
+        and dtype == "complex64"
+        and n >= 512
+        and kernel in {"r2c_packed_postprocess", "c2r_packed_preprocess"}
+        and os.getenv("FLAGFFT_NPU_PAIRED_REAL_BOUNDARY", "0") == "1"
+    ):
+        grid_columns = (
+            n // 4
+            + 1
+            - int(_npu_packed_boundary_direct_midpoint(n, True, elements_per_program))
+        )
         elements_per_program *= _npu_packed_boundary_groups(n, True)
-    column_block=256
-    if kernel in {"r2c_packed_postprocess","c2r_packed_preprocess"}:
-        from .kernels_real import packed_real_boundary_block, _packed_layout
-        width=n//2 + (1 if kernel=="r2c_packed_postprocess" else 0)
-        column_block,_=_packed_layout(width,packed_real_boundary_block(n,dtype))
+    column_block = 256
+    if kernel in {"r2c_packed_postprocess", "c2r_packed_preprocess"}:
+        from .kernels_real import _packed_layout, packed_real_boundary_block
+
+        width = n // 2 + (1 if kernel == "r2c_packed_postprocess" else 0)
+        column_block, _ = _packed_layout(width, packed_real_boundary_block(n, dtype))
     metadata = {
         "module_path": str(module_path),
         "kernel_name": kernel_name,
@@ -660,14 +711,21 @@ def _emit_r2c_pointwise_jit_kernel(
         "block": column_block,
         "grid_x_override": (
             (grid_columns + elements_per_program - 1) // elements_per_program
-            if kernel in {"real_to_complex", "r2c_half_pack",
-                          "compact_to_hermitian_full", "complex_to_real"}
+            if kernel
+            in {
+                "real_to_complex",
+                "r2c_half_pack",
+                "compact_to_hermitian_full",
+                "complex_to_real",
+            }
             or (target.startswith("npu:") and dtype == "complex64" and n >= 512)
             else 0
         ),
         "rows_per_block": int(rows_per_block),
     }
-    write_text_atomic(out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True)
+    )
     return metadata
 
 
@@ -675,10 +733,14 @@ def _scoped_maca_tail(fn):
     @wraps(fn)
     def scoped(**kwargs):
         with maca_tail_kernel_scope(
-            kwargs["kernel"], kwargs["length"], kwargs["dtype"],
-            kwargs["four_step_n1"], kwargs["four_step_n2"],
+            kwargs["kernel"],
+            kwargs["length"],
+            kwargs["dtype"],
+            kwargs["four_step_n1"],
+            kwargs["four_step_n2"],
         ):
             return fn(**kwargs)
+
     return scoped
 
 
@@ -703,8 +765,11 @@ def emit_jit_kernel(
     hcu_full_smem: bool = False,
     out_dir: Path,
 ) -> dict[str, Any]:
-    if (kernel == "leaf_packed_r2c" and _ix_backend_active()
-            and os.getenv("FLAGFFT_IX_3D_PACKED_R2C") == "1"):
+    if (
+        kernel == "leaf_packed_r2c"
+        and _ix_backend_active()
+        and os.getenv("FLAGFFT_IX_3D_PACKED_R2C") == "1"
+    ):
         # Each JIT source process emits one kernel.  Keep the portable
         # exchange required by this packed boundary local to that process.
         os.environ["FLAGFFT_IX_PORTABLE_LEAF"] = "1"
@@ -754,8 +819,12 @@ def emit_jit_kernel(
             raise ValueError("a Stockham stage needs a radix and optional span/block")
         stockham_block = factors[2] if len(factors) == 3 else 128
         kernel_name, kernel_source = build_stockham_stage(
-            length, factors[0], direction, dtype, factors[1] if len(factors) >= 2 else 0,
-            stockham_block
+            length,
+            factors[0],
+            direction,
+            dtype,
+            factors[1] if len(factors) >= 2 else 0,
+            stockham_block,
         )
         n1 = n2 = 0
     elif spec.family == DIRECT_DFT:
@@ -806,6 +875,7 @@ def emit_jit_kernel(
         module_name = f"flagfft_jit_{kernel_name}"
     if kernel_name.startswith("ix_warp256_"):
         from .target import ix_warp_fft_pack
+
         module_name += f"_warp{ix_warp_fft_pack()}"
     if permutation_span:
         module_name += f"_s{permutation_span}"
@@ -855,7 +925,11 @@ def emit_jit_kernel(
         metadata["permutation_batch"] = permutation_batch
     if spec.family == STOCKHAM:
         metadata["butterflies_per_block"] = stockham_block
-    if kernel in {"direct_dft_cube", "direct_dft_cube_strided", "direct_dft_cube_transposed"}:
+    if kernel in {
+        "direct_dft_cube",
+        "direct_dft_cube_strided",
+        "direct_dft_cube_transposed",
+    }:
         metadata["batch_per_block"] = 16
     if kernel in {"direct_dft", "direct_dft_r2c", "direct_dft_c2r"}:
         metadata["batch_per_block"] = direct_dft_batch_tile(length, dtype=dtype)
@@ -864,7 +938,9 @@ def emit_jit_kernel(
     if kernel in {"direct_dft_cube_2d_row", "direct_dft_cube_2d_col"}:
         metadata["batch_per_block"] = 16
         metadata["grid_y_override"] = 4
-    write_text_atomic(out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True)
+    )
     return metadata
 
 
@@ -877,35 +953,60 @@ def _emit_tiled_transpose_jit_kernel(
     out_dir: Path,
     npu_vector_transpose: bool = False,
 ) -> dict[str, Any]:
-    cuda_mode = os.environ.get("FLAGFFT_CUDA_2D_TRANSPOSE", "auto") if _declared_backend() == "cuda" else "auto"
-    hcu_mode = os.environ.get("FLAGFFT_HCU_2D_TRANSPOSE", "auto") if _hcu_backend_active() else "auto"
+    cuda_mode = (
+        os.environ.get("FLAGFFT_CUDA_2D_TRANSPOSE", "auto")
+        if _declared_backend() == "cuda"
+        else "auto"
+    )
+    hcu_mode = (
+        os.environ.get("FLAGFFT_HCU_2D_TRANSPOSE", "auto")
+        if _hcu_backend_active()
+        else "auto"
+    )
     if hcu_mode not in {"auto", "register", "scalar", "coalesced"}:
-        raise ValueError("FLAGFFT_HCU_2D_TRANSPOSE must be auto, register, scalar or coalesced")
+        raise ValueError(
+            "FLAGFFT_HCU_2D_TRANSPOSE must be auto, register, scalar or coalesced"
+        )
     if cuda_mode not in {"auto", "register", "scalar", "packed"}:
-        raise ValueError("FLAGFFT_CUDA_2D_TRANSPOSE must be auto, register, scalar or packed")
+        raise ValueError(
+            "FLAGFFT_CUDA_2D_TRANSPOSE must be auto, register, scalar or packed"
+        )
     if cuda_mode == "packed" and dtype != "complex64":
         raise ValueError("CUDA packed 2D transpose requires complex64")
     if npu_vector_transpose:
         if not _npu_backend_active() or dtype != "complex64":
             raise ValueError("NPU vector transpose requires NPU complex64")
         from .kernels_npu_transpose2d import build_npu_table_transpose2d_source
-        kernel_name, kernel_source, arg_names, npu_programs = build_npu_table_transpose2d_source(
-            n0, n1, tile_size
-        )
+
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            npu_programs,
+        ) = build_npu_table_transpose2d_source(n0, n1, tile_size)
     elif (
-        cuda_mode == "packed" or (hcu_mode == "coalesced" and dtype == "complex64")
-        or ((_maca_backend_active() or _ix_backend_active())
+        cuda_mode == "packed"
+        or (hcu_mode == "coalesced" and dtype == "complex64")
+        or (
+            (_maca_backend_active() or _ix_backend_active())
             and dtype == "complex64"
-            and _maca_knob("2D_TRANSPOSE") == "packed")
+            and _maca_knob("2D_TRANSPOSE") == "packed"
+        )
     ):
         kernel_name, kernel_source, arg_names = _build_packed_transpose_kernel_source(
             n0, n1, tile_size
         )
     else:
         kernel_name, kernel_source, arg_names = _build_tiled_transpose_kernel_source(
-            n0, n1, dtype, tile_size,
-            register_transpose={"register": True, "scalar": False, "coalesced": True}.get(
-                hcu_mode if _hcu_backend_active() else cuda_mode),
+            n0,
+            n1,
+            dtype,
+            tile_size,
+            register_transpose={
+                "register": True,
+                "scalar": False,
+                "coalesced": True,
+            }.get(hcu_mode if _hcu_backend_active() else cuda_mode),
         )
     suffix = _dtype_suffix(dtype)
     module_name = f"flagfft_jit_tiled_transpose_n{n0}_{n1}_{suffix}"
@@ -931,7 +1032,9 @@ def _emit_tiled_transpose_jit_kernel(
         metadata["grid_x_override"] = npu_programs
         metadata["grid_y_override"] = 1
         metadata["npu_table_transpose"] = True
-    write_text_atomic(out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True)
+    )
     return metadata
 
 
@@ -979,7 +1082,14 @@ def _emit_tiled_transpose3d_jit_kernel(
         if _declared_backend() == "cuda" and dtype == "complex128"
         else "v1"
     )
-    if cuda_fp64_mode not in {"v1", "tile16", "tile32", "tile64", "tile16vec", "tile32vec"}:
+    if cuda_fp64_mode not in {
+        "v1",
+        "tile16",
+        "tile32",
+        "tile64",
+        "tile16vec",
+        "tile32vec",
+    }:
         raise ValueError(
             "FLAGFFT_CUDA_3D_FP64_TRANSPOSE must be v1, tile16, tile32, tile64, tile16vec or tile32vec"
         )
@@ -1000,8 +1110,16 @@ def _emit_tiled_transpose3d_jit_kernel(
     else:
         maca_mode = "tile32"
     if maca_mode not in {
-        "tile16", "tile32", "tile64", "pair16", "pair32", "pair64", "pair64x16",
-        "pair16rg2", "pair16sg2rg2", "v1",
+        "tile16",
+        "tile32",
+        "tile64",
+        "pair16",
+        "pair32",
+        "pair64",
+        "pair64x16",
+        "pair16rg2",
+        "pair16sg2rg2",
+        "v1",
     }:
         raise ValueError(
             "FLAGFFT_MACA_TRANSPOSE3D must be tile16, tile32, tile64, pair16, "
@@ -1009,8 +1127,7 @@ def _emit_tiled_transpose3d_jit_kernel(
         )
     if maca_mode == "pair16sg2rg2" and (
         dtype != "complex64"
-        or tuple(sorted((n0, n1, n2)))
-        not in {(64, 128, 2048), (256, 256, 256)}
+        or tuple(sorted((n0, n1, n2))) not in {(64, 128, 2048), (256, 256, 256)}
     ):
         # The experimental row/slice-group kernel is only validated for
         # these FP32 shapes. An all-suite environment must leave every other
@@ -1030,7 +1147,9 @@ def _emit_tiled_transpose3d_jit_kernel(
         and os.environ.get("FLAGFFT_MACA_TRANSPOSE3D_WARPS") == "16"
     )
     maca_warps = (
-        os.environ.get("FLAGFFT_MACA_TRANSPOSE3D_WARPS", "8" if dtype == "complex64" else "4")
+        os.environ.get(
+            "FLAGFFT_MACA_TRANSPOSE3D_WARPS", "8" if dtype == "complex64" else "4"
+        )
         if _declared_backend() == "maca"
         else "4"
     )
@@ -1041,13 +1160,14 @@ def _emit_tiled_transpose3d_jit_kernel(
         maca_mode = "pair16"
         maca_warps = "8" if dtype == "complex64" else "4"
     if maca_warps not in {"2", "4", "8", "16"}:
-        raise ValueError("FLAGFFT_MACA_TRANSPOSE3D_WARPS must be 2, 4, 8 or the scoped pair64 cube value 16")
+        raise ValueError(
+            "FLAGFFT_MACA_TRANSPOSE3D_WARPS must be 2, 4, 8 or the scoped pair64 cube value 16"
+        )
     traversal_default = "col"
     if (
         _declared_backend() == "maca"
         and dtype == "complex64"
-        and tuple(sorted((n0, n1, n2)))
-        in {(64, 128, 2048), (256, 256, 256)}
+        and tuple(sorted((n0, n1, n2))) in {(64, 128, 2048), (256, 256, 256)}
     ):
         traversal_default = "row"
     maca_traversal = (
@@ -1065,7 +1185,8 @@ def _emit_tiled_transpose3d_jit_kernel(
             and maca_mode == "pair16"
             and maca_warps == "8"
             and maca_traversal == "row"
-            and tuple(sorted((n0, n1, n2))) in {
+            and tuple(sorted((n0, n1, n2)))
+            in {
                 (64, 128, 2048),
                 (256, 256, 256),
             }
@@ -1091,7 +1212,9 @@ def _emit_tiled_transpose3d_jit_kernel(
         else "v1"
     )
     if fp64_mode not in {"tile16", "tile32", "tile64", "tile16vec", "tile32vec", "v1"}:
-        raise ValueError("FLAGFFT_MACA_TRANSPOSE3D_FP64 must be tile16, tile32, tile64, tile16vec, tile32vec or v1")
+        raise ValueError(
+            "FLAGFFT_MACA_TRANSPOSE3D_FP64 must be tile16, tile32, tile64, tile16vec, tile32vec or v1"
+        )
     if maca_mode == "pair64x16" and _portable_transpose3d_supported():
         if dtype != "complex64" or maca_warps != "16" or maca_traversal != "row":
             raise ValueError("pair64x16 requires complex64, 16 warps and row traversal")
@@ -1103,7 +1226,13 @@ def _emit_tiled_transpose3d_jit_kernel(
             arg_names,
             grid_x,
         ) = _build_tiled_transpose3d_tile_kernel_source(
-            n0, n1, n2, order, dtype, tile=(64, 16), pair=True,
+            n0,
+            n1,
+            n2,
+            order,
+            dtype,
+            tile=(64, 16),
+            pair=True,
             tile_traversal=maca_traversal,
         )
     elif maca_mode == "pair16rg2" and _portable_transpose3d_supported():
@@ -1117,7 +1246,12 @@ def _emit_tiled_transpose3d_jit_kernel(
             arg_names,
             grid_x,
         ) = _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
-            n0, n1, n2, order, tile=16, slice_group=1,
+            n0,
+            n1,
+            n2,
+            order,
+            tile=16,
+            slice_group=1,
             row_group=2,
             tile_traversal=maca_traversal,
         )
@@ -1130,31 +1264,52 @@ def _emit_tiled_transpose3d_jit_kernel(
             (64, 128, 2048),
             (256, 256, 256),
         }:
-            raise ValueError("pair16sg2rg2 is only screened for the MACA cube and long shapes")
+            raise ValueError(
+                "pair16sg2rg2 is only screened for the MACA cube and long shapes"
+            )
         (
             kernel_name,
             kernel_source,
             arg_names,
             grid_x,
         ) = _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
-            n0, n1, n2, order, tile=16, slice_group=2,
+            n0,
+            n1,
+            n2,
+            order,
+            tile=16,
+            slice_group=2,
             row_group=2,
             tile_traversal=maca_traversal,
         )
-    elif (_hcu_backend_active()
-          and os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_MODE", "auto") in {"flat", "resource"}
-          and order in {"201", "120"}):
+    elif (
+        _hcu_backend_active()
+        and os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_MODE", "auto") in {"flat", "resource"}
+        and order in {"201", "120"}
+    ):
         # Rotating an outer axis is a single matrix transpose after merging
         # the two adjacent axes. Keep tiles contiguous across slice boundaries.
-        rows, cols = ((n0 * n1, n2) if order == "201" else (n0, n1 * n2))
-        (kernel_name, kernel_source, arg_names, grid_x) = _build_tiled_transpose3d_tile_kernel_source(
-            1, rows, cols, "021", dtype,
+        rows, cols = (n0 * n1, n2) if order == "201" else (n0, n1 * n2)
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            grid_x,
+        ) = _build_tiled_transpose3d_tile_kernel_source(
+            1,
+            rows,
+            cols,
+            "021",
+            dtype,
             tile=32 if dtype == "complex64" else 16,
         )
-    elif (_hcu_backend_active()
-          and (os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_MODE", "auto") == "packed"
-               or (os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_MODE", "auto") == "resource"
-                   and os.getenv("FLAGFFT_HCU_TRANSPOSE_COMPACT", "0") == "1"))):
+    elif _hcu_backend_active() and (
+        os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_MODE", "auto") == "packed"
+        or (
+            os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_MODE", "auto") == "resource"
+            and os.getenv("FLAGFFT_HCU_TRANSPOSE_COMPACT", "0") == "1"
+        )
+    ):
         tile_setting = os.getenv("FLAGFFT_HCU_3D_TRANSPOSE_TILE", "auto")
         if tile_setting == "resource":
             capacity = (current_profile().max_dynamic_shared_memory or 65536) // 2
@@ -1164,16 +1319,36 @@ def _emit_tiled_transpose3d_jit_kernel(
                 tile *= 2
         else:
             tile = 32 if tile_setting == "auto" else int(tile_setting)
-        (kernel_name, kernel_source, arg_names, grid_x) = _build_tiled_transpose3d_tile_kernel_source(
-            n0, n1, n2, order, dtype, tile=tile,
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            grid_x,
+        ) = _build_tiled_transpose3d_tile_kernel_source(
+            n0,
+            n1,
+            n2,
+            order,
+            dtype,
+            tile=tile,
             packed_complex=dtype == "complex64",
             component_pair=dtype == "complex128",
         )
     elif cuda_fp64_mode != "v1":
         # CUDA's FP64 fallback gathers strided source values. Screen the
         # portable tile that coalesces both sides, independently of FP32 PTX.
-        (kernel_name, kernel_source, arg_names, grid_x) = _build_tiled_transpose3d_tile_kernel_source(
-            n0, n1, n2, order, dtype, tile=int(cuda_fp64_mode[4:6]),
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            grid_x,
+        ) = _build_tiled_transpose3d_tile_kernel_source(
+            n0,
+            n1,
+            n2,
+            order,
+            dtype,
+            tile=int(cuda_fp64_mode[4:6]),
             vec_store=cuda_fp64_mode.endswith("vec"),
         )
     elif dtype == "complex64" and _transpose3d_v2_supported():
@@ -1184,33 +1359,70 @@ def _emit_tiled_transpose3d_jit_kernel(
             grid_x,
         ) = _build_tiled_transpose3d_v2_kernel_source(n0, n1, n2, order, dtype, tile=16)
     elif maca_grouped_slice_tile and _portable_transpose3d_supported():
-        (kernel_name, kernel_source, arg_names, grid_x) = _build_tiled_transpose3d_pair_slice_group_kernel_source(
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            grid_x,
+        ) = _build_tiled_transpose3d_pair_slice_group_kernel_source(
             n0, n1, n2, order, tile=16, slice_group=2, tile_traversal=maca_traversal
         )
-    elif dtype == "complex64" and _declared_backend() == "maca" and _portable_transpose3d_supported() and maca_mode != "v1":
-        (kernel_name, kernel_source, arg_names, grid_x) = _build_tiled_transpose3d_tile_kernel_source(
-            n0, n1, n2, order, dtype, tile=int(maca_mode[4:]), pair=maca_mode.startswith("pair"),
-            tile_traversal=maca_traversal
+    elif (
+        dtype == "complex64"
+        and _declared_backend() == "maca"
+        and _portable_transpose3d_supported()
+        and maca_mode != "v1"
+    ):
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            grid_x,
+        ) = _build_tiled_transpose3d_tile_kernel_source(
+            n0,
+            n1,
+            n2,
+            order,
+            dtype,
+            tile=int(maca_mode[4:]),
+            pair=maca_mode.startswith("pair"),
+            tile_traversal=maca_traversal,
         )
     elif dtype == "complex128" and _declared_backend() == "maca" and fp64_mode != "v1":
-        (kernel_name, kernel_source, arg_names, grid_x) = _build_tiled_transpose3d_tile_kernel_source(
-            n0, n1, n2, order, dtype, tile=int(fp64_mode[4:6]),
-            vec_store=fp64_mode.endswith("vec"), tile_traversal=maca_traversal
+        (
+            kernel_name,
+            kernel_source,
+            arg_names,
+            grid_x,
+        ) = _build_tiled_transpose3d_tile_kernel_source(
+            n0,
+            n1,
+            n2,
+            order,
+            dtype,
+            tile=int(fp64_mode[4:6]),
+            vec_store=fp64_mode.endswith("vec"),
+            tile_traversal=maca_traversal,
         )
-    elif _declared_backend() != "maca" and _portable_transpose3d_supported() and (
-        dtype == "complex64"
-        or (
-            dtype == "complex128"
-            and _hcu_backend_active()
-            and (
-                os.getenv("FLAGFFT_HCU_3D_FP64_TILE", "auto") == "1"
-                or (
-                    os.getenv("FLAGFFT_HCU_3D_FP64_TILE", "auto") == "auto"
-                    and (n0, n1, n2, order) in {
-                        (256, 256, 129, "021"),
-                        (16, 64, 997, "210"),
-                        (16, 33, 997, "210"),
-                    }
+    elif (
+        _declared_backend() != "maca"
+        and _portable_transpose3d_supported()
+        and (
+            dtype == "complex64"
+            or (
+                dtype == "complex128"
+                and _hcu_backend_active()
+                and (
+                    os.getenv("FLAGFFT_HCU_3D_FP64_TILE", "auto") == "1"
+                    or (
+                        os.getenv("FLAGFFT_HCU_3D_FP64_TILE", "auto") == "auto"
+                        and (n0, n1, n2, order)
+                        in {
+                            (256, 256, 129, "021"),
+                            (16, 64, 997, "210"),
+                            (16, 33, 997, "210"),
+                        }
+                    )
                 )
             )
         )
@@ -1312,8 +1524,14 @@ def _emit_tiled_transpose3d_jit_kernel(
                 arg_names,
                 grid_x,
             ) = _build_tiled_transpose3d_tile_kernel_source(
-                n0, n1, n2, order, dtype, tile=tile,
-                packed_complex=packed_complex, pair_store=pair_store,
+                n0,
+                n1,
+                n2,
+                order,
+                dtype,
+                tile=tile,
+                packed_complex=packed_complex,
+                pair_store=pair_store,
             )
     else:
         kernel_name, kernel_source, arg_names = _build_tiled_transpose3d_kernel_source(
@@ -1328,7 +1546,9 @@ def _emit_tiled_transpose3d_jit_kernel(
             f"def {kernel_name}(", f"def {kernel_name_with_warps}(", 1
         )
         kernel_name = kernel_name_with_warps
-    module_name = f"flagfft_jit_transpose3d_{order}_n{n0}_{n1}_{n2}_{suffix}{warp_suffix}"
+    module_name = (
+        f"flagfft_jit_transpose3d_{order}_n{n0}_{n1}_{n2}_{suffix}{warp_suffix}"
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     module_path = out_dir / f"{module_name}.py"
     write_text_atomic(module_path, _module_source(kernel_source))
@@ -1336,7 +1556,9 @@ def _emit_tiled_transpose3d_jit_kernel(
         "module_path": str(module_path),
         "kernel_name": kernel_name,
         "signature": _signature(arg_names, dtype),
-        "num_warps": int(maca_warps) if _declared_backend() == "maca" else transpose_warps,
+        "num_warps": int(maca_warps)
+        if _declared_backend() == "maca"
+        else transpose_warps,
         "num_stages": 1,
         "batch_per_block": 1,
         "arg_names": arg_names,
@@ -1348,7 +1570,9 @@ def _emit_tiled_transpose3d_jit_kernel(
         "transpose3d_order": order,
         "grid_x_override": int(grid_x),
     }
-    write_text_atomic(out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        out_dir / f"{module_name}.json", json.dumps(metadata, sort_keys=True)
+    )
     return metadata
 
 

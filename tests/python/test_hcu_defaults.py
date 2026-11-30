@@ -1,14 +1,13 @@
 """Native CPU checks for BW1000 default policy, isolation and profile equivalence."""
-from pathlib import Path
 import os
 import re
 import shutil
 import subprocess
+from pathlib import Path
 
 import pytest
 
-
-PROGRAM = r'''
+PROGRAM = r"""
 #include "flagfft/performance_defaults.hpp"
 #include <cassert>
 #include <future>
@@ -95,13 +94,16 @@ int main(int argc, char **argv) {
   assert(!hcu_performance_defaults_active && !npu_performance_defaults_active);
   std::cout << "ok\n";
 }
-'''
+"""
 
 
 def clean_environment():
-    return {k: v for k, v in os.environ.items()
-            if not k.startswith(("FLAGFFT_HCU_", "FLAGFFT_NPU_"))
-            and k not in {"FLAGFFT_TUNE_DISABLE", "FLAGFFT_NUMPY_CAPTURE_FULL_BATCH"}}
+    return {
+        k: v
+        for k, v in os.environ.items()
+        if not k.startswith(("FLAGFFT_HCU_", "FLAGFFT_NPU_"))
+        and k not in {"FLAGFFT_TUNE_DISABLE", "FLAGFFT_NUMPY_CAPTURE_FULL_BATCH"}
+    }
 
 
 @pytest.fixture(scope="module")
@@ -113,35 +115,75 @@ def native_probe(tmp_path_factory):
     temp = tmp_path_factory.mktemp("hcu-defaults")
     source, binary = temp / "probe.cpp", temp / "probe"
     source.write_text(PROGRAM)
-    subprocess.run([compiler, "-std=c++17", "-pthread", "-I", str(root / "src/utils/include"),
-                    str(source), "-o", str(binary)], check=True, capture_output=True, text=True)
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-pthread",
+            "-I",
+            str(root / "src/utils/include"),
+            str(source),
+            "-o",
+            str(binary),
+        ],
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     return binary
 
 
-@pytest.mark.parametrize("mode,overrides", [
-    ("defaults", {}),
-    ("override", {"FLAGFFT_HCU_DENSE_WAVE": "0", "FLAGFFT_HCU_PLAN_GRAPH": "0",
-                  "FLAGFFT_HCU_WAVE_SCALAR_BUDGET": "32", "FLAGFFT_TUNE_DISABLE": "0",
-                  "FLAGFFT_HCU_CUSTOM_EXPERIMENT": "custom"}),
-    ("rollback", {"FLAGFFT_HCU_OPTIMIZED_DEFAULTS": "0"}),
-    ("rollback", {"FLAGFFT_HCU_OPTIMIZED_DEFAULTS": "0", "FLAGFFT_HCU_DENSE_WAVE": "packed"}),
-    ("invalid", {"FLAGFFT_HCU_OPTIMIZED_DEFAULTS": "invalid"}),
-])
+@pytest.mark.parametrize(
+    "mode,overrides",
+    [
+        ("defaults", {}),
+        (
+            "override",
+            {
+                "FLAGFFT_HCU_DENSE_WAVE": "0",
+                "FLAGFFT_HCU_PLAN_GRAPH": "0",
+                "FLAGFFT_HCU_WAVE_SCALAR_BUDGET": "32",
+                "FLAGFFT_TUNE_DISABLE": "0",
+                "FLAGFFT_HCU_CUSTOM_EXPERIMENT": "custom",
+            },
+        ),
+        ("rollback", {"FLAGFFT_HCU_OPTIMIZED_DEFAULTS": "0"}),
+        (
+            "rollback",
+            {"FLAGFFT_HCU_OPTIMIZED_DEFAULTS": "0", "FLAGFFT_HCU_DENSE_WAVE": "packed"},
+        ),
+        ("invalid", {"FLAGFFT_HCU_OPTIMIZED_DEFAULTS": "invalid"}),
+    ],
+)
 def test_native_defaults(native_probe, mode, overrides):
-    result = subprocess.run([str(native_probe), mode], env=clean_environment() | overrides,
-                            check=True, capture_output=True, text=True)
+    result = subprocess.run(
+        [str(native_probe), mode],
+        env=clean_environment() | overrides,
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     assert result.stdout.strip() == "ok"
 
 
 def test_automatic_defaults_match_explicit_qualified_profile(native_probe):
     root = Path(__file__).resolve().parents[2]
-    profile = dict(re.findall(r"^export (FLAGFFT_(?:HCU_\w+|TUNE_DISABLE))=(\S+)$",
-                             (root / "conf/hcu_bw1000.sh").read_text(), re.M))
+    profile = dict(
+        re.findall(
+            r"^export (FLAGFFT_(?:HCU_\w+|TUNE_DISABLE))=(\S+)$",
+            (root / "conf/hcu_bw1000.sh").read_text(),
+            re.M,
+        )
+    )
 
     def identity(overrides):
-        return subprocess.run([str(native_probe), "identity"],
-                              env=clean_environment() | overrides,
-                              check=True, capture_output=True, text=True).stdout.strip()
+        return subprocess.run(
+            [str(native_probe), "identity"],
+            env=clean_environment() | overrides,
+            check=True,
+            capture_output=True,
+            text=True,
+        ).stdout.strip()
 
     automatic = identity({})
     # Disabling automatic defaults makes this comparison independent of them.
@@ -153,7 +195,7 @@ def test_automatic_defaults_match_explicit_qualified_profile(native_probe):
     assert identity({"FLAGFFT_HCU_PLAN_GRAPH": "0"}) != automatic
 
 
-PLANNER_PROGRAM = r'''
+PLANNER_PROGRAM = r"""
 #include "flagfft/core.hpp"
 #include <cassert>
 #include <iostream>
@@ -203,7 +245,7 @@ int main() {
   assert(changes > 0);
   std::cout << "planner ok\n";
 }
-'''
+"""
 
 
 def test_real_planner_matches_profile_and_invalidates_cached_policy(tmp_path):
@@ -218,8 +260,15 @@ def test_real_planner_matches_profile_and_invalidates_cached_policy(tmp_path):
     command = [compiler, "-std=c++20", "-O0"]
     for include in ["include", "src", "src/utils/include"]:
         command.extend(["-I", str(root / include)])
-    command.extend([str(source), *(str(root / p) for p in PLANNER_SOURCES), "-o", str(binary)])
+    command.extend(
+        [str(source), *(str(root / p) for p in PLANNER_SOURCES), "-o", str(binary)]
+    )
     subprocess.run(command, check=True, capture_output=True, text=True)
-    result = subprocess.run([str(binary)], env=clean_environment(), check=True,
-                            capture_output=True, text=True)
+    result = subprocess.run(
+        [str(binary)],
+        env=clean_environment(),
+        check=True,
+        capture_output=True,
+        text=True,
+    )
     assert result.stdout.strip() == "planner ok"

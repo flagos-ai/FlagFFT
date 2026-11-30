@@ -44,8 +44,12 @@ class RefPlanHandle {
     direction_ = direction;
     batch_ = batch;
   }
-  int direction() const noexcept { return direction_; }
-  int batch() const noexcept { return batch_; }
+  int direction() const noexcept {
+    return direction_;
+  }
+  int batch() const noexcept {
+    return batch_;
+  }
 
  private:
   std::uintptr_t impl_;

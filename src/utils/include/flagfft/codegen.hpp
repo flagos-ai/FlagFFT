@@ -20,8 +20,8 @@
 #include <string>
 
 #include "adaptor/adaptor.h"
-#include "flagfft/plan.hpp"
 #include "flagfft/performance_defaults.hpp"
+#include "flagfft/plan.hpp"
 
 namespace flagfft {
 
@@ -34,27 +34,23 @@ inline bool npu_portable_leaf_enabled(const FFTRequest &request) {
   };
   const char *leaf3d = performance_env("FLAGFFT_NPU_3D_LEAF");
   return request.device_type == "npu" &&
-      (request.origin_rank == 2 ||
-       (request.origin_rank == 3 && (leaf3d == nullptr || std::string(leaf3d) == "1")) ||
-       enabled("FLAGFFT_NPU_FOURSTEP_LEAF") ||
-       performance_env("FLAGFFT_NPU_PORTABLE_LEAF_MAX") != nullptr);
+         (request.origin_rank == 2 ||
+          (request.origin_rank == 3 && (leaf3d == nullptr || std::string(leaf3d) == "1")) ||
+          enabled("FLAGFFT_NPU_FOURSTEP_LEAF") ||
+          performance_env("FLAGFFT_NPU_PORTABLE_LEAF_MAX") != nullptr);
 }
 
 // The 2D real-row path is intentionally a narrow MACA policy.  Keep
 // the predicate inline so planner-only CPU tests can exercise the contract
 // without constructing a device-backed TritonCompiler.
-inline bool maca_2d_real_rows_enabled(const FFTRequest &request,
-                                      int64_t batch,
-                                      int64_t n0,
-                                      int64_t n1,
-                                      bool default_enabled = false) {
+inline bool maca_2d_real_rows_enabled(
+    const FFTRequest &request, int64_t batch, int64_t n0, int64_t n1, bool default_enabled = false) {
   const char *setting = std::getenv("FLAGFFT_MACA_2D_REAL_ROWS");
   const bool enabled = setting == nullptr ? default_enabled : std::string(setting) == "1";
-  return enabled && request.device_type == "maca" &&
-         request.raw_dim == 2 && request.batch == 1 && batch == 1 &&
-         request.input_dtype == "complex64" && request.output_dtype == "complex64" &&
-         request.input_layout == "contiguous" && !request.requires_contiguous_copy && n0 > 256 &&
-         n1 > 1 && (n1 % 2) == 0;
+  return enabled && request.device_type == "maca" && request.raw_dim == 2 && request.batch == 1 &&
+         batch == 1 && request.input_dtype == "complex64" && request.output_dtype == "complex64" &&
+         request.input_layout == "contiguous" && !request.requires_contiguous_copy && n0 > 256 && n1 > 1 &&
+         (n1 % 2) == 0;
 }
 
 // In the RC schedule retain the existing batched policy for small mixed leaves.
@@ -67,8 +63,7 @@ inline bool maca_2d_rc_preserve_batched_row(const PlanNodePtr &node) {
   const auto small_mixed_leaf = [](const PlanNodePtr &child) {
     const auto leaf = std::dynamic_pointer_cast<LeafPlanNode>(child);
     return leaf != nullptr && leaf->length > 1 && leaf->length <= 256 &&
-           (leaf->length & (leaf->length - 1)) != 0 && leaf->lanes == 1 &&
-           leaf->factors.size() > 1;
+           (leaf->length & (leaf->length - 1)) != 0 && leaf->lanes == 1 && leaf->factors.size() > 1;
   };
   return small_mixed_leaf(four_step->row_plan) && small_mixed_leaf(four_step->col_plan);
 }
@@ -136,7 +131,7 @@ struct JitKernel {
   bool npu_single_buffer = false;
   void *jit_function = nullptr;
   std::shared_ptr<void> direct_launch;
-  std::atomic<bool> compiled{false};
+  std::atomic<bool> compiled {false};
   std::mutex mutex;
 };
 
@@ -172,7 +167,9 @@ struct CompiledRawNode {
                                 adaptor::DevicePtr output,
                                 const RawExecutionContext &context) const = 0;
   virtual std::string describe() const = 0;
-  virtual bool is_single_kernel() const { return false; }
+  virtual bool is_single_kernel() const {
+    return false;
+  }
 };
 
 // A fused axis permutation is defined within one ND transform. Reuse its
@@ -180,9 +177,12 @@ struct CompiledRawNode {
 // into the permutation's row index.
 struct CompiledRawPerBatchNode final : CompiledRawNode {
   CompiledRawPerBatchNode(std::shared_ptr<CompiledRawNode> inner,
-                         int64_t input_elements, int64_t output_elements,
-                         int64_t input_element_bytes, int64_t output_element_bytes);
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
+                          int64_t input_elements,
+                          int64_t output_elements,
+                          int64_t input_element_bytes,
+                          int64_t output_element_bytes);
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
   std::shared_ptr<CompiledRawNode> inner;
@@ -225,7 +225,9 @@ struct CompiledRawLeafNode final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t length;
   std::shared_ptr<JitKernel> kernel;
@@ -235,12 +237,17 @@ struct CompiledRawLeafNode final : CompiledRawNode {
 
 // Frequency tiles share a read-only input; aliased calls retain the leaf FFT.
 struct CompiledRawFrequencyDFTNode final : CompiledRawNode {
-  CompiledRawFrequencyDFTNode(int64_t length, std::shared_ptr<JitKernel> kernel,
-      DeviceAllocation weights, std::shared_ptr<CompiledRawNode> fallback);
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context) const override;
+  CompiledRawFrequencyDFTNode(int64_t length,
+                              std::shared_ptr<JitKernel> kernel,
+                              DeviceAllocation weights,
+                              std::shared_ptr<CompiledRawNode> fallback);
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
   int64_t length;
   std::shared_ptr<JitKernel> kernel;
   DeviceAllocation weights;
@@ -288,7 +295,9 @@ struct CompiledRawNpuAivFFT64Node final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t stride;
   int64_t group_size;
@@ -312,7 +321,9 @@ struct CompiledRawNpuAivFFTSmallNode final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t length;
   int64_t stride;
@@ -335,7 +346,9 @@ struct CompiledRawNpuAivFFTNode final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t length;
   int64_t group_size;
@@ -359,7 +372,9 @@ struct CompiledRawNpuAivFFT256Node final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   std::shared_ptr<DeviceAllocation> indices;
   std::shared_ptr<DeviceAllocation> twiddles;
@@ -432,14 +447,17 @@ struct CompiledRawDirectDftNode final : CompiledRawNode {
                            std::shared_ptr<JitKernel> kernel,
                            std::vector<DeviceAllocation> tables,
                            DeviceAllocation input_copy,
-                           int real_mode = 0, int64_t scalar_bytes = 0,
+                           int real_mode = 0,
+                           int64_t scalar_bytes = 0,
                            std::string real_kind = "",
                            std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback = {});
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t length;
   std::shared_ptr<JitKernel> kernel;
@@ -546,16 +564,17 @@ struct CompiledRawBluesteinLeafNode final : CompiledRawNode {
 };
 
 struct CompiledRawBluesteinFullLeafNode final : CompiledRawNode {
-  CompiledRawBluesteinFullLeafNode(int64_t length,
-                                   int64_t conv_length,
-                                   std::shared_ptr<CompiledRawNode> fft,
-                                   std::shared_ptr<JitKernel> kernel,
-                                   std::vector<DeviceAllocation> tables,
-                                   DeviceAllocation chirp,
-                                   DeviceAllocation b_time,
-                                   DeviceAllocation b_fft_buf,
-                                   std::string real_kind = "",
-                                   std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback = {});
+  CompiledRawBluesteinFullLeafNode(
+      int64_t length,
+      int64_t conv_length,
+      std::shared_ptr<CompiledRawNode> fft,
+      std::shared_ptr<JitKernel> kernel,
+      std::vector<DeviceAllocation> tables,
+      DeviceAllocation chirp,
+      DeviceAllocation b_time,
+      DeviceAllocation b_fft_buf,
+      std::string real_kind = "",
+      std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback = {});
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
@@ -579,26 +598,27 @@ struct CompiledRawBluesteinFullLeafNode final : CompiledRawNode {
 };
 
 struct CompiledRawBluesteinFourStepNode final : CompiledRawNode {
-  CompiledRawBluesteinFourStepNode(int64_t length,
-                                   int64_t conv_length,
-                                   int64_t n1,
-                                   int64_t n2,
-                                   std::shared_ptr<CompiledRawNode> fft,
-                                   std::shared_ptr<JitKernel> prepare_row_kernel,
-                                   std::shared_ptr<JitKernel> first_col_kernel,
-                                   std::shared_ptr<JitKernel> pointwise_row_kernel,
-                                   std::shared_ptr<JitKernel> finish_col_kernel,
-                                   std::vector<DeviceAllocation> row_tables,
-                                   std::vector<DeviceAllocation> col_tables,
-                                   DeviceAllocation twiddle,
-                                   DeviceAllocation chirp,
-                                   DeviceAllocation b_time,
-                                   DeviceAllocation stage1,
-                                   DeviceAllocation work_buf,
-                                   DeviceAllocation b_fft_buf,
-                                   std::string real_kind = "",
-                                   std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback = {},
-                                   int64_t batch_chunk = 0);
+  CompiledRawBluesteinFourStepNode(
+      int64_t length,
+      int64_t conv_length,
+      int64_t n1,
+      int64_t n2,
+      std::shared_ptr<CompiledRawNode> fft,
+      std::shared_ptr<JitKernel> prepare_row_kernel,
+      std::shared_ptr<JitKernel> first_col_kernel,
+      std::shared_ptr<JitKernel> pointwise_row_kernel,
+      std::shared_ptr<JitKernel> finish_col_kernel,
+      std::vector<DeviceAllocation> row_tables,
+      std::vector<DeviceAllocation> col_tables,
+      DeviceAllocation twiddle,
+      DeviceAllocation chirp,
+      DeviceAllocation b_time,
+      DeviceAllocation stage1,
+      DeviceAllocation work_buf,
+      DeviceAllocation b_fft_buf,
+      std::string real_kind = "",
+      std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback = {},
+      int64_t batch_chunk = 0);
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
@@ -729,11 +749,17 @@ struct CompiledRawR2CNode final : CompiledRawNode {
 };
 
 struct CompiledRawRealPairNode final : CompiledRawNode {
-  CompiledRawRealPairNode(int64_t n, int64_t batch, bool inverse,
-      FFTRequest complex_request, std::shared_ptr<CompiledRawNode> fft,
-      std::shared_ptr<JitKernel> pack, std::shared_ptr<JitKernel> unpack,
-      DeviceAllocation work_input, DeviceAllocation work_output);
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
+  CompiledRawRealPairNode(int64_t n,
+                          int64_t batch,
+                          bool inverse,
+                          FFTRequest complex_request,
+                          std::shared_ptr<CompiledRawNode> fft,
+                          std::shared_ptr<JitKernel> pack,
+                          std::shared_ptr<JitKernel> unpack,
+                          DeviceAllocation work_input,
+                          DeviceAllocation work_output);
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
   int64_t n;
@@ -781,7 +807,9 @@ struct CompiledRawR2CLeafNode final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t length;
   std::shared_ptr<JitKernel> kernel;
@@ -922,7 +950,9 @@ struct CompiledRawC2RLeafNode final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t length;
   std::shared_ptr<JitKernel> kernel;
@@ -1058,7 +1088,9 @@ struct CompiledRaw2DFusedNode final : CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   int64_t n0;
   int64_t n1;
@@ -1331,13 +1363,18 @@ struct CompiledRawVectorDIFNode final : CompiledRawNode {
     DeviceAllocation weights;
     int64_t grid_x, grid_y;
     bool transpose;
-    int64_t batch_pack=1;
+    int64_t batch_pack = 1;
   };
-  CompiledRawVectorDIFNode(int64_t length, int64_t max_batch,
-      std::vector<Pass> passes, DeviceAllocation first, DeviceAllocation second,
-      int64_t workspace_length = 0, std::vector<int64_t> factors = {});
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context) const override;
+  CompiledRawVectorDIFNode(int64_t length,
+                           int64_t max_batch,
+                           std::vector<Pass> passes,
+                           DeviceAllocation first,
+                           DeviceAllocation second,
+                           int64_t workspace_length = 0,
+                           std::vector<int64_t> factors = {});
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &context) const override;
   std::string describe() const override;
   int64_t length, max_batch, workspace_length;
   std::vector<Pass> passes;
@@ -1346,55 +1383,81 @@ struct CompiledRawVectorDIFNode final : CompiledRawNode {
 };
 
 struct CompiledRawMatrixFourStepNode final : CompiledRawNode {
-  CompiledRawMatrixFourStepNode(int64_t n1, int64_t n2, int64_t max_batch,
-      std::vector<std::shared_ptr<JitKernel>> kernels,
-      std::vector<DeviceAllocation> tables, std::vector<DeviceAllocation> scratch, bool wide=false,
-      std::vector<std::shared_ptr<JitKernel>> real_kernels={},
-      std::shared_ptr<JitKernel> real_inverse_kernel=nullptr,
-      std::shared_ptr<JitKernel> fused_pack_kernel=nullptr,
-      std::shared_ptr<JitKernel> real_finish_kernel=nullptr,
-      std::shared_ptr<JitKernel> real_fused_pack_kernel=nullptr,
-      std::shared_ptr<JitKernel> complex_finish_kernel=nullptr,
-      std::vector<std::shared_ptr<JitKernel>> complex_half_kernels={},
-      std::vector<DeviceAllocation> complex_half_tables={}, bool complex_direct_input=false, bool complex_direct_combined=false);
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context) const override;
-  flagfftResult execute_real_forward(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context) const;
-  flagfftResult execute_real_inverse(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context) const;
-  flagfftResult execute_impl(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context, bool real_forward, bool real_inverse) const;
-  bool supports_real_forward() const { return real_kernels.size() == 4; }
-  bool supports_real_inverse() const { return real_inverse_kernel != nullptr; }
+  CompiledRawMatrixFourStepNode(int64_t n1,
+                                int64_t n2,
+                                int64_t max_batch,
+                                std::vector<std::shared_ptr<JitKernel>> kernels,
+                                std::vector<DeviceAllocation> tables,
+                                std::vector<DeviceAllocation> scratch,
+                                bool wide = false,
+                                std::vector<std::shared_ptr<JitKernel>> real_kernels = {},
+                                std::shared_ptr<JitKernel> real_inverse_kernel = nullptr,
+                                std::shared_ptr<JitKernel> fused_pack_kernel = nullptr,
+                                std::shared_ptr<JitKernel> real_finish_kernel = nullptr,
+                                std::shared_ptr<JitKernel> real_fused_pack_kernel = nullptr,
+                                std::shared_ptr<JitKernel> complex_finish_kernel = nullptr,
+                                std::vector<std::shared_ptr<JitKernel>> complex_half_kernels = {},
+                                std::vector<DeviceAllocation> complex_half_tables = {},
+                                bool complex_direct_input = false,
+                                bool complex_direct_combined = false);
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &context) const override;
+  flagfftResult execute_real_forward(adaptor::DevicePtr input,
+                                     adaptor::DevicePtr output,
+                                     const RawExecutionContext &context) const;
+  flagfftResult execute_real_inverse(adaptor::DevicePtr input,
+                                     adaptor::DevicePtr output,
+                                     const RawExecutionContext &context) const;
+  flagfftResult execute_impl(adaptor::DevicePtr input,
+                             adaptor::DevicePtr output,
+                             const RawExecutionContext &context,
+                             bool real_forward,
+                             bool real_inverse) const;
+  bool supports_real_forward() const {
+    return real_kernels.size() == 4;
+  }
+  bool supports_real_inverse() const {
+    return real_inverse_kernel != nullptr;
+  }
   std::string describe() const override;
   int64_t n1, n2, max_batch;
   bool wide, complex_direct_input, complex_direct_combined;
   std::vector<std::shared_ptr<JitKernel>> kernels, real_kernels;
-  std::shared_ptr<JitKernel> real_inverse_kernel, fused_pack_kernel, real_finish_kernel, real_fused_pack_kernel, complex_finish_kernel;
+  std::shared_ptr<JitKernel> real_inverse_kernel, fused_pack_kernel, real_finish_kernel,
+      real_fused_pack_kernel, complex_finish_kernel;
   std::vector<std::shared_ptr<JitKernel>> complex_half_kernels;
   std::vector<DeviceAllocation> complex_half_tables;
   std::vector<DeviceAllocation> tables, scratch;
 };
 
 struct CompiledRawPairedMatrixC2RNode final : CompiledRawNode {
-  CompiledRawPairedMatrixC2RNode(int64_t n1,int64_t n2,int64_t max_batch,
-      std::vector<std::shared_ptr<JitKernel>> kernels,
-      std::vector<DeviceAllocation> tables,std::vector<DeviceAllocation> scratch);
-  flagfftResult execute(adaptor::DevicePtr input,adaptor::DevicePtr output,
-      const RawExecutionContext &context) const override;
+  CompiledRawPairedMatrixC2RNode(int64_t n1,
+                                 int64_t n2,
+                                 int64_t max_batch,
+                                 std::vector<std::shared_ptr<JitKernel>> kernels,
+                                 std::vector<DeviceAllocation> tables,
+                                 std::vector<DeviceAllocation> scratch);
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &context) const override;
   std::string describe() const override;
-  int64_t n1,n2,max_batch;
+  int64_t n1, n2, max_batch;
   std::vector<std::shared_ptr<JitKernel>> kernels;
-  std::vector<DeviceAllocation> tables,scratch;
+  std::vector<DeviceAllocation> tables, scratch;
 };
 
 struct CompiledRawMatrixFFTNode final : CompiledRawNode {
-  CompiledRawMatrixFFTNode(int64_t length, int64_t mode, int64_t max_batch,
-      std::shared_ptr<JitKernel> pack, std::shared_ptr<JitKernel> cube,
-      DeviceAllocation weights, DeviceAllocation scratch);
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context) const override;
+  CompiledRawMatrixFFTNode(int64_t length,
+                           int64_t mode,
+                           int64_t max_batch,
+                           std::shared_ptr<JitKernel> pack,
+                           std::shared_ptr<JitKernel> cube,
+                           DeviceAllocation weights,
+                           DeviceAllocation scratch);
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &context) const override;
   std::string describe() const override;
   int64_t length, mode, max_batch;
   std::shared_ptr<JitKernel> pack, cube;
@@ -1402,12 +1465,16 @@ struct CompiledRawMatrixFFTNode final : CompiledRawNode {
 };
 
 struct CompiledRawTensorPlaneNode final : CompiledRawNode {
-  CompiledRawTensorPlaneNode(int64_t outer_length, int64_t plane_points,
-      int64_t compact_points, bool inverse_real,
-      std::shared_ptr<CompiledRawNode> plane, std::shared_ptr<CompiledRawNode> outer,
-      DeviceAllocation temp);
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
-      const RawExecutionContext &context) const override;
+  CompiledRawTensorPlaneNode(int64_t outer_length,
+                             int64_t plane_points,
+                             int64_t compact_points,
+                             bool inverse_real,
+                             std::shared_ptr<CompiledRawNode> plane,
+                             std::shared_ptr<CompiledRawNode> outer,
+                             DeviceAllocation temp);
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
+                        const RawExecutionContext &context) const override;
   std::string describe() const override;
   int64_t outer_length, plane_points, compact_points;
   bool inverse_real;
@@ -1419,11 +1486,11 @@ struct CompiledRawTensorPlaneNode final : CompiledRawNode {
 // plane, then the outer axis uses the existing strided leaf.
 struct CompiledRaw3DFusedPlaneNode final : CompiledRawNode {
   CompiledRaw3DFusedPlaneNode(int64_t plane_size,
-                                std::shared_ptr<JitKernel> plane_fft,
-                                std::shared_ptr<CompiledRawNode> outer_fft,
-                                DeviceAllocation temp,
-                                DeviceAllocation tw_r,
-                                DeviceAllocation tw_i);
+                              std::shared_ptr<JitKernel> plane_fft,
+                              std::shared_ptr<CompiledRawNode> outer_fft,
+                              DeviceAllocation temp,
+                              DeviceAllocation tw_r,
+                              DeviceAllocation tw_i);
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
@@ -1498,14 +1565,14 @@ struct CompiledRaw3DPrimePlaneNode final : CompiledRawNode {
 };
 
 struct CompiledRaw3DFusedCubeNode final : CompiledRawNode {
-  CompiledRaw3DFusedCubeNode(std::shared_ptr<JitKernel> fft,
-                            DeviceAllocation tw_r,
-                            DeviceAllocation tw_i);
+  CompiledRaw3DFusedCubeNode(std::shared_ptr<JitKernel> fft, DeviceAllocation tw_r, DeviceAllocation tw_i);
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override {
+    return true;
+  }
 
   std::shared_ptr<JitKernel> fft;
   DeviceAllocation tw_r;
@@ -1582,7 +1649,8 @@ struct CompiledRaw3DCTNode final : CompiledRawNode {
                       std::shared_ptr<JitKernel> first,
                       std::shared_ptr<JitKernel> last,
                       DeviceAllocation temp);
-  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
+  flagfftResult execute(adaptor::DevicePtr input,
+                        adaptor::DevicePtr output,
                         const RawExecutionContext &context) const override;
   std::string describe() const override;
   int64_t elements;
@@ -1831,8 +1899,9 @@ class TritonCompiler {
                                                     int64_t batch,
                                                     bool allow_npu_aiv256_transposed_store = true);
   std::shared_ptr<CompiledRawNode> compile_raw_hcu_packed_r2c_store(const FFTRequest &request,
-                                                                  int64_t batch, int64_t n,
-                                                                  int64_t span);
+                                                                    int64_t batch,
+                                                                    int64_t n,
+                                                                    int64_t span);
   std::shared_ptr<CompiledRawNode> compile_raw_r2c_node(const PlanNodePtr &node,
                                                         const FFTRequest &request,
                                                         int64_t batch,
@@ -1851,8 +1920,8 @@ class TritonCompiler {
                                                            const FFTRequest &request,
                                                            int64_t batch);
   std::shared_ptr<CompiledRawNode> compile_raw_3d_node(const std::shared_ptr<ThreeDimPlanNode> &node,
-                                                         const FFTRequest &request,
-                                                         int64_t batch);
+                                                       const FFTRequest &request,
+                                                       int64_t batch);
   std::shared_ptr<CompiledRawNode> compile_raw_3d_r2c_node(const std::shared_ptr<ThreeDimPlanNode> &node,
                                                            const FFTRequest &request,
                                                            int64_t batch);
@@ -1862,29 +1931,27 @@ class TritonCompiler {
   static void clear_kernel_cache();
 
  private:
-  std::shared_ptr<CompiledRawNode> compile_raw_real_batch_pair(
-      const PlanNodePtr &node, const FFTRequest &request, int64_t batch, bool inverse);
+  std::shared_ptr<CompiledRawNode> compile_raw_real_batch_pair(const PlanNodePtr &node,
+                                                               const FFTRequest &request,
+                                                               int64_t batch,
+                                                               bool inverse);
 
 #if defined(FLAGFFT_BACKEND_NPU)
-  std::shared_ptr<CompiledRawNode> make_npu_aiv_fft64_child(
-      const FFTRequest &request, int64_t stride, int32_t group_size,
-      NpuAivFFT64Mode mode = NpuAivFFT64Mode::Complex, bool radix4_pair = false);
+  std::shared_ptr<CompiledRawNode> make_npu_aiv_fft64_child(const FFTRequest &request,
+                                                            int64_t stride,
+                                                            int32_t group_size,
+                                                            NpuAivFFT64Mode mode = NpuAivFFT64Mode::Complex,
+                                                            bool radix4_pair = false);
   std::shared_ptr<CompiledRawNode> make_npu_aiv_fft512_child(const FFTRequest &request);
 #endif
   void configure_single_transform_policies(const FFTRequest &request);
   std::shared_ptr<CompiledRawNode> compile_raw_3d_real_leaf_node(
-      const std::shared_ptr<ThreeDimPlanNode> &node,
-      const FFTRequest &request,
-      int64_t batch,
-      bool inverse);
+      const std::shared_ptr<ThreeDimPlanNode> &node, const FFTRequest &request, int64_t batch, bool inverse);
   std::shared_ptr<CompiledRawNode> compile_raw_3d_real_rtrt_node(
-      const std::shared_ptr<ThreeDimPlanNode> &node,
-      const FFTRequest &request,
-      int64_t batch,
-      bool inverse);
+      const std::shared_ptr<ThreeDimPlanNode> &node, const FFTRequest &request, int64_t batch, bool inverse);
   std::shared_ptr<CompiledRawNode> compile_raw_2d_rc_row(const PlanNodePtr &node,
-                                                        const FFTRequest &request,
-                                                        int64_t batch);
+                                                         const FFTRequest &request,
+                                                         int64_t batch);
 
   bool maca_1d_single_policy_ = false;
   bool maca_1d_batch_policy_ = false;
@@ -1905,11 +1972,11 @@ class TritonCompiler {
 
   std::shared_ptr<CompiledRawNode> compile_raw_leaf(const LeafPlanNode &leaf, const FFTRequest &request);
   std::shared_ptr<CompiledRawNode> compile_raw_permuted_store_leaf(const LeafPlanNode &leaf,
-                                                                    const FFTRequest &request,
-                                                                    int64_t perm_span,
-                                                                    const std::string &perm_form,
-                                                                    bool strided_input = false,
-                                                                    int64_t rows_per_transform = 0);
+                                                                   const FFTRequest &request,
+                                                                   int64_t perm_span,
+                                                                   const std::string &perm_form,
+                                                                   bool strided_input = false,
+                                                                   int64_t rows_per_transform = 0);
   std::shared_ptr<CompiledRawNode> compile_raw_strided_leaf(const LeafPlanNode &leaf,
                                                             const FFTRequest &request,
                                                             int64_t outer_stride);
@@ -1923,14 +1990,13 @@ class TritonCompiler {
                                                                           const FFTRequest &request,
                                                                           int64_t batch);
   std::shared_ptr<JitKernel> compile_direct_dft_kernel(const FFTRequest &request, int64_t n);
-  std::shared_ptr<CompiledRawNode> compile_raw_real_direct_dft(const FFTRequest &request,
-                                                            bool inverse);
+  std::shared_ptr<CompiledRawNode> compile_raw_real_direct_dft(const FFTRequest &request, bool inverse);
   std::shared_ptr<CompiledRawNode> compile_raw_four_step_generic(const FourStepPlanNode &node,
                                                                  const FFTRequest &request,
                                                                  int64_t batch);
   std::shared_ptr<JitKernel> compile_leaf_r2c_kernel(const LeafPlanNode &leaf, const FFTRequest &request);
-  std::shared_ptr<JitKernel> compile_leaf_r2c_permuted_store_kernel(
-      const LeafPlanNode &leaf, const FFTRequest &request);
+  std::shared_ptr<JitKernel> compile_leaf_r2c_permuted_store_kernel(const LeafPlanNode &leaf,
+                                                                    const FFTRequest &request);
   std::shared_ptr<JitKernel> compile_leaf_c2r_kernel(const LeafPlanNode &leaf, const FFTRequest &request);
   std::shared_ptr<JitKernel> compile_four_step_row_kernel(const LeafPlanNode &leaf,
                                                           const FFTRequest &request,
@@ -1984,11 +2050,11 @@ class TritonCompiler {
                                                             const FFTRequest &request,
                                                             int64_t n);
   std::shared_ptr<JitKernel> compile_leaf_rader_prepare_kernel(const LeafPlanNode &leaf,
-                                                                const FFTRequest &request,
-                                                                int64_t n);
-  std::shared_ptr<JitKernel> compile_leaf_rader_finish_kernel(const LeafPlanNode &leaf,
                                                                const FFTRequest &request,
                                                                int64_t n);
+  std::shared_ptr<JitKernel> compile_leaf_rader_finish_kernel(const LeafPlanNode &leaf,
+                                                              const FFTRequest &request,
+                                                              int64_t n);
   std::shared_ptr<JitKernel> compile_leaf_bluestein_prepare_kernel(const LeafPlanNode &leaf,
                                                                    const FFTRequest &request,
                                                                    int64_t n);
@@ -2004,8 +2070,12 @@ class TritonCompiler {
                                                                  int64_t n2);
   std::shared_ptr<JitKernel> compile_real_to_complex_kernel(const FFTRequest &request, int64_t n);
   std::shared_ptr<JitKernel> compile_r2c_half_pack_kernel(const FFTRequest &request, int64_t n);
-  std::shared_ptr<JitKernel> compile_r2c_packed_postprocess_kernel(const FFTRequest &request, int64_t n, int64_t batch = 1);
-  std::shared_ptr<JitKernel> compile_c2r_packed_preprocess_kernel(const FFTRequest &request, int64_t n, int64_t batch = 1);
+  std::shared_ptr<JitKernel> compile_r2c_packed_postprocess_kernel(const FFTRequest &request,
+                                                                   int64_t n,
+                                                                   int64_t batch = 1);
+  std::shared_ptr<JitKernel> compile_c2r_packed_preprocess_kernel(const FFTRequest &request,
+                                                                  int64_t n,
+                                                                  int64_t batch = 1);
   std::shared_ptr<JitKernel> compile_compact_to_hermitian_full_kernel(const FFTRequest &request, int64_t n);
   std::shared_ptr<JitKernel> compile_complex_to_real_kernel(const FFTRequest &request, int64_t n);
   std::shared_ptr<JitKernel> compile_tiled_transpose_kernel(const FFTRequest &request,
@@ -2015,11 +2085,16 @@ class TritonCompiler {
                                                                       int64_t rows,
                                                                       int64_t cols,
                                                                       int64_t batch);
-  std::shared_ptr<JitKernel> compile_transpose3d_kernel(
-      const FFTRequest &request, int64_t n0, int64_t n1, int64_t n2, const std::string &order,
-      bool npu_table = false);
+  std::shared_ptr<JitKernel> compile_transpose3d_kernel(const FFTRequest &request,
+                                                        int64_t n0,
+                                                        int64_t n1,
+                                                        int64_t n2,
+                                                        const std::string &order,
+                                                        bool npu_table = false);
+
  public:
   std::shared_ptr<JitKernel> compile_kernel(const KernelKey &key) const;
+
  private:
   std::filesystem::path out_dir() const;
   std::string python_executable() const;
@@ -2036,11 +2111,11 @@ DeviceAllocation build_raw_rader_idx_table(const std::vector<int64_t> &idx);
 DeviceAllocation build_raw_rader_conv_kernel(const FFTRequest &request,
                                              int64_t n,
                                              const std::vector<int64_t> &idx);
-std::vector<DeviceAllocation> build_raw_leaf_tables(const LeafPlanNode &leaf, const FFTRequest &request,
-                                                   bool portable_default = false);
+std::vector<DeviceAllocation> build_raw_leaf_tables(const LeafPlanNode &leaf,
+                                                    const FFTRequest &request,
+                                                    bool portable_default = false);
 int64_t permuted_store_outer_blocks(int64_t transforms, int64_t span, int64_t pack);
-bool hcu_wave_3d_c2c_policy_enabled(const FFTRequest &request,
-                                    int64_t n0, int64_t n1, int64_t n2);
+bool hcu_wave_3d_c2c_policy_enabled(const FFTRequest &request, int64_t n0, int64_t n1, int64_t n2);
 std::vector<int64_t> hcu_packed_cta_factors(const FFTRequest &request, const LeafPlanNode &leaf);
 std::vector<int64_t> hcu_real_inverse_factors(const FFTRequest &request, const LeafPlanNode &leaf);
 int64_t hcu_packed_grid_pack_limit(int64_t batch, int64_t compute_units, int64_t active_lanes);
@@ -2050,10 +2125,10 @@ bool ix_ct_batch_policy_enabled(const FFTRequest &request);
 int ix_fourstep_default_preset(const FFTRequest &request);
 bool ix_packed_real_policy_enabled(const FFTRequest &request);
 int ix_ct_single_tle_policy(const FFTRequest &request);
-int64_t ix_nd_warp_default_pack(const FFTRequest &request, int64_t batch,
-                                int64_t n0, int64_t n1, int64_t n2 = 0);
-bool ix_prime_3d_default_enabled(const FFTRequest &request, int64_t batch,
-                                 int64_t n0, int64_t n1, int64_t n2);
+int64_t ix_nd_warp_default_pack(
+    const FFTRequest &request, int64_t batch, int64_t n0, int64_t n1, int64_t n2 = 0);
+bool ix_prime_3d_default_enabled(
+    const FFTRequest &request, int64_t batch, int64_t n0, int64_t n1, int64_t n2);
 bool ix_small_real_warp_default_enabled(const FFTRequest &request);
 bool ix_short_real_warp_default_enabled(const FFTRequest &request);
 std::vector<DeviceAllocation> build_raw_direct_dft_tables(int64_t n, const FFTRequest &request);

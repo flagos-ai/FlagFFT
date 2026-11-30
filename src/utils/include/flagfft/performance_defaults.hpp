@@ -21,11 +21,12 @@ namespace flagfft {
 
 class BackendPerformanceScope {
  public:
-  BackendPerformanceScope(std::string_view backend, std::string_view architecture,
-                          std::string_view dtype)
-      : npu_(backend, architecture, dtype), hcu_(backend, architecture, dtype) {}
+  BackendPerformanceScope(std::string_view backend, std::string_view architecture, std::string_view dtype)
+      : npu_(backend, architecture, dtype), hcu_(backend, architecture, dtype) {
+  }
   BackendPerformanceScope(std::string_view target, std::string_view dtype)
-      : npu_(target, dtype), hcu_(target, dtype) {}
+      : npu_(target, dtype), hcu_(target, dtype) {
+  }
 
  private:
   NpuPerformanceScope npu_;

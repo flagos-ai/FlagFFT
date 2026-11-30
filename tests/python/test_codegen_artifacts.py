@@ -15,11 +15,15 @@ def _publish_versions(path: str, content: str, start: multiprocessing.Event) -> 
 
 def test_concurrent_artifact_publication(tmp_path):
     artifact = tmp_path / "kernel.json"
-    versions = [json.dumps({"version": i, "source": str(i) * 500_000}) for i in range(4)]
+    versions = [
+        json.dumps({"version": i, "source": str(i) * 500_000}) for i in range(4)
+    ]
     write_text_atomic(artifact, versions[0])
     start = multiprocessing.Event()
     workers = [
-        multiprocessing.Process(target=_publish_versions, args=(str(artifact), value, start))
+        multiprocessing.Process(
+            target=_publish_versions, args=(str(artifact), value, start)
+        )
         for value in versions
     ]
     for worker in workers:

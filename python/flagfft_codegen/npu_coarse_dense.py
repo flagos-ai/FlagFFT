@@ -6,16 +6,16 @@ import math
 
 def prefix_source(factors, global_inverse=False, radix=120):
     n = math.prod(factors)
-    if radix not in (120,126) or n%radix:
-        raise ValueError('Unsupported natural Cube prefix')
+    if radix not in (120, 126) or n % radix:
+        raise ValueError("Unsupported natural Cube prefix")
     m = n // radix
     pn = m * 128
     # A 64x64 complex tile uses one real 128x128 matrix product. The real
     # cosine/sine basis also supplies frequencies 64..119 by conjugate
     # symmetry of the basis (the complex input itself need not be real).
-    positive_imag = '-ci-sr' if global_inverse else 'ci+sr'
-    negative_imag = 'sr-ci' if global_inverse else 'ci-sr'
-    return f'''@triton.jit
+    positive_imag = "-ci-sr" if global_inverse else "ci+sr"
+    negative_imag = "sr-ci" if global_inverse else "ci-sr"
+    return f"""@triton.jit
 def coarse_dense_prefix(X,TW,Y):
     batch=tl.program_id(1).to(tl.int64)
     base=tl.program_id(0)*64
@@ -47,4 +47,4 @@ def coarse_dense_prefix(X,TW,Y):
     ndst=sample*128+64+freq
     tl.store(Y+batch*{2*pn}+ndst,tl.trans(tl.reshape(nr,(64,64))),sample<{m})
     tl.store(Y+batch*{2*pn}+{pn}+ndst,tl.trans(tl.reshape(ni,(64,64))),sample<{m})
-'''
+"""

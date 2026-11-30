@@ -77,8 +77,11 @@ _TRANSPOSE3D_FLAGS = (
 )
 
 _SPECS: tuple[KernelSpec, ...] = (
-    KernelSpec("npu_grouped_fft64", NPU_GROUPED_FFT,
-               requires=("npu_fft_group", "npu_fft_stride", "npu_fft_mode")),
+    KernelSpec(
+        "npu_grouped_fft64",
+        NPU_GROUPED_FFT,
+        requires=("npu_fft_group", "npu_fft_stride", "npu_fft_mode"),
+    ),
     KernelSpec("stockham_stage", STOCKHAM, requires=("length", "factors")),
     KernelSpec("leaf", CT_LEAF, io_mode="contiguous", requires=_BASE_LEAF_FLAGS),
     KernelSpec("leaf_strided", CT_LEAF, io_mode="strided", requires=_BASE_LEAF_FLAGS),
@@ -118,12 +121,15 @@ _SPECS: tuple[KernelSpec, ...] = (
         io_mode="bluestein_full_leaf",
         requires=_BASE_LEAF_FLAGS + ("bluestein_n",),
     ),
-    *(KernelSpec(
-        f"leaf_bluestein_{real_kind}",
-        BLUESTEIN_LEAF,
-        io_mode=f"bluestein_full_leaf_{real_kind}",
-        requires=_BASE_LEAF_FLAGS + ("bluestein_n",),
-    ) for real_kind in ("r2c", "c2r")),
+    *(
+        KernelSpec(
+            f"leaf_bluestein_{real_kind}",
+            BLUESTEIN_LEAF,
+            io_mode=f"bluestein_full_leaf_{real_kind}",
+            requires=_BASE_LEAF_FLAGS + ("bluestein_n",),
+        )
+        for real_kind in ("r2c", "c2r")
+    ),
     KernelSpec(
         "leaf_rader_full",
         CT_LEAF,
@@ -160,12 +166,15 @@ _SPECS: tuple[KernelSpec, ...] = (
         io_mode="bluestein_four_step_prepare_row",
         requires=_BASE_LEAF_FLAGS + _FOUR_STEP_FLAGS + ("bluestein_n",),
     ),
-    *(KernelSpec(
-        f"bluestein_four_step_prepare_row_{real_kind}",
-        BLUESTEIN_FOUR_STEP,
-        io_mode=f"bluestein_four_step_prepare_row_{real_kind}",
-        requires=_BASE_LEAF_FLAGS + _FOUR_STEP_FLAGS + ("bluestein_n",),
-    ) for real_kind in ("r2c", "c2r")),
+    *(
+        KernelSpec(
+            f"bluestein_four_step_prepare_row_{real_kind}",
+            BLUESTEIN_FOUR_STEP,
+            io_mode=f"bluestein_four_step_prepare_row_{real_kind}",
+            requires=_BASE_LEAF_FLAGS + _FOUR_STEP_FLAGS + ("bluestein_n",),
+        )
+        for real_kind in ("r2c", "c2r")
+    ),
     KernelSpec(
         "bluestein_four_step_pointwise_row",
         BLUESTEIN_FOUR_STEP,
@@ -178,12 +187,15 @@ _SPECS: tuple[KernelSpec, ...] = (
         io_mode="bluestein_four_step_finish_col",
         requires=_BASE_LEAF_FLAGS + _FOUR_STEP_FLAGS + ("bluestein_n",),
     ),
-    *(KernelSpec(
-        f"bluestein_four_step_finish_col_{real_kind}",
-        BLUESTEIN_FOUR_STEP,
-        io_mode=f"bluestein_four_step_finish_col_{real_kind}",
-        requires=_BASE_LEAF_FLAGS + _FOUR_STEP_FLAGS + ("bluestein_n",),
-    ) for real_kind in ("r2c", "c2r")),
+    *(
+        KernelSpec(
+            f"bluestein_four_step_finish_col_{real_kind}",
+            BLUESTEIN_FOUR_STEP,
+            io_mode=f"bluestein_four_step_finish_col_{real_kind}",
+            requires=_BASE_LEAF_FLAGS + _FOUR_STEP_FLAGS + ("bluestein_n",),
+        )
+        for real_kind in ("r2c", "c2r")
+    ),
     KernelSpec("direct_dft", DIRECT_DFT, requires=("length",)),
     KernelSpec("direct_dft_strided", DIRECT_DFT, requires=("length",)),
     KernelSpec("direct_dft_cube", DIRECT_DFT, requires=("length",)),
@@ -256,10 +268,28 @@ _SPECS: tuple[KernelSpec, ...] = (
     KernelSpec("fused_32_real_plane", SMALL_3D),
     KernelSpec("fused_rect_plane", SMALL_3D),
     KernelSpec("fused_16_cube", SMALL_3D),
-    KernelSpec("hcu_3d_ct_first", HCU_3D_CT,
-               requires=("transpose3d_n0", "transpose3d_n1", "transpose3d_n2", "four_step_n1", "four_step_n2")),
-    KernelSpec("hcu_3d_ct_last", HCU_3D_CT,
-               requires=("transpose3d_n0", "transpose3d_n1", "transpose3d_n2", "four_step_n1", "four_step_n2")),
+    KernelSpec(
+        "hcu_3d_ct_first",
+        HCU_3D_CT,
+        requires=(
+            "transpose3d_n0",
+            "transpose3d_n1",
+            "transpose3d_n2",
+            "four_step_n1",
+            "four_step_n2",
+        ),
+    ),
+    KernelSpec(
+        "hcu_3d_ct_last",
+        HCU_3D_CT,
+        requires=(
+            "transpose3d_n0",
+            "transpose3d_n1",
+            "transpose3d_n2",
+            "four_step_n1",
+            "four_step_n2",
+        ),
+    ),
     KernelSpec("fused_16_real_cube", SMALL_3D),
     KernelSpec("fused_32_plane", SMALL_3D),
     KernelSpec("fused_16_real_plane", SMALL_3D),
@@ -391,7 +421,9 @@ def module_name_for(
     if spec.name == "direct_dft_cube_transposed":
         return f"flagfft_jit_direct_dft_cube_transposed_{direction_tag}_n{length}_{dtype_tag}"
     if spec.name == "direct_dft_cube_strided":
-        return f"flagfft_jit_direct_dft_cube_strided_{direction_tag}_n{length}_{dtype_tag}"
+        return (
+            f"flagfft_jit_direct_dft_cube_strided_{direction_tag}_n{length}_{dtype_tag}"
+        )
     if spec.name in {"direct_dft_cube_2d_row", "direct_dft_cube_2d_col"}:
         return f"flagfft_jit_{spec.name}_{direction_tag}_n{length}_{dtype_tag}"
     if spec.name in {"direct_dft_r2c", "direct_dft_c2r"}:
@@ -401,7 +433,11 @@ def module_name_for(
             f"flagfft_jit_{direction_tag}_{factor_tag}"
             f"_l{lanes}_b{lane_block}_{dtype_tag}"
         )
-    if spec.name in {"leaf_permuted_store", "leaf_strided_permuted_store", "leaf_r2c_permuted_store"}:
+    if spec.name in {
+        "leaf_permuted_store",
+        "leaf_strided_permuted_store",
+        "leaf_r2c_permuted_store",
+    }:
         return (
             f"flagfft_jit_{spec.name}_{perm_form}_{direction_tag}_{factor_tag}"
             f"_l{lanes}_b{lane_block}_{dtype_tag}"
