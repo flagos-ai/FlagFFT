@@ -618,9 +618,15 @@ def _select_packed_real_config(
 ) -> OptimizationConfig:
     if cfg.algorithm == "thread_local":
         return cfg
-    if cfg.algorithm == "coop_smem" or (
-        is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size
-    ):
+    if caps.is_simt and is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size:
+        # Distribute the boundary loads and stores across a full register
+        # tile. Large thread-local butterflies leave these edges serialized.
+        return replace(
+            cfg, algorithm="dif_register", exchange="register_permute", twiddle_mode="table",
+            block_size=spec.length, num_warps=_clamp_warps(caps, max(cfg.num_warps, 128 // caps.warp_size)),
+            swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
+        )
+    if cfg.algorithm == "coop_smem":
         cfg = _select_fused_cooperative(caps, spec, cfg)
     if cfg.algorithm == "wave_dif" and spec.real_boundary == "packed_r2c":
         cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)

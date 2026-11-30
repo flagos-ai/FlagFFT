@@ -1517,7 +1517,10 @@ class TestV2Slice2Numerical(unittest.TestCase):
         expected = _naive_dft_1d(values, "forward")[:n // 2 + 1]
         for exchange in ("smem", "wave"):
             with self.subTest(exchange=exchange):
-                cfg = select_config(caps, spec, overrides={"real_pair_exchange": exchange})
+                cfg = select_config(caps, spec, overrides={
+                    "algorithm": "coop_smem", "exchange": "tle_smem", "smem_buffers": 1,
+                    "twiddle_mode": "table_recurrence", "real_pair_exchange": exchange,
+                })
                 self.assertEqual((cfg.algorithm, cfg.smem_buffers), ("coop_smem", 1))
                 kernel = generate_kernel(spec, cfg, caps)
                 self.assertEqual("tl.gather(" in kernel.source, exchange == "wave")
