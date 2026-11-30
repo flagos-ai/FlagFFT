@@ -398,7 +398,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   result.fourstep_twiddle_group_size = meta.at("fourstep_twiddle_group_size").get<int64_t>();
   result.fourstep_twiddle_stride = meta.at("fourstep_twiddle_stride").get<int64_t>();
   result.fourstep_twiddle_crt_step = meta.at("fourstep_twiddle_crt_step").get<int64_t>();
-  if (cfg.at("io_layout") == "fourstep_row") {
+  if (cfg.at("io_layout") == "fourstep_row" || cfg.at("io_layout") == "fourstep_real_row" ||
+      cfg.at("io_layout") == "fourstep_hermitian_row") {
     summary << ",fourstep_twiddle=" << cfg.at("fourstep_twiddle").get<std::string>();
   }
   if (cfg.at("real_boundary") == "packed_r2c" && cfg.at("algorithm") == "coop_smem") {
@@ -411,19 +412,21 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   return inserted ? result : it->second;
 }
 
-DeviceAllocation build_root_table(int64_t length, const std::string &direction, const std::string &dtype) {
+DeviceAllocation build_root_table(int64_t length, const std::string &direction,
+                                  const std::string &dtype, int64_t count = 0) {
+  if (count == 0) count = length;
   const double sign = direction == "inverse" ? 1.0 : -1.0;
   if (dtype == "complex128") {
-    std::vector<double> host(static_cast<std::size_t>(2 * length));
-    for (int64_t k = 0; k < length; ++k) {
+    std::vector<double> host(static_cast<std::size_t>(2 * count));
+    for (int64_t k = 0; k < count; ++k) {
       const double angle = sign * 2.0 * kPi * static_cast<double>(k) / static_cast<double>(length);
       host[static_cast<std::size_t>(2 * k)] = std::cos(angle);
       host[static_cast<std::size_t>(2 * k + 1)] = std::sin(angle);
     }
     return DeviceAllocation::from_doubles(host);
   }
-  std::vector<float> host(static_cast<std::size_t>(2 * length));
-  for (int64_t k = 0; k < length; ++k) {
+  std::vector<float> host(static_cast<std::size_t>(2 * count));
+  for (int64_t k = 0; k < count; ++k) {
     const double angle = sign * 2.0 * kPi * static_cast<double>(k) / static_cast<double>(length);
     host[static_cast<std::size_t>(2 * k)] = static_cast<float>(std::cos(angle));
     host[static_cast<std::size_t>(2 * k + 1)] = static_cast<float>(std::sin(angle));
@@ -682,20 +685,31 @@ class V2LeafNode final : public CompiledRawNode {
   DeviceAllocation roots_;
 };
 
+enum class FourStepIO { Complex, RealForward, RealInverse };
+
 class V2FusedFourStepNode final : public CompiledRawNode {
  public:
+  struct PackedBoundary {
+    V2CompiledKernel kernel;
+    DeviceAllocation roots;
+  };
+
   V2FusedFourStepNode(int64_t n1, int64_t n2, int64_t batch, int64_t elem_bytes,
                       V2CompiledKernel row, V2CompiledKernel col,
                       DeviceAllocation row_roots, DeviceAllocation col_roots,
-                      DeviceAllocation row_twiddles)
+                      DeviceAllocation row_twiddles, FourStepIO io,
+                      std::optional<PackedBoundary> boundary)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
-        row_twiddles_(std::move(row_twiddles)) {
-    const int64_t grid_x = std::max(ceil_div(n2_, row_.kernel->batch_per_block),
-                                    ceil_div(n1_, col_.kernel->batch_per_block));
+        row_twiddles_(std::move(row_twiddles)), io_(io), boundary_(std::move(boundary)) {
+    int64_t grid_x = std::max(ceil_div(n2_, row_.kernel->batch_per_block),
+                              ceil_div(n1_, col_.kernel->batch_per_block));
+    if (boundary_) {
+      grid_x = std::max(grid_x, ceil_div(pair_count(), boundary_->kernel.kernel->batch_per_block));
+    }
     chunk_ = std::min({batch_, kV2MaxGridYZ, max_grid_blocks() / grid_x,
-                       workspace_budget(kFusedFourStepWorkspaceBytes) / (n1_ * n2_ * elem_bytes_)});
+                       workspace_budget(kFusedFourStepWorkspaceBytes) / bytes_per_batch()});
     if (chunk_ < 1) throw std::runtime_error("FourStep transform exceeds workspace or grid limit");
   }
 
@@ -703,17 +717,42 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                         const RawExecutionContext &ctx) const override {
     try {
       const int64_t n = n1_ * n2_;
-      const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : n;
-      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : n;
+      const int64_t length = boundary_ ? 2 * n : n;
+      const bool real_input = io_ == FourStepIO::RealForward;
+      const bool real_output = io_ == FourStepIO::RealInverse;
+      const int64_t half = length / 2 + 1;
+      int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : real_output ? half : length;
+      int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : real_input ? half : length;
+      const int64_t in_bytes = real_input ? elem_bytes_ / 2 : elem_bytes_;
+      const int64_t out_bytes = real_output ? elem_bytes_ / 2 : elem_bytes_;
+      if (input == output && io_ != FourStepIO::Complex) {
+        if (real_input && in_dist == length) in_dist = 2 * half;
+        if (real_output && out_dist == length) out_dist = 2 * half;
+        // With unequal row pitches, one chunk may overwrite the next chunk's inputs.
+        if (ctx.batch > 1 && in_dist * in_bytes != out_dist * out_bytes) {
+          return FLAGFFT_NOT_SUPPORTED;
+        }
+      }
+
       const auto bytes = static_cast<std::size_t>(std::min(chunk_, ctx.batch) * n * elem_bytes_);
-      auto work = workspace_.acquire(ctx.stream, {bytes});
-      auto scratch = work.buffers[0].get();
+      auto work = workspace_.acquire(ctx.stream, {bytes, boundary_ ? bytes : 0});
+      const auto scratch = work.buffers[0].get();
+      const auto packed = work.buffers[1].get();
       for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
         const int64_t count = std::min(chunk_, ctx.batch - offset);
-        launch_leaf(row_, row_roots_, ctx.stream, input + offset * in_dist * elem_bytes_,
-                    scratch, n2_, in_dist, n, count, row_twiddles_.get());
-        launch_leaf(col_, col_roots_, ctx.stream, scratch, output + offset * out_dist * elem_bytes_,
-                    n1_, n, out_dist, count);
+        const auto src = input + offset * in_dist * in_bytes;
+        const auto dst = output + offset * out_dist * out_bytes;
+        if (boundary_ && real_output) {
+          launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, src, packed,
+                      pair_count(), in_dist, n, count);
+          launch_axes(ctx.stream, packed, scratch, dst, n, out_dist / 2, count);
+        } else if (boundary_) {
+          launch_axes(ctx.stream, src, scratch, packed, in_dist / 2, n, count);
+          launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, packed, dst,
+                      pair_count(), n, out_dist, count);
+        } else {
+          launch_axes(ctx.stream, src, scratch, dst, in_dist, out_dist, count);
+        }
       }
       return FLAGFFT_SUCCESS;
     } catch (const std::exception &e) {
@@ -723,17 +762,35 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   }
 
   std::string describe() const override {
+    const int64_t launches = boundary_ ? 3 : 2;
+    const int64_t n = n1_ * n2_;
     std::ostringstream oss;
-    oss << "V2FusedFourStep(n=" << n1_ * n2_ << "=" << n1_ << "x" << n2_
+    const char *kind = boundary_ ? "V2PackedRealFourStep" :
+                       io_ == FourStepIO::Complex ? "V2FusedFourStep" : "V2DirectRealFourStep";
+    oss << kind << "(n=" << (boundary_ ? 2 * n : n)
+        << (io_ == FourStepIO::Complex ? "=" : ", factors=") << n1_ << "x" << n2_
         << ", input=j1*n2+j2, scratch=k1*n2+j2, output=k2*n1+k1"
-        << ", row=[" << row_.describe() << "], col=[" << col_.describe() << "]"
-        << ", batch_chunk=" << chunk_
-        << ", workspace_bytes=" << chunk_ * n1_ * n2_ * elem_bytes_
-        << ", launches_per_chunk=2, launches=" << 2 * ceil_div(batch_, chunk_) << ")";
+        << ", row=[" << row_.describe() << "], col=[" << col_.describe() << "]";
+    if (boundary_) oss << ", boundary=[" << boundary_->kernel.describe() << "]";
+    oss << ", batch_chunk=" << chunk_
+        << ", workspace_bytes=" << chunk_ * bytes_per_batch()
+        << ", launches_per_chunk=" << launches << ", launches=" << launches * ceil_div(batch_, chunk_) << ")";
     return oss.str();
   }
 
  private:
+  int64_t pair_count() const { return n1_ * n2_ / 2 + 1; }
+
+  int64_t bytes_per_batch() const { return (boundary_ ? 2 : 1) * n1_ * n2_ * elem_bytes_; }
+
+  void launch_axes(adaptor::StreamHandle stream, adaptor::DevicePtr input,
+                   adaptor::DevicePtr scratch, adaptor::DevicePtr output,
+                   int64_t in_dist, int64_t out_dist, int64_t count) const {
+    const int64_t n = n1_ * n2_;
+    launch_leaf(row_, row_roots_, stream, input, scratch, n2_, in_dist, n, count, row_twiddles_.get());
+    launch_leaf(col_, col_roots_, stream, scratch, output, n1_, n, out_dist, count);
+  }
+
   int64_t n1_;
   int64_t n2_;
   int64_t batch_;
@@ -743,8 +800,10 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   DeviceAllocation row_roots_;
   DeviceAllocation col_roots_;
   DeviceAllocation row_twiddles_;
+  FourStepIO io_;
+  std::optional<PackedBoundary> boundary_;
   int64_t chunk_;
-  StreamWorkspace<1> workspace_;
+  StreamWorkspace<2> workspace_;
 };
 
 class V2PackedRealLeaf final : public CompiledRawNode {
@@ -1566,7 +1625,8 @@ class V2ThreeDimNode final : public CompiledRawNode {
 
 std::shared_ptr<CompiledRawNode> compile_fused_four_step(
     int64_t n1, int64_t n2, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, int64_t register_budget = 0) {
+    const std::string &device_arch, int64_t batch, int64_t register_budget = 0,
+    FourStepIO io = FourStepIO::Complex, bool packed = false) {
   const bool single_outer_batch = batch == 1 && dtype == "complex128";
   auto compile_axis = [&](int64_t length, int64_t inner, const char *layout) {
     return compile_v2_kernel({{"kind", "leaf_c2c"}, {"length", length},
@@ -1574,11 +1634,16 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
                               {"factors", factorize_v2(length)}, {"n1", n1}, {"n2", n2},
                               {"io_layout", layout}, {"batch_hint", batch * inner},
                               {"single_outer_batch", single_outer_batch},
+                              {"unaligned_io", packed},
                               {"cooperative_register_budget", register_budget}},
                              device_arch, V2Mode::Slice2);
   };
-  auto row = compile_axis(n1, n2, "fourstep_row");
-  auto col = compile_axis(n2, n1, "fourstep_col");
+  const bool direct = io != FourStepIO::Complex && !packed;
+  const bool inverse = io == FourStepIO::RealInverse;
+  const char *row_layout = direct ? (inverse ? "fourstep_hermitian_row" : "fourstep_real_row") : "fourstep_row";
+  const char *col_layout = direct ? (inverse ? "fourstep_c2r_col" : "fourstep_r2c_col") : "fourstep_col";
+  auto row = compile_axis(n1, n2, row_layout);
+  auto col = compile_axis(n2, n1, col_layout);
   DeviceAllocation row_roots, col_roots, row_twiddles;
   if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype);
   if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype);
@@ -1590,9 +1655,60 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
                        ? build_fourstep_twiddles<double>(n1, n2, group, stride, crt_step, direction)
                        : build_fourstep_twiddles<float>(n1, n2, group, stride, crt_step, direction);
   }
+  std::optional<V2FusedFourStepNode::PackedBoundary> boundary;
+  if (packed) {
+    const int64_t half = n1 * n2;
+    auto kernel = compile_v2_kernel(
+        {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"},
+         {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch}},
+        device_arch, V2Mode::Slice2);
+    DeviceAllocation roots;
+    if (kernel.requires_root_table) roots = build_root_table(2 * half, direction, dtype, half);
+    boundary.emplace(V2FusedFourStepNode::PackedBoundary {std::move(kernel), std::move(roots)});
+  }
   return std::make_shared<V2FusedFourStepNode>(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
-      std::move(row_roots), std::move(col_roots), std::move(row_twiddles));
+      std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary));
+}
+
+struct FourStepSplit {
+  int64_t row;
+  int64_t col;
+  int64_t register_budget;
+};
+
+FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
+  auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes);
+  const auto budget = sparse_fourstep_register_budget(col, elem_bytes, batch);
+  if (budget != 0) {
+    const auto limit = std::clamp(4 * budget / elem_bytes, int64_t{2}, int64_t{32});
+    const auto [low_row, low_col] = choose_balanced_four_step_split(n, true, elem_bytes, limit);
+    if (low_row != 0) return {low_row, low_col, budget};
+  }
+  return {row, col, 0};
+}
+
+std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
+    const FlagFFTPlanDesc &desc, bool inverse, const std::string &dtype) {
+  const int64_t n = desc.n[0];
+  const auto elem_bytes = complex_bytes_for(dtype);
+  if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return {};
+  const int64_t real_dist = inverse ? desc.odist : desc.idist;
+  const int64_t complex_dist = inverse ? desc.idist : desc.odist;
+  if ((real_dist > 0 && real_dist < n) ||
+      (complex_dist > 0 && complex_dist < n / 2 + 1)) return {};
+
+  const auto io = inverse ? FourStepIO::RealInverse : FourStepIO::RealForward;
+  const std::string direction = inverse ? "inverse" : "forward";
+  if (n % 2 == 0 && real_dist % 2 == 0) {
+    const auto [row, col, budget] = fused_fourstep_split(n / 2, elem_bytes, desc.batch);
+    if (row != 0) {
+      return compile_fused_four_step(row, col, direction, dtype, desc.device_arch, desc.batch, budget, io, true);
+    }
+  }
+  const auto [row, col, budget] = fused_fourstep_split(n, elem_bytes, desc.batch);
+  if (row == 0) return {};
+  return compile_fused_four_step(row, col, direction, dtype, desc.device_arch, desc.batch, budget, io);
 }
 
 bool use_full_real_forward(int64_t length, const std::string &dtype) {
@@ -1854,23 +1970,17 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
     if (desc.rank != 1) return std::nullopt;
     const int64_t n = desc.n[0];
     if (real_fwd || real_inv) {
-      if (n % 2 != 0 || !has_single_cta_leaf(n / 2)) return std::nullopt;
-      auto leaf = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
-      (real_inv ? out.inverse : out.forward) = std::move(leaf);
+      auto &node = real_inv ? out.inverse : out.forward;
+      if (n > kMaxPower2LeafLength) {
+        node = compile_large_real_fourstep(desc, real_inv, dtype);
+        if (!node) return std::nullopt;
+      } else {
+        if (n % 2 != 0 || !has_single_cta_leaf(n / 2)) return std::nullopt;
+        node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
+      }
     } else {
       const auto elem_bytes = complex_bytes_for(dtype);
-      auto [n1, n2] = choose_balanced_four_step_split(n, true, elem_bytes);
-      auto register_budget = sparse_fourstep_register_budget(n2, elem_bytes, desc.batch);
-      if (register_budget != 0) {
-        const int64_t radix_limit = std::clamp(4 * register_budget / elem_bytes, int64_t{2}, int64_t{32});
-        const auto [low_a, low_b] = choose_balanced_four_step_split(n, true, elem_bytes, radix_limit);
-        if (low_a != 0) {
-          n1 = low_a;
-          n2 = low_b;
-        } else {
-          register_budget = 0;
-        }
-      }
+      const auto [n1, n2, register_budget] = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n1 == 0 || n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) {
         return std::nullopt;
       }

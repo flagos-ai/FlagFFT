@@ -1536,6 +1536,71 @@ class TestV2Slice2Numerical(unittest.TestCase):
         _run_simulated_kernel(artifact.source, artifact.kernel_name, grid,
                               *args, count, in_dist, out_dist)
 
+    def test_packed_fourstep_pair_boundaries(self):
+        # Exercise both a self-paired midpoint and a half length with no midpoint.
+        for m in (4095, 4096):
+            with self.subTest(half=m):
+                caps = HardwareCapabilities()
+                n = 2 * m
+                packed = _random_complex_batch(1, m)[0]
+                src = _pack_complex_flat([packed], m)
+                spectrum, reconstructed = [0.0] * (2 * (m + 1)), [0.0] * (2 * m)
+                for kind, direction, inp, out, in_dist, out_dist in (
+                    ("packed_r2c_postprocess", "forward", src, spectrum, m, m + 1),
+                    ("packed_c2r_preprocess", "inverse", spectrum, reconstructed, m + 1, m),
+                ):
+                    spec = TransformSpec(kind, n, direction, "complex128")
+                    artifact = generate_kernel(spec, select_config(caps, spec), caps)
+                    self.assertTrue(artifact.requires_root_table)
+                    self.assertNotIn("tl.sin(", artifact.source)
+                    self.assertNotIn("tl.cos(", artifact.source)
+                    count = m // 2 + 1
+                    blocks = math.ceil(count / artifact.batch_per_block)
+                    self._launch(artifact, spec, inp, out, (blocks, 1, 1), count, in_dist, out_dist)
+                self.assertEqual((spectrum[1], spectrum[-1]), (0.0, 0.0))
+                for actual, expected in zip(reconstructed, src):
+                    self.assertAlmostEqual(actual, 2 * expected, places=12)
+
+    def test_direct_real_fourstep_edges(self):
+        caps = HardwareCapabilities(supports_tle_smem=True)
+        for n1, n2 in ((5, 7), (8, 9), (209, 221)):
+            n = n1 * n2
+            half = n // 2 + 1
+            for direction, row_layout, col_layout in (
+                ("forward", "fourstep_real_row", "fourstep_r2c_col"),
+                ("inverse", "fourstep_hermitian_row", "fourstep_c2r_col"),
+            ):
+                with self.subTest(n=n, direction=direction):
+                    inverse = direction == "inverse"
+                    in_dist, out_dist = (half, n + 1) if inverse else (n + 1, half)
+                    # An impulse away from DC tests both partners of the reflected spectrum.
+                    spectrum = [complex(math.cos(-math.tau * k / n), math.sin(-math.tau * k / n))
+                                for k in range(half)]
+                    impulse = [0.0, 1.0] + [0.0] * (n - 2)
+                    src = _pack_complex_flat([spectrum], half) if inverse else impulse + [73.0]
+                    dst = [73.0] * (out_dist if inverse else 2 * out_dist)
+                    scratch = [0.0] * (2 * n)
+                    for length, count, layout, inp, out, pitch_in, pitch_out in (
+                        (n1, n2, row_layout, src, scratch, in_dist, n),
+                        (n2, n1, col_layout, scratch, dst, n, out_dist),
+                    ):
+                        spec = TransformSpec("leaf_c2c", length, direction, "complex128",
+                                             n1=n1, n2=n2, io_layout=layout, batch_hint=count)
+                        artifact = generate_kernel(spec, select_config(caps, spec), caps)
+                        self.assertNotIn("tl.sin(", artifact.source)
+                        self.assertNotIn("tl.cos(", artifact.source)
+                        # The full formal matrix is exercised in the device suite.
+                        if n < 4096:
+                            blocks = math.ceil(count / artifact.batch_per_block)
+                            self._launch(artifact, spec, inp, out, (blocks, 1, 1), count,
+                                         pitch_in, pitch_out)
+                    if n < 4096:
+                        want = [x * n for x in impulse] + [73.0] if inverse else (
+                            _pack_complex_flat([spectrum], half)
+                        )
+                        for actual, expected in zip(dst, want):
+                            self.assertAlmostEqual(actual, expected, places=12)
+
     def test_fused_fourstep(self):
         batch = 3
         for (n1, n2, shared, phase), dtype, direction in itertools.product(

@@ -65,6 +65,8 @@ KernelKindV2 = Literal[
     "bluestein_finish",
     "real_to_complex",
     "complex_to_real",
+    "packed_r2c_postprocess",
+    "packed_c2r_preprocess",
     "r2c_half_pack",
     "c2r_hermitian_expand",
     "transpose2d",
@@ -160,7 +162,7 @@ def cooperative_radices(length: int, radix_limit: int = 19, *, fused: bool = Fal
 
 def cooperative_smem_pitch(spec: TransformSpec, pack: int) -> int:
     pitch = next_power_of_two(spec.length)
-    if spec.io_layout == "fourstep_col" and pack > 1:
+    if spec.io_layout in FOURSTEP_COL_LAYOUTS and pack > 1:
         # Use existing padding to skew the slots of a mixed-radix tile.
         # The allocation keeps its power-of-two extent.
         bank_elements = 256 // spec.complex_bytes
@@ -178,7 +180,7 @@ def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: in
 def cooperative_pfa_active(factors: tuple[int, ...], cfg: OptimizationConfig) -> bool:
     # The input residues would make lanes stride across an otherwise
     # contiguous column load.
-    fused = cfg.io_layout == "fourstep_row" or cfg.real_boundary != "none"
+    fused = cfg.io_layout in FOURSTEP_ROW_LAYOUTS or cfg.real_boundary != "none"
     return fused and cfg.use_pfa and len(factors) == 2 and math.gcd(*factors) == 1
 
 def choose_ct2d_split(length: int) -> tuple[int, int] | None:
@@ -199,7 +201,13 @@ def choose_ct2d_split(length: int) -> tuple[int, int] | None:
     return a, b
 
 
-IoLayout = Literal["contiguous", "fourstep_row", "fourstep_col"]
+IoLayout = Literal[
+    "contiguous", "fourstep_row", "fourstep_col", "fourstep_real_row",
+    "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",
+]
+FOURSTEP_ROW_LAYOUTS = ("fourstep_row", "fourstep_real_row", "fourstep_hermitian_row")
+FOURSTEP_COL_LAYOUTS = ("fourstep_col", "fourstep_r2c_col", "fourstep_c2r_col")
+PACKED_FOURSTEP_BOUNDARIES = ("packed_r2c_postprocess", "packed_c2r_preprocess")
 RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct"]
 
 
@@ -222,6 +230,7 @@ class TransformSpec:
     apply_twiddle: bool = False
     batch_hint: int = 1
     single_outer_batch: bool = False
+    unaligned_io: bool = False
     cooperative_register_budget: int = 0
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
@@ -397,18 +406,22 @@ def validate_config(
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
-    if cfg.io_layout not in ("contiguous", "fourstep_row", "fourstep_col"):
+    if cfg.io_layout not in ("contiguous", *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS):
         raise ValueError(f"invalid IO layout: {cfg.io_layout}")
     if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r", "packed_r2c_direct"):
         raise ValueError(f"invalid real boundary: {cfg.real_boundary}")
     if not is_power_of_two(cfg.inner_pack):
         raise ValueError(f"inner_pack must be a positive power of two, got {cfg.inner_pack}")
     if cfg.io_layout != "contiguous":
-        axis = spec.n1 if cfg.io_layout == "fourstep_row" else spec.n2
+        axis = spec.n1 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n2
         if spec.kind != "leaf_c2c" or axis != spec.length or min(spec.n1, spec.n2) < 2:
             raise ValueError("a FourStep layout requires both dimensions and a matching leaf axis")
         if cfg.real_boundary != "none" or cfg.batch_pack != 1:
-            raise ValueError("FourStep leaves pack inner transforms and require complex IO")
+            raise ValueError("FourStep layouts cannot be combined with contiguous leaf packing")
+        if cfg.io_layout in ("fourstep_real_row", "fourstep_r2c_col") and spec.direction != "forward":
+            raise ValueError("real-input and half-spectrum output layouts require a forward FFT")
+        if cfg.io_layout in ("fourstep_hermitian_row", "fourstep_c2r_col") and spec.direction != "inverse":
+            raise ValueError("Hermitian input and real-output layouts require an inverse FFT")
     elif cfg.inner_pack != 1:
         raise ValueError("inner packing requires a FourStep axis")
     if cfg.real_boundary == "packed_r2c_direct" and spec.length % 2:
@@ -452,6 +465,13 @@ def validate_config(
         if not caps.supports_fast_trig:
             raise ValueError("fast_trig requested on hardware without fast_trig support")
 
+    if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
+        direction = "inverse" if spec.kind == "packed_c2r_preprocess" else "forward"
+        if spec.direction != direction or spec.length % 2:
+            raise ValueError("packed FourStep boundaries require an even length and matching direction")
+        if cfg.twiddle_mode not in ("fast_trig", "table"):
+            raise ValueError("packed FourStep boundaries require fast_trig or table phases")
+
     if cfg.twiddle_mode == "table_recurrence" and (
         spec.kind != "leaf_c2c" or cfg.algorithm not in ("coop_smem", "dif_register")
     ):
@@ -487,7 +507,7 @@ def validate_config(
             if cfg.smem_buffers not in (1, 2):
                 raise ValueError("coop_smem requires one or two shared-memory buffers")
             swizzle_layout = is_power_of_two(spec.length) or (
-                cfg.io_layout == "fourstep_row" and len(factors) == 2
+                cfg.io_layout in FOURSTEP_ROW_LAYOUTS and len(factors) == 2
             )
             if cfg.swizzle_smem and not (caps.supports_smem_swizzle and swizzle_layout):
                 raise ValueError("shared-memory swizzling requires a supported cooperative layout")
@@ -626,7 +646,7 @@ def _select_fused_cooperative(
         max(1, register_pack),
     )
     if fourstep:
-        other = spec.n1 if spec.io_layout == "fourstep_col" else spec.n2
+        other = spec.n1 if spec.io_layout in FOURSTEP_COL_LAYOUTS else spec.n2
         max_pack = min(max_pack, next_power_of_two(other))
         grid_pack = max(1, spec.batch_hint // max(1, caps.multiprocessor_count // 2))
         wanted = min(max_pack, grid_pack)
@@ -655,7 +675,7 @@ def _select_fused_cooperative(
         block_size=work, smem_buffers=1, num_warps=_clamp_warps(caps, wanted_warps),
         swizzle_smem=caps.supports_smem_swizzle and (
             is_power_of_two(spec.length)
-            or (spec.io_layout == "fourstep_row" and spec.dtype == "complex128"
+            or (spec.io_layout in FOURSTEP_ROW_LAYOUTS and spec.dtype == "complex128"
                 and caps.warp_size <= 32 and len(factors) == 2)
         ),
         wave_radix=0, reorder_output_in_wave=False,
@@ -669,7 +689,7 @@ def _is_odd_prime(radix: int) -> bool:
 def _select_fourstep_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
-    other = spec.n1 if spec.io_layout == "fourstep_col" else spec.n2
+    other = spec.n1 if spec.io_layout in FOURSTEP_COL_LAYOUTS else spec.n2
     sparse_wave = (
         cfg.algorithm == "wave_dif" and cfg.wave_radix <= 2
         and spec.batch_hint <= other and other >= caps.multiprocessor_count
@@ -691,7 +711,7 @@ def _select_fourstep_config(
     elif cfg.batch_pack != 1:
         cfg = replace(cfg, inner_pack=cfg.batch_pack, batch_pack=1)
     twiddle: FourStepTwiddle = "compute"
-    if spec.io_layout == "fourstep_row":
+    if spec.io_layout in FOURSTEP_ROW_LAYOUTS:
         if spec.dtype == "complex64" and caps.supports_fast_trig:
             twiddle = "fast_trig"
         elif spec.n1 * spec.n2 * spec.complex_bytes <= 16 * 1024 * 1024:
@@ -700,7 +720,7 @@ def _select_fourstep_config(
             twiddle = "recurrence"
     if caps.warp_size >= 64:
         reuse_table = (
-            spec.io_layout == "fourstep_row" and cfg.algorithm == "coop_smem"
+            spec.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.algorithm == "coop_smem"
             and spec.dtype == "complex128" and spec.single_outer_batch
             and (is_power_of_two(spec.length) or spec.cooperative_register_budget > 0)
             and twiddle == "table"
@@ -728,9 +748,9 @@ def _select_fourstep_config(
     if spec.single_outer_batch and not binary_axis:
         # Exchanging mixed radices changes which lane strides alias shared-memory banks.
         bank_elements = 256 // spec.complex_bytes
-        if spec.io_layout == "fourstep_row" and _is_odd_prime(a) and _is_odd_prime(b):
+        if spec.io_layout in FOURSTEP_ROW_LAYOUTS and _is_odd_prime(a) and _is_odd_prime(b):
             reverse_axis = "row"
-        elif spec.io_layout == "fourstep_col" and math.gcd(a, bank_elements) > math.gcd(b, bank_elements):
+        elif spec.io_layout in FOURSTEP_COL_LAYOUTS and math.gcd(a, bank_elements) > math.gcd(b, bank_elements):
             reverse_axis = "column"
     return replace(cfg, fourstep_twiddle=twiddle, reuse_fourstep_table=reuse_table,
                    reverse_fourstep_axis=reverse_axis)
@@ -1012,6 +1032,10 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             )
 
     base = fallback_config(caps, spec)
+    if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
+        return replace(base, io_mode=io_mode,
+                       twiddle_mode="fast_trig" if twiddle_mode == "fast_trig" else "table")
+
     if spec.kind == "stockham_stage":
         return replace(
             base,

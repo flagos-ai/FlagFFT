@@ -38,7 +38,10 @@ from typing import Any
 
 from .capabilities import HardwareCapabilities
 from .config import (
+    FOURSTEP_COL_LAYOUTS,
+    FOURSTEP_ROW_LAYOUTS,
     FOURSTEP_TWIDDLE_GROUP_SIZE,
+    PACKED_FOURSTEP_BOUNDARIES,
     SUPPORTED_CODELET_RADICES,
     OptimizationConfig,
     TransformSpec,
@@ -184,7 +187,7 @@ def _leaf_parameters(spec: TransformSpec, cfg: OptimizationConfig, use_table: bo
     params = ["in_ptr", "out_ptr"]
     if use_table or cfg.uses_real_roots(spec):
         params.append("roots_ptr")
-    if cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle in ("table", "recurrence"):
+    if cfg.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.fourstep_twiddle in ("table", "recurrence"):
         params.append("twiddle_ptr")
     return params + ["nbatch", "in_dist", "out_dist"]
 
@@ -199,7 +202,7 @@ _FOURSTEP_RECURRENCE_INTERVAL = 8
 def _fourstep_recurrence_stride(
     spec: TransformSpec, cfg: OptimizationConfig, factors: tuple[int, ...],
 ) -> int:
-    if (cfg.algorithm == "coop_smem" and cfg.io_layout == "fourstep_row"
+    if (cfg.algorithm == "coop_smem" and cfg.io_layout in FOURSTEP_ROW_LAYOUTS
             and cfg.fourstep_twiddle == "recurrence"):
         return spec.length // factors[-1]
     return 0
@@ -214,12 +217,13 @@ class _LeafIO:
         self.lines = lines
 
     def bases(self, row: str = "row") -> list[str]:
+        self.row = row
         if self.cfg.io_layout == "contiguous":
             return [f"    in_base = {row} * in_dist", f"    out_base = {row} * out_dist"]
         if self.spec.single_outer_batch:
             # A plan whose chunk limit is one always sends adjusted pointers
             # with grid_y equal to one, including on subsequent calls.
-            in_scale = f" * {self.spec.n2}" if self.cfg.io_layout == "fourstep_col" else ""
+            in_scale = f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""
             return [
                 f"    {row} = {row}.to(tl.int32)",
                 f"    in_base = {row}{in_scale}",
@@ -228,16 +232,16 @@ class _LeafIO:
         return [
             "    outer = tl.program_id(1).to(tl.int64)",
             f"    in_base = outer * in_dist + {row}" +
-            (f" * {self.spec.n2}" if self.cfg.io_layout == "fourstep_col" else ""),
+            (f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""),
             f"    out_base = outer * out_dist + {row}",
         ]
 
     def load(self, index: str, mask: str, r: str, i: str, tmp: str) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
-        scale = f" * {spec.n2}" if cfg.io_layout == "fourstep_row" else ""
+        scale = f" * {spec.n2}" if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else ""
         idx = f"in_base + ({index}){scale}"
         kwargs = dict(io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask)
-        if cfg.real_boundary == "packed_r2c_direct":
+        if cfg.io_layout == "fourstep_real_row" or cfg.real_boundary == "packed_r2c_direct":
             lines.extend([
                 f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
                 f"    {i} = tl.zeros((), dtype={spec.real_dtype_str})",
@@ -256,6 +260,18 @@ class _LeafIO:
                     f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
                     f"    {i} = tl.load(in_ptr + {idx} + 1, mask={mask}, other=0.0)",
                 ])
+            return
+        if cfg.io_layout == "fourstep_hermitian_row":
+            n = spec.n1 * spec.n2
+            outer = "" if spec.single_outer_batch else "outer * in_dist + "
+            lines.extend([
+                f"    {tmp}_k = {self.row} + ({index}) * {spec.n2}",
+                f"    {tmp}_reflect = {tmp}_k > {n // 2}",
+            ])
+            idx = f"{outer}tl.where({tmp}_reflect, {n} - {tmp}_k, {tmp}_k)"
+            lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
+            edge = f"({tmp}_k == 0)" + (f" | ({tmp}_k == {n // 2})" if n % 2 == 0 else "")
+            lines.append(f"    {i} = tl.where({edge}, 0.0, tl.where({tmp}_reflect, -{i}, {i}))")
             return
         lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
         if cfg.real_boundary != "packed_c2r":
@@ -335,8 +351,21 @@ class _LeafIO:
                 return
             idx = f"out_base // 2 + ({index})"
         else:
-            scale = {"fourstep_row": spec.n2, "fourstep_col": spec.n1}.get(cfg.io_layout, 1)
+            scale = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else (
+                spec.n1 if cfg.io_layout in FOURSTEP_COL_LAYOUTS else 1
+            )
             idx = f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
+
+        if cfg.io_layout == "fourstep_c2r_col":
+            lines.append(f"    tl.store(out_ptr + {idx}, {r}, mask={mask})")
+            return
+        if cfg.io_layout == "fourstep_r2c_col":
+            n = spec.n1 * spec.n2
+            k = f"{row} + ({index}) * {spec.n1}"
+            mask = f"({mask}) & (({k}) <= {n // 2})"
+            edge = f"(({k}) == 0)" + (f" | (({k}) == {n // 2})" if n % 2 == 0 else "")
+            lines.append(f"    _hermitian_i = tl.where({edge}, 0.0, {i})")
+            i = "_hermitian_i"
 
         def store_pair(offset: str, valid: str, real: str, imag: str) -> None:
             lines.extend(emit_complex_store(
@@ -344,7 +373,7 @@ class _LeafIO:
                 idx_expr=offset, mask_expr=valid, r_expr=real, i_expr=imag, tmp_prefix=tmp,
             ))
 
-        if cfg.io_layout == "fourstep_row":
+        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             if not phase_prepared:
                 self._fourstep_phase(index, row, mask)
             lines.append(f"    _fr, _fi = _cmul({r}, {i}, _wr, _wi)")
@@ -1195,12 +1224,12 @@ def _emit_coop_smem_leaf(
         n, cooperative_radix_limit(caps, spec),
         fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
     )
-    if ((cfg.io_layout == "fourstep_row" and cfg.reverse_fourstep_axis in ("row", "both"))
-            or (cfg.io_layout == "fourstep_col" and cfg.reverse_fourstep_axis in ("column", "both"))):
+    if ((cfg.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.reverse_fourstep_axis in ("row", "both"))
+            or (cfg.io_layout in FOURSTEP_COL_LAYOUTS and cfg.reverse_fourstep_axis in ("column", "both"))):
         factors = factors[::-1]
     pfa = cooperative_pfa_active(factors, cfg)
     phase_stride = _fourstep_recurrence_stride(spec, cfg, factors)
-    reuse_table = (cfg.reuse_fourstep_table and cfg.io_layout == "fourstep_row"
+    reuse_table = (cfg.reuse_fourstep_table and cfg.io_layout in FOURSTEP_ROW_LAYOUTS
                    and cfg.fourstep_twiddle == "table")
     ftag = "x".join(str(r) for r in factors)
     layout = "_b1" if cfg.smem_buffers == 1 else ""
@@ -1232,7 +1261,7 @@ def _emit_coop_smem_leaf(
         if cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
-        if cfg.io_layout == "fourstep_row":
+        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             return f"({index}) * {pack} + slot"
         return f"slot * {pitch} + {index}"
 
@@ -1245,7 +1274,7 @@ def _emit_coop_smem_leaf(
         return f"(({column}) * {width} + ({lane})) * {pack} + slot"
 
     if spec.single_outer_batch:
-        rows = spec.n2 if cfg.io_layout == "fourstep_row" else spec.n1
+        rows = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
         batch_bound = str(rows)
     else:
         batch_bound = "nbatch"
@@ -1260,7 +1289,7 @@ def _emit_coop_smem_leaf(
         first, last = stage == 0, stage == len(factors) - 1
         m = n // radix
         lanes = next_power_of_two(m)
-        inner_first = cfg.io_layout == "fourstep_row" or (last and cfg.io_layout == "fourstep_col")
+        inner_first = cfg.io_layout in FOURSTEP_ROW_LAYOUTS or (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS)
         slot = f"lane % {pack}" if inner_first else f"lane // {lanes}"
         k = f"lane // {pack}" if inner_first else f"lane % {lanes}"
         lines.extend([
@@ -1870,6 +1899,76 @@ def _emit_bluestein_finish(
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_packed_fourstep_boundary(
+    spec: TransformSpec, cfg: OptimizationConfig,
+) -> tuple[str, str, list[str], tuple[int, ...]]:
+    """Separate or reconstruct both partners of a packed half-length FFT."""
+    inverse = spec.kind == "packed_c2r_preprocess"
+    m = spec.length // 2
+    block = cfg.block_size
+    params = ["in_ptr", "out_ptr"]
+    if cfg.twiddle_mode == "table":
+        params.append("roots_ptr")
+    params += ["nbatch", "in_dist", "out_dist"]
+    name = f"v2_{spec.kind}_n{spec.length}_b{block}_{spec.dtype_suffix}"
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    k = tl.program_id(0) * {block} + tl.arange(0, {block})",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        "    valid = k < nbatch",
+        "    in_base = batch * in_dist",
+        "    out_base = batch * out_dist",
+        f"    peer = {m} - k",
+    ]
+
+    def load(ptr: str, index: str, r: str, i: str, tmp: str, mask: str = "valid") -> None:
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr=ptr, idx_expr=index,
+            mask_expr=mask, r_var=r, i_var=i, pair_var=tmp,
+        ))
+
+    def store(index: str, r: str, i: str, tmp: str, mask: str = "valid") -> None:
+        lines.extend(emit_complex_store(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr", idx_expr=index,
+            mask_expr=mask, r_expr=r, i_expr=i, tmp_prefix=tmp,
+        ))
+
+    load("in_ptr", "in_base + k", "ar", "ai", "_a")
+    peer_mask = "valid" if inverse else "valid & (k != 0)"
+    load("in_ptr", "in_base + peer", "br", "bi", "_b", peer_mask)
+    if cfg.twiddle_mode == "table":
+        load("roots_ptr", "k", "wr", "wi", "_w")
+    else:
+        lines.extend(emit_trig(
+            "    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+            angle_expr=phase_angle("k", _fmt_float(_sign(spec.direction) * math.pi / m), spec.dtype),
+            cos_var="wr", sin_var="wi",
+        ))
+    lines.extend([
+        "    cr, ci = ar + br, ai - bi",
+        "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
+    ])
+    if inverse:
+        lines.extend([
+            "    zr = tl.where(k == 0, cr, cr - di)",
+            "    zi = tl.where(k == 0, ar - br, ci + dr)",
+        ])
+        store("out_base + k", "zr", "zi", "_z")
+        store("out_base + peer", "cr + di", "dr - ci", "_peer", "valid & (k != 0) & (k != peer)")
+    else:
+        lines.extend([
+            "    xr = tl.where(k == 0, ar + ai, 0.5 * (cr + di))",
+            "    xi = tl.where(k == 0, 0.0, 0.5 * (ci - dr))",
+            f"    zero = tl.zeros((), dtype={spec.real_dtype_str})",
+        ])
+        store("out_base + k", "xr", "xi", "_x")
+        store("out_base + peer", "0.5 * (cr - di)", "0.5 * (-ci - dr)", "_peer",
+              "valid & (k != 0) & (k != peer)")
+        store("out_base + peer", "ar - ai", "zero", "_nyquist", "valid & (k == 0)")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_real_boundary(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -1987,6 +2086,8 @@ def generate_kernel(
         kernel_name, body, params, radices = _emit_bluestein_pointwise(spec, cfg)
     elif spec.kind == "bluestein_finish":
         kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg)
+    elif spec.kind in PACKED_FOURSTEP_BOUNDARIES:
+        kernel_name, body, params, radices = _emit_packed_fourstep_boundary(spec, cfg)
     elif spec.kind in ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand"):
         kernel_name, body, params, radices = _emit_real_boundary(spec, cfg)
     else:
@@ -1994,18 +2095,27 @@ def generate_kernel(
 
     if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
         outer_tag = "_one_outer" if spec.single_outer_batch else ""
-        fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}"
+        alignment_tag = "_unaligned" if spec.unaligned_io else ""
+        fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"
         body = body.replace(f"def {kernel_name}(", f"def {fused_name}(", 1)
         kernel_name = fused_name
     header = emit_module_header(cfg, radices)
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
-    unaligned_chunk = spec.dtype == "complex64" and (
-        cfg.real_boundary != "none"
-        or (cfg.io_layout != "contiguous" and spec.n1 * spec.n2 % 2 != 0)
+    unaligned_chunk = (
+        spec.unaligned_io
+        or spec.kind in PACKED_FOURSTEP_BOUNDARIES
+        or cfg.io_layout in (
+            "fourstep_real_row", "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",
+        )
+        or (spec.dtype == "complex64" and (
+            cfg.real_boundary != "none"
+            or (cfg.io_layout != "contiguous" and spec.n1 * spec.n2 % 2 != 0)
+        ))
     )
     signature = ",".join(
-        "*fp32" if unaligned_chunk and p in ("in_ptr", "out_ptr") else arg_signature(p, spec)
+        ("*fp64" if spec.dtype == "complex128" else "*fp32")
+        if unaligned_chunk and p in ("in_ptr", "out_ptr") else arg_signature(p, spec)
         for p in params
     )
     requires_root_table = "roots_ptr" in params
@@ -2015,6 +2125,9 @@ def generate_kernel(
         a, b = radices
         recurrence_crt_step = a * pow(a, -1, b)
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
+
+    if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
+        batch_per_block = cfg.block_size
 
     return GeneratedKernelV2(
         kernel_name=kernel_name,
