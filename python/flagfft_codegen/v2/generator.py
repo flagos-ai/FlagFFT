@@ -239,7 +239,7 @@ class _LeafIO:
 
     def store(
         self, index: str, mask: str, r: str, i: str, tmp: str,
-        *, row: str = "row", peer: tuple[str, str] | None = None,
+        *, row: str = "row", peer: tuple[str, str] | None = None, may_store_dc: bool = True,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         if cfg.real_boundary == "packed_c2r":
@@ -276,12 +276,17 @@ class _LeafIO:
                 f"    _di = {i} + {pi}",
                 f"    _xr = 0.5 * ({r} + {pr} + (_wi * _dr + _wr * _di))",
                 f"    _xi = 0.5 * ({i} - {pi} + (_wi * _di - _wr * _dr))",
-                f"    _xi = tl.where(({index}) == 0, 0.0, _xi)",
-                f"    _nyquist = {r} - {i}",
-                f"    _zero = tl.zeros((), dtype={spec.real_dtype_str})",
             ])
-            store_pair(f"out_base + {spec.length}", f"({mask}) & (({index}) == 0)",
-                       "_nyquist", "_zero")
+            if may_store_dc:
+                lines.extend([
+                    f"    _xi = tl.where(({index}) == 0, 0.0, _xi)",
+                    f"    _nyquist = {r} - {i}",
+                    f"    _zero = tl.zeros((), dtype={spec.real_dtype_str})",
+                ])
+                # Including the (masked) frequency broadcasts the pointer to
+                # the same shape as the values and their per-frequency mask.
+                store_pair(f"out_base + ({index}) + {spec.length}",
+                           f"({mask}) & (({index}) == 0)", "_nyquist", "_zero")
             r, i = "_xr", "_xi"
         store_pair(idx, mask, r, i)
 
@@ -471,7 +476,7 @@ def _emit_wave_dif_leaf(
                 peer_lane = _bit_reverse_expr(f"({peer_lane})", w_bits)
             peer_q = (-q) % radix
             peer = io.gather_pair(f"r{peer_q}", f"i{peer_q}", peer_lane, (pack, w))
-        io.store(f"{k1_expr} * {radix} + {q}", "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer)
+        io.store(f"{k1_expr} * {radix} + {q}", "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
     used_radices = (radix,) if radix > 1 else ()
     return name, "\n".join(lines) + "\n", params, used_radices
@@ -932,7 +937,8 @@ def _emit_thread_local_leaf(
     for i in range(n):
         peer_index = (-i) % n
         io.store(str(i), "valid", f"{src_prefix}r_{i}", f"{src_prefix}i_{i}", f"_out_{i}",
-                 peer=(f"{src_prefix}r_{peer_index}", f"{src_prefix}i_{peer_index}"))
+                 peer=(f"{src_prefix}r_{peer_index}", f"{src_prefix}i_{peer_index}"),
+                 may_store_dc=(i == 0))
     return name, "\n".join(lines) + "\n", params, tuple(sorted(set(factors)))
 
 
@@ -1056,7 +1062,7 @@ def _emit_ct2d_register_leaf(
                 )
                 peer = (f"tl.where(ka == 0, {axis_b}r_{peer_kb}, {peer[0]})",
                         f"tl.where(ka == 0, {axis_b}i_{peer_kb}, {peer[1]})")
-        io.store(index, "out_valid", f"{axis_b}r_{kb}", f"{axis_b}i_{kb}", f"_out_{kb}", peer=peer)
+        io.store(index, "out_valid", f"{axis_b}r_{kb}", f"{axis_b}i_{kb}", f"_out_{kb}", peer=peer, may_store_dc=(kb == 0))
     return name, "\n".join(lines) + "\n", params, (*fa, *fb)
 
 

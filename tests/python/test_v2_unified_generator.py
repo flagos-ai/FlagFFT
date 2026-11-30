@@ -422,15 +422,15 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
         base = ptr_t.base
         offs = ptr_t.offsets
         tv = _to_tensor(val)
-        shape = _broadcast_shape(offs.shape, tv.shape)
+        shape = offs.shape
+        assert _broadcast_shape(shape, tv.shape) == shape
         if mask is not None:
             tm = _to_tensor(mask)
-            shape = _broadcast_shape(shape, tm.shape)
+            assert _broadcast_shape(shape, tm.shape) == shape
             tm = _broadcast_to(tm, shape)
             masks = [bool(x) for x in tm.data]
         else:
             masks = [True] * _prod(shape)
-        offs = _broadcast_to(offs, shape)
         tv = _broadcast_to(tv, shape)
         for o, v, m in zip(offs.data, tv.data, masks):
             if not m:

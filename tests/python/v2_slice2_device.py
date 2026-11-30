@@ -235,7 +235,7 @@ def main():
     else:
         cases = list(formal_cases())
         if args.phase == "smoke":
-            cases = [c for c in cases if c[1][0] in (16384, 46189, 16, 210) and c[2] == 1]
+            cases = [c for c in cases if (c[0] == "real" or c[1][0] in (16384, 46189)) and c[2] == 1]
             signals = ("impulse", "tone", "random")
         else:
             signals = ("random",)
