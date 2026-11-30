@@ -31,7 +31,6 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
-#include <string_view>
 #include <sys/file.h>
 #include <tuple>
 #include <type_traits>
@@ -739,7 +738,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
         }
       }
 
-      const auto bytes = static_cast<std::size_t>(std::min(chunk_, ctx.batch) * n * elem_bytes_);
+      const auto bytes = static_cast<std::size_t>(std::min(chunk_, ctx.batch) * scratch_length() * elem_bytes_);
       auto work = workspace_.acquire(ctx.stream, {bytes, boundary_ ? bytes : 0});
       const auto scratch = work.buffers[0].get();
       const auto packed = work.buffers[1].get();
@@ -788,18 +787,20 @@ class V2FusedFourStepNode final : public CompiledRawNode {
  private:
   int64_t pair_count() const { return n1_ * n2_ / 2 + 1; }
 
-  int64_t bytes_per_batch() const { return (boundary_ ? 2 : 1) * n1_ * n2_ * elem_bytes_; }
+  int64_t scratch_length() const { return n1_ * row_count_; }
+
+  int64_t bytes_per_batch() const { return (boundary_ ? 2 : 1) * scratch_length() * elem_bytes_; }
 
   void launch_axes(adaptor::StreamHandle stream, adaptor::DevicePtr input,
                    adaptor::DevicePtr scratch, adaptor::DevicePtr output,
                    int64_t in_dist, int64_t out_dist, int64_t count) const {
-    const int64_t n = n1_ * n2_;
+    const auto scratch_dist = scratch_length();
     const auto &row = aligned_edge_ && io_ == FourStepIO::RealInverse && input % 16 == 0
                           ? *aligned_edge_ : row_;
     const auto &col = aligned_edge_ && io_ == FourStepIO::RealForward && output % 16 == 0
                           ? *aligned_edge_ : col_;
-    launch_leaf(row, row_roots_, stream, input, scratch, row_count_, in_dist, n, count, row_twiddles_.get());
-    launch_leaf(col, col_roots_, stream, scratch, output, n1_, n, out_dist, count);
+    launch_leaf(row, row_roots_, stream, input, scratch, row_count_, in_dist, scratch_dist, count, row_twiddles_.get());
+    launch_leaf(col, col_roots_, stream, scratch, output, n1_, scratch_dist, out_dist, count);
   }
 
   int64_t n1_;
@@ -1662,7 +1663,7 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
                               {"io_layout", layout}, {"batch_hint", batch * inner},
                               {"single_outer_batch", single_outer_batch},
                               {"packed_fourstep_axis", packed}, {"aligned_complex_edge", aligned},
-                              {"fold_hermitian_rows", fold_hermitian_rows && layout == std::string_view("fourstep_hermitian_row")},
+                              {"fold_hermitian_rows", fold_hermitian_rows},
                               {"cooperative_register_budget", budget}},
                              device_arch, V2Mode::Slice2);
   };
@@ -1731,11 +1732,26 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
 
   const auto wave_width = device.value("warp_size", int64_t{32});
   const auto register_bytes = device.value("register_file_bytes_per_thread", int64_t{128});
-  if (elem_bytes != 16 || wave_width < 64 || split.row_register_budget != 0 ||
+  if (elem_bytes != 16 || split.row_register_budget != 0 ||
       register_bytes <= 0 || !sparse) return split;
 
   const auto row = cooperative_axis_cost(split.row, split.row, 32);
   const auto col = cooperative_axis_cost(split.col, split.col, 32);
+  if (wave_width < 64) {
+    // A sparse grid benefits from narrower butterflies when both axes
+    // would issue about one full register-heavy tile per compute unit.
+    if (!binary && split.col < 5 * compute_units &&
+        std::min(row.largest_radix, col.largest_radix) * elem_bytes > 3 * register_bytes) {
+      const auto budget = 5 * register_bytes / 8;
+      const auto limit = std::clamp(4 * budget / elem_bytes, int64_t{2}, int64_t{32});
+      if (cooperative_axis_cost(split.row, split.row, limit).stages < kMaxPower2LeafLength &&
+          cooperative_axis_cost(split.col, split.col, limit).stages < kMaxPower2LeafLength) {
+        split.row_register_budget = budget;
+        split.col_register_budget = budget;
+      }
+    }
+    return split;
+  }
   const int64_t limit = std::clamp(2 * register_bytes / elem_bytes, int64_t{2}, int64_t{32});
   const bool low_row = cooperative_axis_cost(split.row, split.row, limit).stages < kMaxPower2LeafLength;
   const bool low_col = cooperative_axis_cost(split.col, split.col, limit).stages < kMaxPower2LeafLength;

@@ -1591,14 +1591,14 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     impulse = [0.0, 1.0] + [0.0] * (n - 2)
                     src = _pack_complex_flat([spectrum], half) if inverse else impulse + [73.0]
                     dst = [73.0] * (out_dist if inverse else 2 * out_dist)
-                    scratch = [0.0] * (2 * n)
+                    fold_rows = fold and inverse
+                    row_count = n2 // 2 + 1 if fold_rows else n2
+                    scratch_size = n1 * row_count
+                    scratch = [0.0] * (2 * scratch_size)
                     for length, count, layout, inp, out, pitch_in, pitch_out in (
-                        (n1, n2, row_layout, src, scratch, in_dist, n),
-                        (n2, n1, col_layout, scratch, dst, n, out_dist),
+                        (n1, row_count, row_layout, src, scratch, in_dist, scratch_size),
+                        (n2, n1, col_layout, scratch, dst, scratch_size, out_dist),
                     ):
-                        fold_rows = fold and layout == "fourstep_hermitian_row"
-                        if fold_rows:
-                            count = n2 // 2 + 1
                         spec = TransformSpec(
                             "leaf_c2c", length, direction, "complex128",
                             n1=n1, n2=n2, io_layout=layout, batch_hint=count,

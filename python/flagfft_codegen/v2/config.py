@@ -252,7 +252,7 @@ class TransformSpec:
             self.dtype != "complex128" or self.io_layout not in ("fourstep_hermitian_row", "fourstep_r2c_col")
         ):
             raise ValueError("aligned complex edge requires a direct FP64 spectrum layout")
-        if self.fold_hermitian_rows and self.io_layout != "fourstep_hermitian_row":
+        if self.fold_hermitian_rows and self.io_layout not in ("fourstep_hermitian_row", "fourstep_c2r_col"):
             raise ValueError("Hermitian row folding requires a direct inverse FourStep")
         if self.cooperative_register_budget < 0:
             raise ValueError("the cooperative register budget must be nonnegative")

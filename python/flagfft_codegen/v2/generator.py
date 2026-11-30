@@ -220,10 +220,11 @@ class _LeafIO:
         self.row = row
         if self.cfg.io_layout == "contiguous":
             return [f"    in_base = {row} * in_dist", f"    out_base = {row} * out_dist"]
+        input_pitch = self.spec.n2 // 2 + 1 if self.spec.fold_hermitian_rows else self.spec.n2
         if self.spec.single_outer_batch:
             # A plan whose chunk limit is one always sends adjusted pointers
             # with grid_y equal to one, including on subsequent calls.
-            in_scale = f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""
+            in_scale = f" * {input_pitch}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""
             return [
                 f"    {row} = {row}.to(tl.int32)",
                 f"    in_base = {row}{in_scale}",
@@ -234,7 +235,7 @@ class _LeafIO:
             *(["    hermitian_ptr = in_ptr + outer * in_dist * 2"]
               if self.cfg.io_layout == "fourstep_hermitian_row" else []),
             f"    in_base = outer * in_dist + {row}" +
-            (f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""),
+            (f" * {input_pitch}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""),
             f"    out_base = outer * out_dist + {row}",
         ]
 
@@ -283,6 +284,14 @@ class _LeafIO:
                 lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
             edge = f"({tmp}_k == 0)" + (f" | ({tmp}_k == {n // 2})" if n % 2 == 0 else "")
             lines.append(f"    {i} = tl.where({edge}, 0.0, tl.where({tmp}_reflect, -{i}, {i}))")
+            return
+        if spec.fold_hermitian_rows and cfg.io_layout == "fourstep_c2r_col":
+            # The inverse FourStep phase cancels the shift from reflecting
+            # j1 and j2 together. Each scratch column is Hermitian at fixed k1.
+            lines.append(f"    {tmp}_reflected = ({index}) > {spec.n2 // 2}")
+            idx = f"in_base + tl.where({tmp}_reflected, {spec.n2} - ({index}), ({index}))"
+            lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
+            lines.append(f"    {i} = tl.where({tmp}_reflected, -{i}, {i})")
             return
         lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
         if cfg.real_boundary != "packed_c2r":
@@ -365,6 +374,8 @@ class _LeafIO:
             scale = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else (
                 spec.n1 if cfg.io_layout in FOURSTEP_COL_LAYOUTS else 1
             )
+            if spec.fold_hermitian_rows and cfg.io_layout == "fourstep_hermitian_row":
+                scale = spec.n2 // 2 + 1
             idx = f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
 
         if cfg.io_layout == "fourstep_c2r_col":
@@ -419,13 +430,6 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c_direct":
             mask = f"({mask}) & (({index}) < {spec.length // 2 + 1})"
         store_pair(idx, mask, r, i)
-        if spec.fold_hermitian_rows:
-            # Reflecting j2 pairs j1 with n1 - 1 - j1. The inverse
-            # FourStep phase cancels the resulting shift, so the
-            # reflected scratch row is the conjugate at the same k1.
-            mirror = f"{idx} + {spec.n2} - 2 * ({row})"
-            mirror_mask = f"({mask}) & (({row}) > 0) & (2 * ({row}) < {spec.n2})"
-            store_pair(mirror, mirror_mask, r, f"-({i})")
 
     def gather_pair(
         self, r: str, i: str, index: str, shape: tuple[int, int],
@@ -1299,7 +1303,7 @@ def _emit_coop_smem_leaf(
 
     if spec.single_outer_batch:
         rows = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
-        batch_bound = str(rows // 2 + 1 if spec.fold_hermitian_rows else rows)
+        batch_bound = str(rows // 2 + 1 if spec.fold_hermitian_rows and cfg.io_layout == "fourstep_hermitian_row" else rows)
     else:
         batch_bound = "nbatch"
     span = 1
