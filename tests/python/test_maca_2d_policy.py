@@ -65,8 +65,8 @@ def test_real_row_pack_matches_metadata(monkeypatch, length, factors, lanes, exp
     from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
     from flagfft_codegen.metadata import _metadata
     from flagfft_codegen.target import (
-        set_maca_2d_single_default,
         reset_maca_2d_single_default,
+        set_maca_2d_single_default,
     )
 
     monkeypatch.delenv("FLAGFFT_MACA_BATCH_PACK", raising=False)

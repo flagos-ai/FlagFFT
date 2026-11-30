@@ -71,8 +71,7 @@ int64_t PlanBuilder::next_supported_convolution_length(int64_t minimum) {
         std::string(smooth_setting) != "1" && std::string(smooth_setting) != "auto") {
       throw std::runtime_error("FLAGFFT_NPU_2D_BLUESTEIN_SMOOTH_CONV must be 0, 1 or auto");
     }
-    if (context.origin_rank == 2 && smooth_setting != nullptr &&
-        std::string(smooth_setting) != "0") {
+    if (context.origin_rank == 2 && smooth_setting != nullptr && std::string(smooth_setting) != "0") {
       // Bluestein only needs a convolution length >= 2*n-1. A power-of-two
       // length is safe, but can add substantial work for long transforms.
       // Generate lengths with small prime factors and choose among them using
@@ -97,10 +96,8 @@ int64_t PlanBuilder::next_supported_convolution_length(int64_t minimum) {
         if (candidate < minimum || candidate >= best) continue;
         const Factorization factorization = factorize_supported_radices(candidate);
         if (factorization.remainder != 1 || factorization.factors.empty()) continue;
-        const double candidate_cost =
-            3.0 * cost_for(candidate) + static_cast<double>(candidate);
-        if (candidate_cost < best_cost ||
-            (candidate_cost == best_cost && candidate < best)) {
+        const double candidate_cost = 3.0 * cost_for(candidate) + static_cast<double>(candidate);
+        if (candidate_cost < best_cost || (candidate_cost == best_cost && candidate < best)) {
           best = candidate;
           best_cost = candidate_cost;
         }
@@ -155,7 +152,7 @@ PlanNodePtr PlanBuilder::build_convolution_fft(int64_t length) {
   const auto &context = request_context();
   const bool wide = context.input_dtype == "complex128" || context.input_dtype == "float64";
   const bool bounded = context.hcu_fp64_convolution_radix_cap && wide && length >= 65536 &&
-      factorize_supported_radices(length).remainder == 1;
+                       factorize_supported_radices(length).remainder == 1;
   if (bounded || context.hcu_balance_convolution) {
     // The convolution extent and prime algorithm are already selected.
     // Bound its FFT's local butterflies in an isolated planning context;
@@ -172,8 +169,8 @@ PlanNodePtr PlanBuilder::build_convolution_fft(int64_t length) {
     }
     child.hcu_fp64_convolution_radix_cap = 0;
     auto automatic = convolution_builder.build_auto_node(length, false);
-    if (!context.hcu_balance_convolution ||
-        !std::dynamic_pointer_cast<FourStepPlanNode>(automatic)) return automatic;
+    if (!context.hcu_balance_convolution || !std::dynamic_pointer_cast<FourStepPlanNode>(automatic))
+      return automatic;
     // Avoid a tiny matrix side feeding a long, poorly cooperating mixed
     // leaf. Enumerate divisors, retaining only pairs of supported leaves,
     // and minimize their aspect ratio without changing the convolution size.
@@ -183,15 +180,19 @@ PlanNodePtr PlanBuilder::build_convolution_fft(int64_t length) {
       if (n1 <= 1 || n1 > length / n1) continue;
       auto row = convolution_builder.build_auto_node(n1, false);
       auto col = convolution_builder.build_auto_node(length / n1, false);
-      if (std::dynamic_pointer_cast<LeafPlanNode>(row) &&
-          std::dynamic_pointer_cast<LeafPlanNode>(col) && n1 > best_n1) {
+      if (std::dynamic_pointer_cast<LeafPlanNode>(row) && std::dynamic_pointer_cast<LeafPlanNode>(col) &&
+          n1 > best_n1) {
         best_n1 = n1;
         best_row = std::move(row);
         best_col = std::move(col);
       }
     }
-    if (best_n1) return std::make_shared<FourStepPlanNode>(length, best_n1, length / best_n1,
-                                                        std::move(best_row), std::move(best_col));
+    if (best_n1)
+      return std::make_shared<FourStepPlanNode>(length,
+                                                best_n1,
+                                                length / best_n1,
+                                                std::move(best_row),
+                                                std::move(best_col));
     return automatic;
   }
   return build_auto_node(length, false);
@@ -201,8 +202,7 @@ PlanNodePtr PlanBuilder::make_bluestein_plan(int64_t n) {
   int64_t conv_length = next_supported_convolution_length(2 * n - 1);
   const auto &context = request_context();
   const bool maca_c550_3d_997_fp64 =
-      context.device_type == "maca" && context.device_arch == "102" &&
-      context.origin_rank == 3 && n == 997 &&
+      context.device_type == "maca" && context.device_arch == "102" && context.origin_rank == 3 && n == 997 &&
       (context.input_dtype == "complex128" || context.input_dtype == "float64");
   if (maca_c550_3d_997_fp64) {
     // C550's regular radix-2 convolution is faster than the cost model's
@@ -211,19 +211,20 @@ PlanNodePtr PlanBuilder::make_bluestein_plan(int64_t n) {
   }
   const char *balanced_override = std::getenv("FLAGFFT_MACA_BATCH_PRIME_BALANCED");
   const char *batch_policy = std::getenv("FLAGFFT_MACA_1D_BATCH");
-  const bool balanced_maca_batch = context.device_type == "maca" && context.device_arch == "102" &&
-                                    context.origin_rank <= 1 && context.batch == 64 &&
-                                    context.input_dtype == "complex128" && n == 524287 &&
-                                    conv_length == 1048576 &&
-                                    (batch_policy == nullptr || std::string(batch_policy) != "0") &&
-                                    (balanced_override == nullptr || std::string(balanced_override) != "0");
+  const bool balanced_maca_batch =
+      context.device_type == "maca" && context.device_arch == "102" && context.origin_rank <= 1 &&
+      context.batch == 64 && context.input_dtype == "complex128" && n == 524287 && conv_length == 1048576 &&
+      (batch_policy == nullptr || std::string(batch_policy) != "0") &&
+      (balanced_override == nullptr || std::string(balanced_override) != "0");
   // The 1024x1024 FP64 convolution has a measured 4x advantage over the
   // automatic 512x2048 split at batch 64. Keep the decision at the prime root
   // so unrelated 1M FFTs retain their existing plan.
   PlanNodePtr fft_plan = balanced_maca_batch
-                             ? std::make_shared<FourStepPlanNode>(
-                                   conv_length, 1024, 1024,
-                                   build_auto_node(1024, false), build_auto_node(1024, false))
+                             ? std::make_shared<FourStepPlanNode>(conv_length,
+                                                                  1024,
+                                                                  1024,
+                                                                  build_auto_node(1024, false),
+                                                                  build_auto_node(1024, false))
                              : build_convolution_fft(conv_length);
   return std::make_shared<BluesteinPlanNode>(n, conv_length, std::move(fft_plan));
 }
@@ -235,21 +236,20 @@ PlanNodePtr PlanBuilder::make_rader_plan(int64_t n) {
   const char *batch_policy = std::getenv("FLAGFFT_MACA_1D_BATCH");
   const char *split_override = std::getenv("FLAGFFT_MACA_BATCH_RADER_SPLIT");
   const bool tuned_split = context.device_type == "maca" && context.device_arch == "102" &&
-                           context.origin_rank <= 1 && context.batch == 64 &&
-                           context.requested_n == n &&
-                           (context.input_dtype == "complex64" ||
-                            context.input_dtype == "complex128") &&
+                           context.origin_rank <= 1 && context.batch == 64 && context.requested_n == n &&
+                           (context.input_dtype == "complex64" || context.input_dtype == "complex128") &&
                            (n == 8191 || n == 16381) &&
                            (batch_policy == nullptr || std::string(batch_policy) != "0") &&
                            (split_override == nullptr || std::string(split_override) != "0");
   // Balanced, factorable children avoid the slow mixed-radix column leaves.
   const int64_t n1 = n == 8191 ? 90 : 91;
   const int64_t n2 = n == 8191 ? 91 : 180;
-  PlanNodePtr conv_plan = tuned_split
-                              ? std::make_shared<FourStepPlanNode>(
-                                    n - 1, n1, n2,
-                                    build_auto_node(n1, false), build_auto_node(n2, false))
-                              : build_convolution_fft(n - 1);
+  PlanNodePtr conv_plan = tuned_split ? std::make_shared<FourStepPlanNode>(n - 1,
+                                                                           n1,
+                                                                           n2,
+                                                                           build_auto_node(n1, false),
+                                                                           build_auto_node(n2, false))
+                                      : build_convolution_fft(n - 1);
   return std::make_shared<RaderPlanNode>(n, root, std::move(idx), std::move(conv_plan));
 }
 
@@ -281,8 +281,8 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
         throw std::runtime_error("FLAGFFT_NPU_2D_DIRECT_DFT_MAX must be 0, 64, or 128");
       }
     }
-    const bool npu_2d_real_transform = context.real_transform_kind == "r2c" ||
-                                       context.real_transform_kind == "c2r";
+    const bool npu_2d_real_transform =
+        context.real_transform_kind == "r2c" || context.real_transform_kind == "c2r";
     const bool npu_2d_c2c = context.real_transform_kind.empty();
     // Ascend Stockham stages launch once per radix and the scalar kernel
     // serialises across active butterflies, so a short 1D transform costs more
@@ -290,44 +290,46 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
     const char *npu_1d_direct_setting = performance_env("FLAGFFT_NPU_1D_DIRECT_DFT");
     const bool npu_1d_direct_enabled =
         npu_1d_direct_setting == nullptr || std::string(npu_1d_direct_setting) != "0";
-    if (npu_1d_direct_enabled && context.origin_rank <= 1 &&
-        context.input_dtype == "complex64" && n > 1 && n <= kDirectDftMaxN) {
+    if (npu_1d_direct_enabled && context.origin_rank <= 1 && context.input_dtype == "complex64" && n > 1 &&
+        n <= kDirectDftMaxN) {
       PlanNodePtr node = std::make_shared<DirectDFTPlanNode>(n);
-      return {{node, estimate_direct_dft_cost(n), priority(node)}};
+      return {
+          {node, estimate_direct_dft_cost(n), priority(node)}
+      };
     }
     const char *npu_3d_leaf_setting = performance_env("FLAGFFT_NPU_3D_LEAF");
     if (npu_3d_leaf_setting != nullptr && std::string(npu_3d_leaf_setting) != "0" &&
         std::string(npu_3d_leaf_setting) != "1") {
       throw std::runtime_error("FLAGFFT_NPU_3D_LEAF must be 0 or 1");
     }
-    const bool use_npu_3d_leaf = npu_3d_leaf_setting != nullptr &&
-                                 std::string(npu_3d_leaf_setting) == "1";
+    const bool use_npu_3d_leaf = npu_3d_leaf_setting != nullptr && std::string(npu_3d_leaf_setting) == "1";
     const char *npu_3d_aiv_small_setting = performance_env("FLAGFFT_NPU_3D_AIV_SMALL");
-    if (npu_3d_aiv_small_setting != nullptr &&
-        std::string(npu_3d_aiv_small_setting) != "0" &&
+    if (npu_3d_aiv_small_setting != nullptr && std::string(npu_3d_aiv_small_setting) != "0" &&
         std::string(npu_3d_aiv_small_setting) != "1") {
       throw std::runtime_error("FLAGFFT_NPU_3D_AIV_SMALL must be 0 or 1");
     }
-    const bool use_npu_3d_aiv_small = npu_3d_aiv_small_setting != nullptr &&
-                                      std::string(npu_3d_aiv_small_setting) == "1";
-    if (use_npu_3d_aiv_small && context.origin_rank == 3 &&
-        context.input_dtype == "complex64" && context.output_dtype == "complex64" &&
-        (n == 16 || n == 32)) {
+    const bool use_npu_3d_aiv_small =
+        npu_3d_aiv_small_setting != nullptr && std::string(npu_3d_aiv_small_setting) == "1";
+    if (use_npu_3d_aiv_small && context.origin_rank == 3 && context.input_dtype == "complex64" &&
+        context.output_dtype == "complex64" && (n == 16 || n == 32)) {
       const auto factors = select_leaf_factors(n);
       PlanNodePtr node = make_leaf_plan(n, factors);
-      return {{node, estimate_leaf_warm_cost(n, factors), priority(node)}};
+      return {
+          {node, estimate_leaf_warm_cost(n, factors), priority(node)}
+      };
     }
     // Generic 32-point Triton leaves generated multi-megabyte MLIR and exceeded
     // the CANN 9 runner timeout. The native small-AIV route above can use a 32
     // point LeafPlan without compiling that Triton module; this fallback keeps
     // the qualified portable opt-in route at 16/256, with 64 selected by AIV64.
-    if (use_npu_3d_leaf && context.origin_rank == 3 &&
-        context.input_dtype == "complex64" && context.output_dtype == "complex64" &&
-        (n == 16 || n == 256)) {
+    if (use_npu_3d_leaf && context.origin_rank == 3 && context.input_dtype == "complex64" &&
+        context.output_dtype == "complex64" && (n == 16 || n == 256)) {
       const auto factors = select_leaf_factors(n);
       if (should_use_leaf(n, factors)) {
         PlanNodePtr node = make_leaf_plan(n, factors);
-        return {{node, estimate_leaf_warm_cost(n, factors), priority(node)}};
+        return {
+            {node, estimate_leaf_warm_cost(n, factors), priority(node)}
+        };
       }
     }
     const char *cube_dft_setting = performance_env("FLAGFFT_NPU_2D_CUBE_DFT");
@@ -337,19 +339,21 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
     }
     const bool use_cube_dft = cube_dft_setting != nullptr && std::string(cube_dft_setting) == "1";
     const Factorization cube_factorization = factorize_supported_radices(n);
-    const bool cube_supported_length = n >= 32 && n <= 64 &&
-        cube_factorization.remainder == 1 && !cube_factorization.factors.empty();
+    const bool cube_supported_length =
+        n >= 32 && n <= 64 && cube_factorization.remainder == 1 && !cube_factorization.factors.empty();
     const bool cube_high_batch = context.batch >= 1024;
     const bool cube_small_batch_64 = n == 64 && context.batch <= 512;
     if (use_cube_dft && context.origin_rank == 2 && context.input_dtype == "complex64" &&
         context.output_dtype == "complex64" && npu_2d_c2c && cube_supported_length &&
         (cube_high_batch || cube_small_batch_64)) {
       PlanNodePtr node = std::make_shared<DirectDFTPlanNode>(n);
-      return {{node, estimate_direct_dft_cost(n), priority(node)}};
+      return {
+          {node, estimate_direct_dft_cost(n), priority(node)}
+      };
     }
     const bool npu_2d_leaf_explicit = performance_env("FLAGFFT_NPU_2D_LEAF_LENGTH") != nullptr;
-    const bool npu_2d_measured_leaf = context.origin_rank == 2 && n == 64 &&
-                                      (npu_2d_real_transform || npu_2d_c2c);
+    const bool npu_2d_measured_leaf =
+        context.origin_rank == 2 && n == 64 && (npu_2d_real_transform || npu_2d_c2c);
     int64_t npu_2d_leaf_length = npu_2d_measured_leaf ? n : 0;
     if (const char *raw = performance_env("FLAGFFT_NPU_2D_LEAF_LENGTH"); raw != nullptr) {
       std::size_t parsed = 0;
@@ -413,45 +417,57 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
     Factorization factorization = factorize_supported_radices(n);
     const char *structured_pair = performance_env("FLAGFFT_NPU_STRUCTURED_FOURSTEP");
     if (structured_pair != nullptr && std::string(structured_pair) == "1" &&
-        context.input_dtype == "complex64" && context.output_dtype == "complex64" &&
-        n > 2048 && n <= 2048 * 2048 && (n & (n-1)) == 0) {
+        context.input_dtype == "complex64" && context.output_dtype == "complex64" && n > 2048 &&
+        n <= 2048 * 2048 && (n & (n - 1)) == 0) {
       int64_t n1 = 1;
       while (n1 * n1 < n) n1 *= 2;
       const int64_t n2 = n / n1;
-      PlanNodePtr node = std::make_shared<FourStepPlanNode>(n,n1,n2,
-          build_auto_node(n1,false),build_auto_node(n2,false));
-      return {{node, static_cast<double>(2*n), priority(node)}};
+      PlanNodePtr node = std::make_shared<FourStepPlanNode>(n,
+                                                            n1,
+                                                            n2,
+                                                            build_auto_node(n1, false),
+                                                            build_auto_node(n2, false));
+      return {
+          {node, static_cast<double>(2 * n), priority(node)}
+      };
     }
     const char *mixed_pair = performance_env("FLAGFFT_NPU_MIXED_FOURSTEP");
-    if (mixed_pair != nullptr && std::string(mixed_pair) == "1" &&
-        context.input_dtype == "complex64" && context.output_dtype == "complex64" &&
-        n > 2048 && n <= 2048*2048 && (n & (n-1)) != 0 &&
+    if (mixed_pair != nullptr && std::string(mixed_pair) == "1" && context.input_dtype == "complex64" &&
+        context.output_dtype == "complex64" && n > 2048 && n <= 2048 * 2048 && (n & (n - 1)) != 0 &&
         factorization.remainder == 1) {
       int64_t best_a = 0, best_b = 0;
-      const char *matrix_setting=performance_env("FLAGFFT_NPU_MATRIX_FFT");
-      const bool matrix_enabled=matrix_setting && std::string(matrix_setting)=="1";
-      bool best_matrix=false;
+      const char *matrix_setting = performance_env("FLAGFFT_NPU_MATRIX_FFT");
+      const bool matrix_enabled = matrix_setting && std::string(matrix_setting) == "1";
+      bool best_matrix = false;
       std::vector<int64_t> best_row, best_col;
       double best_cost = std::numeric_limits<double>::infinity();
       for (int64_t a : enumerate_divisors(n)) {
-        const int64_t b = n/a;
+        const int64_t b = n / a;
         if (a < 16 || a > b || b > 2048) continue;
         auto row = select_leaf_factors(a), col = select_leaf_factors(b);
-        if (!should_use_leaf(a,row) || !should_use_leaf(b,col)) continue;
-        const bool matrix_candidate=matrix_enabled && a<=256 && b<=256;
-        const double cost = matrix_candidate ? static_cast<double>(a+b) :
-            estimate_leaf_warm_cost(a,row)/a + estimate_leaf_warm_cost(b,col)/b;
-        if ((matrix_candidate && !best_matrix) ||
-            (matrix_candidate==best_matrix && cost < best_cost)) {
-          best_matrix=matrix_candidate;
-          best_cost = cost; best_a = a; best_b = b;
-          best_row = std::move(row); best_col = std::move(col);
+        if (!should_use_leaf(a, row) || !should_use_leaf(b, col)) continue;
+        const bool matrix_candidate = matrix_enabled && a <= 256 && b <= 256;
+        const double cost = matrix_candidate
+                                ? static_cast<double>(a + b)
+                                : estimate_leaf_warm_cost(a, row) / a + estimate_leaf_warm_cost(b, col) / b;
+        if ((matrix_candidate && !best_matrix) || (matrix_candidate == best_matrix && cost < best_cost)) {
+          best_matrix = matrix_candidate;
+          best_cost = cost;
+          best_a = a;
+          best_b = b;
+          best_row = std::move(row);
+          best_col = std::move(col);
         }
       }
       if (best_a != 0) {
-        PlanNodePtr node = std::make_shared<FourStepPlanNode>(n,best_a,best_b,
-            make_leaf_plan(best_a,best_row),make_leaf_plan(best_b,best_col));
-        return {{node, static_cast<double>(n)*best_cost, priority(node)}};
+        PlanNodePtr node = std::make_shared<FourStepPlanNode>(n,
+                                                              best_a,
+                                                              best_b,
+                                                              make_leaf_plan(best_a, best_row),
+                                                              make_leaf_plan(best_b, best_col));
+        return {
+            {node, static_cast<double>(n) * best_cost, priority(node)}
+        };
       }
     }
     // Resource-bounded experiment: reuse the portable fused leaf codelets
@@ -461,12 +477,14 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
       const int64_t limit = std::stoll(raw, &parsed);
       if (parsed != std::string(raw).size() || limit < 0 || limit > 2048)
         throw std::runtime_error("FLAGFFT_NPU_PORTABLE_LEAF_MAX must be in [0,2048]");
-      if (n > 1 && n <= limit && (n & (n-1)) != 0 && context.input_dtype == "complex64" &&
+      if (n > 1 && n <= limit && (n & (n - 1)) != 0 && context.input_dtype == "complex64" &&
           context.output_dtype == "complex64" && factorization.remainder == 1) {
         const auto factors = select_leaf_factors(n);
         if (should_use_leaf(n, factors)) {
           PlanNodePtr node = make_leaf_plan(n, factors);
-          return {{node, estimate_leaf_warm_cost(n, factors), priority(node)}};
+          return {
+              {node, estimate_leaf_warm_cost(n, factors), priority(node)}
+          };
         }
       }
     }
@@ -478,10 +496,11 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
     const bool use_npu_2d_factor_split =
         factor_split_setting != nullptr && std::string(factor_split_setting) == "1" &&
         context.origin_rank == 2 && context.input_dtype == "complex64" &&
-        context.output_dtype == "complex64" && n >= 1024 &&
-        factorization.remainder == 1 && !factorization.factors.empty() &&
-        std::any_of(factorization.factors.begin(), factorization.factors.end(),
-                    [](int64_t radix) { return radix != 2; });
+        context.output_dtype == "complex64" && n >= 1024 && factorization.remainder == 1 &&
+        !factorization.factors.empty() &&
+        std::any_of(factorization.factors.begin(), factorization.factors.end(), [](int64_t radix) {
+          return radix != 2;
+        });
     if (use_npu_2d_factor_split) {
       // A balanced Cooley-Tukey split limits each child transform's working
       // set while keeping all factors in the existing supported-radix set.
@@ -497,12 +516,12 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
         if (n1 <= 1 || n1 >= n2) continue;
         const Factorization row_factors = factorize_supported_radices(n1);
         const Factorization col_factors = factorize_supported_radices(n2);
-        if (row_factors.remainder != 1 || row_factors.factors.empty() ||
-            col_factors.remainder != 1 || col_factors.factors.empty()) {
+        if (row_factors.remainder != 1 || row_factors.factors.empty() || col_factors.remainder != 1 ||
+            col_factors.factors.empty()) {
           continue;
         }
-        const double balance = std::abs(std::log(static_cast<double>(n2)) -
-                                         std::log(static_cast<double>(n1)));
+        const double balance =
+            std::abs(std::log(static_cast<double>(n2)) - std::log(static_cast<double>(n1)));
         if (balance < best_balance) {
           best_balance = balance;
           best_n1 = n1;
@@ -514,11 +533,12 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
       if (best_n1 > 0) {
         PlanNodePtr row = std::make_shared<StockhamPlanNode>(best_n1, best_row_factors);
         PlanNodePtr col = std::make_shared<StockhamPlanNode>(best_n2, best_col_factors);
-        PlanNodePtr node =
-            std::make_shared<FourStepPlanNode>(n, best_n1, best_n2, row, col);
-        const double split_cost = static_cast<double>(n) *
-                                  (best_row_factors.size() + best_col_factors.size() + 2.0);
-        return {{node, split_cost, priority(node)}};
+        PlanNodePtr node = std::make_shared<FourStepPlanNode>(n, best_n1, best_n2, row, col);
+        const double split_cost =
+            static_cast<double>(n) * (best_row_factors.size() + best_col_factors.size() + 2.0);
+        return {
+            {node, split_cost, priority(node)}
+        };
       }
     }
     // Large prime codelets produce expensive compiler scheduling on CANN 9
@@ -568,9 +588,9 @@ std::vector<PlanCandidate> PlanBuilder::build_auto_candidates(int64_t n) {
   const bool thread_local_complex =
       (context.input_dtype == "complex64" && context.output_dtype == "complex64") ||
       (context.input_dtype == "complex128" && context.output_dtype == "complex128");
-  const bool hcu_bounded_fourstep = context.hcu_fourstep_radix_cap &&
-      context.origin_rank == 1 && context.requested_n >= 65536 &&
-      factorize_supported_radices(context.requested_n).remainder == 1;
+  const bool hcu_bounded_fourstep = context.hcu_fourstep_radix_cap && context.origin_rank == 1 &&
+                                    context.requested_n >= 65536 &&
+                                    factorize_supported_radices(context.requested_n).remainder == 1;
   if (context.device_type != "maca" && thread_local_complex && n % kThreadLocalColLength == 0) {
     const int64_t n1 = n / kThreadLocalColLength;
     const int64_t register_radix = n1 / kThreadLocalCrossRadix;

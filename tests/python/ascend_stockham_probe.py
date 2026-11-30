@@ -6,10 +6,10 @@ Example: python ascend_stockham_probe.py --radix 13 --length 46189 --span 1
 import argparse
 import importlib.util
 import json
-from pathlib import Path
 import sys
 import tempfile
 import time
+from pathlib import Path
 
 import numpy as np
 
@@ -44,32 +44,57 @@ def main():
         y = torch.empty_like(x)
     k = np.arange(n // radix)
     j = k % span
-    samples = host.reshape(radix, -1) * twiddle[
-        (np.arange(radix)[:, None] * j * (n // (radix * span))) % n
-    ]
-    transformed = np.fft.ifft(samples, axis=0) * radix if args.inverse else np.fft.fft(samples, axis=0)
+    samples = (
+        host.reshape(radix, -1)
+        * twiddle[(np.arange(radix)[:, None] * j * (n // (radix * span))) % n]
+    )
+    transformed = (
+        np.fft.ifft(samples, axis=0) * radix
+        if args.inverse
+        else np.fft.fft(samples, axis=0)
+    )
     expected = np.empty(n, dtype=np.complex128)
     for digit in range(radix):
         expected[radix * k - (radix - 1) * j + digit * span] = transformed[digit]
     with tempfile.TemporaryDirectory(prefix="flagfft-stockham-") as tmp:
         factors = (radix, span) if args.specialize_span else (radix,)
-        meta = emit_jit_kernel(kernel="stockham_stage", length=n, factors=factors,
-            lanes=1, num_warps=4, generic_radices=(), smem_size=0,
-            direction="inverse" if args.inverse else "forward", dtype="complex64",
-            prime_n=0, four_step_n1=0, four_step_n2=0, out_dir=Path(tmp))
-        spec = importlib.util.spec_from_file_location("stockham_probe", meta["module_path"])
+        meta = emit_jit_kernel(
+            kernel="stockham_stage",
+            length=n,
+            factors=factors,
+            lanes=1,
+            num_warps=4,
+            generic_radices=(),
+            smem_size=0,
+            direction="inverse" if args.inverse else "forward",
+            dtype="complex64",
+            prime_n=0,
+            four_step_n1=0,
+            four_step_n2=0,
+            out_dir=Path(tmp),
+        )
+        spec = importlib.util.spec_from_file_location(
+            "stockham_probe", meta["module_path"]
+        )
         module = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(module)
         kernel = getattr(module, meta["kernel_name"])
         # Match the C++ raw signature: Python otherwise specializes nbatch=1
         # to a constexpr and the generated scalar .to() is no longer valid.
         kernel = triton.jit(kernel.fn, do_not_specialize=["span", "nbatch"])
-        run = lambda: kernel[(triton.cdiv(n // radix, 128),)](x, y, tw, span, 1, num_warps=4)
+        run = lambda: kernel[(triton.cdiv(n // radix, 128),)](
+            x, y, tw, span, 1, num_warps=4
+        )
         started = time.perf_counter()
         print(json.dumps({"phase": "compile", "radix": radix}), flush=True)
         if args.compile_only:
-            kernel.warmup(x, y, tw, span, 1, grid=(triton.cdiv(n // radix, 128),), num_warps=4)
-            print(json.dumps({**vars(args), "compile_s": time.perf_counter() - started}), flush=True)
+            kernel.warmup(
+                x, y, tw, span, 1, grid=(triton.cdiv(n // radix, 128),), num_warps=4
+            )
+            print(
+                json.dumps({**vars(args), "compile_s": time.perf_counter() - started}),
+                flush=True,
+            )
             return
         run()
         torch.npu.synchronize()
@@ -82,14 +107,25 @@ def main():
         torch.npu.synchronize()
         timings = []
         for _ in range(30):
-            start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(enable_timing=True)
+            start, end = torch.npu.Event(enable_timing=True), torch.npu.Event(
+                enable_timing=True
+            )
             start.record()
             run()
             end.record()
             end.synchronize()
             timings.append(start.elapsed_time(end))
-        print(json.dumps({**vars(args), "compile_s": compile_s,
-            "relative_l2": float(error), "median_ms": float(np.median(timings))}), flush=True)
+        print(
+            json.dumps(
+                {
+                    **vars(args),
+                    "compile_s": compile_s,
+                    "relative_l2": float(error),
+                    "median_ms": float(np.median(timings)),
+                }
+            ),
+            flush=True,
+        )
 
 
 if __name__ == "__main__":

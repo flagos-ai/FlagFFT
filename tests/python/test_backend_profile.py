@@ -34,6 +34,7 @@ class ProfileTest(unittest.TestCase):
 
     def test_npu_portable_leaf_batch_pack_expands_vector_block(self):
         from pathlib import Path
+
         from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
         from flagfft_codegen.metadata import _metadata
         from flagfft_codegen.target import set_codegen_target
@@ -81,10 +82,15 @@ class ProfileTest(unittest.TestCase):
 
     def test_ix_scoped_default_uses_two_warps_and_recurrence(self):
         from pathlib import Path
-        from flagfft_codegen.target import set_ix_ct_single_default, reset_ix_ct_single_default, set_codegen_target
+
         from flagfft_codegen.kernels_common import _portable_leaf_backend_active
         from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
         from flagfft_codegen.metadata import _metadata
+        from flagfft_codegen.target import (
+            reset_ix_ct_single_default,
+            set_codegen_target,
+            set_ix_ct_single_default,
+        )
 
         profile_token = set_profile(self.profile())
         policy_token = set_ix_ct_single_default(True)
@@ -92,13 +98,22 @@ class ProfileTest(unittest.TestCase):
         try:
             with patch.dict("os.environ", {}, clear=True):
                 plan = LeafPlan(2048, (16, 16, 8), 1, 128, 4, (), 2048)
-                name, source = _build_leaf_kernel_source_for_io(plan, io_mode="contiguous")
+                name, source = _build_leaf_kernel_source_for_io(
+                    plan, io_mode="contiguous"
+                )
                 self.assertTrue(_portable_leaf_backend_active())
                 self.assertNotIn("tle.", source)
                 self.assertIn("tw_step_r", source)
-                meta = _metadata(module_path=Path("unused.py"), kernel_name=name,
-                                 arg_names=[], plan=plan, kernel_type="leaf",
-                                 n1=0, n2=0, dtype=plan.dtype)
+                meta = _metadata(
+                    module_path=Path("unused.py"),
+                    kernel_name=name,
+                    arg_names=[],
+                    plan=plan,
+                    kernel_type="leaf",
+                    n1=0,
+                    n2=0,
+                    dtype=plan.dtype,
+                )
                 self.assertEqual(meta["num_warps"], 2)
                 with patch.dict("os.environ", {"FLAGFFT_IX_PORTABLE_LEAF": "0"}):
                     self.assertFalse(_portable_leaf_backend_active())
@@ -109,8 +124,11 @@ class ProfileTest(unittest.TestCase):
 
     def test_ix_portable_exchange_is_opt_in_and_keeps_device_identity(self):
         from pathlib import Path
+
         from flagfft_codegen.kernels_common import (
-            _ix_backend_active, _maca_backend_active, _portable_leaf_backend_active,
+            _ix_backend_active,
+            _maca_backend_active,
+            _portable_leaf_backend_active,
         )
         from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
         from flagfft_codegen.metadata import _metadata
@@ -122,16 +140,27 @@ class ProfileTest(unittest.TestCase):
             plan = LeafPlan(2048, (16, 16, 8), 1, 128, 4, (), 2048)
             with patch.dict("os.environ", {"FLAGFFT_IX_PORTABLE_LEAF": "0"}):
                 self.assertFalse(_portable_leaf_backend_active())
-                _, baseline = _build_leaf_kernel_source_for_io(plan, io_mode="contiguous")
+                _, baseline = _build_leaf_kernel_source_for_io(
+                    plan, io_mode="contiguous"
+                )
                 self.assertIn("tle.gpu", baseline)
             with patch.dict("os.environ", {"FLAGFFT_IX_PORTABLE_LEAF": "1"}):
                 self.assertTrue(_ix_backend_active())
                 self.assertFalse(_maca_backend_active())
-                name, source = _build_leaf_kernel_source_for_io(plan, io_mode="contiguous")
+                name, source = _build_leaf_kernel_source_for_io(
+                    plan, io_mode="contiguous"
+                )
                 self.assertNotIn("tle.", source)
-                meta = _metadata(module_path=Path("unused.py"), kernel_name=name,
-                                 arg_names=[], plan=plan, kernel_type="leaf",
-                                 n1=0, n2=0, dtype=plan.dtype)
+                meta = _metadata(
+                    module_path=Path("unused.py"),
+                    kernel_name=name,
+                    arg_names=[],
+                    plan=plan,
+                    kernel_type="leaf",
+                    n1=0,
+                    n2=0,
+                    dtype=plan.dtype,
+                )
                 self.assertEqual(meta["batch_per_block"], 1)
                 self.assertEqual(meta["num_warps"], 4)
         finally:
@@ -163,9 +192,14 @@ class ProfileTest(unittest.TestCase):
                             plan, io_mode=mode, prime_n=n // 2 - 1
                         )
                         metadata = _metadata(
-                            module_path=Path("unused.py"), kernel_name=name,
-                            arg_names=[], plan=plan, kernel_type=kind,
-                            n1=0, n2=0, dtype=plan.dtype,
+                            module_path=Path("unused.py"),
+                            kernel_name=name,
+                            arg_names=[],
+                            plan=plan,
+                            kernel_type=kind,
+                            n1=0,
+                            n2=0,
+                            dtype=plan.dtype,
                         )
                         self.assertIn(
                             f"batch_id = pid * {metadata['batch_per_block']}", source
@@ -432,20 +466,24 @@ class ProfileTest(unittest.TestCase):
                 1024, (32, 32), 1, 32, 1, (), 1024, dtype="complex64"
             )
             self.assertEqual(
-                four_step_row_inner_pack_for(512, 1024, "complex64", single_precision), 4
+                four_step_row_inner_pack_for(512, 1024, "complex64", single_precision),
+                4,
             )
             self.assertEqual(
-                four_step_col_inner_pack_for(512, 1024, "complex64", single_precision), 4
+                four_step_col_inner_pack_for(512, 1024, "complex64", single_precision),
+                4,
             )
 
             double_precision = LeafPlan(
                 1024, (32, 32), 1, 32, 1, (), 1024, dtype="complex128"
             )
             self.assertEqual(
-                four_step_row_inner_pack_for(512, 1024, "complex128", double_precision), 1
+                four_step_row_inner_pack_for(512, 1024, "complex128", double_precision),
+                1,
             )
             self.assertEqual(
-                four_step_col_inner_pack_for(512, 1024, "complex128", double_precision), 1
+                four_step_col_inner_pack_for(512, 1024, "complex128", double_precision),
+                1,
             )
 
             oversized = LeafPlan(
@@ -523,9 +561,7 @@ class ProfileTest(unittest.TestCase):
                 },
             ):
                 self.assertEqual(
-                    four_step_col_inner_pack_for(
-                        512, 2048, "complex128", double_plan
-                    ),
+                    four_step_col_inner_pack_for(512, 2048, "complex128", double_plan),
                     1,
                 )
         finally:
@@ -569,9 +605,7 @@ class ProfileTest(unittest.TestCase):
                 },
             ):
                 self.assertEqual(
-                    four_step_col_inner_pack_for(
-                        390, 476, "complex128", plan
-                    ),
+                    four_step_col_inner_pack_for(390, 476, "complex128", plan),
                     2,
                 )
 
@@ -595,9 +629,7 @@ class ProfileTest(unittest.TestCase):
                 },
             ):
                 self.assertEqual(
-                    four_step_col_inner_pack_for(
-                        390, 476, "complex64", fp32_plan
-                    ),
+                    four_step_col_inner_pack_for(390, 476, "complex64", fp32_plan),
                     4,
                 )
         finally:
@@ -627,9 +659,7 @@ class ProfileTest(unittest.TestCase):
                     1024, (16, 8, 8), 1, 64, 2, (), 1024, dtype="complex64"
                 )
                 self.assertEqual(
-                    four_step_col_inner_pack_for(
-                        1024, 1024, "complex64", large_power2
-                    ),
+                    four_step_col_inner_pack_for(1024, 1024, "complex64", large_power2),
                     8,
                 )
 
@@ -637,9 +667,7 @@ class ProfileTest(unittest.TestCase):
                 # mixed-radix routes.  P8 must not force its padded radix-32
                 # join; the derived policy selects P2 here because the
                 # padded radix-32 allocation is the limiting resource.
-                mixed = LeafPlan(
-                    476, (17, 7, 4), 1, 1, 2, (), 512, dtype="complex64"
-                )
+                mixed = LeafPlan(476, (17, 7, 4), 1, 1, 2, (), 512, dtype="complex64")
                 self.assertEqual(
                     four_step_col_inner_pack_for(390, 476, "complex64", mixed),
                     2,
@@ -647,9 +675,7 @@ class ProfileTest(unittest.TestCase):
 
                 # A short power-of-two leaf has no work to amortize P8's
                 # register pressure and should also use the derived pack.
-                short = LeafPlan(
-                    128, (8, 4, 4), 1, 16, 1, (), 128, dtype="complex64"
-                )
+                short = LeafPlan(128, (8, 4, 4), 1, 16, 1, (), 128, dtype="complex64")
                 self.assertEqual(
                     four_step_col_inner_pack_for(128, 128, "complex64", short),
                     4,

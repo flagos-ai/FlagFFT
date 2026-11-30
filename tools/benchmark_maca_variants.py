@@ -34,7 +34,9 @@ def parse_variants(raw: str) -> list[tuple[str, dict[str, str]]]:
         for assignment in filter(None, (a.strip() for a in assignments.split(","))):
             key, sep, value = assignment.partition("=")
             if not sep or not key.strip():
-                raise ValueError(f"variant {name!r}: expected KEY=VALUE, got {assignment!r}")
+                raise ValueError(
+                    f"variant {name!r}: expected KEY=VALUE, got {assignment!r}"
+                )
             overrides[key.strip()] = value.strip()
         variants.append((name, overrides))
     if not variants:
@@ -80,9 +82,15 @@ def measure(case, build, root, variant, overrides, args, env_base):
     case_dir = root / variant / acceptance.case_name(case)
     case_dir.mkdir(parents=True, exist_ok=True)
     env = dict(env_base, FLAGFFT_TUNE_DISABLE="1", **overrides)
-    record = {"case": acceptance.case_name(case), "variant": variant, "status": "failed"}
+    record = {
+        "case": acceptance.case_name(case),
+        "variant": variant,
+        "status": "failed",
+    }
 
-    value, _ = acceptance.make_input(case["api"], tuple(case["shape"]), case["batch"], 1.0)
+    value, _ = acceptance.make_input(
+        case["api"], tuple(case["shape"]), case["batch"], 1.0
+    )
     expected = acceptance.numpy_reference(
         value, case["api"], tuple(case["shape"]), case["direction"]
     )
@@ -100,9 +108,13 @@ def measure(case, build, root, variant, overrides, args, env_base):
     if proc.returncode:
         record["reason"] = f"capture exit {proc.returncode}"
         return record
-    actual = acceptance.load_raw(case_dir / "flagfft.bin", case["api"], tuple(case["shape"]), case["batch"])
+    actual = acceptance.load_raw(
+        case_dir / "flagfft.bin", case["api"], tuple(case["shape"]), case["batch"]
+    )
     stats = acceptance.judged_stats(
-        acceptance.error_stats(actual, expected, expected.size // case["batch"], case["batch"]),
+        acceptance.error_stats(
+            actual, expected, expected.size // case["batch"], case["batch"]
+        ),
         acceptance.accuracy_limit(case["api"], acceptance.product(case["shape"])),
     )
     acceptance.write_json(case_dir / "accuracy.json", stats)
@@ -152,7 +164,8 @@ def summarize_records(records, variants):
         per_variant = {}
         for name, _ in variants:
             trials = [
-                record for record in records
+                record
+                for record in records
                 if record["case"] == case and record["variant"] == name
             ]
             # measure() already folds --repeats timing runs into its median and
@@ -190,9 +203,13 @@ def main():
     parser.add_argument("--build-dir", type=Path, default=Path("build"))
     parser.add_argument("--output-dir", type=Path, required=True)
     parser.add_argument("--operators", type=Path, default=Path("conf/operators.yaml"))
-    parser.add_argument("--test-matrix", type=Path, default=Path("conf/test_matrix.yaml"))
+    parser.add_argument(
+        "--test-matrix", type=Path, default=Path("conf/test_matrix.yaml")
+    )
     parser.add_argument("--ops", help="Comma-separated operator ids")
-    parser.add_argument("--shapes", help="Comma-separated shapes, e.g. 8192,64x64,16x997x64")
+    parser.add_argument(
+        "--shapes", help="Comma-separated shapes, e.g. 8192,64x64,16x997x64"
+    )
     parser.add_argument("--batches", help="Comma-separated batch sizes")
     parser.add_argument("--dtypes", help="Comma-separated precision bits: 32,64")
     parser.add_argument("--directions", help="forward,inverse")
@@ -214,12 +231,20 @@ def main():
     cases = select_cases(args)
 
     env_base = dict(os.environ)
-    codegen = Path(args.pythonpath).resolve() if args.pythonpath else Path(__file__).resolve().parents[1] / "python"
+    codegen = (
+        Path(args.pythonpath).resolve()
+        if args.pythonpath
+        else Path(__file__).resolve().parents[1] / "python"
+    )
     env_base["PYTHONPATH"] = str(codegen) + os.pathsep + env_base.get("PYTHONPATH", "")
 
     device = subprocess.run(
         [str(build / "flagfft-cli"), "device-info", "--json"],
-        capture_output=True, text=True, check=True, timeout=30, env=env_base,
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+        env=env_base,
     )
     acceptance.write_json(
         root / "environment.json",
@@ -236,8 +261,18 @@ def main():
     )
 
     records = []
-    fields = ["case", "variant", "status", "correct", "flagfft_ms", "platform_ms",
-              "speedup_vs_reference", "spread", "plan", "reason"]
+    fields = [
+        "case",
+        "variant",
+        "status",
+        "correct",
+        "flagfft_ms",
+        "platform_ms",
+        "speedup_vs_reference",
+        "spread",
+        "plan",
+        "reason",
+    ]
     with (root / "incremental.csv").open("w", newline="") as out:
         writer = csv.DictWriter(out, fieldnames=fields)
         writer.writeheader()
@@ -245,7 +280,13 @@ def main():
             for name, overrides in variants:
                 try:
                     record = measure(case, build, root, name, overrides, args, env_base)
-                except (subprocess.SubprocessError, OSError, ValueError, RuntimeError, KeyError) as exc:
+                except (
+                    subprocess.SubprocessError,
+                    OSError,
+                    ValueError,
+                    RuntimeError,
+                    KeyError,
+                ) as exc:
                     record = {
                         "case": acceptance.case_name(case),
                         "variant": name,

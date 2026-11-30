@@ -23,8 +23,12 @@
 // CPU-only planner target: supply the C550 capabilities recorded in the
 // acceptance manifest, without linking or initializing a device runtime.
 namespace flagfft::adaptor {
-std::string backend_name() { return "maca"; }
-int64_t max_dynamic_smem_bytes(int) { return 64 * 1024; }
+std::string backend_name() {
+  return "maca";
+}
+int64_t max_dynamic_smem_bytes(int) {
+  return 64 * 1024;
+}
 }  // namespace flagfft::adaptor
 
 namespace {
@@ -87,14 +91,19 @@ TEST(HcuPackedCTA, BoundsReconstructionButterfliesWithoutLengthTables) {
   request.device_type = "hcu";
   request.device_arch = "gfx936";
   for (int64_t n = 32; n <= 1024; n *= 2) {
-    const std::vector<int64_t> original = n == 32 ? std::vector<int64_t>{32} :
-        std::vector<int64_t>{32, n/32};
+    const std::vector<int64_t> original =
+        n == 32 ? std::vector<int64_t> {32} : std::vector<int64_t> {32, n / 32};
     flagfft::LeafPlanNode leaf(n, original, 1, 32, 1, {32}, n);
     auto factors = flagfft::hcu_packed_cta_factors(request, leaf);
     int64_t product = 1;
-    for (int64_t radix : factors) { product *= radix; EXPECT_GE(radix, 2); EXPECT_LE(radix, 16); }
+    for (int64_t radix : factors) {
+      product *= radix;
+      EXPECT_GE(radix, 2);
+      EXPECT_LE(radix, 16);
+    }
     EXPECT_EQ(product, n);
-    if (n >= 128) for (int64_t radix : factors) EXPECT_LE(n/radix, 128);
+    if (n >= 128)
+      for (int64_t radix : factors) EXPECT_LE(n / radix, 128);
     request.device_type = "cuda";
     EXPECT_EQ(flagfft::hcu_packed_cta_factors(request, leaf), leaf.factors);
     request.device_type = "hcu";
@@ -107,17 +116,18 @@ TEST(HcuPackedCTA, BoundsReconstructionButterfliesWithoutLengthTables) {
 }
 
 TEST(HcuPackedCTA, KeepsWaveAndDeviceGridParallelism) {
-  for (int64_t units : {32, 80, 120}) for (int64_t lanes : {4, 16, 64, 128}) {
-    for (int64_t rows : {1, 64, 127, 4096, 65536}) {
-      const int64_t pack = flagfft::hcu_packed_grid_pack_limit(rows, units, lanes);
-      EXPECT_GT(pack, 0);
-      EXPECT_LE(pack, 16);
-      EXPECT_EQ(pack & (pack - 1), 0);
-      EXPECT_GE(pack * lanes, std::min<int64_t>(64, lanes * 16));
-      if (rows >= 2 * units * std::max<int64_t>(1, 64/lanes))
-        EXPECT_GE((rows + pack - 1) / pack, 2 * units);
+  for (int64_t units : {32, 80, 120})
+    for (int64_t lanes : {4, 16, 64, 128}) {
+      for (int64_t rows : {1, 64, 127, 4096, 65536}) {
+        const int64_t pack = flagfft::hcu_packed_grid_pack_limit(rows, units, lanes);
+        EXPECT_GT(pack, 0);
+        EXPECT_LE(pack, 16);
+        EXPECT_EQ(pack & (pack - 1), 0);
+        EXPECT_GE(pack * lanes, std::min<int64_t>(64, lanes * 16));
+        if (rows >= 2 * units * std::max<int64_t>(1, 64 / lanes))
+          EXPECT_GE((rows + pack - 1) / pack, 2 * units);
+      }
     }
-  }
   EXPECT_EQ(flagfft::hcu_packed_grid_pack_limit(64, 80, 64), 1);
   EXPECT_EQ(flagfft::hcu_packed_grid_pack_limit(64, 0, 64), 0);
 }
@@ -125,19 +135,22 @@ TEST(HcuPackedCTA, KeepsWaveAndDeviceGridParallelism) {
 TEST(HcuRealInput, ExposesACompleteWideGlobalReadWithoutAddingFFTStages) {
   ScopedEnv resource("FLAGFFT_HCU_PACKED_CTA_PUBLIC", "resource");
   flagfft::FFTRequest request;
-  request.device_type = "hcu"; request.device_arch = "gfx936";
-  request.origin_rank = 1; request.input_dtype = "complex128";
+  request.device_type = "hcu";
+  request.device_arch = "gfx936";
+  request.origin_rank = 1;
+  request.input_dtype = "complex128";
   flagfft::LeafPlanNode leaf(1024, {16, 8, 8}, 1, 128, 4, {}, 1024);
   const auto factors = flagfft::hcu_real_inverse_factors(request, leaf);
   EXPECT_EQ(factors.size(), leaf.factors.size());
-  EXPECT_GT(leaf.length/factors.front(), leaf.length/leaf.factors.front());
-  EXPECT_LE(leaf.length/factors.front(), 128);
+  EXPECT_GT(leaf.length / factors.front(), leaf.length / leaf.factors.front());
+  EXPECT_LE(leaf.length / factors.front(), 128);
   int64_t product = 1;
   for (auto radix : factors) product *= radix;
   EXPECT_EQ(product, leaf.length);
   request.device_type = "cuda";
   EXPECT_EQ(flagfft::hcu_real_inverse_factors(request, leaf), leaf.factors);
-  request.device_type = "hcu"; request.origin_rank = 3;
+  request.device_type = "hcu";
+  request.origin_rank = 3;
   EXPECT_EQ(flagfft::hcu_real_inverse_factors(request, leaf), leaf.factors);
   request.origin_rank = 1;
   ScopedEnv control("FLAGFFT_HCU_PACKED_CTA_PUBLIC", "0");
@@ -317,7 +330,12 @@ TEST(HcuFourStep, PrecisionAndIrreducibleFactorsSelectPolicyWithoutLengthTables)
   ScopedEnv cap("FLAGFFT_HCU_FOURSTEP_RADIX_CAP", "fp64");
   flagfft::PlanBuilder builder;
   for (auto [length, preserve] : std::vector<std::pair<int64_t, bool>> {
-           {90000, false}, {131072, false}, {185640, true}, {340200, false}, {663000, true}}) {
+           { 90000, false},
+           {131072, false},
+           {185640,  true},
+           {340200, false},
+           {663000,  true}
+  }) {
     request.n = request.requested_n = request.fft_length = length;
     request.input_shape = {64, length};
     request.input_strides = {length, 1};
@@ -607,8 +625,13 @@ TEST(Plan2D, MacaRealRowsPolicyIsScopedAndNarrow) {
 
 TEST(Plan2D, RcPreservesOnlySmallMixedBatchedRows) {
   const auto leaf = [](int64_t n, std::vector<int64_t> factors, int64_t lanes = 1) {
-    return std::make_shared<flagfft::LeafPlanNode>(n, std::move(factors), 1, lanes, 2,
-                                                   std::vector<int64_t> {}, 256);
+    return std::make_shared<flagfft::LeafPlanNode>(n,
+                                                   std::move(factors),
+                                                   1,
+                                                   lanes,
+                                                   2,
+                                                   std::vector<int64_t> {},
+                                                   256);
   };
   const auto row = leaf(209, {19, 11});
   const auto col = leaf(221, {17, 13});
@@ -621,8 +644,8 @@ TEST(Plan2D, RcPreservesOnlySmallMixedBatchedRows) {
   EXPECT_FALSE(flagfft::maca_2d_rc_preserve_batched_row(pair(row, leaf(273, {21, 13}))));
   EXPECT_FALSE(flagfft::maca_2d_rc_preserve_batched_row(pair(row, leaf(221, {221}))));
   EXPECT_FALSE(flagfft::maca_2d_rc_preserve_batched_row(pair(leaf(209, {19, 11}, 2), col)));
-  EXPECT_FALSE(flagfft::maca_2d_rc_preserve_batched_row(
-      pair(row, std::make_shared<flagfft::DirectDFTPlanNode>(23))));
+  EXPECT_FALSE(
+      flagfft::maca_2d_rc_preserve_batched_row(pair(row, std::make_shared<flagfft::DirectDFTPlanNode>(23))));
 }
 
 TEST(Plan1D, MacaSinglePrimeTuneAddsPowerOfTwoConvolution) {
@@ -690,7 +713,10 @@ TEST(Plan1D, MacaPrimeTuneKeepsOtherTargetsAndBatchCandidates) {
   request.input_dtype = request.output_dtype = "complex128";
   request.device_arch = "C550";
   request.direction = "forward";
-  for (const auto& target : {std::pair {"maca", 2}, std::pair {"unit-test", 1}}) {
+  for (const auto &target : {
+           std::pair {     "maca", 2},
+           std::pair {"unit-test", 1}
+  }) {
     request.device_type = target.first;
     request.batch = target.second;
     for (int64_t n : {997, 524287}) {
@@ -717,7 +743,7 @@ TEST(Plan1D, MacaSinglePrimeTuneDeduplicatesAndBoundsLengths) {
     const auto plans = builder.build_decomposition_tune_candidates(n, request, 8);
     EXPECT_EQ(plans.size(), n == 997 ? 2u : 1u);
     std::set<std::string> keys;
-    for (const auto& candidate : plans) {
+    for (const auto &candidate : plans) {
       EXPECT_TRUE(keys.insert(flagfft::PlanKey::from_node(candidate.node).repr()).second);
     }
   }
@@ -828,405 +854,479 @@ TEST(IXLeafPlan, Radix8DistributesTheRegisterWorkAcrossMoreLanes) {
   request.batch = 3;
   request.raw_dim = 1;
   request.origin_rank = 3;
-  for (int64_t n : {128,256,512,1024,2048}) {
+  for (int64_t n : {128, 256, 512, 1024, 2048}) {
     request.fft_length = request.requested_n = n;
-    request.input_shape = {3,n}; request.input_strides = {n,1};
+    request.input_shape = {3, n};
+    request.input_strides = {n, 1};
     flagfft::PlanBuilder builder;
-    auto leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(builder.build(n,request));
-    ASSERT_NE(leaf,nullptr) << n;
-    int64_t product=1;
+    auto leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(builder.build(n, request));
+    ASSERT_NE(leaf, nullptr) << n;
+    int64_t product = 1;
     for (int64_t radix : leaf->factors) {
-      EXPECT_TRUE(radix==2 || radix==4 || radix==8);
+      EXPECT_TRUE(radix == 2 || radix == 4 || radix == 8);
       product *= radix;
     }
-    EXPECT_EQ(product,n);
-    EXPECT_EQ(leaf->lanes,n/8);
+    EXPECT_EQ(product, n);
+    EXPECT_EQ(leaf->lanes, n / 8);
   }
 }
 
 TEST(IXLeafPlan, ExplicitFactorsAreLengthScopedAndValidated) {
   flagfft::FFTRequest request;
-  request.device_type="ix"; request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.batch=1; request.raw_dim=request.origin_rank=1;
-  request.fft_length=request.requested_n=210;
-  request.input_shape={1,210}; request.input_strides={210,1};
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.batch = 1;
+  request.raw_dim = request.origin_rank = 1;
+  request.fft_length = request.requested_n = 210;
+  request.input_shape = {1, 210};
+  request.input_strides = {210, 1};
   std::vector<int64_t> baseline;
   {
-    ScopedEnv absent("FLAGFFT_IX_LEAF_FACTORS",nullptr);
+    ScopedEnv absent("FLAGFFT_IX_LEAF_FACTORS", nullptr);
     flagfft::PlanBuilder baseline_builder;
-    auto leaf=std::dynamic_pointer_cast<flagfft::LeafPlanNode>(baseline_builder.build(210,request));
-    ASSERT_NE(leaf,nullptr);
-    baseline=leaf->factors;
+    auto leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(baseline_builder.build(210, request));
+    ASSERT_NE(leaf, nullptr);
+    baseline = leaf->factors;
   }
-  ScopedEnv override("FLAGFFT_IX_LEAF_FACTORS","210:30x7");
+  ScopedEnv override("FLAGFFT_IX_LEAF_FACTORS", "210:30x7");
   flagfft::PlanBuilder builder;
-  auto leaf=std::dynamic_pointer_cast<flagfft::LeafPlanNode>(builder.build(210,request));
-  ASSERT_NE(leaf,nullptr);
-  EXPECT_EQ(leaf->factors,(std::vector<int64_t>{30,7}));
-  for (const char *invalid : {"210:30x0","210:30x6","210:30x7x","210:30x7junk","210:30x7:2","210:15x14"}) {
-    setenv("FLAGFFT_IX_LEAF_FACTORS",invalid,1);
+  auto leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(builder.build(210, request));
+  ASSERT_NE(leaf, nullptr);
+  EXPECT_EQ(leaf->factors, (std::vector<int64_t> {30, 7}));
+  for (const char *invalid :
+       {"210:30x0", "210:30x6", "210:30x7x", "210:30x7junk", "210:30x7:2", "210:15x14"}) {
+    setenv("FLAGFFT_IX_LEAF_FACTORS", invalid, 1);
     flagfft::PlanBuilder invalid_builder;
-    EXPECT_THROW(invalid_builder.build(210,request),std::runtime_error) << invalid;
+    EXPECT_THROW(invalid_builder.build(210, request), std::runtime_error) << invalid;
   }
-  setenv("FLAGFFT_IX_LEAF_FACTORS","1024:16x8x8",1);
+  setenv("FLAGFFT_IX_LEAF_FACTORS", "1024:16x8x8", 1);
   flagfft::PlanBuilder other_length;
-  auto original=std::dynamic_pointer_cast<flagfft::LeafPlanNode>(other_length.build(210,request));
-  ASSERT_NE(original,nullptr);
-  EXPECT_EQ(original->factors,baseline);
+  auto original = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(other_length.build(210, request));
+  ASSERT_NE(original, nullptr);
+  EXPECT_EQ(original->factors, baseline);
 }
 
 TEST(IXNDPolicy, QualifiedShapesAndExplicitRollbackAreScoped) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv gate("FLAGFFT_IX_ND_WARP",nullptr);
-  ScopedEnv warp("FLAGFFT_IX_WARP_FFT",nullptr);
-  ScopedEnv warp256("FLAGFFT_IX_WARP256",nullptr);
-  ScopedEnv store2d("FLAGFFT_IX_2D_TRANSPOSE_STORE",nullptr);
-  ScopedEnv store3d("FLAGFFT_3D_FUSED_STORE",nullptr);
-  ScopedEnv hybrid("FLAGFFT_IX_3D_HYBRID",nullptr);
-  ScopedEnv real_hybrid("FLAGFFT_IX_3D_REAL_HYBRID",nullptr);
-  ScopedEnv real_rtrt("FLAGFFT_IX_3D_REAL_RTRT",nullptr);
-  ScopedEnv middle("FLAGFFT_IX_3D_R2C_FUSED_MIDDLE",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv gate("FLAGFFT_IX_ND_WARP", nullptr);
+  ScopedEnv warp("FLAGFFT_IX_WARP_FFT", nullptr);
+  ScopedEnv warp256("FLAGFFT_IX_WARP256", nullptr);
+  ScopedEnv store2d("FLAGFFT_IX_2D_TRANSPOSE_STORE", nullptr);
+  ScopedEnv store3d("FLAGFFT_3D_FUSED_STORE", nullptr);
+  ScopedEnv hybrid("FLAGFFT_IX_3D_HYBRID", nullptr);
+  ScopedEnv real_hybrid("FLAGFFT_IX_3D_REAL_HYBRID", nullptr);
+  ScopedEnv real_rtrt("FLAGFFT_IX_3D_REAL_RTRT", nullptr);
+  ScopedEnv middle("FLAGFFT_IX_3D_R2C_FUSED_MIDDLE", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix"; request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.input_layout="contiguous";
-  request.raw_dim=request.origin_rank=2;
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,1,2048,2048),16);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,2048,2048),16);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,3,2048,2048),0);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,1,1024,2048),0);
-  request.input_dtype="complex128";
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,1,2048,2048),0);
-  request.input_dtype="complex64";
-  request.requires_contiguous_copy=true;
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,1,2048,2048),0);
-  request.requires_contiguous_copy=false;
-  setenv("FLAGFFT_IX_ND_WARP","0",1);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,1,2048,2048),0);
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.input_layout = "contiguous";
+  request.raw_dim = request.origin_rank = 2;
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 1, 2048, 2048), 16);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 2048, 2048), 16);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 3, 2048, 2048), 0);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 1, 1024, 2048), 0);
+  request.input_dtype = "complex128";
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 1, 2048, 2048), 0);
+  request.input_dtype = "complex64";
+  request.requires_contiguous_copy = true;
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 1, 2048, 2048), 0);
+  request.requires_contiguous_copy = false;
+  setenv("FLAGFFT_IX_ND_WARP", "0", 1);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 1, 2048, 2048), 0);
   unsetenv("FLAGFFT_IX_ND_WARP");
-  setenv("FLAGFFT_IX_WARP_FFT","0",1);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,1,2048,2048),0);
+  setenv("FLAGFFT_IX_WARP_FFT", "0", 1);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 1, 2048, 2048), 0);
   unsetenv("FLAGFFT_IX_WARP_FFT");
-  setenv("FLAGFFT_IX_2D_TRANSPOSE_STORE","0",1);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,1,2048,2048),0);
+  setenv("FLAGFFT_IX_2D_TRANSPOSE_STORE", "0", 1);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 1, 2048, 2048), 0);
   unsetenv("FLAGFFT_IX_2D_TRANSPOSE_STORE");
-  request.raw_dim=request.origin_rank=3;
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,256,256,256),16);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,128,2048,64),16);
-  request.real_transform_kind="c2r";
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,128,2048,64),0);
-  request.real_transform_kind="r2c";
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,128,2048,64),16);
+  request.raw_dim = request.origin_rank = 3;
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 256, 256, 256), 16);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 128, 2048, 64), 16);
+  request.real_transform_kind = "c2r";
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 128, 2048, 64), 0);
+  request.real_transform_kind = "r2c";
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 128, 2048, 64), 16);
   request.real_transform_kind.clear();
-  setenv("FLAGFFT_IX_3D_HYBRID","1",1);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,256,256,256),0);
+  setenv("FLAGFFT_IX_3D_HYBRID", "1", 1);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 256, 256, 256), 0);
   unsetenv("FLAGFFT_IX_3D_HYBRID");
-  setenv("FLAGFFT_3D_FUSED_STORE","0",1);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,256,256,256),0);
+  setenv("FLAGFFT_3D_FUSED_STORE", "0", 1);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 256, 256, 256), 0);
   unsetenv("FLAGFFT_3D_FUSED_STORE");
-  request.real_transform_kind="r2c";
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,256,256,256),16);
-  setenv("FLAGFFT_IX_3D_R2C_FUSED_MIDDLE","0",1);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,256,256,256),0);
+  request.real_transform_kind = "r2c";
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 256, 256, 256), 16);
+  setenv("FLAGFFT_IX_3D_R2C_FUSED_MIDDLE", "0", 1);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 256, 256, 256), 0);
   unsetenv("FLAGFFT_IX_3D_R2C_FUSED_MIDDLE");
-  setenv("FLAGFFT_EXECUTION_POLICY","legacy",1);
-  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request,4,256,256,256),0);
+  setenv("FLAGFFT_EXECUTION_POLICY", "legacy", 1);
+  EXPECT_EQ(flagfft::ix_nd_warp_default_pack(request, 4, 256, 256, 256), 0);
 }
 
 TEST(IXNDPolicy, PrimeAxisPolicyIsScopedToQualifiedParent) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv enabled("FLAGFFT_IX_PRIME_3D",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv enabled("FLAGFFT_IX_PRIME_3D", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix";request.device_arch="71";
-  request.raw_dim=request.origin_rank=3;
-  request.input_dtype=request.output_dtype="complex64";
-  request.input_layout="contiguous";
-  EXPECT_TRUE(flagfft::ix_prime_3d_default_enabled(request,1,16,997,64));
-  EXPECT_TRUE(flagfft::ix_prime_3d_default_enabled(request,4,16,997,64));
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,3,16,997,64));
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,4,128,2048,64));
-  request.origin_rank=1;
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,4,16,997,64));
-  request.origin_rank=3;request.requires_contiguous_copy=true;
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,4,16,997,64));
-  request.requires_contiguous_copy=false;request.input_dtype="complex128";
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,4,16,997,64));
-  request.input_dtype="complex64";request.device_type="maca";
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,4,16,997,64));
-  request.device_type="ix";
-  setenv("FLAGFFT_IX_PRIME_3D","0",1);
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,4,16,997,64));
-  setenv("FLAGFFT_IX_PRIME_3D","1",1);
-  setenv("FLAGFFT_EXECUTION_POLICY","legacy",1);
-  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request,4,16,997,64));
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.raw_dim = request.origin_rank = 3;
+  request.input_dtype = request.output_dtype = "complex64";
+  request.input_layout = "contiguous";
+  EXPECT_TRUE(flagfft::ix_prime_3d_default_enabled(request, 1, 16, 997, 64));
+  EXPECT_TRUE(flagfft::ix_prime_3d_default_enabled(request, 4, 16, 997, 64));
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 3, 16, 997, 64));
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 4, 128, 2048, 64));
+  request.origin_rank = 1;
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 4, 16, 997, 64));
+  request.origin_rank = 3;
+  request.requires_contiguous_copy = true;
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 4, 16, 997, 64));
+  request.requires_contiguous_copy = false;
+  request.input_dtype = "complex128";
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 4, 16, 997, 64));
+  request.input_dtype = "complex64";
+  request.device_type = "maca";
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 4, 16, 997, 64));
+  request.device_type = "ix";
+  setenv("FLAGFFT_IX_PRIME_3D", "0", 1);
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 4, 16, 997, 64));
+  setenv("FLAGFFT_IX_PRIME_3D", "1", 1);
+  setenv("FLAGFFT_EXECUTION_POLICY", "legacy", 1);
+  EXPECT_FALSE(flagfft::ix_prime_3d_default_enabled(request, 4, 16, 997, 64));
 }
 
 TEST(IXNDPolicy, SmallRealWarpPolicyOnlySelectsPublicSingleFP32) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv enabled("FLAGFFT_IX_SMALL_REAL",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv enabled("FLAGFFT_IX_SMALL_REAL", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix";request.device_arch="71";
-  request.raw_dim=request.origin_rank=1;request.batch=1;
-  request.requested_n=request.fft_length=16;
-  request.input_dtype=request.output_dtype="complex64";
-  request.input_layout="contiguous";request.real_transform_kind="r2c";
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.raw_dim = request.origin_rank = 1;
+  request.batch = 1;
+  request.requested_n = request.fft_length = 16;
+  request.input_dtype = request.output_dtype = "complex64";
+  request.input_layout = "contiguous";
+  request.real_transform_kind = "r2c";
   EXPECT_TRUE(flagfft::ix_small_real_warp_default_enabled(request));
-  request.real_transform_kind="c2r";
+  request.real_transform_kind = "c2r";
   EXPECT_TRUE(flagfft::ix_small_real_warp_default_enabled(request));
   request.real_transform_kind.clear();
   EXPECT_FALSE(flagfft::ix_small_real_warp_default_enabled(request));
-  request.real_transform_kind="r2c";request.batch=64;
+  request.real_transform_kind = "r2c";
+  request.batch = 64;
   EXPECT_FALSE(flagfft::ix_small_real_warp_default_enabled(request));
-  request.batch=1;request.origin_rank=3;
+  request.batch = 1;
+  request.origin_rank = 3;
   EXPECT_FALSE(flagfft::ix_small_real_warp_default_enabled(request));
-  request.origin_rank=1;request.input_dtype="complex128";
+  request.origin_rank = 1;
+  request.input_dtype = "complex128";
   EXPECT_FALSE(flagfft::ix_small_real_warp_default_enabled(request));
-  request.input_dtype="complex64";
-  setenv("FLAGFFT_IX_SMALL_REAL","0",1);
+  request.input_dtype = "complex64";
+  setenv("FLAGFFT_IX_SMALL_REAL", "0", 1);
   EXPECT_FALSE(flagfft::ix_small_real_warp_default_enabled(request));
-  setenv("FLAGFFT_IX_SMALL_REAL","1",1);
-  setenv("FLAGFFT_EXECUTION_POLICY","legacy",1);
+  setenv("FLAGFFT_IX_SMALL_REAL", "1", 1);
+  setenv("FLAGFFT_EXECUTION_POLICY", "legacy", 1);
   EXPECT_FALSE(flagfft::ix_small_real_warp_default_enabled(request));
 }
 
 TEST(IXLeafPlan, SinglePackedIoDefaultsStayAtThePublicContiguousFP32Boundary) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv enabled("FLAGFFT_IX_CT_SINGLE",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv enabled("FLAGFFT_IX_CT_SINGLE", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix"; request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.batch=1; request.raw_dim=request.origin_rank=1;
-  request.input_strides={1}; request.real_transform_kind="c2r";
-  request.input_layout="contiguous";
-  for (int64_t n : {210,1024,2048}) {
-    request.fft_length=request.requested_n=n;
-    for (const auto &kind : {"c2r","r2c",""}) {
-      request.real_transform_kind=kind;
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.batch = 1;
+  request.raw_dim = request.origin_rank = 1;
+  request.input_strides = {1};
+  request.real_transform_kind = "c2r";
+  request.input_layout = "contiguous";
+  for (int64_t n : {210, 1024, 2048}) {
+    request.fft_length = request.requested_n = n;
+    for (const auto &kind : {"c2r", "r2c", ""}) {
+      request.real_transform_kind = kind;
       EXPECT_TRUE(flagfft::ix_real_single_pack_policy_enabled(request));
-      auto other=request; other.origin_rank=3;
+      auto other = request;
+      other.origin_rank = 3;
       EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(other));
-      other=request; other.batch=64;
+      other = request;
+      other.batch = 64;
       EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(other));
-      other=request; other.device_type="maca";
+      other = request;
+      other.device_type = "maca";
       EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(other));
-      other=request; other.input_dtype=other.output_dtype="complex128";
+      other = request;
+      other.input_dtype = other.output_dtype = "complex128";
       EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(other));
-      other=request; other.input_strides={2};
+      other = request;
+      other.input_strides = {2};
       EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(other));
-      other=request; other.real_transform_kind="unknown";
+      other = request;
+      other.real_transform_kind = "unknown";
       EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(other));
-      other=request; other.requires_contiguous_copy=true;
+      other = request;
+      other.requires_contiguous_copy = true;
       EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(other));
     }
   }
-  request.fft_length=request.requested_n=16;
-  request.real_transform_kind="";
+  request.fft_length = request.requested_n = 16;
+  request.real_transform_kind = "";
   EXPECT_TRUE(flagfft::ix_real_single_pack_policy_enabled(request));
-  request.real_transform_kind="r2c";
+  request.real_transform_kind = "r2c";
   EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(request));
-  request.fft_length=request.requested_n=2048;
-  setenv("FLAGFFT_IX_CT_SINGLE","0",1);
+  request.fft_length = request.requested_n = 2048;
+  setenv("FLAGFFT_IX_CT_SINGLE", "0", 1);
   EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(request));
-  setenv("FLAGFFT_IX_CT_SINGLE","1",1);
-  setenv("FLAGFFT_EXECUTION_POLICY","legacy",1);
+  setenv("FLAGFFT_IX_CT_SINGLE", "1", 1);
+  setenv("FLAGFFT_EXECUTION_POLICY", "legacy", 1);
   EXPECT_FALSE(flagfft::ix_real_single_pack_policy_enabled(request));
 }
 
 TEST(IXLeafPlan, ShortSingleRealWarpDefaultsRemainParentScopedAndReversible) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv real("FLAGFFT_IX_SHORT_REAL",nullptr);
-  ScopedEnv dense("FLAGFFT_IX_WARP_FOURSTEP",nullptr);
-  ScopedEnv warp("FLAGFFT_IX_WARP_FFT",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv real("FLAGFFT_IX_SHORT_REAL", nullptr);
+  ScopedEnv dense("FLAGFFT_IX_WARP_FOURSTEP", nullptr);
+  ScopedEnv warp("FLAGFFT_IX_WARP_FFT", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix"; request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.batch=1; request.raw_dim=request.origin_rank=1;
-  request.input_layout="contiguous"; request.input_strides={1};
-  request.fft_length=request.requested_n=16384;
-  request.real_transform_kind="c2r";
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.batch = 1;
+  request.raw_dim = request.origin_rank = 1;
+  request.input_layout = "contiguous";
+  request.input_strides = {1};
+  request.fft_length = request.requested_n = 16384;
+  request.real_transform_kind = "c2r";
   EXPECT_TRUE(flagfft::ix_short_real_warp_default_enabled(request));
-  request.real_transform_kind="r2c";
+  request.real_transform_kind = "r2c";
   EXPECT_TRUE(flagfft::ix_short_real_warp_default_enabled(request));
-  auto other=request; other.batch=64;
+  auto other = request;
+  other.batch = 64;
   EXPECT_FALSE(flagfft::ix_short_real_warp_default_enabled(other));
-  other=request; other.origin_rank=3;
+  other = request;
+  other.origin_rank = 3;
   EXPECT_FALSE(flagfft::ix_short_real_warp_default_enabled(other));
-  other=request; other.real_transform_kind="";
+  other = request;
+  other.real_transform_kind = "";
   EXPECT_FALSE(flagfft::ix_short_real_warp_default_enabled(other));
-  other=request; other.requires_contiguous_copy=true;
+  other = request;
+  other.requires_contiguous_copy = true;
   EXPECT_FALSE(flagfft::ix_short_real_warp_default_enabled(other));
-  for (const char *name : {"FLAGFFT_IX_SHORT_REAL","FLAGFFT_IX_WARP_FOURSTEP","FLAGFFT_IX_WARP_FFT"}) {
-    ScopedEnv disabled(name,"0");
+  for (const char *name : {"FLAGFFT_IX_SHORT_REAL", "FLAGFFT_IX_WARP_FOURSTEP", "FLAGFFT_IX_WARP_FFT"}) {
+    ScopedEnv disabled(name, "0");
     EXPECT_FALSE(flagfft::ix_short_real_warp_default_enabled(request));
   }
 }
 
 TEST(IXLeafPlan, FourStepPresetsRequireTheQualifiedPublicDenseRequest) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS","1");
-  ScopedEnv single("FLAGFFT_IX_CT_SINGLE",nullptr);
-  ScopedEnv batched("FLAGFFT_IX_CT_BATCH",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS", "1");
+  ScopedEnv single("FLAGFFT_IX_CT_SINGLE", nullptr);
+  ScopedEnv batched("FLAGFFT_IX_CT_BATCH", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix";request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.raw_dim=request.origin_rank=1;request.batch=64;
-  request.input_layout="contiguous";
-  for (const auto &[n,preset] : std::vector<std::pair<int64_t,int>>{{8191,1},{16381,2},{16384,4},{663000,6}}) {
-    request.fft_length=request.requested_n=n;
-    request.input_strides={n,1};
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),preset);
-    auto other=request;other.origin_rank=3;
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-    other=request;other.batch=4;
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-    other=request;other.input_strides={n+8,1};
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-    other=request;other.input_dtype=other.output_dtype="complex128";
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-    other=request;other.device_type="maca";
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-    other=request;other.real_transform_kind="c2r";other.input_strides={n/2+1,1};
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),n==16384?7:preset);
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.raw_dim = request.origin_rank = 1;
+  request.batch = 64;
+  request.input_layout = "contiguous";
+  for (const auto &[n, preset] : std::vector<std::pair<int64_t, int>> {
+           {  8191, 1},
+           { 16381, 2},
+           { 16384, 4},
+           {663000, 6}
+  }) {
+    request.fft_length = request.requested_n = n;
+    request.input_strides = {n, 1};
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), preset);
+    auto other = request;
+    other.origin_rank = 3;
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+    other = request;
+    other.batch = 4;
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+    other = request;
+    other.input_strides = {n + 8, 1};
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+    other = request;
+    other.input_dtype = other.output_dtype = "complex128";
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+    other = request;
+    other.device_type = "maca";
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+    other = request;
+    other.real_transform_kind = "c2r";
+    other.input_strides = {n / 2 + 1, 1};
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), n == 16384 ? 7 : preset);
   }
-  request.batch=1;
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),5);
-  request.requested_n=request.fft_length=16384;request.input_strides={16384,1};
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),3);
-  setenv("FLAGFFT_IX_CT_SINGLE","0",1);
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+  request.batch = 1;
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 5);
+  request.requested_n = request.fft_length = 16384;
+  request.input_strides = {16384, 1};
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 3);
+  setenv("FLAGFFT_IX_CT_SINGLE", "0", 1);
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   unsetenv("FLAGFFT_IX_CT_SINGLE");
-  setenv("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS","0",1);
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+  setenv("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS", "0", 1);
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   unsetenv("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS");
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),3);
-  request.batch=64;
-  for (const auto &[n,preset] : std::vector<std::pair<int64_t,int>>{{8191,1},{16381,2}}) {
-    request.fft_length=request.requested_n=n;request.input_strides={n,1};
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),preset);
-    ScopedEnv disabled("FLAGFFT_IX_CT_BATCH","0");
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 3);
+  request.batch = 64;
+  for (const auto &[n, preset] : std::vector<std::pair<int64_t, int>> {
+           { 8191, 1},
+           {16381, 2}
+  }) {
+    request.fft_length = request.requested_n = n;
+    request.input_strides = {n, 1};
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), preset);
+    ScopedEnv disabled("FLAGFFT_IX_CT_BATCH", "0");
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   }
 }
 
 TEST(IXLeafPlan, BatchedRealCtaDefaultHasTypedScopeAndExistingRollbacks) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix";request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.raw_dim=request.origin_rank=1;request.batch=64;
-  request.input_layout="contiguous";
-  request.fft_length=request.requested_n=16384;
-  request.real_transform_kind="c2r";request.input_strides={8193,1};
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),7);
-  for (const char *name : {"FLAGFFT_IX_FUSED_C2R","FLAGFFT_IX_FOURSTEP_CTA",
-                            "FLAGFFT_IX_PORTABLE_LEAF","FLAGFFT_PACKED_REAL",
-                            "FLAGFFT_IX_CT_BATCH","FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS"}) {
-    ScopedEnv disabled(name,"0");
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.raw_dim = request.origin_rank = 1;
+  request.batch = 64;
+  request.input_layout = "contiguous";
+  request.fft_length = request.requested_n = 16384;
+  request.real_transform_kind = "c2r";
+  request.input_strides = {8193, 1};
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 7);
+  for (const char *name : {"FLAGFFT_IX_FUSED_C2R",
+                           "FLAGFFT_IX_FOURSTEP_CTA",
+                           "FLAGFFT_IX_PORTABLE_LEAF",
+                           "FLAGFFT_PACKED_REAL",
+                           "FLAGFFT_IX_CT_BATCH",
+                           "FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS"}) {
+    ScopedEnv disabled(name, "0");
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   }
-  request.real_transform_kind="r2c";request.input_strides={16384,1};
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),8);
-  for (const char *name : {"FLAGFFT_IX_FUSED_R2C","FLAGFFT_IX_FOURSTEP_CTA",
-                            "FLAGFFT_IX_PORTABLE_LEAF","FLAGFFT_PACKED_REAL",
-                            "FLAGFFT_IX_CT_BATCH","FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS"}) {
-    ScopedEnv disabled(name,"0");
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+  request.real_transform_kind = "r2c";
+  request.input_strides = {16384, 1};
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 8);
+  for (const char *name : {"FLAGFFT_IX_FUSED_R2C",
+                           "FLAGFFT_IX_FOURSTEP_CTA",
+                           "FLAGFFT_IX_PORTABLE_LEAF",
+                           "FLAGFFT_PACKED_REAL",
+                           "FLAGFFT_IX_CT_BATCH",
+                           "FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS"}) {
+    ScopedEnv disabled(name, "0");
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   }
-  request.real_transform_kind="";
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),4);
+  request.real_transform_kind = "";
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 4);
   {
-    ScopedEnv disabled("FLAGFFT_IX_FOURSTEP_CTA","0");
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+    ScopedEnv disabled("FLAGFFT_IX_FOURSTEP_CTA", "0");
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   }
   {
-    ScopedEnv portable("FLAGFFT_IX_PORTABLE_LEAF","1");
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+    ScopedEnv portable("FLAGFFT_IX_PORTABLE_LEAF", "1");
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   }
 }
 
 TEST(IXLeafPlan, CtBatchDefaultsKeepPublicDenseScopeAndQualifiedFactors) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv packed("FLAGFFT_IX_CT_BATCH_PACKED_IO",nullptr);
-  ScopedEnv rollback("FLAGFFT_IX_CT_BATCH",nullptr);
-  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS",nullptr);
-  ScopedEnv balanced("FLAGFFT_IX_BALANCED_RADICES",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv packed("FLAGFFT_IX_CT_BATCH_PACKED_IO", nullptr);
+  ScopedEnv rollback("FLAGFFT_IX_CT_BATCH", nullptr);
+  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS", nullptr);
+  ScopedEnv balanced("FLAGFFT_IX_BALANCED_RADICES", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix";request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.raw_dim=request.origin_rank=1;request.batch=64;
-  request.input_layout="contiguous";
-  for (int64_t n : {16,210,1024,2048}) {
-    request.fft_length=request.requested_n=n;
-    request.input_shape={64,n};
-    for (const auto &kind : {"","r2c","c2r"}) {
-      request.real_transform_kind=kind;
-      request.input_strides={std::string(kind)=="c2r" ? n/2+1 : n,1};
-      const int preset=n==1024 ? 11 : n==210 ? (std::string(kind)=="r2c" ? 13 : 12) : 9;
-      EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),preset);
-      request.ix_fourstep_preset=0;
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.raw_dim = request.origin_rank = 1;
+  request.batch = 64;
+  request.input_layout = "contiguous";
+  for (int64_t n : {16, 210, 1024, 2048}) {
+    request.fft_length = request.requested_n = n;
+    request.input_shape = {64, n};
+    for (const auto &kind : {"", "r2c", "c2r"}) {
+      request.real_transform_kind = kind;
+      request.input_strides = {std::string(kind) == "c2r" ? n / 2 + 1 : n, 1};
+      const int preset = n == 1024 ? 11 : n == 210 ? (std::string(kind) == "r2c" ? 13 : 12) : 9;
+      EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), preset);
+      request.ix_fourstep_preset = 0;
       flagfft::PlanBuilder before;
-      const auto geometry=before.build(n,request)->describe();
-      request.ix_fourstep_preset=preset;
+      const auto geometry = before.build(n, request)->describe();
+      request.ix_fourstep_preset = preset;
       flagfft::PlanBuilder after;
-      auto node=after.build(n,request);
-      if (n==1024) {
-        auto leaf=std::dynamic_pointer_cast<flagfft::LeafPlanNode>(node);
-        ASSERT_NE(leaf,nullptr);
-        EXPECT_EQ(leaf->factors,(std::vector<int64_t>{16,8,8}));
-        EXPECT_EQ(leaf->lanes,64);
+      auto node = after.build(n, request);
+      if (n == 1024) {
+        auto leaf = std::dynamic_pointer_cast<flagfft::LeafPlanNode>(node);
+        ASSERT_NE(leaf, nullptr);
+        EXPECT_EQ(leaf->factors, (std::vector<int64_t> {16, 8, 8}));
+        EXPECT_EQ(leaf->lanes, 64);
       } else {
-        EXPECT_EQ(node->describe(),geometry);
+        EXPECT_EQ(node->describe(), geometry);
       }
-      auto other=request;other.origin_rank=3;
-      EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-      other=request;other.input_strides.front()++;
-      EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-      other=request;other.batch=4;
-      EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
+      auto other = request;
+      other.origin_rank = 3;
+      EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+      other = request;
+      other.input_strides.front()++;
+      EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+      other = request;
+      other.batch = 4;
+      EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
     }
   }
-  setenv("FLAGFFT_IX_CT_BATCH_PACKED_IO","0",1);
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
-  setenv("FLAGFFT_IX_CT_BATCH_PACKED_IO","1",1);
-  setenv("FLAGFFT_IX_CT_BATCH","0",1);
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+  setenv("FLAGFFT_IX_CT_BATCH_PACKED_IO", "0", 1);
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
+  setenv("FLAGFFT_IX_CT_BATCH_PACKED_IO", "1", 1);
+  setenv("FLAGFFT_IX_CT_BATCH", "0", 1);
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
 }
 
-
 TEST(IXLeafPlan, MixedBatch340200DefaultPreservesGeometryAndTypedPublicScope) {
-  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY","balanced");
-  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS",nullptr);
-  ScopedEnv rollback("FLAGFFT_IX_CT_BATCH",nullptr);
+  ScopedEnv policy("FLAGFFT_EXECUTION_POLICY", "balanced");
+  ScopedEnv gate("FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS", nullptr);
+  ScopedEnv rollback("FLAGFFT_IX_CT_BATCH", nullptr);
   flagfft::FFTRequest request;
-  request.device_type="ix"; request.device_arch="71";
-  request.input_dtype=request.output_dtype="complex64";
-  request.raw_dim=request.origin_rank=1; request.batch=64;
-  request.input_layout="contiguous";
-  request.fft_length=request.requested_n=340200;
-  request.input_shape={64,340200}; request.input_strides={340200,1};
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),10);
+  request.device_type = "ix";
+  request.device_arch = "71";
+  request.input_dtype = request.output_dtype = "complex64";
+  request.raw_dim = request.origin_rank = 1;
+  request.batch = 64;
+  request.input_layout = "contiguous";
+  request.fft_length = request.requested_n = 340200;
+  request.input_shape = {64, 340200};
+  request.input_strides = {340200, 1};
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 10);
   flagfft::PlanBuilder old_builder;
-  const auto geometry=old_builder.build(340200,request)->describe();
-  request.ix_fourstep_preset=10;
+  const auto geometry = old_builder.build(340200, request)->describe();
+  request.ix_fourstep_preset = 10;
   flagfft::PlanBuilder new_builder;
-  EXPECT_EQ(new_builder.build(340200,request)->describe(),geometry);
-  for (const auto &kind : {"r2c","c2r"}) {
-    auto other=request; other.real_transform_kind=kind;
-    other.input_strides.front()=std::string(kind)=="c2r" ? 170101 : 340200;
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
+  EXPECT_EQ(new_builder.build(340200, request)->describe(), geometry);
+  for (const auto &kind : {"r2c", "c2r"}) {
+    auto other = request;
+    other.real_transform_kind = kind;
+    other.input_strides.front() = std::string(kind) == "c2r" ? 170101 : 340200;
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
   }
-  auto other=request; other.origin_rank=3;
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-  other=request; other.batch=1;
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-  other=request; other.input_strides.front()++;
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-  other=request; other.input_dtype=other.output_dtype="complex128";
-  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other),0);
-  for (const char *name : {"FLAGFFT_IX_CT_BATCH","FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS"}) {
-    ScopedEnv disabled(name,"0");
-    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request),0);
+  auto other = request;
+  other.origin_rank = 3;
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+  other = request;
+  other.batch = 1;
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+  other = request;
+  other.input_strides.front()++;
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+  other = request;
+  other.input_dtype = other.output_dtype = "complex128";
+  EXPECT_EQ(flagfft::ix_fourstep_default_preset(other), 0);
+  for (const char *name : {"FLAGFFT_IX_CT_BATCH", "FLAGFFT_IX_TLE_FOURSTEP_DEFAULTS"}) {
+    ScopedEnv disabled(name, "0");
+    EXPECT_EQ(flagfft::ix_fourstep_default_preset(request), 0);
   }
 }

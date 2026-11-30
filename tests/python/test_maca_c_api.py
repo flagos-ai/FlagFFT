@@ -72,11 +72,16 @@ def selected_cases():
 
     apis = selection("FLAGFFT_TEST_MACA_APIS", RUNNER.DIRECTIONS)
     directions = selection("FLAGFFT_TEST_MACA_DIRECTIONS", {"forward", "inverse"})
-    ops = [op for op in RUNNER.load_operators(ROOT / "conf/operators.yaml")
-           if op["api"] in apis]
+    ops = [
+        op
+        for op in RUNNER.load_operators(ROOT / "conf/operators.yaml")
+        if op["api"] in apis
+    ]
     cases = RUNNER.expand_test_cases(
-        ops, RUNNER.load_test_matrix(ROOT / "conf/test_matrix.yaml"),
-        "1d_ct_single,1d_prime_single", os.environ.get("FLAGFFT_TEST_MACA_SCALES"),
+        ops,
+        RUNNER.load_test_matrix(ROOT / "conf/test_matrix.yaml"),
+        "1d_ct_single,1d_prime_single",
+        os.environ.get("FLAGFFT_TEST_MACA_SCALES"),
         RUNNER.parse_shape_filter(os.environ.get("FLAGFFT_TEST_MACA_SHAPES")),
     )
     cases = [case for case in cases if case["direction"] in directions]
@@ -103,14 +108,28 @@ def file_hash(path):
 
 
 def variant_environment():
-    return {key: value for key, value in sorted(os.environ.items())
-            if (key.startswith("FLAGFFT_MACA_")
-                or key.startswith("TRITON_")
-                or key in {"CUDA_VISIBLE_DEVICES", "MACA_VISIBLE_DEVICES",
-                           "MC_VISIBLE_DEVICES", "PYTHONHOME", "PYTHONPATH",
-                           "FLAGFFT_EXECUTION_POLICY", "FLAGFFT_PYTHON",
-                           "FLAGFFT_PACKED_REAL", "FLAGFFT_TUNE_DISABLE", "FLAGFFT_TUNE_DB",
-                           "FLAGFFT_TEST_MACA_INPLACE"})}
+    return {
+        key: value
+        for key, value in sorted(os.environ.items())
+        if (
+            key.startswith("FLAGFFT_MACA_")
+            or key.startswith("TRITON_")
+            or key
+            in {
+                "CUDA_VISIBLE_DEVICES",
+                "MACA_VISIBLE_DEVICES",
+                "MC_VISIBLE_DEVICES",
+                "PYTHONHOME",
+                "PYTHONPATH",
+                "FLAGFFT_EXECUTION_POLICY",
+                "FLAGFFT_PYTHON",
+                "FLAGFFT_PACKED_REAL",
+                "FLAGFFT_TUNE_DISABLE",
+                "FLAGFFT_TUNE_DB",
+                "FLAGFFT_TEST_MACA_INPLACE",
+            }
+        )
+    }
 
 
 def bind_api(library):
@@ -127,7 +146,8 @@ def bind_api(library):
     for operation in RUNNER.TYPE_CODES:
         call = getattr(api, "flagfftExec" + operation.upper())
         call.argtypes = [handle, pointer, pointer] + (
-            [integer] if operation in {"c2c", "z2z"} else [])
+            [integer] if operation in {"c2c", "z2z"} else []
+        )
         call.restype = integer
     return api
 
@@ -137,81 +157,126 @@ def runtime():
     assert "PYTEST_XDIST_WORKER" not in os.environ, "use one process and one GPU slot"
     exe_dir = required_path("FLAGFFT_TEST_MACA_EXE_DIR")
     executable = Path("/proc/self/exe").resolve()
-    assert executable.parent == exe_dir, (
-        f"/proc/self/exe is {executable}; copy Python into {exe_dir}, do not symlink it")
+    assert (
+        executable.parent == exe_dir
+    ), f"/proc/self/exe is {executable}; copy Python into {exe_dir}, do not symlink it"
     cache = required_path("TRITON_CACHE_DIR")
-    assert cache != exe_dir and cache.is_relative_to(exe_dir), (
-        "TRITON_CACHE_DIR must be a dedicated child of the isolated executable directory")
-    assert not cache.is_relative_to(exe_dir / ".flagfft"), "keep the two caches separate"
-    assert not (exe_dir / ".flagfft").is_symlink(), "the C++ cache must not redirect to another variant"
+    assert cache != exe_dir and cache.is_relative_to(
+        exe_dir
+    ), "TRITON_CACHE_DIR must be a dedicated child of the isolated executable directory"
+    assert not cache.is_relative_to(
+        exe_dir / ".flagfft"
+    ), "keep the two caches separate"
+    assert not (
+        exe_dir / ".flagfft"
+    ).is_symlink(), "the C++ cache must not redirect to another variant"
     library = required_path("FLAGFFT_TEST_LIBRARY")
     assert library.is_file(), f"missing library: {library}"
     output = required_path("FLAGFFT_TEST_MACA_OUTPUT_DIR")
-    result_root = Path(os.environ.get("FLAGFFT_TEST_MACA_RESULTS_ROOT", ROOT.parent / "results"))
+    result_root = Path(
+        os.environ.get("FLAGFFT_TEST_MACA_RESULTS_ROOT", ROOT.parent / "results")
+    )
     assert result_root.is_absolute(), "results root must be absolute"
-    assert output != result_root.resolve() and output.is_relative_to(result_root.resolve()), (
-        "output must be a suite directory under the workspace results root")
-    assert any(os.environ.get(name) for name in (
-        "CUDA_VISIBLE_DEVICES", "MACA_VISIBLE_DEVICES", "MC_VISIBLE_DEVICES")), (
-        "explicitly filter one physical device before starting Python")
+    assert output != result_root.resolve() and output.is_relative_to(
+        result_root.resolve()
+    ), "output must be a suite directory under the workspace results root"
+    assert any(
+        os.environ.get(name)
+        for name in (
+            "CUDA_VISIBLE_DEVICES",
+            "MACA_VISIBLE_DEVICES",
+            "MC_VISIBLE_DEVICES",
+        )
+    ), "explicitly filter one physical device before starting Python"
 
     # Serialize this executable's cache ownership independently of the external
     # GPU slot lock. Never adopt unlabelled nonempty caches from another runner.
     with (exe_dir / ".flagfft-maca-test.lock").open("a") as lock:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         codegen_spec = importlib.util.find_spec("flagfft_codegen")
-        assert codegen_spec and codegen_spec.origin, "make the intended codegen package importable"
+        assert (
+            codegen_spec and codegen_spec.origin
+        ), "make the intended codegen package importable"
         codegen_root = Path(codegen_spec.origin).resolve().parent
         # Resolve the interpreter used by the production C++ JIT as well. The
         # test/oracle worktree need not be the tested codegen worktree.
-        jit_source = json.loads(subprocess.check_output(
-            [os.environ.get("FLAGFFT_PYTHON") or "python3", "-c",
-             "import importlib.util,json,sys; "
-             "print(json.dumps({'python':sys.executable,"
-             "'module':importlib.util.find_spec('flagfft_codegen').origin}))"],
-            text=True, timeout=30,
-        ))
-        assert Path(jit_source["module"]).resolve().parent == codegen_root, (
-            "test process and production JIT resolve different codegen packages")
+        jit_source = json.loads(
+            subprocess.check_output(
+                [
+                    os.environ.get("FLAGFFT_PYTHON") or "python3",
+                    "-c",
+                    "import importlib.util,json,sys; "
+                    "print(json.dumps({'python':sys.executable,"
+                    "'module':importlib.util.find_spec('flagfft_codegen').origin}))",
+                ],
+                text=True,
+                timeout=30,
+            )
+        )
+        assert (
+            Path(jit_source["module"]).resolve().parent == codegen_root
+        ), "test process and production JIT resolve different codegen packages"
         jit_python = Path(jit_source["python"]).resolve()
         codegen_hash = hashlib.sha256()
         for path in sorted(codegen_root.rglob("*.py")):
             codegen_hash.update(str(path.relative_to(codegen_root)).encode())
             codegen_hash.update(path.read_bytes())
         identity = {
-            "environment": variant_environment(), "library": str(library),
-            "library_sha256": file_hash(library), "executable": str(executable),
-            "executable_sha256": file_hash(executable), "codegen_root": str(codegen_root),
+            "environment": variant_environment(),
+            "library": str(library),
+            "library_sha256": file_hash(library),
+            "executable": str(executable),
+            "executable_sha256": file_hash(executable),
+            "codegen_root": str(codegen_root),
             "codegen_sha256": codegen_hash.hexdigest(),
-            "jit_python": str(jit_python), "jit_python_sha256": file_hash(jit_python),
+            "jit_python": str(jit_python),
+            "jit_python_sha256": file_hash(jit_python),
         }
         tune_disabled = os.environ.get("FLAGFFT_TUNE_DISABLE", "").lower() not in {
-            "", "0", "false", "off", "no"}
-        tune_db = Path(os.environ.get("FLAGFFT_TUNE_DB") or exe_dir / ".flagfft/tuned_plans.sqlite")
+            "",
+            "0",
+            "false",
+            "off",
+            "no",
+        }
+        tune_db = Path(
+            os.environ.get("FLAGFFT_TUNE_DB") or exe_dir / ".flagfft/tuned_plans.sqlite"
+        )
         identity["tune_db_sha256"] = (
-            file_hash(tune_db) if not tune_disabled and tune_db.is_file() else None)
+            file_hash(tune_db) if not tune_disabled and tune_db.is_file() else None
+        )
         owner = exe_dir / ".flagfft-maca-test-variant.json"
         if owner.exists():
-            assert json.loads(owner.read_text()) == identity, (
-                "variant identity changed; use a fresh isolated executable/cache directory")
+            assert (
+                json.loads(owner.read_text()) == identity
+            ), "variant identity changed; use a fresh isolated executable/cache directory"
         else:
             for directory in (exe_dir / ".flagfft", cache):
-                assert not directory.exists() or not any(directory.iterdir()), (
-                    f"refusing unlabelled nonempty cache: {directory}")
+                assert not directory.exists() or not any(
+                    directory.iterdir()
+                ), f"refusing unlabelled nonempty cache: {directory}"
             RUNNER.write_json(owner, identity)
         cache.mkdir(parents=True, exist_ok=True)
         output.mkdir(parents=True, exist_ok=True)
-        assert not (output / "manifest.json").exists(), "use a fresh results suite directory"
-        RUNNER.write_json(output / "manifest.json", {
-            "purpose": "same-process production C API correctness; no performance measurements",
-            "variant": identity, "test_source_root": str(ROOT),
-            "test_sha256": file_hash(Path(__file__).resolve()),
-            "runner_path": str(ROOT / "tools/run_tests.py"),
-            "runner_sha256": file_hash(ROOT / "tools/run_tests.py"),
-            "config_sha256": {name: file_hash(ROOT / "conf" / name)
-                              for name in ("operators.yaml", "test_matrix.yaml")},
-            "cases": CASES,
-        })
+        assert not (
+            output / "manifest.json"
+        ).exists(), "use a fresh results suite directory"
+        RUNNER.write_json(
+            output / "manifest.json",
+            {
+                "purpose": "same-process production C API correctness; no performance measurements",
+                "variant": identity,
+                "test_source_root": str(ROOT),
+                "test_sha256": file_hash(Path(__file__).resolve()),
+                "runner_path": str(ROOT / "tools/run_tests.py"),
+                "runner_sha256": file_hash(ROOT / "tools/run_tests.py"),
+                "config_sha256": {
+                    name: file_hash(ROOT / "conf" / name)
+                    for name in ("operators.yaml", "test_matrix.yaml")
+                },
+                "cases": CASES,
+            },
+        )
 
         # No device-dependent import or initialization occurs during collection.
         import torch
@@ -221,16 +286,25 @@ def runtime():
         torch.cuda.set_device(0)
         assert triton.runtime.driver.active.get_current_target().backend == "maca"
         stream = torch.cuda.Stream()
-        state = SimpleNamespace(api=bind_api(library), torch=torch, stream=stream,
-                                output=output, environment=variant_environment())
+        state = SimpleNamespace(
+            api=bind_api(library),
+            torch=torch,
+            stream=stream,
+            output=output,
+            environment=variant_environment(),
+        )
         yield state
         stream.synchronize()
-        assert variant_environment() == state.environment, "variant environment changed during tests"
+        assert (
+            variant_environment() == state.environment
+        ), "variant environment changed during tests"
 
 
 @pytest.mark.parametrize("case", CASES, ids=lambda case: case["case_id"])
 def test_production_c_api(runtime, case):
-    assert variant_environment() == runtime.environment, "variant environment changed during tests"
+    assert (
+        variant_environment() == runtime.environment
+    ), "variant environment changed during tests"
     operation, shape = case["api"], tuple(case["shape"])
     source, seed = RUNNER.make_input(operation, shape, case["batch"], case["scale"])
     expected = RUNNER.numpy_reference(source, operation, shape, case["direction"])
@@ -242,21 +316,38 @@ def test_production_c_api(runtime, case):
     dtype = RUNNER.raw_dtype(operation, is_input=False)
     output_bytes = expected.size * dtype.itemsize
     capacity = max(raw.nbytes, output_bytes) if inplace else output_bytes
-    record = dict(case, seed=seed, status="Running", plan=None, metric=None, limits=limits,
-                  input_dtype=str(source.dtype), numpy_dtype=str(expected.dtype),
-                  inplace=inplace, input_bytes=raw.nbytes, output_bytes=output_bytes,
-                  input_extent=[0, raw.nbytes], output_extent=[0, output_bytes],
-                  output_allocation_bytes=capacity,
-                  input_sha256=hashlib.sha256(raw).hexdigest())
+    record = dict(
+        case,
+        seed=seed,
+        status="Running",
+        plan=None,
+        metric=None,
+        limits=limits,
+        input_dtype=str(source.dtype),
+        numpy_dtype=str(expected.dtype),
+        inplace=inplace,
+        input_bytes=raw.nbytes,
+        output_bytes=output_bytes,
+        input_extent=[0, raw.nbytes],
+        output_extent=[0, output_bytes],
+        output_allocation_bytes=capacity,
+        input_sha256=hashlib.sha256(raw).hexdigest(),
+    )
     path = runtime.output / (case["case_id"] + ".json")
     assert not path.exists(), f"refusing to overwrite {path}"
     RUNNER.write_json(path, record)
     handle = ctypes.c_void_p()
     started = time.monotonic()
     try:
-        assert runtime.api.flagfftPlan1d(
-            ctypes.byref(handle), shape[0], RUNNER.TYPE_CODES[operation], case["batch"]
-        ) == 0, "flagfftPlan1d failed"
+        assert (
+            runtime.api.flagfftPlan1d(
+                ctypes.byref(handle),
+                shape[0],
+                RUNNER.TYPE_CODES[operation],
+                case["batch"],
+            )
+            == 0
+        ), "flagfftPlan1d failed"
         assert handle.value, "flagfftPlan1d returned a null handle"
         record["plan"] = runtime.api.flagfftGetPlanDescription(handle).decode()
         RUNNER.write_json(path, record)
@@ -266,7 +357,7 @@ def test_production_c_api(runtime, case):
         storage = torch.full((capacity + 128,), 0xA5, dtype=torch.uint8, device="cuda")
         output_device = storage[64:-64]
         if inplace:
-            output_device[:raw.nbytes].copy_(source_device)
+            output_device[: raw.nbytes].copy_(source_device)
             source_device = output_device
         else:
             output_device.fill_(0xFF)  # NaNs detect missing output stores.
@@ -277,14 +368,26 @@ def test_production_c_api(runtime, case):
             args.append(-1 if case["direction"] == "forward" else 1)
         assert getattr(runtime.api, "flagfftExec" + operation.upper())(*args) == 0
         runtime.stream.synchronize()
-        actual = output_device[:output_bytes].cpu().numpy().copy().view(dtype).reshape(expected.shape)
+        actual = (
+            output_device[:output_bytes]
+            .cpu()
+            .numpy()
+            .copy()
+            .view(dtype)
+            .reshape(expected.shape)
+        )
         guard = storage.cpu().numpy()
-        record["guards_ok"] = bool(np.all(guard[:64] == 0xA5) and np.all(guard[-64:] == 0xA5))
+        record["guards_ok"] = bool(
+            np.all(guard[:64] == 0xA5) and np.all(guard[-64:] == 0xA5)
+        )
         record["plan"] = runtime.api.flagfftGetPlanDescription(handle).decode()
         record["output_sha256"] = hashlib.sha256(actual.view(np.uint8)).hexdigest()
         record["metric"] = RUNNER.judged_stats(
-            RUNNER.error_stats(actual, expected, expected.size, case["batch"]), limits)
-        record["status"] = "Passed" if record["metric"]["passed"] and record["guards_ok"] else "Failed"
+            RUNNER.error_stats(actual, expected, expected.size, case["batch"]), limits
+        )
+        record["status"] = (
+            "Passed" if record["metric"]["passed"] and record["guards_ok"] else "Failed"
+        )
         assert record["guards_ok"], "output guard overwritten"
         assert record["metric"]["passed"], record["metric"]
     except BaseException as error:

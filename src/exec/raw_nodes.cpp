@@ -21,9 +21,9 @@
 
 #include <algorithm>
 #include <complex>
+#include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
-#include <cstdio>
 #include <limits>
 #include <sstream>
 #include <stdexcept>
@@ -32,48 +32,58 @@
 namespace flagfft {
 
 namespace {
-// Library-owned captures flatten nested graph wrappers into their kernel
-// launches. Replaying a child executable during capture is unsupported on
-// some CUDA drivers and invalidates the entire parent capture.
-thread_local std::vector<adaptor::StreamHandle> raw_capture_streams;
-bool raw_capture_active(adaptor::StreamHandle stream) {
-  return std::find(raw_capture_streams.begin(), raw_capture_streams.end(), stream)
-      != raw_capture_streams.end();
-}
-struct RawCaptureScope {
-  explicit RawCaptureScope(adaptor::StreamHandle stream) { raw_capture_streams.push_back(stream); }
-  ~RawCaptureScope() { raw_capture_streams.pop_back(); }
-  RawCaptureScope(const RawCaptureScope &) = delete;
-  RawCaptureScope &operator=(const RawCaptureScope &) = delete;
-};
+  // Library-owned captures flatten nested graph wrappers into their kernel
+  // launches. Replaying a child executable during capture is unsupported on
+  // some CUDA drivers and invalidates the entire parent capture.
+  thread_local std::vector<adaptor::StreamHandle> raw_capture_streams;
+  bool raw_capture_active(adaptor::StreamHandle stream) {
+    return std::find(raw_capture_streams.begin(), raw_capture_streams.end(), stream) !=
+           raw_capture_streams.end();
+  }
+  struct RawCaptureScope {
+    explicit RawCaptureScope(adaptor::StreamHandle stream) {
+      raw_capture_streams.push_back(stream);
+    }
+    ~RawCaptureScope() {
+      raw_capture_streams.pop_back();
+    }
+    RawCaptureScope(const RawCaptureScope &) = delete;
+    RawCaptureScope &operator=(const RawCaptureScope &) = delete;
+  };
 }  // namespace
-CompiledRawPerBatchNode::CompiledRawPerBatchNode(
-    std::shared_ptr<CompiledRawNode> inner, int64_t input_elements, int64_t output_elements,
-    int64_t input_element_bytes, int64_t output_element_bytes)
-    : inner(std::move(inner)), input_elements(input_elements), output_elements(output_elements),
-      input_element_bytes(input_element_bytes), output_element_bytes(output_element_bytes) {}
+CompiledRawPerBatchNode::CompiledRawPerBatchNode(std::shared_ptr<CompiledRawNode> inner,
+                                                 int64_t input_elements,
+                                                 int64_t output_elements,
+                                                 int64_t input_element_bytes,
+                                                 int64_t output_element_bytes)
+    : inner(std::move(inner)),
+      input_elements(input_elements),
+      output_elements(output_elements),
+      input_element_bytes(input_element_bytes),
+      output_element_bytes(output_element_bytes) {
+}
 
 std::string CompiledRawPerBatchNode::describe() const {
   return "CompiledRawPerBatch(inner=" + inner->describe() + ")";
 }
 
-flagfftResult CompiledRawPerBatchNode::execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
-                                              const RawExecutionContext &context) const {
-  const int64_t input_stride = (context.input_distance > 0 ? context.input_distance : input_elements)
-                                  * input_element_bytes;
-  const int64_t output_stride = (context.output_distance > 0 ? context.output_distance : output_elements)
-                                   * output_element_bytes;
+flagfftResult CompiledRawPerBatchNode::execute(adaptor::DevicePtr input,
+                                               adaptor::DevicePtr output,
+                                               const RawExecutionContext &context) const {
+  const int64_t input_stride =
+      (context.input_distance > 0 ? context.input_distance : input_elements) * input_element_bytes;
+  const int64_t output_stride =
+      (context.output_distance > 0 ? context.output_distance : output_elements) * output_element_bytes;
   RawExecutionContext single {context.request, context.stream, 1};
   for (int64_t batch = 0; batch < context.batch; ++batch) {
-    const auto result = inner->execute(input + batch * input_stride,
-                                       output + batch * output_stride, single);
+    const auto result = inner->execute(input + batch * input_stride, output + batch * output_stride, single);
     if (result != FLAGFFT_SUCCESS) return result;
   }
   return FLAGFFT_SUCCESS;
 }
 
-CompiledRawGraphNode::CompiledRawGraphNode(std::shared_ptr<CompiledRawNode> inner)
-    : inner(std::move(inner)) {}
+CompiledRawGraphNode::CompiledRawGraphNode(std::shared_ptr<CompiledRawNode> inner) : inner(std::move(inner)) {
+}
 
 std::string CompiledRawGraphNode::describe() const {
   return "CompiledRawGraph(inner=" + inner->describe() + ")";
@@ -83,11 +93,10 @@ flagfftResult CompiledRawGraphNode::execute(adaptor::DevicePtr input,
                                             adaptor::DevicePtr output,
                                             const RawExecutionContext &context) const {
   try {
-    if (raw_capture_active(context.stream) ||
-        input == output)
-      return inner->execute(input, output, context);
+    if (raw_capture_active(context.stream) || input == output) return inner->execute(input, output, context);
     const bool same_context = graph_stream == context.stream && graph_batch == context.batch &&
-        graph_input_distance == context.input_distance && graph_output_distance == context.output_distance;
+                              graph_input_distance == context.input_distance &&
+                              graph_output_distance == context.output_distance;
     if (graph != nullptr && graph_input == input && graph_output == output && same_context) {
       graph->launch(context.stream);
       return FLAGFFT_SUCCESS;
@@ -155,14 +164,12 @@ namespace {
     const FFTRequest &request = context.request;
     const char *setting = std::getenv("FLAGFFT_IX_CT_BATCH_GRAPH");
     const bool enabled = setting == nullptr || std::string(setting) == "1";
-    const bool measured_shape = length == 1024 ||
-        (length == 2048 && (request.real_transform_kind == "r2c" ||
-                            request.real_transform_kind == "c2r"));
-    return enabled && measured_shape && request.device_type == "ix" &&
-           request.device_arch == "71" && request.origin_rank <= 1 && request.raw_dim == 1 &&
-           request.requested_n == length &&
-           context.batch == 64 && request.input_dtype == "complex64" &&
-           request.output_dtype == "complex64";
+    const bool measured_shape =
+        length == 1024 ||
+        (length == 2048 && (request.real_transform_kind == "r2c" || request.real_transform_kind == "c2r"));
+    return enabled && measured_shape && request.device_type == "ix" && request.device_arch == "71" &&
+           request.origin_rank <= 1 && request.raw_dim == 1 && request.requested_n == length &&
+           context.batch == 64 && request.input_dtype == "complex64" && request.output_dtype == "complex64";
   }
 
   bool replay_leaf_graph(Raw1DGraphState &state,
@@ -172,9 +179,9 @@ namespace {
                          int64_t input_distance,
                          int64_t output_distance) {
     if (raw_capture_active(context.stream)) return false;
-    if (!state.graph || state.input != input || state.output != output ||
-        state.batch != context.batch || state.input_distance != input_distance ||
-        state.output_distance != output_distance) return false;
+    if (!state.graph || state.input != input || state.output != output || state.batch != context.batch ||
+        state.input_distance != input_distance || state.output_distance != output_distance)
+      return false;
     state.graph->launch(context.stream);
     return true;
   }
@@ -277,56 +284,60 @@ namespace {
     }
   }
 
-  flagfftResult launch_perm3d_with_optional_npu_native(
-      const std::shared_ptr<JitKernel> &kernel,
-      const std::vector<DeviceAllocation> &npu_indices,
-      adaptor::StreamHandle stream,
-      adaptor::DevicePtr input,
-      adaptor::DevicePtr output,
-      int64_t n0,
-      int64_t n1,
-      int64_t n2,
-      int32_t axis0,
-      int32_t axis1,
-      int32_t axis2,
-      int64_t batch,
-      int64_t element_bytes) {
+  flagfftResult launch_perm3d_with_optional_npu_native(const std::shared_ptr<JitKernel> &kernel,
+                                                       const std::vector<DeviceAllocation> &npu_indices,
+                                                       adaptor::StreamHandle stream,
+                                                       adaptor::DevicePtr input,
+                                                       adaptor::DevicePtr output,
+                                                       int64_t n0,
+                                                       int64_t n1,
+                                                       int64_t n2,
+                                                       int32_t axis0,
+                                                       int32_t axis1,
+                                                       int32_t axis2,
+                                                       int64_t batch,
+                                                       int64_t element_bytes) {
 #if defined(FLAGFFT_BACKEND_NPU)
     if (!npu_indices.empty()) {
       if (npu_indices.size() != 6 || element_bytes != 2 * sizeof(float) ||
-          n0 > std::numeric_limits<int32_t>::max() ||
-          n1 > std::numeric_limits<int32_t>::max() ||
-          n2 > std::numeric_limits<int32_t>::max() ||
-          batch > std::numeric_limits<int32_t>::max() || !kernel ||
-          !kernel->npu_permutation_table) {
+          n0 > std::numeric_limits<int32_t>::max() || n1 > std::numeric_limits<int32_t>::max() ||
+          n2 > std::numeric_limits<int32_t>::max() || batch > std::numeric_limits<int32_t>::max() ||
+          !kernel || !kernel->npu_permutation_table) {
         return FLAGFFT_INVALID_SIZE;
       }
       std::size_t index = 5;
-      if (axis0 == 0 && axis1 == 2 && axis2 == 1) index = 0;       // 021
-      else if (axis0 == 2 && axis1 == 1 && axis2 == 0) index = 1;  // 210
-      else if (axis0 == 2 && axis1 == 0 && axis2 == 1) index = 2;  // 201
-      else if (axis0 == 1 && axis1 == 2 && axis2 == 0) index = 3;  // 120
-      else if (axis0 == 1 && axis1 == 0 && axis2 == 2) index = 4;  // 102
+      if (axis0 == 0 && axis1 == 2 && axis2 == 1)
+        index = 0;  // 021
+      else if (axis0 == 2 && axis1 == 1 && axis2 == 0)
+        index = 1;  // 210
+      else if (axis0 == 2 && axis1 == 0 && axis2 == 1)
+        index = 2;  // 201
+      else if (axis0 == 1 && axis1 == 2 && axis2 == 0)
+        index = 3;  // 120
+      else if (axis0 == 1 && axis1 == 0 && axis2 == 2)
+        index = 4;  // 102
       const uint64_t per_batch_tiles =
           static_cast<uint64_t>((n0 + 15) / 16) * ((n1 + 15) / 16) * ((n2 + 15) / 16);
-      if (kernel->grid_x_override <= 0 ||
-          static_cast<uint64_t>(kernel->grid_x_override) > per_batch_tiles) {
+      if (kernel->grid_x_override <= 0 || static_cast<uint64_t>(kernel->grid_x_override) > per_batch_tiles) {
         return FLAGFFT_INVALID_SIZE;
       }
       const uint64_t launched_tiles = static_cast<uint64_t>(kernel->grid_x_override);
       const int64_t batch_chunk = std::max<int64_t>(
-          1, static_cast<int64_t>(block_limit_per_launch() / std::max<uint64_t>(1, launched_tiles)));
+          1,
+          static_cast<int64_t>(block_limit_per_launch() / std::max<uint64_t>(1, launched_tiles)));
       const int64_t elements_per_batch = n0 * n1 * n2;
       for (int64_t batch_offset = 0; batch_offset < batch; batch_offset += batch_chunk) {
         const int64_t chunk = std::min(batch_chunk, batch - batch_offset);
-        const adaptor::DevicePtr byte_offset = static_cast<adaptor::DevicePtr>(
-            batch_offset * elements_per_batch * element_bytes);
+        const adaptor::DevicePtr byte_offset =
+            static_cast<adaptor::DevicePtr>(batch_offset * elements_per_batch * element_bytes);
         kernel->launch(stream,
                        {JitKernelArg::device(input + byte_offset),
                         JitKernelArg::device(output + byte_offset),
                         JitKernelArg::device(npu_indices[index].get()),
                         JitKernelArg::i32(static_cast<int32_t>(chunk))},
-                       static_cast<int64_t>(launched_tiles), 1, chunk);
+                       static_cast<int64_t>(launched_tiles),
+                       1,
+                       chunk);
       }
       return FLAGFFT_SUCCESS;
     }
@@ -362,23 +373,23 @@ flagfftResult CompiledRawLeafNode::execute(adaptor::DevicePtr input,
                                            const RawExecutionContext &context) const {
   try {
     const bool graph_enabled = ix_ct_batch_graph_enabled(context, length);
-    if (graph_enabled && replay_leaf_graph(graph_state, context, input, output,
-                                           context.input_distance, context.output_distance)) {
+    if (graph_enabled && replay_leaf_graph(graph_state,
+                                           context,
+                                           input,
+                                           output,
+                                           context.input_distance,
+                                           context.output_distance)) {
       return FLAGFFT_SUCCESS;
     }
-    const bool chunk_npu_3d_complex_leaf = context.request.device_type == "npu" &&
-        context.request.origin_rank == 3 && context.request.real_transform_kind.empty() &&
-        context.request.input_dtype == "complex64" && context.request.output_dtype == "complex64";
-    const int64_t batch_limit = std::max<int64_t>(
-        1, kernel->batch_per_block * block_limit_per_launch());
+    const bool chunk_npu_3d_complex_leaf =
+        context.request.device_type == "npu" && context.request.origin_rank == 3 &&
+        context.request.real_transform_kind.empty() && context.request.input_dtype == "complex64" &&
+        context.request.output_dtype == "complex64";
+    const int64_t batch_limit = std::max<int64_t>(1, kernel->batch_per_block * block_limit_per_launch());
     auto launch = [&]() {
       if (!chunk_npu_3d_complex_leaf || context.batch <= batch_limit) {
         std::vector<JitKernelArg> args = raw_kernel_args({input, output}, tables, context.batch);
-        kernel->launch(context.stream,
-                       args,
-                       ceil_div(context.batch, kernel->batch_per_block),
-                       1,
-                       1);
+        kernel->launch(context.stream, args, ceil_div(context.batch, kernel->batch_per_block), 1, 1);
         return;
       }
       const int64_t element_bytes = complex_element_bytes(context.request.input_dtype);
@@ -386,18 +397,19 @@ flagfftResult CompiledRawLeafNode::execute(adaptor::DevicePtr input,
         const int64_t chunk_batch = std::min(batch_limit, context.batch - batch_offset);
         const adaptor::DevicePtr input_chunk = input + batch_offset * length * element_bytes;
         const adaptor::DevicePtr output_chunk = output + batch_offset * length * element_bytes;
-        std::vector<JitKernelArg> args = raw_kernel_args(
-            {input_chunk, output_chunk}, tables, chunk_batch);
-        kernel->launch(context.stream,
-                       args,
-                       ceil_div(chunk_batch, kernel->batch_per_block),
-                       1,
-                       1);
+        std::vector<JitKernelArg> args = raw_kernel_args({input_chunk, output_chunk}, tables, chunk_batch);
+        kernel->launch(context.stream, args, ceil_div(chunk_batch, kernel->batch_per_block), 1, 1);
       }
     };
     launch();
-    if (graph_enabled) capture_leaf_graph(graph_state, context, input, output,
-                                          context.input_distance, context.output_distance, launch);
+    if (graph_enabled)
+      capture_leaf_graph(graph_state,
+                         context,
+                         input,
+                         output,
+                         context.input_distance,
+                         context.output_distance,
+                         launch);
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[flagfft] Leaf execute failed: %s\n", e.what());
@@ -407,33 +419,38 @@ flagfftResult CompiledRawLeafNode::execute(adaptor::DevicePtr input,
 }
 
 CompiledRawFrequencyDFTNode::CompiledRawFrequencyDFTNode(int64_t length,
-    std::shared_ptr<JitKernel> kernel, DeviceAllocation weights,
-    std::shared_ptr<CompiledRawNode> fallback)
-    : length(length), kernel(std::move(kernel)), weights(std::move(weights)),
-      fallback(std::move(fallback)) {}
+                                                         std::shared_ptr<JitKernel> kernel,
+                                                         DeviceAllocation weights,
+                                                         std::shared_ptr<CompiledRawNode> fallback)
+    : length(length), kernel(std::move(kernel)), weights(std::move(weights)), fallback(std::move(fallback)) {
+}
 
 std::string CompiledRawFrequencyDFTNode::describe() const {
-  return "CompiledRawFrequencyDFT(n="+std::to_string(length)+", frequency_tile=8)";
+  return "CompiledRawFrequencyDFT(n=" + std::to_string(length) + ", frequency_tile=8)";
 }
 
 flagfftResult CompiledRawFrequencyDFTNode::execute(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
-  if (input==output || context.input_distance!=length || context.output_distance!=length)
-    return fallback->execute(input,output,context);
-  if (context.batch<=0) return FLAGFFT_INVALID_SIZE;
+                                                   adaptor::DevicePtr output,
+                                                   const RawExecutionContext &context) const {
+  if (input == output || context.input_distance != length || context.output_distance != length)
+    return fallback->execute(input, output, context);
+  if (context.batch <= 0) return FLAGFFT_INVALID_SIZE;
   try {
-    const int64_t tiles=ceil_div(length,8);
-    const int64_t limit=std::max<int64_t>(1,adaptor::max_launch_blocks()/tiles);
-    const int64_t bytes=2*length*static_cast<int64_t>(sizeof(float));
-    for (int64_t start=0;start<context.batch;start+=limit) {
+    const int64_t tiles = ceil_div(length, 8);
+    const int64_t limit = std::max<int64_t>(1, adaptor::max_launch_blocks() / tiles);
+    const int64_t bytes = 2 * length * static_cast<int64_t>(sizeof(float));
+    for (int64_t start = 0; start < context.batch; start += limit) {
       kernel->launch(context.stream,
-          {JitKernelArg::device(input+start*bytes),JitKernelArg::device(weights.get()),
-           JitKernelArg::device(output+start*bytes)},
-          tiles,std::min(limit,context.batch-start),1);
+                     {JitKernelArg::device(input + start * bytes),
+                      JitKernelArg::device(weights.get()),
+                      JitKernelArg::device(output + start * bytes)},
+                     tiles,
+                     std::min(limit, context.batch - start),
+                     1);
     }
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
-    std::fprintf(stderr,"[flagfft] Frequency DFT execute failed: %s\n",e.what());
+    std::fprintf(stderr, "[flagfft] Frequency DFT execute failed: %s\n", e.what());
     return FLAGFFT_EXEC_FAILED;
   }
 }
@@ -581,7 +598,11 @@ CompiledRawStridedLeafNode::CompiledRawStridedLeafNode(int64_t length,
                                                        std::shared_ptr<JitKernel> kernel,
                                                        std::vector<DeviceAllocation> tables,
                                                        int64_t rows_per_transform)
-    : length(length), outer_stride(outer_stride), rows_per_transform(rows_per_transform), kernel(std::move(kernel)), tables(std::move(tables)) {
+    : length(length),
+      outer_stride(outer_stride),
+      rows_per_transform(rows_per_transform),
+      kernel(std::move(kernel)),
+      tables(std::move(tables)) {
 }
 
 std::string CompiledRawStridedLeafNode::describe() const {
@@ -611,8 +632,7 @@ flagfftResult CompiledRawStridedLeafNode::execute(adaptor::DevicePtr input,
     }
     args.push_back(JitKernelArg::i32(static_cast<int32_t>(context.batch)));
     int64_t blocks = ceil_div(context.batch, kernel->batch_per_block);
-    if ((kernel->kernel_name.rfind("ix_warp", 0) == 0 ||
-         kernel->kernel_name.rfind("hcu_warp", 0) == 0) &&
+    if ((kernel->kernel_name.rfind("ix_warp", 0) == 0 || kernel->kernel_name.rfind("hcu_warp", 0) == 0) &&
         kernel->kernel_name.find("_outer_") != std::string::npos) {
       blocks = permuted_store_outer_blocks(context.batch, outer_stride, kernel->batch_per_block);
     }
@@ -680,8 +700,7 @@ flagfftResult CompiledRawNpuAivFFTSmallNode::execute(adaptor::DevicePtr input,
   // real plans can also have padded rows, especially when input and output
   // alias. Launch one row at a time in that case so each program consumes
   // its complete input before writing the corresponding output row.
-  if (mode != NpuAivFFTSmallMode::Complex &&
-      (context.input_distance > 0 || context.output_distance > 0)) {
+  if (mode != NpuAivFFTSmallMode::Complex && (context.input_distance > 0 || context.output_distance > 0)) {
     const bool forward = mode == NpuAivFFTSmallMode::RealForward;
     int64_t half = length / 2 + 1;
     // A fused multidimensional tensor has a compact last axis in every
@@ -706,11 +725,16 @@ flagfftResult CompiledRawNpuAivFFTSmallNode::execute(adaptor::DevicePtr input,
       const int64_t output_step = output_pitch * sizeof(float) * (forward ? 2 : 1);
       for (int64_t b = 0; b < context.batch; ++b) {
         replacement->launch(context.stream,
-          {JitKernelArg::device(input + b * input_step),
-           JitKernelArg::device(output + b * output_step),
-           JitKernelArg::device(indices->get()), JitKernelArg::device(twiddles->get()),
-           JitKernelArg::i32(1), JitKernelArg::i64(output_stride), JitKernelArg::i64(0)},
-          1, 1, 1);
+                            {JitKernelArg::device(input + b * input_step),
+                             JitKernelArg::device(output + b * output_step),
+                             JitKernelArg::device(indices->get()),
+                             JitKernelArg::device(twiddles->get()),
+                             JitKernelArg::i32(1),
+                             JitKernelArg::i64(output_stride),
+                             JitKernelArg::i64(0)},
+                            1,
+                            1,
+                            1);
       }
       return FLAGFFT_SUCCESS;
     }
@@ -719,11 +743,16 @@ flagfftResult CompiledRawNpuAivFFTSmallNode::execute(adaptor::DevicePtr input,
   for (int64_t start = 0; start < context.batch; start += max_blocks * group_size) {
     const int64_t count = std::min(context.batch - start, max_blocks * group_size);
     replacement->launch(context.stream,
-      {JitKernelArg::device(input), JitKernelArg::device(output),
-       JitKernelArg::device(indices->get()), JitKernelArg::device(twiddles->get()),
-       JitKernelArg::i32(static_cast<int32_t>(context.batch)),
-       JitKernelArg::i64(output_stride), JitKernelArg::i64(start)},
-      ceil_div(count, group_size), 1, 1);
+                        {JitKernelArg::device(input),
+                         JitKernelArg::device(output),
+                         JitKernelArg::device(indices->get()),
+                         JitKernelArg::device(twiddles->get()),
+                         JitKernelArg::i32(static_cast<int32_t>(context.batch)),
+                         JitKernelArg::i64(output_stride),
+                         JitKernelArg::i64(start)},
+                        ceil_div(count, group_size),
+                        1,
+                        1);
   }
   return FLAGFFT_SUCCESS;
 }
@@ -793,7 +822,9 @@ flagfftResult CompiledRawNpuAivFFT64Node::execute(adaptor::DevicePtr input,
                            JitKernelArg::device(indices->get()),
                            JitKernelArg::device(twiddles->get()),
                            JitKernelArg::i32(static_cast<int32_t>(chunk_blocks))},
-                          chunk_blocks, 1, 1);
+                          chunk_blocks,
+                          1,
+                          1);
       continue;
     }
     throw std::runtime_error("Missing Triton grouped FFT64 kernel");
@@ -850,7 +881,9 @@ flagfftResult CompiledRawNpuAivFFTNode::execute(adaptor::DevicePtr input,
                            JitKernelArg::device(indices->get()),
                            JitKernelArg::device(twiddles->get()),
                            JitKernelArg::i32(static_cast<int32_t>(chunk / group_size))},
-                          chunk / group_size, 1, 1);
+                          chunk / group_size,
+                          1,
+                          1);
       continue;
     }
     throw std::runtime_error("Missing Triton grouped FFT kernel");
@@ -858,16 +891,15 @@ flagfftResult CompiledRawNpuAivFFTNode::execute(adaptor::DevicePtr input,
   return FLAGFFT_SUCCESS;
 }
 
-CompiledRawNpuAivFFT256Node::CompiledRawNpuAivFFT256Node(
-    std::shared_ptr<DeviceAllocation> indices,
-    std::shared_ptr<DeviceAllocation> twiddles,
-    int64_t group_size,
-    bool pair_mode,
-    bool transposed_store,
-    bool radix4_mode,
-    int64_t transposed_output_row_stride,
-    NpuAivFFT256Mode mode,
-    std::shared_ptr<JitKernel> replacement)
+CompiledRawNpuAivFFT256Node::CompiledRawNpuAivFFT256Node(std::shared_ptr<DeviceAllocation> indices,
+                                                         std::shared_ptr<DeviceAllocation> twiddles,
+                                                         int64_t group_size,
+                                                         bool pair_mode,
+                                                         bool transposed_store,
+                                                         bool radix4_mode,
+                                                         int64_t transposed_output_row_stride,
+                                                         NpuAivFFT256Mode mode,
+                                                         std::shared_ptr<JitKernel> replacement)
     : replacement(std::move(replacement)),
       indices(std::move(indices)),
       twiddles(std::move(twiddles)),
@@ -876,14 +908,13 @@ CompiledRawNpuAivFFT256Node::CompiledRawNpuAivFFT256Node(
       transposed_store(transposed_store),
       radix4_mode(radix4_mode),
       transposed_output_row_stride(transposed_output_row_stride),
-      mode(mode) {}
+      mode(mode) {
+}
 
 std::string CompiledRawNpuAivFFT256Node::describe() const {
   std::ostringstream oss;
-  oss << "CompiledRawNpuAivFFT256(group_size=" << group_size
-      << ", pair_mode=" << pair_mode
-      << ", transposed_store=" << transposed_store
-      << ", radix4_mode=" << radix4_mode
+  oss << "CompiledRawNpuAivFFT256(group_size=" << group_size << ", pair_mode=" << pair_mode
+      << ", transposed_store=" << transposed_store << ", radix4_mode=" << radix4_mode
       << ", transposed_output_row_stride=" << transposed_output_row_stride << ")";
   if (mode == NpuAivFFT256Mode::RealForward) oss << "[r2c-row]";
   if (mode == NpuAivFFT256Mode::RealInverse) oss << "[c2r-row]";
@@ -898,12 +929,20 @@ flagfftResult CompiledRawNpuAivFFT256Node::execute(adaptor::DevicePtr input,
   constexpr int64_t max_blocks = 65535;
   for (int64_t start = 0; start < context.batch; start += max_blocks * group_size) {
     const int64_t count = std::min(context.batch - start, max_blocks * group_size);
-    replacement->launch(context.stream,
-      {JitKernelArg::device(input), JitKernelArg::device(output),
-       JitKernelArg::device(indices->get()), JitKernelArg::device(twiddles->get()),
-       JitKernelArg::i32(static_cast<int32_t>(context.batch)),
-       JitKernelArg::i64(transposed_store ? (transposed_output_row_stride > 0 ? transposed_output_row_stride : context.batch) : 1), JitKernelArg::i64(start)},
-      ceil_div(count, group_size), 1, 1);
+    replacement->launch(
+        context.stream,
+        {JitKernelArg::device(input),
+         JitKernelArg::device(output),
+         JitKernelArg::device(indices->get()),
+         JitKernelArg::device(twiddles->get()),
+         JitKernelArg::i32(static_cast<int32_t>(context.batch)),
+         JitKernelArg::i64(transposed_store ? (transposed_output_row_stride > 0 ? transposed_output_row_stride
+                                                                                : context.batch)
+                                            : 1),
+         JitKernelArg::i64(start)},
+        ceil_div(count, group_size),
+        1,
+        1);
   }
   return FLAGFFT_SUCCESS;
 }
@@ -966,14 +1005,11 @@ CompiledRawStockhamNode::CompiledRawStockhamNode(int64_t length,
 }
 
 std::string CompiledRawStockhamNode::describe() const {
-  std::string description = "CompiledRawStockham(n=" + std::to_string(length) +
-                            ", stages=[";
+  std::string description = "CompiledRawStockham(n=" + std::to_string(length) + ", stages=[";
   for (std::size_t stage = 0; stage < factors.size(); ++stage) {
     if (stage != 0) description += ",";
     description += std::to_string(factors[stage]);
-    description += stage < aiv_stages.size() && aiv_stages[stage].enabled
-                       ? ":AIV"
-                       : ":JIT";
+    description += stage < aiv_stages.size() && aiv_stages[stage].enabled ? ":AIV" : ":JIT";
   }
   description += "])";
   return description;
@@ -999,29 +1035,29 @@ flagfftResult CompiledRawStockhamNode::execute(adaptor::DevicePtr input,
       if (aiv_stages[stage].enabled) {
         constexpr int64_t kTile = adaptor::npu::kNpuStockhamTile;
         const int64_t ndiv = length / factor;
-        const int64_t tiles_per_transform = span == 1
-                                                ? (ndiv + kTile - 1) / kTile
-                                                : (ndiv / span) * ((span + kTile - 1) / kTile);
-        const int64_t max_batch = std::max<int64_t>(
-            1, static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) /
-                   std::max<int64_t>(1, tiles_per_transform));
+        const int64_t tiles_per_transform =
+            span == 1 ? (ndiv + kTile - 1) / kTile : (ndiv / span) * ((span + kTile - 1) / kTile);
+        const int64_t max_batch =
+            std::max<int64_t>(1,
+                              static_cast<int64_t>(std::numeric_limits<uint32_t>::max()) /
+                                  std::max<int64_t>(1, tiles_per_transform));
         const int64_t batch_chunk = std::min(context.batch, max_batch);
         for (int64_t batch_offset = 0; batch_offset < context.batch; batch_offset += batch_chunk) {
           const int64_t count = std::min(batch_chunk, context.batch - batch_offset);
           const int64_t byte_offset = batch_offset * length * element_bytes;
           const auto &tables = aiv_stages[stage];
           if (tables.tle_kernel) {
-            const DeviceAllocation &tle_twiddles =
-                tables.tle_twiddles.get() ? tables.tle_twiddles : twiddle;
-            tables.tle_kernel->launch(
-                context.stream,
-                {JitKernelArg::device(current + byte_offset),
-                 JitKernelArg::device(dst + byte_offset),
-                 JitKernelArg::device(tle_twiddles.get()),
-                 JitKernelArg::device(tables.roots.get()),
-                 JitKernelArg::device(tables.tle_store.get()),
-                 JitKernelArg::i32(static_cast<int32_t>(count))},
-                count * tables.tle_tiles, 1, 1);
+            const DeviceAllocation &tle_twiddles = tables.tle_twiddles.get() ? tables.tle_twiddles : twiddle;
+            tables.tle_kernel->launch(context.stream,
+                                      {JitKernelArg::device(current + byte_offset),
+                                       JitKernelArg::device(dst + byte_offset),
+                                       JitKernelArg::device(tle_twiddles.get()),
+                                       JitKernelArg::device(tables.roots.get()),
+                                       JitKernelArg::device(tables.tle_store.get()),
+                                       JitKernelArg::i32(static_cast<int32_t>(count))},
+                                      count * tables.tle_tiles,
+                                      1,
+                                      1);
             continue;
           }
           throw std::runtime_error("Missing Triton Stockham kernel");
@@ -1033,8 +1069,7 @@ flagfftResult CompiledRawStockhamNode::execute(adaptor::DevicePtr input,
         const int64_t programs_per_batch = (length / factor + block - 1) / block;
         const int64_t batch_chunk = std::max<int64_t>(
             1,
-            std::min<int64_t>(context.batch,
-                              block_limit / std::max<int64_t>(1, programs_per_batch)));
+            std::min<int64_t>(context.batch, block_limit / std::max<int64_t>(1, programs_per_batch)));
         for (int64_t batch_offset = 0; batch_offset < context.batch; batch_offset += batch_chunk) {
           const int64_t count = std::min(batch_chunk, context.batch - batch_offset);
           const int64_t byte_offset = batch_offset * length * element_bytes;
@@ -1063,18 +1098,22 @@ flagfftResult CompiledRawStockhamNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRawDirectDftNode::CompiledRawDirectDftNode(int64_t length,
-                                                   std::shared_ptr<JitKernel> kernel,
-                                                   std::vector<DeviceAllocation> tables,
-                                                   DeviceAllocation input_copy,
-                                                   int real_mode, int64_t scalar_bytes,
-                                                   std::string real_kind,
-                                                   std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback)
+CompiledRawDirectDftNode::CompiledRawDirectDftNode(
+    int64_t length,
+    std::shared_ptr<JitKernel> kernel,
+    std::vector<DeviceAllocation> tables,
+    DeviceAllocation input_copy,
+    int real_mode,
+    int64_t scalar_bytes,
+    std::string real_kind,
+    std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback)
     : length(length),
       kernel(std::move(kernel)),
       tables(std::move(tables)),
       input_copy(std::move(input_copy)),
-      real_mode(real_mode), scalar_bytes(scalar_bytes), real_kind(std::move(real_kind)),
+      real_mode(real_mode),
+      scalar_bytes(scalar_bytes),
+      real_kind(std::move(real_kind)),
       make_layout_fallback(std::move(make_layout_fallback)) {
 }
 
@@ -1104,32 +1143,34 @@ flagfftResult CompiledRawDirectDftNode::execute(adaptor::DevicePtr input,
         return fallback ? fallback->execute(input, output, context) : FLAGFFT_INVALID_VALUE;
       }
     }
-    if (real_mode!=0) {
-      const bool alias=input==output;
-      const int64_t half=length/2+1;
-      const int64_t input_width=real_mode==1 ? length : half;
-      const int64_t output_width=real_mode==1 ? half : length;
-      int64_t input_pitch=context.input_distance>0 ? context.input_distance : input_width;
-      int64_t output_pitch=context.output_distance>0 ? context.output_distance : output_width;
-      if (alias && real_mode==1) input_pitch=std::max(input_pitch,2*half);
-      if (alias && real_mode==2) output_pitch=std::max(output_pitch,2*half);
+    if (real_mode != 0) {
+      const bool alias = input == output;
+      const int64_t half = length / 2 + 1;
+      const int64_t input_width = real_mode == 1 ? length : half;
+      const int64_t output_width = real_mode == 1 ? half : length;
+      int64_t input_pitch = context.input_distance > 0 ? context.input_distance : input_width;
+      int64_t output_pitch = context.output_distance > 0 ? context.output_distance : output_width;
+      if (alias && real_mode == 1) input_pitch = std::max(input_pitch, 2 * half);
+      if (alias && real_mode == 2) output_pitch = std::max(output_pitch, 2 * half);
       // Direct real kernels have a compact batch ABI. Preserve public pitches
       // in the fallback, and snapshot all aliased inputs before any output.
-      if (alias || input_pitch!=input_width || output_pitch!=output_width) {
-        const int64_t input_bytes=input_width*scalar_bytes*(real_mode==1?1:2);
-        const int64_t input_step=input_pitch*scalar_bytes*(real_mode==1?1:2);
-        const int64_t output_step=output_pitch*scalar_bytes*(real_mode==1?2:1);
+      if (alias || input_pitch != input_width || output_pitch != output_width) {
+        const int64_t input_bytes = input_width * scalar_bytes * (real_mode == 1 ? 1 : 2);
+        const int64_t input_step = input_pitch * scalar_bytes * (real_mode == 1 ? 1 : 2);
+        const int64_t output_step = output_pitch * scalar_bytes * (real_mode == 1 ? 2 : 1);
         if (alias) {
-          if (context.batch*input_bytes>static_cast<int64_t>(input_copy.size()))
+          if (context.batch * input_bytes > static_cast<int64_t>(input_copy.size()))
             return FLAGFFT_INVALID_SIZE;
-          for (int64_t b=0;b<context.batch;++b)
-            adaptor::copy_device_to_device(input_copy.get()+b*input_bytes,
-                input+b*input_step,input_bytes,context.stream);
+          for (int64_t b = 0; b < context.batch; ++b)
+            adaptor::copy_device_to_device(input_copy.get() + b * input_bytes,
+                                           input + b * input_step,
+                                           input_bytes,
+                                           context.stream);
         }
-        for (int64_t b=0;b<context.batch;++b) {
-          const auto src=alias ? input_copy.get()+b*input_bytes : input+b*input_step;
-          auto args=raw_kernel_args({src,output+b*output_step},tables,1);
-          kernel->launch(context.stream,args,1,std::max<int64_t>(1,kernel->grid_y_override),1);
+        for (int64_t b = 0; b < context.batch; ++b) {
+          const auto src = alias ? input_copy.get() + b * input_bytes : input + b * input_step;
+          auto args = raw_kernel_args({src, output + b * output_step}, tables, 1);
+          kernel->launch(context.stream, args, 1, std::max<int64_t>(1, kernel->grid_y_override), 1);
         }
         return FLAGFFT_SUCCESS;
       }
@@ -1210,8 +1251,8 @@ flagfftResult CompiledRawBluesteinNode::execute(adaptor::DevicePtr input,
     ensure_b_fft(context);
     const int64_t element_bytes = complex_element_bytes(context.request.input_dtype);
     const int64_t stride_bytes = length * element_bytes;
-    const int64_t boundary_block = context.request.device_type == "npu" &&
-                                   context.request.input_dtype == "complex64" ? 512 : 256;
+    const int64_t boundary_block =
+        context.request.device_type == "npu" && context.request.input_dtype == "complex64" ? 512 : 256;
     for (int64_t batch_offset = 0; batch_offset < context.batch; batch_offset += batch_chunk) {
       const int64_t chunk = std::min(batch_chunk, context.batch - batch_offset);
       const int64_t input_offset = batch_offset * stride_bytes;
@@ -1240,7 +1281,11 @@ flagfftResult CompiledRawBluesteinNode::execute(adaptor::DevicePtr input,
           JitKernelArg::i64(conv_length),
           JitKernelArg::i32(static_cast<int32_t>(chunk)),
       };
-      pointwise_kernel->launch(context.stream, pointwise_args, ceil_div(conv_length, boundary_block), chunk, 1);
+      pointwise_kernel->launch(context.stream,
+                               pointwise_args,
+                               ceil_div(conv_length, boundary_block),
+                               chunk,
+                               1);
 
       result = fft->execute(a_buf.get(), work_buf.get(), child_context);
       if (result != FLAGFFT_SUCCESS) {
@@ -1338,16 +1383,17 @@ flagfftResult CompiledRawBluesteinLeafNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRawBluesteinFullLeafNode::CompiledRawBluesteinFullLeafNode(int64_t length,
-                                                                   int64_t conv_length,
-                                                                   std::shared_ptr<CompiledRawNode> fft,
-                                                                   std::shared_ptr<JitKernel> kernel,
-                                                                   std::vector<DeviceAllocation> tables,
-                                                                   DeviceAllocation chirp,
-                                                                   DeviceAllocation b_time,
-                                                                   DeviceAllocation b_fft_buf,
-                                                                   std::string real_kind,
-                                                                   std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback)
+CompiledRawBluesteinFullLeafNode::CompiledRawBluesteinFullLeafNode(
+    int64_t length,
+    int64_t conv_length,
+    std::shared_ptr<CompiledRawNode> fft,
+    std::shared_ptr<JitKernel> kernel,
+    std::vector<DeviceAllocation> tables,
+    DeviceAllocation chirp,
+    DeviceAllocation b_time,
+    DeviceAllocation b_fft_buf,
+    std::string real_kind,
+    std::function<std::shared_ptr<CompiledRawNode>()> make_layout_fallback)
     : length(length),
       conv_length(conv_length),
       fft(std::move(fft)),
@@ -1457,8 +1503,8 @@ CompiledRawBluesteinFourStepNode::CompiledRawBluesteinFourStepNode(
 
 std::string CompiledRawBluesteinFourStepNode::describe() const {
   std::ostringstream oss;
-  oss << "CompiledRawBluesteinFourStep(n=" << length << ", conv_length=" << conv_length << ", chunk=" << batch_chunk << ", n1=" << n1
-      << ", n2=" << n2
+  oss << "CompiledRawBluesteinFourStep(n=" << length << ", conv_length=" << conv_length
+      << ", chunk=" << batch_chunk << ", n1=" << n1 << ", n2=" << n2
       << ", prepare_row=" << (prepare_row_kernel ? prepare_row_kernel->execution_description() : "null")
       << ", first_col=" << (first_col_kernel ? first_col_kernel->execution_description() : "null")
       << ", pointwise_row=" << (pointwise_row_kernel ? pointwise_row_kernel->execution_description() : "null")
@@ -1503,8 +1549,10 @@ flagfftResult CompiledRawBluesteinFourStepNode::execute(adaptor::DevicePtr input
     const int64_t chunk_limit = batch_chunk > 0 ? batch_chunk : context.batch;
     const int64_t bytes = complex_element_bytes(context.request.input_dtype);
     const int64_t half = length / 2 + 1;
-    const int64_t input_stride = (real_kind == "c2r" ? half : length) * (real_kind == "r2c" ? bytes / 2 : bytes);
-    const int64_t output_stride = (real_kind == "r2c" ? half : length) * (real_kind == "c2r" ? bytes / 2 : bytes);
+    const int64_t input_stride =
+        (real_kind == "c2r" ? half : length) * (real_kind == "r2c" ? bytes / 2 : bytes);
+    const int64_t output_stride =
+        (real_kind == "r2c" ? half : length) * (real_kind == "c2r" ? bytes / 2 : bytes);
     for (int64_t offset = 0; offset < context.batch; offset += chunk_limit) {
       const int64_t chunk = std::min(chunk_limit, context.batch - offset);
       const auto chunk_input = input + offset * input_stride;
@@ -1524,9 +1572,8 @@ flagfftResult CompiledRawBluesteinFourStepNode::execute(adaptor::DevicePtr input
 
       stage = "first-col";
       std::vector<JitKernelArg> first_col_args =
-          fused_twiddle
-              ? raw_kernel_args({stage1.get(), work_buf.get()}, col_tables, chunk)
-              : raw_kernel_args({stage1.get(), twiddle.get(), work_buf.get()}, col_tables, chunk);
+          fused_twiddle ? raw_kernel_args({stage1.get(), work_buf.get()}, col_tables, chunk)
+                        : raw_kernel_args({stage1.get(), twiddle.get(), work_buf.get()}, col_tables, chunk);
       first_col_kernel->launch(context.stream,
                                first_col_args,
                                ceil_div(n1, first_col_kernel->inner_pack),
@@ -1535,11 +1582,10 @@ flagfftResult CompiledRawBluesteinFourStepNode::execute(adaptor::DevicePtr input
 
       stage = "pointwise-row";
       std::vector<JitKernelArg> pointwise_args =
-          fused_twiddle
-              ? raw_kernel_args({work_buf.get(), b_fft_buf.get(), twiddle.get(), stage1.get()},
-                                row_tables,
-                                chunk)
-              : raw_kernel_args({work_buf.get(), b_fft_buf.get(), stage1.get()}, row_tables, chunk);
+          fused_twiddle ? raw_kernel_args({work_buf.get(), b_fft_buf.get(), twiddle.get(), stage1.get()},
+                                          row_tables,
+                                          chunk)
+                        : raw_kernel_args({work_buf.get(), b_fft_buf.get(), stage1.get()}, row_tables, chunk);
       pointwise_row_kernel->launch(context.stream,
                                    pointwise_args,
                                    ceil_div(n2, pointwise_row_kernel->inner_pack),
@@ -1608,8 +1654,10 @@ std::string CompiledRawRaderNode::describe() const {
       << ", pointwise_kernel=" << (pointwise_kernel ? pointwise_kernel->execution_description() : "null")
       << ", finalize_kernel=" << (finalize_kernel ? finalize_kernel->execution_description() : "null")
       << ", fused_leaf_kernel=" << (fused_leaf_kernel ? fused_leaf_kernel->execution_description() : "null")
-      << ", boundary_prepare_kernel=" << (boundary_prepare_kernel ? boundary_prepare_kernel->execution_description() : "null")
-      << ", boundary_finish_kernel=" << (boundary_finish_kernel ? boundary_finish_kernel->execution_description() : "null")
+      << ", boundary_prepare_kernel="
+      << (boundary_prepare_kernel ? boundary_prepare_kernel->execution_description() : "null")
+      << ", boundary_finish_kernel="
+      << (boundary_finish_kernel ? boundary_finish_kernel->execution_description() : "null")
       << ", fft=" << (fft ? fft->describe() : "null") << ")";
   return oss.str();
 }
@@ -1638,24 +1686,33 @@ flagfftResult CompiledRawRaderNode::execute(adaptor::DevicePtr input,
       effective_input = input_copy.get();
     }
     if (fused_leaf_kernel) {
-      std::vector<JitKernelArg> args = raw_kernel_args(
-          {effective_input, b_fft_buf.get(), idx.get(), output}, fused_leaf_tables, context.batch);
-      fused_leaf_kernel->launch(context.stream, args,
-                                ceil_div(context.batch, fused_leaf_kernel->batch_per_block), 1, 1);
+      std::vector<JitKernelArg> args = raw_kernel_args({effective_input, b_fft_buf.get(), idx.get(), output},
+                                                       fused_leaf_tables,
+                                                       context.batch);
+      fused_leaf_kernel->launch(context.stream,
+                                args,
+                                ceil_div(context.batch, fused_leaf_kernel->batch_per_block),
+                                1,
+                                1);
       return FLAGFFT_SUCCESS;
     }
     if (boundary_prepare_kernel && boundary_finish_kernel) {
-      std::vector<JitKernelArg> prepare_args = raw_kernel_args(
-          {effective_input, idx.get(), a_buf.get()}, boundary_tables, context.batch);
-      boundary_prepare_kernel->launch(
-          context.stream, prepare_args,
-          ceil_div(context.batch, boundary_prepare_kernel->batch_per_block), 1, 1);
-      std::vector<JitKernelArg> finish_args = raw_kernel_args(
-          {a_buf.get(), b_fft_buf.get(), idx.get(), effective_input, output},
-          boundary_tables, context.batch);
-      boundary_finish_kernel->launch(
-          context.stream, finish_args,
-          ceil_div(context.batch, boundary_finish_kernel->batch_per_block), 1, 1);
+      std::vector<JitKernelArg> prepare_args =
+          raw_kernel_args({effective_input, idx.get(), a_buf.get()}, boundary_tables, context.batch);
+      boundary_prepare_kernel->launch(context.stream,
+                                      prepare_args,
+                                      ceil_div(context.batch, boundary_prepare_kernel->batch_per_block),
+                                      1,
+                                      1);
+      std::vector<JitKernelArg> finish_args =
+          raw_kernel_args({a_buf.get(), b_fft_buf.get(), idx.get(), effective_input, output},
+                          boundary_tables,
+                          context.batch);
+      boundary_finish_kernel->launch(context.stream,
+                                     finish_args,
+                                     ceil_div(context.batch, boundary_finish_kernel->batch_per_block),
+                                     1,
+                                     1);
       return FLAGFFT_SUCCESS;
     }
 
@@ -1751,15 +1808,15 @@ flagfftResult CompiledRawFourStepGenericNode::execute(adaptor::DevicePtr input,
   try {
     const int64_t total = n1 * n2;
     const int64_t reshape_block = 256;
-    const int64_t grid_x = reshape_in_kernel->grid_x_override > 0
-                               ? reshape_in_kernel->grid_x_override
-                               : ceil_div(total, reshape_block);
+    const int64_t grid_x = reshape_in_kernel->grid_x_override > 0 ? reshape_in_kernel->grid_x_override
+                                                                  : ceil_div(total, reshape_block);
     int64_t batch_chunk = context.batch;
     if (context.request.device_type == "npu") {
       // The input, twiddle and final layout kernels use grid_y=batch. Chunk
       // large 3D axis batches so grid_x*grid_y stays under the ACL block cap.
-      batch_chunk = std::max<int64_t>(
-          1, std::min(context.batch, block_limit_per_launch() / std::max<int64_t>(1, grid_x)));
+      batch_chunk =
+          std::max<int64_t>(1,
+                            std::min(context.batch, block_limit_per_launch() / std::max<int64_t>(1, grid_x)));
     }
     const int64_t element_bytes = complex_element_bytes(context.request.input_dtype);
     for (int64_t batch_offset = 0; batch_offset < context.batch; batch_offset += batch_chunk) {
@@ -1853,14 +1910,17 @@ flagfftResult CompiledRawR2CNode::execute(adaptor::DevicePtr input,
     const int64_t real_bytes = complex_bytes / 2;
     // The matrix path can ingest real rows and emit their compact spectrum
     // directly. Preserve the snapshot-based fallback for overlapping storage.
-    const auto matrix=std::dynamic_pointer_cast<CompiledRawMatrixFourStepNode>(fft);
-    const auto input_end=input+context.batch*input_distance*real_bytes;
-    const auto output_end=output+context.batch*output_distance*complex_bytes;
-    if (matrix && matrix->supports_real_forward() && input_distance==length &&
-        (input_end<=output || output_end<=input)) {
-      RawExecutionContext real_context{context.request,context.stream,context.batch,
-          input_distance,output_distance};
-      return matrix->execute_real_forward(input,output,real_context);
+    const auto matrix = std::dynamic_pointer_cast<CompiledRawMatrixFourStepNode>(fft);
+    const auto input_end = input + context.batch * input_distance * real_bytes;
+    const auto output_end = output + context.batch * output_distance * complex_bytes;
+    if (matrix && matrix->supports_real_forward() && input_distance == length &&
+        (input_end <= output || output_end <= input)) {
+      RawExecutionContext real_context {context.request,
+                                        context.stream,
+                                        context.batch,
+                                        input_distance,
+                                        output_distance};
+      return matrix->execute_real_forward(input, output, real_context);
     }
     launch_grid_y_chunks(
         real_grid_x(expand_kernel, length),
@@ -1909,15 +1969,25 @@ flagfftResult CompiledRawR2CNode::execute(adaptor::DevicePtr input,
   }
 }
 
-
-
-CompiledRawRealPairNode::CompiledRawRealPairNode(int64_t n, int64_t batch, bool inverse,
-    FFTRequest complex_request, std::shared_ptr<CompiledRawNode> fft,
-    std::shared_ptr<JitKernel> pack, std::shared_ptr<JitKernel> unpack,
-    DeviceAllocation work_input, DeviceAllocation work_output)
-    : n(n), batch(batch), inverse(inverse), complex_request(std::move(complex_request)),
-      fft(std::move(fft)), pack(std::move(pack)), unpack(std::move(unpack)),
-      work_input(std::move(work_input)), work_output(std::move(work_output)) {}
+CompiledRawRealPairNode::CompiledRawRealPairNode(int64_t n,
+                                                 int64_t batch,
+                                                 bool inverse,
+                                                 FFTRequest complex_request,
+                                                 std::shared_ptr<CompiledRawNode> fft,
+                                                 std::shared_ptr<JitKernel> pack,
+                                                 std::shared_ptr<JitKernel> unpack,
+                                                 DeviceAllocation work_input,
+                                                 DeviceAllocation work_output)
+    : n(n),
+      batch(batch),
+      inverse(inverse),
+      complex_request(std::move(complex_request)),
+      fft(std::move(fft)),
+      pack(std::move(pack)),
+      unpack(std::move(unpack)),
+      work_input(std::move(work_input)),
+      work_output(std::move(work_output)) {
+}
 
 std::string CompiledRawRealPairNode::describe() const {
   std::ostringstream out;
@@ -1927,24 +1997,31 @@ std::string CompiledRawRealPairNode::describe() const {
 }
 
 flagfftResult CompiledRawRealPairNode::execute(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
+                                               adaptor::DevicePtr output,
+                                               const RawExecutionContext &context) const {
   try {
     if (context.batch != batch) return FLAGFFT_INVALID_VALUE;
     const int64_t pairs = (batch + 1) / 2;
     const int64_t half = n / 2 + 1;
     const int64_t input_distance = context.input_distance > 0 ? context.input_distance : (inverse ? half : n);
-    const int64_t output_distance = context.output_distance > 0 ? context.output_distance : (inverse ? n : half);
+    const int64_t output_distance =
+        context.output_distance > 0 ? context.output_distance : (inverse ? n : half);
     const auto args = [&](adaptor::DevicePtr src, adaptor::DevicePtr dst) {
-      return std::vector<JitKernelArg>{JitKernelArg::device(src), JitKernelArg::device(dst),
-          JitKernelArg::i64(input_distance), JitKernelArg::i64(output_distance),
-          JitKernelArg::i32(static_cast<int32_t>(batch))};
+      return std::vector<JitKernelArg> {JitKernelArg::device(src),
+                                        JitKernelArg::device(dst),
+                                        JitKernelArg::i64(input_distance),
+                                        JitKernelArg::i64(output_distance),
+                                        JitKernelArg::i32(static_cast<int32_t>(batch))};
     };
-    pack->launch(context.stream, args(input, work_input.get()), ceil_div(n, int64_t{256}), pairs, 1);
+    pack->launch(context.stream, args(input, work_input.get()), ceil_div(n, int64_t {256}), pairs, 1);
     RawExecutionContext child {complex_request, context.stream, pairs};
     const auto status = fft->execute(work_input.get(), work_output.get(), child);
     if (status != FLAGFFT_SUCCESS) return status;
-    unpack->launch(context.stream, args(work_output.get(), output),
-                   ceil_div(inverse ? n : half, int64_t{256}), pairs, 1);
+    unpack->launch(context.stream,
+                   args(work_output.get(), output),
+                   ceil_div(inverse ? n : half, int64_t {256}),
+                   pairs,
+                   1);
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[flagfft] real-pair execute failed: %s\n", e.what());
@@ -2005,27 +2082,33 @@ flagfftResult CompiledRawPackedR2CNode::execute(adaptor::DevicePtr input,
     }
 
     if (aiv_postprocess) {
-      RawExecutionContext boundary_context {
-          context.request, context.stream, context.batch, packed, output_distance};
-      const flagfftResult result =
-          aiv_postprocess->execute(packed_output.get(), output, boundary_context);
+      RawExecutionContext boundary_context {context.request,
+                                            context.stream,
+                                            context.batch,
+                                            packed,
+                                            output_distance};
+      const flagfftResult result = aiv_postprocess->execute(packed_output.get(), output, boundary_context);
       if (result != FLAGFFT_SUCCESS) return result;
       return FLAGFFT_SUCCESS;
     }
 
-    const int64_t grid_x=real_grid_x(postprocess_kernel,half);
-    const int64_t bytes=complex_element_bytes(context.request.input_dtype);
-    const int64_t limit=context.request.device_type=="npu"
-        ? std::max<int64_t>(1,adaptor::max_launch_blocks()/grid_x)*postprocess_kernel->batch_per_block
-        : context.batch;
-    for (int64_t start=0;start<context.batch;start+=limit) {
-      const int64_t count=std::min(limit,context.batch-start);
+    const int64_t grid_x = real_grid_x(postprocess_kernel, half);
+    const int64_t bytes = complex_element_bytes(context.request.input_dtype);
+    const int64_t limit = context.request.device_type == "npu"
+                              ? std::max<int64_t>(1, adaptor::max_launch_blocks() / grid_x) *
+                                    postprocess_kernel->batch_per_block
+                              : context.batch;
+    for (int64_t start = 0; start < context.batch; start += limit) {
+      const int64_t count = std::min(limit, context.batch - start);
       postprocess_kernel->launch(context.stream,
-          {JitKernelArg::device(packed_output.get()+start*packed*bytes),
-           JitKernelArg::device(twiddle.get()),
-           JitKernelArg::device(output+start*output_distance*bytes),
-           JitKernelArg::i64(output_distance),JitKernelArg::i32(static_cast<int32_t>(count))},
-          grid_x,grid_rows(postprocess_kernel,count),1);
+                                 {JitKernelArg::device(packed_output.get() + start * packed * bytes),
+                                  JitKernelArg::device(twiddle.get()),
+                                  JitKernelArg::device(output + start * output_distance * bytes),
+                                  JitKernelArg::i64(output_distance),
+                                  JitKernelArg::i32(static_cast<int32_t>(count))},
+                                 grid_x,
+                                 grid_rows(postprocess_kernel, count),
+                                 1);
     }
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
@@ -2040,8 +2123,11 @@ CompiledRawR2CLeafNode::CompiledRawR2CLeafNode(int64_t length,
                                                std::vector<DeviceAllocation> tables,
                                                DeviceAllocation twiddle,
                                                int64_t perm_span)
-    : length(length), kernel(std::move(kernel)), tables(std::move(tables)),
-      twiddle(std::move(twiddle)), perm_span(perm_span) {
+    : length(length),
+      kernel(std::move(kernel)),
+      tables(std::move(tables)),
+      twiddle(std::move(twiddle)),
+      perm_span(perm_span) {
 }
 
 std::string CompiledRawR2CLeafNode::describe() const {
@@ -2065,8 +2151,8 @@ flagfftResult CompiledRawR2CLeafNode::execute(adaptor::DevicePtr input,
                                             : (context.input_distance > 0 ? context.input_distance : length);
     const int64_t output_distance = context.output_distance > 0 ? context.output_distance : half;
     const bool graph_enabled = ix_ct_batch_graph_enabled(context, length);
-    if (graph_enabled && replay_leaf_graph(graph_state, context, input, output,
-                                           input_distance, output_distance)) {
+    if (graph_enabled &&
+        replay_leaf_graph(graph_state, context, input, output, input_distance, output_distance)) {
       return FLAGFFT_SUCCESS;
     }
 
@@ -2089,8 +2175,8 @@ flagfftResult CompiledRawR2CLeafNode::execute(adaptor::DevicePtr input,
       kernel->launch(context.stream, args, ceil_div(context.batch, kernel->batch_per_block), 1, 1);
     };
     launch();
-    if (graph_enabled) capture_leaf_graph(graph_state, context, input, output,
-                                          input_distance, output_distance, launch);
+    if (graph_enabled)
+      capture_leaf_graph(graph_state, context, input, output, input_distance, output_distance, launch);
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[flagfft] R2CLeaf execute failed: %s\n", e.what());
@@ -2298,11 +2384,11 @@ flagfftResult CompiledRawC2RNode::execute(adaptor::DevicePtr input,
                          });
 
     // All input batches are expanded before writing any aliased real output.
-    if (auto matrix=std::dynamic_pointer_cast<CompiledRawMatrixFourStepNode>(fft);
+    if (auto matrix = std::dynamic_pointer_cast<CompiledRawMatrixFourStepNode>(fft);
         matrix && matrix->supports_real_inverse()) {
-      auto child_context=context;
-      child_context.input_distance=length;
-      child_context.output_distance=output_distance;
+      auto child_context = context;
+      child_context.input_distance = length;
+      child_context.output_distance = output_distance;
       return matrix->execute_real_inverse(full_input.get(), output, child_context);
     }
     flagfftResult result = fft->execute(full_input.get(), full_output.get(), context);
@@ -2376,25 +2462,32 @@ flagfftResult CompiledRawPackedC2RNode::execute(adaptor::DevicePtr input,
     }
 
     if (aiv_preprocess) {
-      RawExecutionContext boundary_context {
-          context.request, context.stream, context.batch, input_distance, packed};
+      RawExecutionContext boundary_context {context.request,
+                                            context.stream,
+                                            context.batch,
+                                            input_distance,
+                                            packed};
       const flagfftResult preprocess_result =
           aiv_preprocess->execute(input, packed_input.get(), boundary_context);
       if (preprocess_result != FLAGFFT_SUCCESS) return preprocess_result;
     } else {
-      const int64_t grid_x=real_grid_x(preprocess_kernel,packed);
-      const int64_t bytes=complex_element_bytes(context.request.input_dtype);
-      const int64_t limit=context.request.device_type=="npu"
-          ? std::max<int64_t>(1,adaptor::max_launch_blocks()/grid_x)*preprocess_kernel->batch_per_block
-          : context.batch;
-      for (int64_t start=0;start<context.batch;start+=limit) {
-        const int64_t count=std::min(limit,context.batch-start);
+      const int64_t grid_x = real_grid_x(preprocess_kernel, packed);
+      const int64_t bytes = complex_element_bytes(context.request.input_dtype);
+      const int64_t limit = context.request.device_type == "npu"
+                                ? std::max<int64_t>(1, adaptor::max_launch_blocks() / grid_x) *
+                                      preprocess_kernel->batch_per_block
+                                : context.batch;
+      for (int64_t start = 0; start < context.batch; start += limit) {
+        const int64_t count = std::min(limit, context.batch - start);
         preprocess_kernel->launch(context.stream,
-            {JitKernelArg::device(input+start*input_distance*bytes),
-             JitKernelArg::device(twiddle.get()),
-             JitKernelArg::device(packed_input.get()+start*packed*bytes),
-             JitKernelArg::i64(input_distance),JitKernelArg::i32(static_cast<int32_t>(count))},
-            grid_x,grid_rows(preprocess_kernel,count),1);
+                                  {JitKernelArg::device(input + start * input_distance * bytes),
+                                   JitKernelArg::device(twiddle.get()),
+                                   JitKernelArg::device(packed_input.get() + start * packed * bytes),
+                                   JitKernelArg::i64(input_distance),
+                                   JitKernelArg::i32(static_cast<int32_t>(count))},
+                                  grid_x,
+                                  grid_rows(preprocess_kernel, count),
+                                  1);
       }
     }
 
@@ -2423,15 +2516,14 @@ CompiledRawPackedC2RFusedLeafNode::CompiledRawPackedC2RFusedLeafNode(
 std::string CompiledRawPackedC2RFusedLeafNode::describe() const {
   std::ostringstream oss;
   oss << "CompiledRawPackedC2RFusedLeaf(n=" << length << ", packed_n=" << length / 2
-      << ", kernel=" << (kernel ? kernel->execution_description() : "null")
-      << ", tables=" << tables.size() << ")";
+      << ", kernel=" << (kernel ? kernel->execution_description() : "null") << ", tables=" << tables.size()
+      << ")";
   return oss.str();
 }
 
-flagfftResult CompiledRawPackedC2RFusedLeafNode::execute(
-    adaptor::DevicePtr input,
-    adaptor::DevicePtr output,
-    const RawExecutionContext &context) const {
+flagfftResult CompiledRawPackedC2RFusedLeafNode::execute(adaptor::DevicePtr input,
+                                                         adaptor::DevicePtr output,
+                                                         const RawExecutionContext &context) const {
   try {
     const int64_t half = length / 2 + 1;
     if (context.batch > 1 &&
@@ -2476,15 +2568,15 @@ void CompiledRawTranspose2D::launch(adaptor::StreamHandle stream,
   if (triton_kernel->grid_x_override > 0) grid_x = triton_kernel->grid_x_override;
   if (triton_kernel->grid_y_override > 0) grid_y = triton_kernel->grid_y_override;
   if (triton_kernel->transpose_tile_size > 0) {
-    if (kernel_args.size() != 3 ||
-        kernel_args[0].kind != JitArgKind::DevicePtr ||
-        kernel_args[1].kind != JitArgKind::DevicePtr ||
-        kernel_args[2].kind != JitArgKind::Int32 ||
+    if (kernel_args.size() != 3 || kernel_args[0].kind != JitArgKind::DevicePtr ||
+        kernel_args[1].kind != JitArgKind::DevicePtr || kernel_args[2].kind != JitArgKind::Int32 ||
         kernel_args[2].int32_value <= 0 || npu_indices.get() == 0) {
       throw std::runtime_error("invalid arguments for generated NPU table transpose");
     }
-    std::vector<JitKernelArg> table_args {
-        kernel_args[0], kernel_args[1], JitKernelArg::device(npu_indices.get()), kernel_args[2]};
+    std::vector<JitKernelArg> table_args {kernel_args[0],
+                                          kernel_args[1],
+                                          JitKernelArg::device(npu_indices.get()),
+                                          kernel_args[2]};
     triton_kernel->launch(stream, table_args, grid_x, grid_y, grid_z);
     return;
   }
@@ -2522,14 +2614,18 @@ CompiledRaw2DFusedNode::CompiledRaw2DFusedNode(int64_t n0,
                                                DeviceAllocation tw_r,
                                                DeviceAllocation tw_i,
                                                DeviceAllocation temp)
-    : n0(n0), n1(n1), kernel(std::move(kernel)),
-      tw_r(std::move(tw_r)), tw_i(std::move(tw_i)), temp(std::move(temp)) {
+    : n0(n0),
+      n1(n1),
+      kernel(std::move(kernel)),
+      tw_r(std::move(tw_r)),
+      tw_i(std::move(tw_i)),
+      temp(std::move(temp)) {
 }
 
 std::string CompiledRaw2DFusedNode::describe() const {
   std::ostringstream oss;
-  oss << "CompiledRaw2DFused(n0=" << n0 << ", n1=" << n1
-      << ", kernel=" << kernel->execution_description() << ")";
+  oss << "CompiledRaw2DFused(n0=" << n0 << ", n1=" << n1 << ", kernel=" << kernel->execution_description()
+      << ")";
   return oss.str();
 }
 
@@ -2576,7 +2672,8 @@ flagfftResult CompiledRaw2DNode::execute(adaptor::DevicePtr input,
     // (default tile_size=32) and jit_source.py:_emit_tiled_transpose_jit_kernel (ditto).
     constexpr int64_t tile_size = 32;
 
-    if (!raw_capture_active(context.stream) && graph_ != nullptr && graph_in_ == input && graph_out_ == output) {
+    if (!raw_capture_active(context.stream) && graph_ != nullptr && graph_in_ == input &&
+        graph_out_ == output) {
       graph_->launch(context.stream);
       return FLAGFFT_SUCCESS;
     }
@@ -2686,7 +2783,8 @@ flagfftResult CompiledRaw2DRCNode::execute(adaptor::DevicePtr input,
   try {
     const int64_t batch = context.batch;
 
-    if (!raw_capture_active(context.stream) && graph_ != nullptr && graph_in_ == input && graph_out_ == output) {
+    if (!raw_capture_active(context.stream) && graph_ != nullptr && graph_in_ == input &&
+        graph_out_ == output) {
       graph_->launch(context.stream);
       return FLAGFFT_SUCCESS;
     }
@@ -2786,8 +2884,8 @@ flagfftResult CompiledRawC2RLeafNode::execute(adaptor::DevicePtr input,
                                         ? std::max(context.output_distance, padded_real_distance)
                                         : (context.output_distance > 0 ? context.output_distance : length);
     const bool graph_enabled = ix_ct_batch_graph_enabled(context, length);
-    if (graph_enabled && replay_leaf_graph(graph_state, context, input, output,
-                                           input_distance, output_distance)) {
+    if (graph_enabled &&
+        replay_leaf_graph(graph_state, context, input, output, input_distance, output_distance)) {
       return FLAGFFT_SUCCESS;
     }
 
@@ -2805,8 +2903,8 @@ flagfftResult CompiledRawC2RLeafNode::execute(adaptor::DevicePtr input,
       kernel->launch(context.stream, args, ceil_div(context.batch, kernel->batch_per_block), 1, 1);
     };
     launch();
-    if (graph_enabled) capture_leaf_graph(graph_state, context, input, output,
-                                          input_distance, output_distance, launch);
+    if (graph_enabled)
+      capture_leaf_graph(graph_state, context, input, output, input_distance, output_distance, launch);
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[flagfft] C2RLeaf execute failed: %s\n", e.what());
@@ -3041,21 +3139,22 @@ flagfftResult CompiledRaw2DR2CNode::execute(adaptor::DevicePtr input,
     const int64_t total_rows = batch * n0;
     const int64_t complex_bytes = complex_element_bytes(context.request.input_dtype);
     const int64_t real_bytes = complex_bytes / 2;
-    launch_grid_y_chunks(
-        real_grid_x(expand_kernel, n1), total_rows, expand_kernel->rows_per_block,
-        [&](int64_t row_offset, int64_t chunk_rows) {
-          std::vector<JitKernelArg> expand_args = {
-              JitKernelArg::device(input + row_offset * input_distance * real_bytes),
-              JitKernelArg::device(row_fft_buf.get() + row_offset * n1 * complex_bytes),
-              JitKernelArg::i64(input_distance),
-              JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
-          };
-          expand_kernel->launch(context.stream,
-                                expand_args,
-                                real_grid_x(expand_kernel, n1),
-                                grid_rows(expand_kernel, chunk_rows),
-                                1);
-        });
+    launch_grid_y_chunks(real_grid_x(expand_kernel, n1),
+                         total_rows,
+                         expand_kernel->rows_per_block,
+                         [&](int64_t row_offset, int64_t chunk_rows) {
+                           std::vector<JitKernelArg> expand_args = {
+                               JitKernelArg::device(input + row_offset * input_distance * real_bytes),
+                               JitKernelArg::device(row_fft_buf.get() + row_offset * n1 * complex_bytes),
+                               JitKernelArg::i64(input_distance),
+                               JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
+                           };
+                           expand_kernel->launch(context.stream,
+                                                 expand_args,
+                                                 real_grid_x(expand_kernel, n1),
+                                                 grid_rows(expand_kernel, chunk_rows),
+                                                 1);
+                         });
 
     // Step 2: Row C2C FFT
     // row_fft_buf: (batch*n0, n1) complex -> row_fft_buf: (batch*n0, n1) complex (in-place)
@@ -3070,21 +3169,22 @@ flagfftResult CompiledRaw2DR2CNode::execute(adaptor::DevicePtr input,
     // Each row is processed independently, so total rows = batch * n0
     // output_distance is per-row distance in the output buffer
     const int64_t output_distance = half_n1;  // Each row in output has half_n1 complex elements
-    launch_grid_y_chunks(
-        real_grid_x(pack_kernel, half_n1), total_rows, pack_kernel->rows_per_block,
-        [&](int64_t row_offset, int64_t chunk_rows) {
-          std::vector<JitKernelArg> pack_args = {
-              JitKernelArg::device(row_fft_buf.get() + row_offset * n1 * complex_bytes),
-              JitKernelArg::device(output + row_offset * output_distance * complex_bytes),
-              JitKernelArg::i64(output_distance),
-              JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
-          };
-          pack_kernel->launch(context.stream,
-                              pack_args,
-                              real_grid_x(pack_kernel, half_n1),
-                              grid_rows(pack_kernel, chunk_rows),
-                              1);
-        });
+    launch_grid_y_chunks(real_grid_x(pack_kernel, half_n1),
+                         total_rows,
+                         pack_kernel->rows_per_block,
+                         [&](int64_t row_offset, int64_t chunk_rows) {
+                           std::vector<JitKernelArg> pack_args = {
+                               JitKernelArg::device(row_fft_buf.get() + row_offset * n1 * complex_bytes),
+                               JitKernelArg::device(output + row_offset * output_distance * complex_bytes),
+                               JitKernelArg::i64(output_distance),
+                               JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
+                           };
+                           pack_kernel->launch(context.stream,
+                                               pack_args,
+                                               real_grid_x(pack_kernel, half_n1),
+                                               grid_rows(pack_kernel, chunk_rows),
+                                               1);
+                         });
 
     // Step 4: Transpose (n0, n1/2+1) -> (n1/2+1, n0)
     // transpose_fwd kernel is compiled for (n0, half_n1) -> (half_n1, n0)
@@ -3379,21 +3479,22 @@ flagfftResult CompiledRaw2DC2RNode::execute(adaptor::DevicePtr input,
     // temp1: (batch*n0, half_n1) complex -> temp3: (batch*n0, n1) complex
     const int64_t complex_bytes = complex_element_bytes(context.request.input_dtype);
     const int64_t real_bytes = complex_bytes / 2;
-    launch_grid_y_chunks(
-        real_grid_x(expand_kernel, n1), total_rows, expand_kernel->rows_per_block,
-        [&](int64_t row_offset, int64_t chunk_rows) {
-          std::vector<JitKernelArg> expand_args = {
-              JitKernelArg::device(temp1.get() + row_offset * half_n1 * complex_bytes),
-              JitKernelArg::device(temp3.get() + row_offset * n1 * complex_bytes),
-              JitKernelArg::i64(half_n1),
-              JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
-          };
-          expand_kernel->launch(context.stream,
-                                expand_args,
-                                real_grid_x(expand_kernel, n1),
-                                grid_rows(expand_kernel, chunk_rows),
-                                1);
-        });
+    launch_grid_y_chunks(real_grid_x(expand_kernel, n1),
+                         total_rows,
+                         expand_kernel->rows_per_block,
+                         [&](int64_t row_offset, int64_t chunk_rows) {
+                           std::vector<JitKernelArg> expand_args = {
+                               JitKernelArg::device(temp1.get() + row_offset * half_n1 * complex_bytes),
+                               JitKernelArg::device(temp3.get() + row_offset * n1 * complex_bytes),
+                               JitKernelArg::i64(half_n1),
+                               JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
+                           };
+                           expand_kernel->launch(context.stream,
+                                                 expand_args,
+                                                 real_grid_x(expand_kernel, n1),
+                                                 grid_rows(expand_kernel, chunk_rows),
+                                                 1);
+                         });
 
     // Step 5: Row C2C IFFT along n1 (batch = batch * n0, in-place)
     RawExecutionContext row_context {context.request, context.stream, total_rows};
@@ -3404,21 +3505,22 @@ flagfftResult CompiledRaw2DC2RNode::execute(adaptor::DevicePtr input,
 
     // Step 6: Pack complex -> real
     // temp3: (batch*n0, n1) complex -> output: (batch*n0, n1) real
-    launch_grid_y_chunks(
-        real_grid_x(pack_kernel, n1), total_rows, pack_kernel->rows_per_block,
-        [&](int64_t row_offset, int64_t chunk_rows) {
-          std::vector<JitKernelArg> pack_args = {
-              JitKernelArg::device(temp3.get() + row_offset * n1 * complex_bytes),
-              JitKernelArg::device(output + row_offset * n1 * real_bytes),
-              JitKernelArg::i64(n1),
-              JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
-          };
-          pack_kernel->launch(context.stream,
-                              pack_args,
-                              real_grid_x(pack_kernel, n1),
-                              grid_rows(pack_kernel, chunk_rows),
-                              1);
-        });
+    launch_grid_y_chunks(real_grid_x(pack_kernel, n1),
+                         total_rows,
+                         pack_kernel->rows_per_block,
+                         [&](int64_t row_offset, int64_t chunk_rows) {
+                           std::vector<JitKernelArg> pack_args = {
+                               JitKernelArg::device(temp3.get() + row_offset * n1 * complex_bytes),
+                               JitKernelArg::device(output + row_offset * n1 * real_bytes),
+                               JitKernelArg::i64(n1),
+                               JitKernelArg::i32(static_cast<int32_t>(chunk_rows)),
+                           };
+                           pack_kernel->launch(context.stream,
+                                               pack_args,
+                                               real_grid_x(pack_kernel, n1),
+                                               grid_rows(pack_kernel, chunk_rows),
+                                               1);
+                         });
 
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
@@ -3640,7 +3742,7 @@ CompiledRaw3DNode::CompiledRaw3DNode(int64_t n0,
                         std::move(perm_021_inv),
                         std::move(temp1),
                         std::move(temp2),
-                        std::vector<DeviceAllocation>{},
+                        std::vector<DeviceAllocation> {},
                         false) {
   this->final_permuted_store = final_permuted_store;
 }
@@ -3693,18 +3795,18 @@ flagfftResult CompiledRaw3DNode::execute(adaptor::DevicePtr input,
                        int32_t axis1,
                        int32_t axis2) {
       return launch_perm3d_with_optional_npu_native(kernel,
-                                                     npu_transpose_indices,
-                                                     context.stream,
-                                                     source,
-                                                     destination,
-                                                     d0,
-                                                     d1,
-                                                     d2,
-                                                     axis0,
-                                                     axis1,
-                                                     axis2,
-                                                     batch,
-                                                     complex_element_bytes(context.request.input_dtype));
+                                                    npu_transpose_indices,
+                                                    context.stream,
+                                                    source,
+                                                    destination,
+                                                    d0,
+                                                    d1,
+                                                    d2,
+                                                    axis0,
+                                                    axis1,
+                                                    axis2,
+                                                    batch,
+                                                    complex_element_bytes(context.request.input_dtype));
     };
 
     flagfftResult result;
@@ -3714,11 +3816,21 @@ flagfftResult CompiledRaw3DNode::execute(adaptor::DevicePtr input,
       // commute, so the same schedule is valid for forward and inverse.
       result = n2_fft->execute(input, temp1.get(), n2_context);
       if (result != FLAGFFT_SUCCESS) return result;
-      launch_perm3d(perm_021_fwd, context.stream, temp1.get(), temp2.get(), total, batch,
+      launch_perm3d(perm_021_fwd,
+                    context.stream,
+                    temp1.get(),
+                    temp2.get(),
+                    total,
+                    batch,
                     complex_element_bytes(context.request.input_dtype));
       result = n1_fft->execute(temp2.get(), temp1.get(), n1_context);
       if (result != FLAGFFT_SUCCESS) return result;
-      launch_perm3d(perm_210_fwd, context.stream, temp1.get(), temp2.get(), total, batch,
+      launch_perm3d(perm_210_fwd,
+                    context.stream,
+                    temp1.get(),
+                    temp2.get(),
+                    total,
+                    batch,
                     complex_element_bytes(context.request.input_dtype));
       return n0_fft->execute(temp2.get(), output, n0_context);
     }
@@ -3777,60 +3889,79 @@ flagfftResult CompiledRaw3DNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRawVectorDIFNode::CompiledRawVectorDIFNode(int64_t length, int64_t max_batch,
-    std::vector<Pass> passes, DeviceAllocation first, DeviceAllocation second,
-    int64_t workspace_length, std::vector<int64_t> factors)
-    : length(length), max_batch(max_batch), workspace_length(workspace_length>0?workspace_length:length), passes(std::move(passes)),
-      factors(std::move(factors)), first(std::move(first)), second(std::move(second)) {}
+CompiledRawVectorDIFNode::CompiledRawVectorDIFNode(int64_t length,
+                                                   int64_t max_batch,
+                                                   std::vector<Pass> passes,
+                                                   DeviceAllocation first,
+                                                   DeviceAllocation second,
+                                                   int64_t workspace_length,
+                                                   std::vector<int64_t> factors)
+    : length(length),
+      max_batch(max_batch),
+      workspace_length(workspace_length > 0 ? workspace_length : length),
+      passes(std::move(passes)),
+      factors(std::move(factors)),
+      first(std::move(first)),
+      second(std::move(second)) {
+}
 
 std::string CompiledRawVectorDIFNode::describe() const {
   std::ostringstream out;
   out << "CompiledRawVectorDIF(n=" << length << ", workspace_n=" << workspace_length
       << ", triton_passes=" << passes.size() << ", factors=[";
-  for (std::size_t i=0;i<factors.size();++i) {
+  for (std::size_t i = 0; i < factors.size(); ++i) {
     if (i) out << ',';
     out << factors[i];
   }
   out << "], vector_axis_switch=1";
-  if (!passes.empty() && passes.front().batch_pack>1)
-    out << ", first_batch=" << passes.front().batch_pack;
-  if (!passes.empty() && passes.front().kernel->kernel_name.find("_prephase")!=std::string::npos)
+  if (!passes.empty() && passes.front().batch_pack > 1) out << ", first_batch=" << passes.front().batch_pack;
+  if (!passes.empty() && passes.front().kernel->kernel_name.find("_prephase") != std::string::npos)
     out << ", first_phase=1";
-  if (passes.size()==3 && passes[1].kernel->kernel_name=="matrix_middle26_batch")
+  if (passes.size() == 3 && passes[1].kernel->kernel_name == "matrix_middle26_batch")
     out << ", matrix_suffix=26x" << factors.back();
   out << ')';
   return out.str();
 }
 
 flagfftResult CompiledRawVectorDIFNode::execute(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
-  if (context.batch<=0 || context.batch>max_batch) return FLAGFFT_INVALID_SIZE;
-  int64_t max_tiles=1;
-  for (const auto &pass:passes) max_tiles=std::max(max_tiles,pass.grid_x*pass.grid_y);
-  const int64_t limit=std::max<int64_t>(1,adaptor::max_launch_blocks()/max_tiles);
-  const int64_t bytes=2*length*static_cast<int64_t>(sizeof(float));
-  const int64_t scratch_bytes=2*workspace_length*static_cast<int64_t>(sizeof(float));
-  for (int64_t start=0;start<context.batch;start+=limit) {
-    const int64_t count=std::min(limit,context.batch-start);
-    auto current=input+start*bytes;
-    for (std::size_t i=0;i<passes.size();++i) {
-      const auto &pass=passes[i];
-      auto next=i+1==passes.size()?output+start*bytes:
-          (i%2==0?first.get():second.get())+start*scratch_bytes;
-      std::vector<JitKernelArg> args={JitKernelArg::device(current),
-          JitKernelArg::device(pass.weights.get()),JitKernelArg::device(next)};
-      if (pass.batch_pack>1) args.push_back(JitKernelArg::i32(static_cast<int32_t>(count)));
-      pass.kernel->launch(context.stream,args,pass.grid_x,
-          pass.transpose?pass.grid_y:ceil_div(count,pass.batch_pack),pass.transpose?count:1);
-      current=next;
+                                                adaptor::DevicePtr output,
+                                                const RawExecutionContext &context) const {
+  if (context.batch <= 0 || context.batch > max_batch) return FLAGFFT_INVALID_SIZE;
+  int64_t max_tiles = 1;
+  for (const auto &pass : passes) max_tiles = std::max(max_tiles, pass.grid_x * pass.grid_y);
+  const int64_t limit = std::max<int64_t>(1, adaptor::max_launch_blocks() / max_tiles);
+  const int64_t bytes = 2 * length * static_cast<int64_t>(sizeof(float));
+  const int64_t scratch_bytes = 2 * workspace_length * static_cast<int64_t>(sizeof(float));
+  for (int64_t start = 0; start < context.batch; start += limit) {
+    const int64_t count = std::min(limit, context.batch - start);
+    auto current = input + start * bytes;
+    for (std::size_t i = 0; i < passes.size(); ++i) {
+      const auto &pass = passes[i];
+      auto next = i + 1 == passes.size() ? output + start * bytes
+                                         : (i % 2 == 0 ? first.get() : second.get()) + start * scratch_bytes;
+      std::vector<JitKernelArg> args = {JitKernelArg::device(current),
+                                        JitKernelArg::device(pass.weights.get()),
+                                        JitKernelArg::device(next)};
+      if (pass.batch_pack > 1) args.push_back(JitKernelArg::i32(static_cast<int32_t>(count)));
+      pass.kernel->launch(context.stream,
+                          args,
+                          pass.grid_x,
+                          pass.transpose ? pass.grid_y : ceil_div(count, pass.batch_pack),
+                          pass.transpose ? count : 1);
+      current = next;
     }
   }
   return FLAGFFT_SUCCESS;
 }
 
-CompiledRawMatrixFourStepNode::CompiledRawMatrixFourStepNode(int64_t n1, int64_t n2,
-    int64_t max_batch, std::vector<std::shared_ptr<JitKernel>> kernels,
-    std::vector<DeviceAllocation> tables, std::vector<DeviceAllocation> scratch, bool wide,
+CompiledRawMatrixFourStepNode::CompiledRawMatrixFourStepNode(
+    int64_t n1,
+    int64_t n2,
+    int64_t max_batch,
+    std::vector<std::shared_ptr<JitKernel>> kernels,
+    std::vector<DeviceAllocation> tables,
+    std::vector<DeviceAllocation> scratch,
+    bool wide,
     std::vector<std::shared_ptr<JitKernel>> real_kernels,
     std::shared_ptr<JitKernel> real_inverse_kernel,
     std::shared_ptr<JitKernel> fused_pack_kernel,
@@ -3838,204 +3969,295 @@ CompiledRawMatrixFourStepNode::CompiledRawMatrixFourStepNode(int64_t n1, int64_t
     std::shared_ptr<JitKernel> real_fused_pack_kernel,
     std::shared_ptr<JitKernel> complex_finish_kernel,
     std::vector<std::shared_ptr<JitKernel>> complex_half_kernels,
-    std::vector<DeviceAllocation> complex_half_tables, bool complex_direct_input, bool complex_direct_combined)
-    : n1(n1), n2(n2), max_batch(max_batch), wide(wide), complex_direct_input(complex_direct_input), complex_direct_combined(complex_direct_combined), kernels(std::move(kernels)),
-      real_kernels(std::move(real_kernels)), real_inverse_kernel(std::move(real_inverse_kernel)),
+    std::vector<DeviceAllocation> complex_half_tables,
+    bool complex_direct_input,
+    bool complex_direct_combined)
+    : n1(n1),
+      n2(n2),
+      max_batch(max_batch),
+      wide(wide),
+      complex_direct_input(complex_direct_input),
+      complex_direct_combined(complex_direct_combined),
+      kernels(std::move(kernels)),
+      real_kernels(std::move(real_kernels)),
+      real_inverse_kernel(std::move(real_inverse_kernel)),
       fused_pack_kernel(std::move(fused_pack_kernel)),
       real_finish_kernel(std::move(real_finish_kernel)),
       real_fused_pack_kernel(std::move(real_fused_pack_kernel)),
       complex_finish_kernel(std::move(complex_finish_kernel)),
       complex_half_kernels(std::move(complex_half_kernels)),
       complex_half_tables(std::move(complex_half_tables)),
-      tables(std::move(tables)), scratch(std::move(scratch)) {}
+      tables(std::move(tables)),
+      scratch(std::move(scratch)) {
+}
 
 std::string CompiledRawMatrixFourStepNode::describe() const {
-  return "CompiledRawMatrixFourStep(n1="+std::to_string(n1)+", n2="+std::to_string(n2)+
-      ", triton_fp32_ieee=1, wide="+std::to_string(wide)+
-      ", real_forward_capable="+std::to_string(supports_real_forward())+
-      ", fused_axis_pack="+std::to_string(fused_pack_kernel!=nullptr)+
-      ", fused_real_pack="+std::to_string(real_fused_pack_kernel!=nullptr)+
-      ", fused_complex_finish="+std::to_string(complex_finish_kernel!=nullptr)+
-      ", complex_direct_input="+std::to_string(complex_direct_input)+
-      ", complex_direct_combined="+std::to_string(complex_direct_combined)+
-      ", complex_half_spectra="+std::to_string(!complex_half_kernels.empty())+
-      ", complex_half_last_only="+std::to_string(complex_half_kernels.size()==1)+
-      ", fused_real_finish="+std::to_string(real_finish_kernel!=nullptr)+
-      ", real_inverse_capable="+std::to_string(supports_real_inverse())+")";
+  return "CompiledRawMatrixFourStep(n1=" + std::to_string(n1) + ", n2=" + std::to_string(n2) +
+         ", triton_fp32_ieee=1, wide=" + std::to_string(wide) +
+         ", real_forward_capable=" + std::to_string(supports_real_forward()) +
+         ", fused_axis_pack=" + std::to_string(fused_pack_kernel != nullptr) +
+         ", fused_real_pack=" + std::to_string(real_fused_pack_kernel != nullptr) +
+         ", fused_complex_finish=" + std::to_string(complex_finish_kernel != nullptr) +
+         ", complex_direct_input=" + std::to_string(complex_direct_input) +
+         ", complex_direct_combined=" + std::to_string(complex_direct_combined) +
+         ", complex_half_spectra=" + std::to_string(!complex_half_kernels.empty()) +
+         ", complex_half_last_only=" + std::to_string(complex_half_kernels.size() == 1) +
+         ", fused_real_finish=" + std::to_string(real_finish_kernel != nullptr) +
+         ", real_inverse_capable=" + std::to_string(supports_real_inverse()) + ")";
 }
 
 flagfftResult CompiledRawMatrixFourStepNode::execute(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
-  return execute_impl(input,output,context,false,false);
+                                                     adaptor::DevicePtr output,
+                                                     const RawExecutionContext &context) const {
+  return execute_impl(input, output, context, false, false);
 }
 
 flagfftResult CompiledRawMatrixFourStepNode::execute_real_forward(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
+                                                                  adaptor::DevicePtr output,
+                                                                  const RawExecutionContext &context) const {
   if (!supports_real_forward()) return FLAGFFT_INVALID_VALUE;
-  return execute_impl(input,output,context,true,false);
+  return execute_impl(input, output, context, true, false);
 }
 
 flagfftResult CompiledRawMatrixFourStepNode::execute_real_inverse(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
+                                                                  adaptor::DevicePtr output,
+                                                                  const RawExecutionContext &context) const {
   if (!supports_real_inverse()) return FLAGFFT_INVALID_VALUE;
-  return execute_impl(input,output,context,false,true);
+  return execute_impl(input, output, context, false, true);
 }
 
 flagfftResult CompiledRawMatrixFourStepNode::execute_impl(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context, bool real_forward,
-    bool real_inverse) const {
-  if (context.batch<=0 || context.batch>max_batch) return FLAGFFT_INVALID_SIZE;
-  int64_t pads[2]={1,1};
-  while(pads[0]<n1) pads[0]*=2;
-  while(pads[1]<n2) pads[1]*=2;
-  const int64_t matrix_bytes=2*n1*n2*sizeof(float);
-  const int64_t output_distance=context.output_distance>0?context.output_distance:
-      (real_inverse?n1*n2:n1*n2/2+1);
-  const int64_t input_bytes=real_forward?matrix_bytes/2:matrix_bytes;
-  const int64_t output_bytes=real_forward?2*output_distance*static_cast<int64_t>(sizeof(float)):
-      real_inverse?output_distance*static_cast<int64_t>(sizeof(float)):matrix_bytes;
-  const int64_t packed_bytes[2]={(real_forward?1:2)*pads[0]*n2*static_cast<int64_t>(sizeof(float)),2*pads[1]*n1*static_cast<int64_t>(sizeof(float))};
-  const auto &axis_pack=real_forward?real_fused_pack_kernel:fused_pack_kernel;
-  const int64_t tile=wide?32:16;
-  const int64_t max_tiles=std::max(ceil_div(pads[0],tile)*ceil_div(n2,tile),
-      ceil_div(pads[1],tile)*ceil_div(n1,tile));
-  const int64_t limit=std::max<int64_t>(1,65535/max_tiles);
-  for(int64_t start=0;start<context.batch;start+=limit) {
-    const int64_t count=std::min(limit,context.batch-start);
-    if (!real_forward && !real_inverse && complex_half_kernels.size()==2) {
-      auto packed0=scratch[0].get()+start*packed_bytes[0];
-      auto packed1=scratch[1].get()+start*packed_bytes[1];
+                                                          adaptor::DevicePtr output,
+                                                          const RawExecutionContext &context,
+                                                          bool real_forward,
+                                                          bool real_inverse) const {
+  if (context.batch <= 0 || context.batch > max_batch) return FLAGFFT_INVALID_SIZE;
+  int64_t pads[2] = {1, 1};
+  while (pads[0] < n1) pads[0] *= 2;
+  while (pads[1] < n2) pads[1] *= 2;
+  const int64_t matrix_bytes = 2 * n1 * n2 * sizeof(float);
+  const int64_t output_distance =
+      context.output_distance > 0 ? context.output_distance : (real_inverse ? n1 * n2 : n1 * n2 / 2 + 1);
+  const int64_t input_bytes = real_forward ? matrix_bytes / 2 : matrix_bytes;
+  const int64_t output_bytes = real_forward   ? 2 * output_distance * static_cast<int64_t>(sizeof(float))
+                               : real_inverse ? output_distance * static_cast<int64_t>(sizeof(float))
+                                              : matrix_bytes;
+  const int64_t packed_bytes[2] = {
+      (real_forward ? 1 : 2) * pads[0] * n2 * static_cast<int64_t>(sizeof(float)),
+      2 * pads[1] * n1 * static_cast<int64_t>(sizeof(float))};
+  const auto &axis_pack = real_forward ? real_fused_pack_kernel : fused_pack_kernel;
+  const int64_t tile = wide ? 32 : 16;
+  const int64_t max_tiles =
+      std::max(ceil_div(pads[0], tile) * ceil_div(n2, tile), ceil_div(pads[1], tile) * ceil_div(n1, tile));
+  const int64_t limit = std::max<int64_t>(1, 65535 / max_tiles);
+  for (int64_t start = 0; start < context.batch; start += limit) {
+    const int64_t count = std::min(limit, context.batch - start);
+    if (!real_forward && !real_inverse && complex_half_kernels.size() == 2) {
+      auto packed0 = scratch[0].get() + start * packed_bytes[0];
+      auto packed1 = scratch[1].get() + start * packed_bytes[1];
       if (complex_direct_input) {
         complex_half_kernels[0]->launch(context.stream,
-            {JitKernelArg::device(input+start*input_bytes),
-             JitKernelArg::device(complex_half_tables[0].get()),
-             JitKernelArg::device(complex_half_tables[2].get()),JitKernelArg::device(packed1)},
-            ceil_div(n1/2+1,32),ceil_div(pads[1],32),count);
+                                        {JitKernelArg::device(input + start * input_bytes),
+                                         JitKernelArg::device(complex_half_tables[0].get()),
+                                         JitKernelArg::device(complex_half_tables[2].get()),
+                                         JitKernelArg::device(packed1)},
+                                        ceil_div(n1 / 2 + 1, 32),
+                                        ceil_div(pads[1], 32),
+                                        count);
       } else {
         kernels[0]->launch(context.stream,
-            {JitKernelArg::device(input+start*input_bytes),JitKernelArg::device(packed0),
-             JitKernelArg::device(tables[2].get())},
-            ceil_div(pads[0],tile),ceil_div(n2,tile),count);
+                           {JitKernelArg::device(input + start * input_bytes),
+                            JitKernelArg::device(packed0),
+                            JitKernelArg::device(tables[2].get())},
+                           ceil_div(pads[0], tile),
+                           ceil_div(n2, tile),
+                           count);
         complex_half_kernels[0]->launch(context.stream,
-            {JitKernelArg::device(packed0),JitKernelArg::device(complex_half_tables[0].get()),
-             JitKernelArg::device(tables[2].get()),JitKernelArg::device(packed1)},
-            ceil_div(pads[1],128),ceil_div(n1/2+1,32),count);
+                                        {JitKernelArg::device(packed0),
+                                         JitKernelArg::device(complex_half_tables[0].get()),
+                                         JitKernelArg::device(tables[2].get()),
+                                         JitKernelArg::device(packed1)},
+                                        ceil_div(pads[1], 128),
+                                        ceil_div(n1 / 2 + 1, 32),
+                                        count);
       }
       complex_half_kernels[1]->launch(context.stream,
-          {JitKernelArg::device(packed1),JitKernelArg::device(complex_half_tables[1].get()),
-           JitKernelArg::device(output+start*output_bytes)},
-          ceil_div(n1,64),ceil_div(n2/2+1,32),count);
+                                      {JitKernelArg::device(packed1),
+                                       JitKernelArg::device(complex_half_tables[1].get()),
+                                       JitKernelArg::device(output + start * output_bytes)},
+                                      ceil_div(n1, 64),
+                                      ceil_div(n2 / 2 + 1, 32),
+                                      count);
       continue;
     }
-    auto mid=scratch[2].get()+start*matrix_bytes;
-    auto last=scratch[3].get()+start*matrix_bytes;
-    for(int stage=0;stage<2;++stage) {
-      const int64_t length=stage==0?n1:n2, width=stage==0?n2:n1;
-      auto packed=scratch[stage].get()+start*packed_bytes[stage];
-      if (!(axis_pack && stage==1)) {
-        const auto &pack_kernel=real_forward && stage==0?real_kernels[0]:kernels[2*stage];
+    auto mid = scratch[2].get() + start * matrix_bytes;
+    auto last = scratch[3].get() + start * matrix_bytes;
+    for (int stage = 0; stage < 2; ++stage) {
+      const int64_t length = stage == 0 ? n1 : n2, width = stage == 0 ? n2 : n1;
+      auto packed = scratch[stage].get() + start * packed_bytes[stage];
+      if (!(axis_pack && stage == 1)) {
+        const auto &pack_kernel = real_forward && stage == 0 ? real_kernels[0] : kernels[2 * stage];
         pack_kernel->launch(context.stream,
-            {JitKernelArg::device(stage==0?input+start*input_bytes:mid),
-             JitKernelArg::device(packed),JitKernelArg::device(tables[2].get())},
-            ceil_div(pads[stage],tile),ceil_div(width,tile),count);
+                            {JitKernelArg::device(stage == 0 ? input + start * input_bytes : mid),
+                             JitKernelArg::device(packed),
+                             JitKernelArg::device(tables[2].get())},
+                            ceil_div(pads[stage], tile),
+                            ceil_div(width, tile),
+                            count);
       }
-      if (axis_pack && stage==0) {
+      if (axis_pack && stage == 0) {
         axis_pack->launch(context.stream,
-            {JitKernelArg::device(packed),JitKernelArg::device(tables[0].get()),
-             JitKernelArg::device(tables[2].get()),
-             JitKernelArg::device(scratch[1].get()+start*packed_bytes[1])},
-            ceil_div(pads[1],128),ceil_div(2*n1,128),count);
+                          {JitKernelArg::device(packed),
+                           JitKernelArg::device(tables[0].get()),
+                           JitKernelArg::device(tables[2].get()),
+                           JitKernelArg::device(scratch[1].get() + start * packed_bytes[1])},
+                          ceil_div(pads[1], 128),
+                          ceil_div(2 * n1, 128),
+                          count);
         continue;
       }
-      if (!real_forward && !real_inverse && complex_half_kernels.size()==1 && stage==1) {
+      if (!real_forward && !real_inverse && complex_half_kernels.size() == 1 && stage == 1) {
         complex_half_kernels[0]->launch(context.stream,
-            {JitKernelArg::device(packed),JitKernelArg::device(complex_half_tables[1].get()),
-             JitKernelArg::device(output+start*output_bytes)},
-            ceil_div(n1,32),ceil_div(n2/2+1,32),count);
+                                        {JitKernelArg::device(packed),
+                                         JitKernelArg::device(complex_half_tables[1].get()),
+                                         JitKernelArg::device(output + start * output_bytes)},
+                                        ceil_div(n1, 32),
+                                        ceil_div(n2 / 2 + 1, 32),
+                                        count);
         continue;
       }
-      if (!real_forward && !real_inverse && complex_finish_kernel && stage==1) {
+      if (!real_forward && !real_inverse && complex_finish_kernel && stage == 1) {
         complex_finish_kernel->launch(context.stream,
-            {JitKernelArg::device(packed),JitKernelArg::device(tables[1].get()),
-             JitKernelArg::device(output+start*output_bytes)},
-            ceil_div(n1,64),ceil_div(n2,32),count);
+                                      {JitKernelArg::device(packed),
+                                       JitKernelArg::device(tables[1].get()),
+                                       JitKernelArg::device(output + start * output_bytes)},
+                                      ceil_div(n1, 64),
+                                      ceil_div(n2, 32),
+                                      count);
         continue;
       }
-      if (real_inverse && real_finish_kernel && stage==1) {
+      if (real_inverse && real_finish_kernel && stage == 1) {
         real_finish_kernel->launch(context.stream,
-            {JitKernelArg::device(packed),JitKernelArg::device(tables[3].get()),
-             JitKernelArg::device(output+start*output_bytes),JitKernelArg::i64(output_distance)},
-            ceil_div(n1,64),ceil_div(n2,64),count);
+                                   {JitKernelArg::device(packed),
+                                    JitKernelArg::device(tables[3].get()),
+                                    JitKernelArg::device(output + start * output_bytes),
+                                    JitKernelArg::i64(output_distance)},
+                                   ceil_div(n1, 64),
+                                   ceil_div(n2, 64),
+                                   count);
         continue;
       }
-      std::vector<JitKernelArg> cube_args={JitKernelArg::device(packed),
-          JitKernelArg::device(tables[stage].get()),JitKernelArg::device(stage==0?mid:last)};
+      std::vector<JitKernelArg> cube_args = {JitKernelArg::device(packed),
+                                             JitKernelArg::device(tables[stage].get()),
+                                             JitKernelArg::device(stage == 0 ? mid : last)};
       if (wide) cube_args.push_back(JitKernelArg::i32(static_cast<int32_t>(count)));
-      const auto &cube_kernel=real_forward?real_kernels[stage==0?1:2]:kernels[2*stage+1];
-      cube_kernel->launch(context.stream,cube_args,
-          wide?ceil_div(count*width,64):ceil_div(width,32),
-          ceil_div(real_forward && stage==1?2*(length/2+1):2*length,wide?128:64),wide?1:count);
+      const auto &cube_kernel = real_forward ? real_kernels[stage == 0 ? 1 : 2] : kernels[2 * stage + 1];
+      cube_kernel->launch(
+          context.stream,
+          cube_args,
+          wide ? ceil_div(count * width, 64) : ceil_div(width, 32),
+          ceil_div(real_forward && stage == 1 ? 2 * (length / 2 + 1) : 2 * length, wide ? 128 : 64),
+          wide ? 1 : count);
     }
     if ((real_inverse && real_finish_kernel) ||
-        (!real_forward && !real_inverse && (complex_finish_kernel || complex_half_kernels.size()==1))) continue;
-    std::vector<JitKernelArg> final_args={JitKernelArg::device(last),JitKernelArg::device(output+start*output_bytes)};
+        (!real_forward && !real_inverse && (complex_finish_kernel || complex_half_kernels.size() == 1)))
+      continue;
+    std::vector<JitKernelArg> final_args = {JitKernelArg::device(last),
+                                            JitKernelArg::device(output + start * output_bytes)};
     if (real_forward || real_inverse) final_args.push_back(JitKernelArg::i64(output_distance));
-    const auto &final_kernel=real_forward?real_kernels[3]:real_inverse?real_inverse_kernel:kernels[4];
-    final_kernel->launch(context.stream,final_args,
-        ceil_div(n1,tile),ceil_div(real_forward?n2/2+1:n2,tile),count);
+    const auto &final_kernel = real_forward   ? real_kernels[3]
+                               : real_inverse ? real_inverse_kernel
+                                              : kernels[4];
+    final_kernel->launch(context.stream,
+                         final_args,
+                         ceil_div(n1, tile),
+                         ceil_div(real_forward ? n2 / 2 + 1 : n2, tile),
+                         count);
   }
   return FLAGFFT_SUCCESS;
 }
 
 CompiledRawPairedMatrixC2RNode::CompiledRawPairedMatrixC2RNode(
-    int64_t n1,int64_t n2,int64_t max_batch,
+    int64_t n1,
+    int64_t n2,
+    int64_t max_batch,
     std::vector<std::shared_ptr<JitKernel>> kernels,
-    std::vector<DeviceAllocation> tables,std::vector<DeviceAllocation> scratch)
-    : n1(n1),n2(n2),max_batch(max_batch),kernels(std::move(kernels)),
-      tables(std::move(tables)),scratch(std::move(scratch)) {}
+    std::vector<DeviceAllocation> tables,
+    std::vector<DeviceAllocation> scratch)
+    : n1(n1),
+      n2(n2),
+      max_batch(max_batch),
+      kernels(std::move(kernels)),
+      tables(std::move(tables)),
+      scratch(std::move(scratch)) {
+}
 
 std::string CompiledRawPairedMatrixC2RNode::describe() const {
-  return "CompiledRawPairedMatrixC2R(n1="+std::to_string(n1)+", n2="+
-      std::to_string(n2)+", triton_fp32_ieee=1, hermitian_half_rows=1)";
+  return "CompiledRawPairedMatrixC2R(n1=" + std::to_string(n1) + ", n2=" + std::to_string(n2) +
+         ", triton_fp32_ieee=1, hermitian_half_rows=1)";
 }
 
 flagfftResult CompiledRawPairedMatrixC2RNode::execute(adaptor::DevicePtr input,
-    adaptor::DevicePtr output,const RawExecutionContext &context) const {
-  if (context.batch<=0 || context.batch>max_batch) return FLAGFFT_INVALID_SIZE;
-  int64_t pa=1,ph=1;
-  while(pa<n1)pa*=2;
-  const int64_t h=n2/2+1,n=n1*n2;
-  while(ph<h)ph*=2;
-  const int64_t id=context.input_distance>0?context.input_distance:n/2+1;
-  int64_t od=context.output_distance>0?context.output_distance:n;
-  if (input==output) od=std::max<int64_t>(od,2*(n/2+1));
-  const int64_t pbytes=h*2*pa*sizeof(float),qbytes=n1*2*ph*sizeof(float);
-  const int64_t max_tiles=std::max(ceil_div(pa,64)*ceil_div(h,64),
-      std::max(ceil_div(h,128)*ceil_div(2*n1,128),ceil_div(n1,64)*ceil_div(n2,64)));
-  const int64_t limit=std::max<int64_t>(1,65535/max_tiles);
-  for (int64_t start=0;start<context.batch;start+=limit) {
-    const int64_t count=std::min(limit,context.batch-start);
-    auto p=scratch[0].get()+start*pbytes,q=scratch[1].get()+start*qbytes;
+                                                      adaptor::DevicePtr output,
+                                                      const RawExecutionContext &context) const {
+  if (context.batch <= 0 || context.batch > max_batch) return FLAGFFT_INVALID_SIZE;
+  int64_t pa = 1, ph = 1;
+  while (pa < n1) pa *= 2;
+  const int64_t h = n2 / 2 + 1, n = n1 * n2;
+  while (ph < h) ph *= 2;
+  const int64_t id = context.input_distance > 0 ? context.input_distance : n / 2 + 1;
+  int64_t od = context.output_distance > 0 ? context.output_distance : n;
+  if (input == output) od = std::max<int64_t>(od, 2 * (n / 2 + 1));
+  const int64_t pbytes = h * 2 * pa * sizeof(float), qbytes = n1 * 2 * ph * sizeof(float);
+  const int64_t max_tiles =
+      std::max(ceil_div(pa, 64) * ceil_div(h, 64),
+               std::max(ceil_div(h, 128) * ceil_div(2 * n1, 128), ceil_div(n1, 64) * ceil_div(n2, 64)));
+  const int64_t limit = std::max<int64_t>(1, 65535 / max_tiles);
+  for (int64_t start = 0; start < context.batch; start += limit) {
+    const int64_t count = std::min(limit, context.batch - start);
+    auto p = scratch[0].get() + start * pbytes, q = scratch[1].get() + start * qbytes;
     kernels[0]->launch(context.stream,
-        {JitKernelArg::device(input+start*id*2*sizeof(float)),JitKernelArg::device(p),
-         JitKernelArg::i64(id)},ceil_div(pa,64),ceil_div(h,64),count);
+                       {JitKernelArg::device(input + start * id * 2 * sizeof(float)),
+                        JitKernelArg::device(p),
+                        JitKernelArg::i64(id)},
+                       ceil_div(pa, 64),
+                       ceil_div(h, 64),
+                       count);
     kernels[1]->launch(context.stream,
-        {JitKernelArg::device(p),JitKernelArg::device(tables[0].get()),
-         JitKernelArg::device(tables[2].get()),JitKernelArg::device(q)},
-        ceil_div(h,128),ceil_div(2*n1,128),count);
+                       {JitKernelArg::device(p),
+                        JitKernelArg::device(tables[0].get()),
+                        JitKernelArg::device(tables[2].get()),
+                        JitKernelArg::device(q)},
+                       ceil_div(h, 128),
+                       ceil_div(2 * n1, 128),
+                       count);
     kernels[2]->launch(context.stream,
-        {JitKernelArg::device(q),JitKernelArg::device(tables[1].get()),
-         JitKernelArg::device(output+start*od*sizeof(float)),JitKernelArg::i64(od)},
-        ceil_div(n1,64),ceil_div(n2,64),count);
+                       {JitKernelArg::device(q),
+                        JitKernelArg::device(tables[1].get()),
+                        JitKernelArg::device(output + start * od * sizeof(float)),
+                        JitKernelArg::i64(od)},
+                       ceil_div(n1, 64),
+                       ceil_div(n2, 64),
+                       count);
   }
   return FLAGFFT_SUCCESS;
 }
 
-CompiledRawMatrixFFTNode::CompiledRawMatrixFFTNode(int64_t length, int64_t mode, int64_t max_batch,
-    std::shared_ptr<JitKernel> pack, std::shared_ptr<JitKernel> cube,
-    DeviceAllocation weights, DeviceAllocation scratch)
-    : length(length), mode(mode), max_batch(max_batch), pack(std::move(pack)), cube(std::move(cube)),
-      weights(std::move(weights)), scratch(std::move(scratch)) {}
+CompiledRawMatrixFFTNode::CompiledRawMatrixFFTNode(int64_t length,
+                                                   int64_t mode,
+                                                   int64_t max_batch,
+                                                   std::shared_ptr<JitKernel> pack,
+                                                   std::shared_ptr<JitKernel> cube,
+                                                   DeviceAllocation weights,
+                                                   DeviceAllocation scratch)
+    : length(length),
+      mode(mode),
+      max_batch(max_batch),
+      pack(std::move(pack)),
+      cube(std::move(cube)),
+      weights(std::move(weights)),
+      scratch(std::move(scratch)) {
+}
 
 std::string CompiledRawMatrixFFTNode::describe() const {
   std::ostringstream oss;
@@ -4045,44 +4267,67 @@ std::string CompiledRawMatrixFFTNode::describe() const {
 }
 
 flagfftResult CompiledRawMatrixFFTNode::execute(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
+                                                adaptor::DevicePtr output,
+                                                const RawExecutionContext &context) const {
   if (context.batch <= 0 || context.batch > max_batch) return FLAGFFT_INVALID_SIZE;
-  const int64_t half=length/2+1;
-  const int64_t input_width=mode==1 ? length : mode==2 ? half : length;
-  const int64_t output_width=mode==1 ? half : length;
-  const bool in_place=input==output;
-  int64_t input_pitch=context.input_distance>0 ? context.input_distance : input_width;
-  int64_t output_pitch=context.output_distance>0 ? context.output_distance : output_width;
-  if (in_place && mode==1) input_pitch=std::max(input_pitch,2*half);
-  if (in_place && mode==2) output_pitch=std::max(output_pitch,2*half);
-  const int64_t input_distance=input_pitch*(mode==1 ? 1 : 2);
-  const int64_t output_distance=output_pitch*(mode==2 ? 1 : 2);
-  int64_t input_words=mode==1 ? length : mode==2 ? 2*half : 2*length;
-  int64_t reduction=1,columns=1;
-  while(reduction<input_words) reduction*=2;
-  while(columns<(mode==2 ? length : mode==1 ? 2*half : 2*length)) columns*=2;
-  const int64_t tiles=ceil_div(columns,int64_t{64});
-  const int64_t limit=std::min<int64_t>(65535*pack->batch_per_block,
-      (65535/tiles)*cube->batch_per_block);
-  for (int64_t start=0;start<context.batch;start+=limit) {
-    const int64_t count=std::min(limit,context.batch-start);
-    auto packed=scratch.get()+start*reduction*sizeof(float);
-    if(in_place) pack->launch(context.stream,{JitKernelArg::device(input+start*input_distance*sizeof(float)),
-        JitKernelArg::device(packed),JitKernelArg::i64(input_distance),JitKernelArg::i32(static_cast<int32_t>(count))},
-        ceil_div(count,pack->batch_per_block),1,1);
-    cube->launch(context.stream,{JitKernelArg::device(in_place?packed:input+start*input_distance*sizeof(float)),JitKernelArg::device(weights.get()),
-        JitKernelArg::device(output+start*output_distance*sizeof(float)),JitKernelArg::i64(in_place?reduction:input_distance),JitKernelArg::i64(output_distance),
-        JitKernelArg::i32(static_cast<int32_t>(count))},ceil_div(count,cube->batch_per_block),tiles,1);
+  const int64_t half = length / 2 + 1;
+  const int64_t input_width = mode == 1 ? length : mode == 2 ? half : length;
+  const int64_t output_width = mode == 1 ? half : length;
+  const bool in_place = input == output;
+  int64_t input_pitch = context.input_distance > 0 ? context.input_distance : input_width;
+  int64_t output_pitch = context.output_distance > 0 ? context.output_distance : output_width;
+  if (in_place && mode == 1) input_pitch = std::max(input_pitch, 2 * half);
+  if (in_place && mode == 2) output_pitch = std::max(output_pitch, 2 * half);
+  const int64_t input_distance = input_pitch * (mode == 1 ? 1 : 2);
+  const int64_t output_distance = output_pitch * (mode == 2 ? 1 : 2);
+  int64_t input_words = mode == 1 ? length : mode == 2 ? 2 * half : 2 * length;
+  int64_t reduction = 1, columns = 1;
+  while (reduction < input_words) reduction *= 2;
+  while (columns < (mode == 2 ? length : mode == 1 ? 2 * half : 2 * length)) columns *= 2;
+  const int64_t tiles = ceil_div(columns, int64_t {64});
+  const int64_t limit =
+      std::min<int64_t>(65535 * pack->batch_per_block, (65535 / tiles) * cube->batch_per_block);
+  for (int64_t start = 0; start < context.batch; start += limit) {
+    const int64_t count = std::min(limit, context.batch - start);
+    auto packed = scratch.get() + start * reduction * sizeof(float);
+    if (in_place)
+      pack->launch(context.stream,
+                   {JitKernelArg::device(input + start * input_distance * sizeof(float)),
+                    JitKernelArg::device(packed),
+                    JitKernelArg::i64(input_distance),
+                    JitKernelArg::i32(static_cast<int32_t>(count))},
+                   ceil_div(count, pack->batch_per_block),
+                   1,
+                   1);
+    cube->launch(context.stream,
+                 {JitKernelArg::device(in_place ? packed : input + start * input_distance * sizeof(float)),
+                  JitKernelArg::device(weights.get()),
+                  JitKernelArg::device(output + start * output_distance * sizeof(float)),
+                  JitKernelArg::i64(in_place ? reduction : input_distance),
+                  JitKernelArg::i64(output_distance),
+                  JitKernelArg::i32(static_cast<int32_t>(count))},
+                 ceil_div(count, cube->batch_per_block),
+                 tiles,
+                 1);
   }
   return FLAGFFT_SUCCESS;
 }
 
 CompiledRawTensorPlaneNode::CompiledRawTensorPlaneNode(int64_t outer_length,
-    int64_t plane_points, int64_t compact_points, bool inverse_real,
-    std::shared_ptr<CompiledRawNode> plane, std::shared_ptr<CompiledRawNode> outer,
-    DeviceAllocation temp)
-    : outer_length(outer_length), plane_points(plane_points), compact_points(compact_points),
-      inverse_real(inverse_real), plane(std::move(plane)), outer(std::move(outer)), temp(std::move(temp)) {}
+                                                       int64_t plane_points,
+                                                       int64_t compact_points,
+                                                       bool inverse_real,
+                                                       std::shared_ptr<CompiledRawNode> plane,
+                                                       std::shared_ptr<CompiledRawNode> outer,
+                                                       DeviceAllocation temp)
+    : outer_length(outer_length),
+      plane_points(plane_points),
+      compact_points(compact_points),
+      inverse_real(inverse_real),
+      plane(std::move(plane)),
+      outer(std::move(outer)),
+      temp(std::move(temp)) {
+}
 
 std::string CompiledRawTensorPlaneNode::describe() const {
   std::ostringstream oss;
@@ -4093,7 +4338,8 @@ std::string CompiledRawTensorPlaneNode::describe() const {
 }
 
 flagfftResult CompiledRawTensorPlaneNode::execute(adaptor::DevicePtr input,
-    adaptor::DevicePtr output, const RawExecutionContext &context) const {
+                                                  adaptor::DevicePtr output,
+                                                  const RawExecutionContext &context) const {
   RawExecutionContext plane_context {context.request, context.stream, context.batch * outer_length};
   RawExecutionContext outer_context {context.request, context.stream, context.batch * compact_points};
   if (inverse_real) {
@@ -4104,13 +4350,12 @@ flagfftResult CompiledRawTensorPlaneNode::execute(adaptor::DevicePtr input,
   return result == FLAGFFT_SUCCESS ? outer->execute(temp.get(), output, outer_context) : result;
 }
 
-CompiledRaw3DFusedPlaneNode::CompiledRaw3DFusedPlaneNode(
-    int64_t plane_size,
-    std::shared_ptr<JitKernel> plane_fft,
-    std::shared_ptr<CompiledRawNode> outer_fft,
-    DeviceAllocation temp,
-    DeviceAllocation tw_r,
-    DeviceAllocation tw_i)
+CompiledRaw3DFusedPlaneNode::CompiledRaw3DFusedPlaneNode(int64_t plane_size,
+                                                         std::shared_ptr<JitKernel> plane_fft,
+                                                         std::shared_ptr<CompiledRawNode> outer_fft,
+                                                         DeviceAllocation temp,
+                                                         DeviceAllocation tw_r,
+                                                         DeviceAllocation tw_i)
     : plane_size(plane_size),
       plane_fft(std::move(plane_fft)),
       outer_fft(std::move(outer_fft)),
@@ -4127,8 +4372,8 @@ std::string CompiledRaw3DFusedPlaneNode::describe() const {
 }
 
 flagfftResult CompiledRaw3DFusedPlaneNode::execute(adaptor::DevicePtr input,
-                                                     adaptor::DevicePtr output,
-                                                     const RawExecutionContext &context) const {
+                                                   adaptor::DevicePtr output,
+                                                   const RawExecutionContext &context) const {
   try {
     const int64_t batch = context.batch;
     std::vector<JitKernelArg> args = {
@@ -4138,8 +4383,7 @@ flagfftResult CompiledRaw3DFusedPlaneNode::execute(adaptor::DevicePtr input,
         JitKernelArg::device(tw_i.get()),
     };
     plane_fft->launch(context.stream, args, batch * plane_size, 1, 1);
-    RawExecutionContext outer_context {context.request, context.stream,
-                                       batch * plane_size * plane_size};
+    RawExecutionContext outer_context {context.request, context.stream, batch * plane_size * plane_size};
     return outer_fft->execute(temp.get(), output, outer_context);
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[flagfft] 3D fused plane execute failed: %s\n", e.what());
@@ -4209,17 +4453,16 @@ flagfftResult CompiledRaw3DRealFusedPlaneNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRaw3DPrimePlaneNode::CompiledRaw3DPrimePlaneNode(
-    int64_t n0,
-    int64_t n1,
-    int64_t n2,
-    std::shared_ptr<JitKernel> plane_fft,
-    std::shared_ptr<CompiledRawNode> middle_fft,
-    std::shared_ptr<JitKernel> output_transpose,
-    DeviceAllocation temp1,
-    DeviceAllocation temp2,
-    DeviceAllocation tw_r,
-    DeviceAllocation tw_i)
+CompiledRaw3DPrimePlaneNode::CompiledRaw3DPrimePlaneNode(int64_t n0,
+                                                         int64_t n1,
+                                                         int64_t n2,
+                                                         std::shared_ptr<JitKernel> plane_fft,
+                                                         std::shared_ptr<CompiledRawNode> middle_fft,
+                                                         std::shared_ptr<JitKernel> output_transpose,
+                                                         DeviceAllocation temp1,
+                                                         DeviceAllocation temp2,
+                                                         DeviceAllocation tw_r,
+                                                         DeviceAllocation tw_i)
     : n0(n0),
       n1(n1),
       n2(n2),
@@ -4235,15 +4478,14 @@ CompiledRaw3DPrimePlaneNode::CompiledRaw3DPrimePlaneNode(
 std::string CompiledRaw3DPrimePlaneNode::describe() const {
   std::ostringstream oss;
   oss << "CompiledRaw3DPrimePlane(n0=" << n0 << ", n1=" << n1 << ", n2=" << n2
-      << ", plane_fft=" << plane_fft->execution_description()
-      << ", middle_fft=" << middle_fft->describe()
+      << ", plane_fft=" << plane_fft->execution_description() << ", middle_fft=" << middle_fft->describe()
       << ", output_transpose=" << output_transpose->execution_description() << ")";
   return oss.str();
 }
 
 flagfftResult CompiledRaw3DPrimePlaneNode::execute(adaptor::DevicePtr input,
-                                                    adaptor::DevicePtr output,
-                                                    const RawExecutionContext &context) const {
+                                                   adaptor::DevicePtr output,
+                                                   const RawExecutionContext &context) const {
   try {
     const int64_t batch = context.batch;
     std::vector<JitKernelArg> args = {
@@ -4256,8 +4498,12 @@ flagfftResult CompiledRaw3DPrimePlaneNode::execute(adaptor::DevicePtr input,
     RawExecutionContext middle_context {context.request, context.stream, batch * n0 * n2};
     flagfftResult result = middle_fft->execute(temp1.get(), temp2.get(), middle_context);
     if (result != FLAGFFT_SUCCESS) return result;
-    launch_perm3d(output_transpose, context.stream, temp2.get(), output,
-                  n0 * n1 * n2, batch,
+    launch_perm3d(output_transpose,
+                  context.stream,
+                  temp2.get(),
+                  output,
+                  n0 * n1 * n2,
+                  batch,
                   complex_element_bytes(context.request.input_dtype));
     return FLAGFFT_SUCCESS;
   } catch (const std::exception &e) {
@@ -4267,10 +4513,9 @@ flagfftResult CompiledRaw3DPrimePlaneNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRaw3DFusedCubeNode::CompiledRaw3DFusedCubeNode(
-    std::shared_ptr<JitKernel> fft,
-    DeviceAllocation tw_r,
-    DeviceAllocation tw_i)
+CompiledRaw3DFusedCubeNode::CompiledRaw3DFusedCubeNode(std::shared_ptr<JitKernel> fft,
+                                                       DeviceAllocation tw_r,
+                                                       DeviceAllocation tw_i)
     : fft(std::move(fft)), tw_r(std::move(tw_r)), tw_i(std::move(tw_i)) {
 }
 
@@ -4279,12 +4524,14 @@ std::string CompiledRaw3DFusedCubeNode::describe() const {
 }
 
 flagfftResult CompiledRaw3DFusedCubeNode::execute(adaptor::DevicePtr input,
-                                                   adaptor::DevicePtr output,
-                                                   const RawExecutionContext &context) const {
+                                                  adaptor::DevicePtr output,
+                                                  const RawExecutionContext &context) const {
   try {
     std::vector<JitKernelArg> args = {
-        JitKernelArg::device(input), JitKernelArg::device(output),
-        JitKernelArg::device(tw_r.get()), JitKernelArg::device(tw_i.get()),
+        JitKernelArg::device(input),
+        JitKernelArg::device(output),
+        JitKernelArg::device(tw_r.get()),
+        JitKernelArg::device(tw_i.get()),
     };
     fft->launch(context.stream, args, context.batch * 16, 1, 1);
     return FLAGFFT_SUCCESS;
@@ -4295,12 +4542,11 @@ flagfftResult CompiledRaw3DFusedCubeNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRaw3DColumnNode::CompiledRaw3DColumnNode(
-    int64_t outer_stride,
-    int64_t columns,
-    std::shared_ptr<JitKernel> kernel,
-    DeviceAllocation tw_r,
-    DeviceAllocation tw_i)
+CompiledRaw3DColumnNode::CompiledRaw3DColumnNode(int64_t outer_stride,
+                                                 int64_t columns,
+                                                 std::shared_ptr<JitKernel> kernel,
+                                                 DeviceAllocation tw_r,
+                                                 DeviceAllocation tw_i)
     : outer_stride(outer_stride),
       columns(columns),
       kernel(std::move(kernel)),
@@ -4310,8 +4556,7 @@ CompiledRaw3DColumnNode::CompiledRaw3DColumnNode(
 
 std::string CompiledRaw3DColumnNode::describe() const {
   return "CompiledRaw3DColumn(outer_stride=" + std::to_string(outer_stride) +
-         ", columns=" + std::to_string(columns) +
-         ", kernel=" + kernel->execution_description() + ")";
+         ", columns=" + std::to_string(columns) + ", kernel=" + kernel->execution_description() + ")";
 }
 
 flagfftResult CompiledRaw3DColumnNode::execute(adaptor::DevicePtr input,
@@ -4338,12 +4583,11 @@ flagfftResult CompiledRaw3DColumnNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRaw3DFused32PlaneNode::CompiledRaw3DFused32PlaneNode(
-    std::shared_ptr<JitKernel> plane_fft,
-    std::shared_ptr<CompiledRawNode> outer_fft,
-    DeviceAllocation temp,
-    DeviceAllocation tw_r,
-    DeviceAllocation tw_i)
+CompiledRaw3DFused32PlaneNode::CompiledRaw3DFused32PlaneNode(std::shared_ptr<JitKernel> plane_fft,
+                                                             std::shared_ptr<CompiledRawNode> outer_fft,
+                                                             DeviceAllocation temp,
+                                                             DeviceAllocation tw_r,
+                                                             DeviceAllocation tw_i)
     : plane_fft(std::move(plane_fft)),
       outer_fft(std::move(outer_fft)),
       temp(std::move(temp)),
@@ -4379,14 +4623,13 @@ flagfftResult CompiledRaw3DFused32PlaneNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRaw3DFusedRealPlaneNode::CompiledRaw3DFusedRealPlaneNode(
-    int64_t plane_size,
-    bool inverse,
-    std::shared_ptr<JitKernel> plane_fft,
-    std::shared_ptr<CompiledRawNode> outer_fft,
-    DeviceAllocation temp,
-    DeviceAllocation tw_r,
-    DeviceAllocation tw_i)
+CompiledRaw3DFusedRealPlaneNode::CompiledRaw3DFusedRealPlaneNode(int64_t plane_size,
+                                                                 bool inverse,
+                                                                 std::shared_ptr<JitKernel> plane_fft,
+                                                                 std::shared_ptr<CompiledRawNode> outer_fft,
+                                                                 DeviceAllocation temp,
+                                                                 DeviceAllocation tw_r,
+                                                                 DeviceAllocation tw_i)
     : plane_size(plane_size),
       inverse(inverse),
       plane_fft(std::move(plane_fft)),
@@ -4399,8 +4642,7 @@ CompiledRaw3DFusedRealPlaneNode::CompiledRaw3DFusedRealPlaneNode(
 std::string CompiledRaw3DFusedRealPlaneNode::describe() const {
   std::ostringstream oss;
   oss << "CompiledRaw3DFusedRealPlane(plane_size=" << plane_size
-      << ", inverse=" << (inverse ? "true" : "false")
-      << ", plane_fft=" << plane_fft->execution_description()
+      << ", inverse=" << (inverse ? "true" : "false") << ", plane_fft=" << plane_fft->execution_description()
       << ", outer_fft=" << outer_fft->describe() << ")";
   return oss.str();
 }
@@ -4438,10 +4680,11 @@ flagfftResult CompiledRaw3DFusedRealPlaneNode::execute(adaptor::DevicePtr input,
 }
 
 CompiledRaw3DCTNode::CompiledRaw3DCTNode(int64_t elements,
-                                       std::shared_ptr<JitKernel> first,
-                                       std::shared_ptr<JitKernel> last,
-                                       DeviceAllocation temp)
-    : elements(elements), first(std::move(first)), last(std::move(last)), temp(std::move(temp)) {}
+                                         std::shared_ptr<JitKernel> first,
+                                         std::shared_ptr<JitKernel> last,
+                                         DeviceAllocation temp)
+    : elements(elements), first(std::move(first)), last(std::move(last)), temp(std::move(temp)) {
+}
 
 std::string CompiledRaw3DCTNode::describe() const {
   return "CompiledRaw3DCT(first=" + first->execution_description() +
@@ -4449,8 +4692,8 @@ std::string CompiledRaw3DCTNode::describe() const {
 }
 
 flagfftResult CompiledRaw3DCTNode::execute(adaptor::DevicePtr input,
-                                          adaptor::DevicePtr output,
-                                          const RawExecutionContext &context) const {
+                                           adaptor::DevicePtr output,
+                                           const RawExecutionContext &context) const {
   try {
     launch_perm3d(first, context.stream, input, temp.get(), elements, context.batch, 8);
     launch_perm3d(last, context.stream, temp.get(), output, elements, context.batch, 8);
@@ -4543,11 +4786,9 @@ CompiledRaw3DHybridNode::CompiledRaw3DHybridNode(int64_t n0,
 std::string CompiledRaw3DHybridNode::describe() const {
   std::ostringstream oss;
   oss << "CompiledRaw3DHybrid(n0=" << n0 << ", n1=" << n1 << ", n2=" << n2
-      << ", first_transpose=" << (perm_021 != nullptr)
-      << ", middle_transpose=" << (perm_210 != nullptr)
-      << ", last_transpose=" << (perm_201 != nullptr)
-      << ", n2_fft=" << n2_fft->describe() << ", n1_fft=" << n1_fft->describe()
-      << ", n0_fft=" << n0_fft->describe()
+      << ", first_transpose=" << (perm_021 != nullptr) << ", middle_transpose=" << (perm_210 != nullptr)
+      << ", last_transpose=" << (perm_201 != nullptr) << ", n2_fft=" << n2_fft->describe()
+      << ", n1_fft=" << n1_fft->describe() << ", n0_fft=" << n0_fft->describe()
       << ", perm_201=" << (perm_201 ? perm_201->execution_description() : "null") << ")";
   return oss.str();
 }
@@ -4565,27 +4806,39 @@ flagfftResult CompiledRaw3DHybridNode::execute(adaptor::DevicePtr input,
     flagfftResult result = n2_fft->execute(input, temp1.get(), n2_context);
     if (result != FLAGFFT_SUCCESS) return result;
     if (perm_021) {
-      launch_perm3d(perm_021, context.stream, temp1.get(), temp2.get(), total, batch,
+      launch_perm3d(perm_021,
+                    context.stream,
+                    temp1.get(),
+                    temp2.get(),
+                    total,
+                    batch,
                     complex_element_bytes(context.request.input_dtype));
     }
     result = n1_fft->execute(perm_021 ? temp2.get() : temp1.get(),
-                             perm_021 ? temp1.get() : temp2.get(), n1_context);
+                             perm_021 ? temp1.get() : temp2.get(),
+                             n1_context);
     if (result != FLAGFFT_SUCCESS) return result;
     if (perm_210) {
-      launch_perm3d(perm_210, context.stream,
+      launch_perm3d(perm_210,
+                    context.stream,
                     perm_021 ? temp1.get() : temp2.get(),
-                    perm_021 ? temp2.get() : temp1.get(), total, batch,
+                    perm_021 ? temp2.get() : temp1.get(),
+                    total,
+                    batch,
                     complex_element_bytes(context.request.input_dtype));
     }
-    adaptor::DevicePtr n0_input = perm_210 ? (perm_021 ? temp2.get() : temp1.get())
-                                            : (perm_021 ? temp1.get() : temp2.get());
-    adaptor::DevicePtr n0_output = perm_201
-        ? (n0_input == temp1.get() ? temp2.get() : temp1.get())
-        : output;
+    adaptor::DevicePtr n0_input =
+        perm_210 ? (perm_021 ? temp2.get() : temp1.get()) : (perm_021 ? temp1.get() : temp2.get());
+    adaptor::DevicePtr n0_output = perm_201 ? (n0_input == temp1.get() ? temp2.get() : temp1.get()) : output;
     result = n0_fft->execute(n0_input, n0_output, n0_context);
     if (result != FLAGFFT_SUCCESS) return result;
     if (perm_201) {
-      launch_perm3d(perm_201, context.stream, n0_output, output, total, batch,
+      launch_perm3d(perm_201,
+                    context.stream,
+                    n0_output,
+                    output,
+                    total,
+                    batch,
                     complex_element_bytes(context.request.input_dtype));
     }
     return FLAGFFT_SUCCESS;
@@ -4596,21 +4849,20 @@ flagfftResult CompiledRaw3DHybridNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRaw3DRealLeafNode::CompiledRaw3DRealLeafNode(
-    int64_t n0,
-    int64_t n1,
-    int64_t n2,
-    bool inverse,
-    bool fused_store,
-    bool n2_permuted,
-    bool n1_strided_input,
-    std::shared_ptr<CompiledRawNode> n2_real_fft,
-    std::shared_ptr<CompiledRawNode> n1_fft,
-    std::shared_ptr<CompiledRawNode> n0_fft,
-    std::shared_ptr<JitKernel> perm_021,
-    DeviceAllocation temp1,
-    DeviceAllocation temp2,
-    std::shared_ptr<JitKernel> perm_210)
+CompiledRaw3DRealLeafNode::CompiledRaw3DRealLeafNode(int64_t n0,
+                                                     int64_t n1,
+                                                     int64_t n2,
+                                                     bool inverse,
+                                                     bool fused_store,
+                                                     bool n2_permuted,
+                                                     bool n1_strided_input,
+                                                     std::shared_ptr<CompiledRawNode> n2_real_fft,
+                                                     std::shared_ptr<CompiledRawNode> n1_fft,
+                                                     std::shared_ptr<CompiledRawNode> n0_fft,
+                                                     std::shared_ptr<JitKernel> perm_021,
+                                                     DeviceAllocation temp1,
+                                                     DeviceAllocation temp2,
+                                                     std::shared_ptr<JitKernel> perm_210)
     : n0(n0),
       n1(n1),
       n2(n2),
@@ -4628,21 +4880,20 @@ CompiledRaw3DRealLeafNode::CompiledRaw3DRealLeafNode(
       temp2(std::move(temp2)) {
 }
 
-CompiledRaw3DRealLeafNode::CompiledRaw3DRealLeafNode(
-    int64_t n0,
-    int64_t n1,
-    int64_t n2,
-    bool inverse,
-    Layout layout,
-    std::shared_ptr<CompiledRawNode> n2_real_fft,
-    std::shared_ptr<CompiledRawNode> n1_fft,
-    std::shared_ptr<CompiledRawNode> n0_fft,
-    std::shared_ptr<JitKernel> perm_first,
-    std::shared_ptr<JitKernel> perm_second,
-    std::shared_ptr<JitKernel> perm_third,
-    DeviceAllocation temp1,
-    DeviceAllocation temp2,
-    std::shared_ptr<JitKernel> perm_210)
+CompiledRaw3DRealLeafNode::CompiledRaw3DRealLeafNode(int64_t n0,
+                                                     int64_t n1,
+                                                     int64_t n2,
+                                                     bool inverse,
+                                                     Layout layout,
+                                                     std::shared_ptr<CompiledRawNode> n2_real_fft,
+                                                     std::shared_ptr<CompiledRawNode> n1_fft,
+                                                     std::shared_ptr<CompiledRawNode> n0_fft,
+                                                     std::shared_ptr<JitKernel> perm_first,
+                                                     std::shared_ptr<JitKernel> perm_second,
+                                                     std::shared_ptr<JitKernel> perm_third,
+                                                     DeviceAllocation temp1,
+                                                     DeviceAllocation temp2,
+                                                     std::shared_ptr<JitKernel> perm_210)
     : n0(n0),
       n1(n1),
       n2(n2),
@@ -4665,12 +4916,10 @@ CompiledRaw3DRealLeafNode::CompiledRaw3DRealLeafNode(
 
 std::string CompiledRaw3DRealLeafNode::describe() const {
   std::ostringstream oss;
-  oss << "CompiledRaw3DRealLeaf(n0=" << n0 << ", n1=" << n1 << ", n2=" << n2
-      << ", inverse=" << inverse << ", layout=" << static_cast<int>(layout)
-      << ", fused_store=" << fused_store << ", n2_permuted=" << n2_permuted
-      << ", n1_strided_input=" << n1_strided_input
-      << ", middle_transpose=" << (perm_210 != nullptr)
-      << ", n2_real_fft=" << n2_real_fft->describe()
+  oss << "CompiledRaw3DRealLeaf(n0=" << n0 << ", n1=" << n1 << ", n2=" << n2 << ", inverse=" << inverse
+      << ", layout=" << static_cast<int>(layout) << ", fused_store=" << fused_store
+      << ", n2_permuted=" << n2_permuted << ", n1_strided_input=" << n1_strided_input
+      << ", middle_transpose=" << (perm_210 != nullptr) << ", n2_real_fft=" << n2_real_fft->describe()
       << ", n1_fft=" << n1_fft->describe() << ", n0_fft=" << n0_fft->describe() << ")";
   return oss.str();
 }
@@ -4694,11 +4943,21 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
           if (result != FLAGFFT_SUCCESS) return result;
           result = n1_fft->execute(temp2.get(), temp1.get(), n1_context);
           if (result != FLAGFFT_SUCCESS) return result;
-          launch_perm3d(perm_second, context.stream, temp1.get(), temp2.get(), packed, batch,
+          launch_perm3d(perm_second,
+                        context.stream,
+                        temp1.get(),
+                        temp2.get(),
+                        packed,
+                        batch,
                         complex_element_bytes(context.request.input_dtype));
           result = n0_fft->execute(temp2.get(), temp1.get(), n0_context);
           if (result != FLAGFFT_SUCCESS) return result;
-          launch_perm3d(perm_third, context.stream, temp1.get(), output, packed, batch,
+          launch_perm3d(perm_third,
+                        context.stream,
+                        temp1.get(),
+                        output,
+                        packed,
+                        batch,
                         complex_element_bytes(context.request.input_dtype));
           return FLAGFFT_SUCCESS;
         }
@@ -4706,16 +4965,31 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
         result = n2_real_fft->execute(input, temp1.get(), n2_context);
         if (result != FLAGFFT_SUCCESS) return result;
         if (layout == Layout::FusedStore || layout == Layout::Transposed) {
-          launch_perm3d(perm_first, context.stream, temp1.get(), temp2.get(), packed, batch,
+          launch_perm3d(perm_first,
+                        context.stream,
+                        temp1.get(),
+                        temp2.get(),
+                        packed,
+                        batch,
                         complex_element_bytes(context.request.input_dtype));
           result = n1_fft->execute(temp2.get(), temp1.get(), n1_context);
           if (result != FLAGFFT_SUCCESS) return result;
           if (layout == Layout::Transposed) {
-            launch_perm3d(perm_second, context.stream, temp1.get(), temp2.get(), packed, batch,
+            launch_perm3d(perm_second,
+                          context.stream,
+                          temp1.get(),
+                          temp2.get(),
+                          packed,
+                          batch,
                           complex_element_bytes(context.request.input_dtype));
             result = n0_fft->execute(temp2.get(), temp1.get(), n0_context);
             if (result != FLAGFFT_SUCCESS) return result;
-            launch_perm3d(perm_third, context.stream, temp1.get(), output, packed, batch,
+            launch_perm3d(perm_third,
+                          context.stream,
+                          temp1.get(),
+                          output,
+                          packed,
+                          batch,
                           complex_element_bytes(context.request.input_dtype));
             return FLAGFFT_SUCCESS;
           }
@@ -4727,7 +5001,12 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
       }
 
       if (layout == Layout::FusedStore) {
-        launch_perm3d(perm_first, context.stream, input, temp1.get(), packed, batch,
+        launch_perm3d(perm_first,
+                      context.stream,
+                      input,
+                      temp1.get(),
+                      packed,
+                      batch,
                       complex_element_bytes(context.request.input_dtype));
         result = n1_fft->execute(temp1.get(), temp2.get(), n1_context);
         if (result != FLAGFFT_SUCCESS) return result;
@@ -4736,15 +5015,30 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
         return n2_real_fft->execute(temp1.get(), output, n2_context);
       }
       if (layout == Layout::Transposed) {
-        launch_perm3d(perm_first, context.stream, input, temp1.get(), packed, batch,
+        launch_perm3d(perm_first,
+                      context.stream,
+                      input,
+                      temp1.get(),
+                      packed,
+                      batch,
                       complex_element_bytes(context.request.input_dtype));
         result = n0_fft->execute(temp1.get(), temp2.get(), n0_context);
         if (result != FLAGFFT_SUCCESS) return result;
-        launch_perm3d(perm_second, context.stream, temp2.get(), temp1.get(), packed, batch,
+        launch_perm3d(perm_second,
+                      context.stream,
+                      temp2.get(),
+                      temp1.get(),
+                      packed,
+                      batch,
                       complex_element_bytes(context.request.input_dtype));
         result = n1_fft->execute(temp1.get(), temp2.get(), n1_context);
         if (result != FLAGFFT_SUCCESS) return result;
-        launch_perm3d(perm_third, context.stream, temp2.get(), temp1.get(), packed, batch,
+        launch_perm3d(perm_third,
+                      context.stream,
+                      temp2.get(),
+                      temp1.get(),
+                      packed,
+                      batch,
                       complex_element_bytes(context.request.input_dtype));
         return n2_real_fft->execute(temp1.get(), output, n2_context);
       }
@@ -4760,7 +5054,12 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
       if (result != FLAGFFT_SUCCESS) return result;
       if (fused_store) {
         if (!n2_permuted) {
-          launch_perm3d(perm_021, context.stream, temp1.get(), temp2.get(), packed, batch,
+          launch_perm3d(perm_021,
+                        context.stream,
+                        temp1.get(),
+                        temp2.get(),
+                        packed,
+                        batch,
                         complex_element_bytes(context.request.input_dtype));
         }
         result = n1_fft->execute(temp2.get(), temp1.get(), n1_context);
@@ -4769,16 +5068,27 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
       }
       if (result != FLAGFFT_SUCCESS) return result;
       if (perm_210) {
-        launch_perm3d(perm_210, context.stream, temp1.get(), temp2.get(), packed, batch,
+        launch_perm3d(perm_210,
+                      context.stream,
+                      temp1.get(),
+                      temp2.get(),
+                      packed,
+                      batch,
                       complex_element_bytes(context.request.input_dtype));
       }
-      return n0_fft->execute(perm_210 ? temp2.get() :
-                             (fused_store ? temp1.get() : temp2.get()), output, n0_context);
+      return n0_fft->execute(perm_210 ? temp2.get() : (fused_store ? temp1.get() : temp2.get()),
+                             output,
+                             n0_context);
     }
 
     if (fused_store) {
       if (!n1_strided_input) {
-        launch_perm3d(perm_021, context.stream, input, temp1.get(), packed, batch,
+        launch_perm3d(perm_021,
+                      context.stream,
+                      input,
+                      temp1.get(),
+                      packed,
+                      batch,
                       complex_element_bytes(context.request.input_dtype));
       }
       result = n1_fft->execute(n1_strided_input ? input : temp1.get(), temp2.get(), n1_context);
@@ -4787,14 +5097,20 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
     }
     if (result != FLAGFFT_SUCCESS) return result;
     if (perm_210) {
-      launch_perm3d(perm_210, context.stream, temp2.get(), temp1.get(), packed, batch,
+      launch_perm3d(perm_210,
+                    context.stream,
+                    temp2.get(),
+                    temp1.get(),
+                    packed,
+                    batch,
                     complex_element_bytes(context.request.input_dtype));
       result = n0_fft->execute(temp1.get(), temp2.get(), n0_context);
       if (result != FLAGFFT_SUCCESS) return result;
       return n2_real_fft->execute(temp2.get(), output, n2_context);
     }
     result = n0_fft->execute(fused_store ? temp2.get() : temp1.get(),
-                             fused_store ? temp1.get() : temp2.get(), n0_context);
+                             fused_store ? temp1.get() : temp2.get(),
+                             n0_context);
     if (result != FLAGFFT_SUCCESS) return result;
     return n2_real_fft->execute(fused_store ? temp1.get() : temp2.get(), output, n2_context);
   } catch (const std::exception &e) {
@@ -4804,22 +5120,21 @@ flagfftResult CompiledRaw3DRealLeafNode::execute(adaptor::DevicePtr input,
   }
 }
 
-CompiledRaw3DRealRTRTNode::CompiledRaw3DRealRTRTNode(
-    int64_t n0,
-    int64_t n1,
-    int64_t n2,
-    bool inverse,
-    std::shared_ptr<CompiledRawNode> n2_real_fft,
-    std::shared_ptr<CompiledRawNode> n1_fft,
-    std::shared_ptr<CompiledRawNode> n0_fft,
-    std::shared_ptr<JitKernel> perm_021,
-    std::shared_ptr<JitKernel> perm_210,
-    std::shared_ptr<JitKernel> perm_201,
-    DeviceAllocation temp1,
-    DeviceAllocation temp2,
-    std::vector<DeviceAllocation> npu_transpose_indices,
-    bool npu_fused_outer_stores,
-    bool npu_fused_small_final_store)
+CompiledRaw3DRealRTRTNode::CompiledRaw3DRealRTRTNode(int64_t n0,
+                                                     int64_t n1,
+                                                     int64_t n2,
+                                                     bool inverse,
+                                                     std::shared_ptr<CompiledRawNode> n2_real_fft,
+                                                     std::shared_ptr<CompiledRawNode> n1_fft,
+                                                     std::shared_ptr<CompiledRawNode> n0_fft,
+                                                     std::shared_ptr<JitKernel> perm_021,
+                                                     std::shared_ptr<JitKernel> perm_210,
+                                                     std::shared_ptr<JitKernel> perm_201,
+                                                     DeviceAllocation temp1,
+                                                     DeviceAllocation temp2,
+                                                     std::vector<DeviceAllocation> npu_transpose_indices,
+                                                     bool npu_fused_outer_stores,
+                                                     bool npu_fused_small_final_store)
     : n0(n0),
       n1(n1),
       n2(n2),
@@ -4840,16 +5155,15 @@ CompiledRaw3DRealRTRTNode::CompiledRaw3DRealRTRTNode(
 std::string CompiledRaw3DRealRTRTNode::describe() const {
   std::ostringstream oss;
   const bool triton_transpose = uses_npu_table_transpose({perm_021, perm_210, perm_201});
-  oss << "CompiledRaw3DRealRTRT(n0=" << n0 << ", n1=" << n1 << ", n2=" << n2
-      << ", inverse=" << inverse
+  oss << "CompiledRaw3DRealRTRT(n0=" << n0 << ", n1=" << n1 << ", n2=" << n2 << ", inverse=" << inverse
       << ", fused_first=" << (perm_021 == nullptr && npu_transpose_indices.empty())
       << ", fused_middle=" << (perm_210 == nullptr && npu_transpose_indices.empty())
       << ", fused_n0=" << (perm_201 == nullptr && npu_transpose_indices.empty())
       << ", npu_native_transpose=" << (!npu_transpose_indices.empty() && !triton_transpose)
       << ", npu_fused_outer_stores=" << npu_fused_outer_stores
       << ", npu_fused_small_final_store=" << npu_fused_small_final_store
-      << ", n2_real_fft=" << n2_real_fft->describe()
-      << ", n1_fft=" << n1_fft->describe() << ", n0_fft=" << n0_fft->describe() << ")";
+      << ", n2_real_fft=" << n2_real_fft->describe() << ", n1_fft=" << n1_fft->describe()
+      << ", n0_fft=" << n0_fft->describe() << ")";
   if (triton_transpose) oss << "[triton-transpose3d]";
   return oss.str();
 }
@@ -4874,8 +5188,8 @@ flagfftResult CompiledRaw3DRealRTRTNode::execute(adaptor::DevicePtr input,
     RawExecutionContext n0_context {n0_request, context.stream, batch * n1 * half};
     const bool has_perm_021 = perm_021 != nullptr || !npu_transpose_indices.empty();
     const bool has_perm_210 = perm_210 != nullptr || !npu_transpose_indices.empty();
-    const bool has_perm_201 = !npu_fused_small_final_store &&
-        (perm_201 != nullptr || !npu_transpose_indices.empty());
+    const bool has_perm_201 =
+        !npu_fused_small_final_store && (perm_201 != nullptr || !npu_transpose_indices.empty());
     auto permute = [&](const std::shared_ptr<JitKernel> &kernel,
                        adaptor::DevicePtr source,
                        adaptor::DevicePtr destination,
@@ -4885,15 +5199,23 @@ flagfftResult CompiledRaw3DRealRTRTNode::execute(adaptor::DevicePtr input,
                        int32_t axis0,
                        int32_t axis1,
                        int32_t axis2) {
-      return launch_perm3d_with_optional_npu_native(
-          kernel, npu_transpose_indices, context.stream, source, destination,
-          d0, d1, d2, axis0, axis1, axis2, batch,
-          complex_element_bytes(context.request.input_dtype));
+      return launch_perm3d_with_optional_npu_native(kernel,
+                                                    npu_transpose_indices,
+                                                    context.stream,
+                                                    source,
+                                                    destination,
+                                                    d0,
+                                                    d1,
+                                                    d2,
+                                                    axis0,
+                                                    axis1,
+                                                    axis2,
+                                                    batch,
+                                                    complex_element_bytes(context.request.input_dtype));
     };
 
     if (npu_fused_outer_stores) {
-      const int64_t batch_bytes = n0 * n1 * half *
-          complex_element_bytes(context.request.input_dtype);
+      const int64_t batch_bytes = n0 * n1 * half * complex_element_bytes(context.request.input_dtype);
       const int64_t n1_batch = n0 * half;
       const int64_t n0_batch = n1 * half;
       if (!inverse) {
@@ -4942,10 +5264,8 @@ flagfftResult CompiledRaw3DRealRTRTNode::execute(adaptor::DevicePtr input,
         result = permute(perm_210, temp1.get(), temp2.get(), n0, half, n1, 2, 1, 0);
         if (result != FLAGFFT_SUCCESS) return result;
       }
-      adaptor::DevicePtr n0_output = has_perm_201
-          ? (has_perm_210 ? temp1.get() : temp2.get()) : output;
-      result = n0_fft->execute(has_perm_210 ? temp2.get() : temp1.get(),
-                               n0_output, n0_context);
+      adaptor::DevicePtr n0_output = has_perm_201 ? (has_perm_210 ? temp1.get() : temp2.get()) : output;
+      result = n0_fft->execute(has_perm_210 ? temp2.get() : temp1.get(), n0_output, n0_context);
       if (result != FLAGFFT_SUCCESS) return result;
       if (has_perm_201) {
         result = permute(perm_201, n0_output, output, n1, half, n0, 2, 0, 1);

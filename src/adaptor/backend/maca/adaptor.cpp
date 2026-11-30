@@ -24,11 +24,11 @@
 namespace flagfft::adaptor {
 namespace {
 
-// C550 reports a 128 KiB opt-in value in mcDeviceProp_t, but the MACA
-// runtime rejects module launches that request more than 64 KiB of user
-// shared memory. Keep planning and code generation below the launchable
-// limit rather than the optimistic property value.
-constexpr int64_t kMacaMaxDynamicSharedMemoryBytes = 64 * 1024;
+  // C550 reports a 128 KiB opt-in value in mcDeviceProp_t, but the MACA
+  // runtime rejects module launches that request more than 64 KiB of user
+  // shared memory. Keep planning and code generation below the launchable
+  // limit rather than the optimistic property value.
+  constexpr int64_t kMacaMaxDynamicSharedMemoryBytes = 64 * 1024;
 
   void check(mcError_t result, const std::string &context) {
     if (result == mcSuccess) {
@@ -319,8 +319,8 @@ std::string device_architecture(int device_index) {
 int64_t max_dynamic_smem_bytes(int device_index) {
   mcDeviceProp_t properties {};
   check(mcGetDeviceProperties(&properties, device_index), "mcGetDeviceProperties");
-  const int64_t reported = static_cast<int64_t>(
-      std::max(properties.sharedMemPerBlock, properties.sharedMemPerBlockOptin));
+  const int64_t reported =
+      static_cast<int64_t>(std::max(properties.sharedMemPerBlock, properties.sharedMemPerBlockOptin));
   return std::min(reported, kMacaMaxDynamicSharedMemoryBytes);
 }
 

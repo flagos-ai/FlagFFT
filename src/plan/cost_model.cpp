@@ -131,8 +131,8 @@ double PlanBuilder::estimate_leaf_warm_cost(int64_t n, const std::vector<int64_t
   // Serialized hints use 32-thread units. The HCU emitter maps them onto
   // 64-lane physical waves; costing 64 cooperating lanes as two waves can
   // incorrectly favor a larger butterfly with fewer participating lanes.
-  const int64_t warps = context.hcu_physical_wave_cost
-                            ? std::max<int64_t>(1, (planner_warps + 1) / 2) : planner_warps;
+  const int64_t warps =
+      context.hcu_physical_wave_cost ? std::max<int64_t>(1, (planner_warps + 1) / 2) : planner_warps;
   double base = 0.0;
   for (int64_t stage_lane_count : stage_lanes) {
     base += static_cast<double>(n * warps) / static_cast<double>(stage_lane_count);
@@ -150,8 +150,8 @@ double PlanBuilder::estimate_leaf_warm_cost(int64_t n, const std::vector<int64_t
     // complex FFT through LDS. Express those bytes in 64-lane, 32-bit wave
     // transfers so the arithmetic-only score also accounts for extra stages.
     // This is a resource model, independent of the public shape and batch.
-    base += static_cast<double>(factors.size() - 1) * 4.0 *
-            static_cast<double>(n) * real_bytes / (64.0 * 4.0);
+    base +=
+        static_cast<double>(factors.size() - 1) * 4.0 * static_cast<double>(n) * real_bytes / (64.0 * 4.0);
   }
   const int64_t shared_bytes = 4 * ceil_power_of_two(n) * real_bytes;
   constexpr int64_t kFullResidencySharedBytes = 64 * 1024;
@@ -205,8 +205,8 @@ double PlanBuilder::rader_cost(int64_t n) {
     // Separate Rader boundaries gather and scatter through index tables.
     // Charge their loss of contiguous transfers using the same 128-byte I/O
     // budget as HCU's permuted stores. A fused leaf keeps its existing cost.
-    const bool wide = request_context().input_dtype == "complex128" ||
-                      request_context().input_dtype == "float64";
+    const bool wide =
+        request_context().input_dtype == "complex128" || request_context().input_dtype == "float64";
     const double elements_per_transfer = 128.0 / (wide ? 16.0 : 8.0);
     cost += 2.0 * static_cast<double>(conv_length) * (elements_per_transfer - 1.0);
   }

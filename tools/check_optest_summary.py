@@ -45,7 +45,9 @@ def check_summary(summary, expected_ops):
                 # SiP reference limits. A pytest setup error still fails CI.
                 acceptable = "SiP" in (result.get("reason") or "")
             if not acceptable or exit_code != 0:
-                errors.append(f"{op} {phase}: {status or 'missing'} (pytest exit {exit_code})")
+                errors.append(
+                    f"{op} {phase}: {status or 'missing'} (pytest exit {exit_code})"
+                )
     return errors
 
 
@@ -58,9 +60,11 @@ def main():
     with OPERATORS.open(encoding="utf-8") as stream:
         catalog = yaml.safe_load(stream)["ops"]
     if args.ops == "all":
-        expected = {op["id"] for op in catalog if any(
-            stage in op["stages"][-1] for stage in ("alpha", "beta", "stable")
-        )}
+        expected = {
+            op["id"]
+            for op in catalog
+            if any(stage in op["stages"][-1] for stage in ("alpha", "beta", "stable"))
+        }
     else:
         expected = _ids(args.ops)
     expected -= _ids(args.exclude_ops)

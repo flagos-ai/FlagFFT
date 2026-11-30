@@ -8,6 +8,7 @@ reuse the two-pass row/column execution node with fused twiddle and stores.
 import json
 import os
 from pathlib import Path
+
 from .artifacts import write_text_atomic
 
 FFT_HELPERS = """
@@ -121,11 +122,12 @@ def pack4(a,b,c,d,N:tl.constexpr):
 
 """
 
+
 def recursive_axis_body(length, columns, root="roots_ptr"):
     a = 16 if length == 256 else 64 if length == 2048 else 32
-    b, points = length//a, length*columns
-    wa_size=(a.bit_length()-1)//2*6*(points//4)
-    wb_size=(b.bit_length()-1)//2*6*(points//4)
+    b, points = length // a, length * columns
+    wa_size = (a.bit_length() - 1) // 2 * 6 * (points // 4)
+    wb_size = (b.bit_length() - 1) // 2 * 6 * (points // 4)
     return f"""    r,i=fft_axis_sliced(r,i,{root},{points},{a},{b*columns},{a.bit_length()-1})
     k=tl.arange(0,{points})
     cr=tl.load({root}+{wa_size+wb_size}+k)
@@ -137,22 +139,39 @@ def recursive_axis_body(length, columns, root="roots_ptr"):
 """
 
 
-def emit_structured(*, length, direction, out_dir, first=None, n1=0, n2=0, tile=8, recursive=False,global_inverse=False):
-    if direction not in ('forward','inverse'):
-        raise ValueError('Invalid FFT direction')
-    inverse=direction=='inverse'
-    if global_inverse and (not inverse or first is None or max(n1,n2)>=512):
-        raise ValueError('Global structured inverse requires bounded inverse two-pass axes')
-    dense_second=(first is not None and recursive and min(n1,n2)>=512
-                  and os.environ.get('FLAGFFT_NPU_FOURSTEP_DENSE_SECOND')=='1')
+def emit_structured(
+    *,
+    length,
+    direction,
+    out_dir,
+    first=None,
+    n1=0,
+    n2=0,
+    tile=8,
+    recursive=False,
+    global_inverse=False,
+):
+    if direction not in ("forward", "inverse"):
+        raise ValueError("Invalid FFT direction")
+    inverse = direction == "inverse"
+    if global_inverse and (not inverse or first is None or max(n1, n2) >= 512):
+        raise ValueError(
+            "Global structured inverse requires bounded inverse two-pass axes"
+        )
+    dense_second = (
+        first is not None
+        and recursive
+        and min(n1, n2) >= 512
+        and os.environ.get("FLAGFFT_NPU_FOURSTEP_DENSE_SECOND") == "1"
+    )
     if first is None:
-        if length not in (1024,2048):
-            raise ValueError('Fused structured leaf supports 1024/2048')
-        a,b=32,length//32
-        name=f'npu_structured_fused_n{length}_{direction}'
-        signature='*fp32:16,*fp32:16,*fp32:16,*fp32:16,*fp32:16,i32'
-        args=['in_ptr','out_ptr','wa','wb','cross','nbatch']
-        body=f"""@triton.jit
+        if length not in (1024, 2048):
+            raise ValueError("Fused structured leaf supports 1024/2048")
+        a, b = 32, length // 32
+        name = f"npu_structured_fused_n{length}_{direction}"
+        signature = "*fp32:16,*fp32:16,*fp32:16,*fp32:16,*fp32:16,i32"
+        args = ["in_ptr", "out_ptr", "wa", "wb", "cross", "nbatch"]
+        body = f"""@triton.jit
 def {name}(in_ptr,out_ptr,wa,wb,cross,nbatch):
     pid=tl.program_id(0)
     k=tl.arange(0,{length})
@@ -169,18 +188,27 @@ def {name}(in_ptr,out_ptr,wa,wb,cross,nbatch):
     out=tl.reshape(tl.join(r,i),({2*length},))
     tl.store(out_ptr+pid*{2*length}+tl.arange(0,{2*length}),out)
 """
-        kind='leaf'
+        kind = "leaf"
     else:
-        l,width=(n1,n2) if first else (n2,n1)
-        if (any(v < 16 or v > 2048 or v & (v-1) for v in (n1,n2))
-                or tile not in (1,2,4,8,16,32) or n1%tile or n2%tile
-                or l*tile > (4096 if recursive and l>=512 else 2048)):
-            raise ValueError('Tiled structured FFT exceeds the power-of-two axis resource bounds')
-        name=f'npu_structured_axis_{l}_{width}_c{tile}_{int(first)}_{direction}'
-        args=(['in_ptr','twiddle_ptr','out_ptr','roots_ptr','nbatch'] if first else
-              ['in_ptr','out_ptr','roots_ptr','nbatch'])
-        signature=','.join(['*fp32:16']*(len(args)-1)+['i32'])
-        body=f"""@triton.jit
+        l, width = (n1, n2) if first else (n2, n1)
+        if (
+            any(v < 16 or v > 2048 or v & (v - 1) for v in (n1, n2))
+            or tile not in (1, 2, 4, 8, 16, 32)
+            or n1 % tile
+            or n2 % tile
+            or l * tile > (4096 if recursive and l >= 512 else 2048)
+        ):
+            raise ValueError(
+                "Tiled structured FFT exceeds the power-of-two axis resource bounds"
+            )
+        name = f"npu_structured_axis_{l}_{width}_c{tile}_{int(first)}_{direction}"
+        args = (
+            ["in_ptr", "twiddle_ptr", "out_ptr", "roots_ptr", "nbatch"]
+            if first
+            else ["in_ptr", "out_ptr", "roots_ptr", "nbatch"]
+        )
+        signature = ",".join(["*fp32:16"] * (len(args) - 1) + ["i32"])
+        body = f"""@triton.jit
 def {name}({','.join(args)}):
     col=tl.program_id(0)*{tile}+tl.arange(0,{tile})
     batch=tl.program_id(1)
@@ -195,7 +223,7 @@ def {name}({','.join(args)}):
     r=tl.reshape(r,({l},{tile}));i=tl.reshape(i,({l},{tile}))
 """
         if first:
-            body+=f"""    tw=row[:,None]*{width}+col[None,:]
+            body += f"""    tw=row[:,None]*{width}+col[None,:]
     cr=tl.load(twiddle_ptr+tw);ci=tl.load(twiddle_ptr+{n1*n2}+tw)
     rr,ii=r*cr-i*ci,r*ci+i*cr
     rr=tl.reshape(tl.trans(rr),({l*tile},));ii=tl.reshape(tl.trans(ii),({l*tile},))
@@ -203,83 +231,108 @@ def {name}({','.join(args)}):
     dest=batch*{2*n1*n2}+col[:,None]*{2*l}+tl.arange(0,{2*l})[None,:]
 """
         else:
-            body+=f"""    raw=tl.reshape(tl.join(tl.reshape(r,({l*tile},)),tl.reshape(i,({l*tile},))),({l},{2*tile}))
+            body += f"""    raw=tl.reshape(tl.join(tl.reshape(r,({l*tile},)),tl.reshape(i,({l*tile},))),({l},{2*tile}))
     dest=offsets
 """
-        body+='    tl.store(out_ptr+dest,raw)\n'
+        body += "    tl.store(out_ptr+dest,raw)\n"
         if recursive and l >= 512:
             # Reuse the leaf's two-axis decomposition. Short stage slices
             # otherwise become many scalar UB copies at the end of a long FFT.
             a, b, points = 32, l // 32, l * tile
-            name += '_recursive'
-            body=f"""@triton.jit
+            name += "_recursive"
+            body = f"""@triton.jit
 def {name}({','.join(args)}):
     batch=tl.program_id(1)
     word=tl.program_id(0)*{2*tile}+tl.arange(0,{2*tile})[None,:]
     row=tl.arange(0,{l})[:,None]
 """
             if dense_second and not first:
-                body+=f"""    raw=tl.load(in_ptr+batch*{2*n1*n2}+tl.program_id(0)*{2*points}+tl.arange(0,{2*points}))
+                body += f"""    raw=tl.load(in_ptr+batch*{2*n1*n2}+tl.program_id(0)*{2*points}+tl.arange(0,{2*points}))
     r,i=tl.split(tl.reshape(raw,({points},2)))
     r=tl.reshape(tl.permute(tl.reshape(r,({tile},{l})),1,0),({points},))
     i=tl.reshape(tl.permute(tl.reshape(i,({tile},{l})),1,0),({points},))
 """
             else:
-                body+=f"""    raw=tl.load(in_ptr+batch*{2*n1*n2}+row*{2*width}+word)
+                body += f"""    raw=tl.load(in_ptr+batch*{2*n1*n2}+row*{2*width}+word)
     r,i=tl.split(tl.reshape(raw,({points},2)))
 """
-            body+=f"""    if {inverse}: i=-i
+            body += f"""    if {inverse}: i=-i
 """
-            body+=recursive_axis_body(l,tile)
+            body += recursive_axis_body(l, tile)
             # Bound the join's live storage and preserve affine rank-two DMA.
             chunk = min(512, points)
             for start in range(0, points, chunk):
                 rows = chunk // tile
-                body+=f"""    pr=al.extract_slice(r,[{start}],[{chunk}],[1])
+                body += f"""    pr=al.extract_slice(r,[{start}],[{chunk}],[1])
     pi=al.extract_slice(i,[{start}],[{chunk}],[1])
     if {inverse}: pi=-pi
     row=tl.arange(0,{rows})[:,None]+{start//tile}
 """
                 if first:
-                    body+=f"""    col=tl.program_id(0)*{tile}+tl.arange(0,{tile})[None,:]
+                    body += f"""    col=tl.program_id(0)*{tile}+tl.arange(0,{tile})[None,:]
     tw=row*{width}+col
     cr=tl.reshape(tl.load(twiddle_ptr+tw),({chunk},))
     ci=tl.reshape(tl.load(twiddle_ptr+{n1*n2}+tw),({chunk},))
     pr,pi=pr*cr-pi*ci,pr*ci+pi*cr
 """
                     if dense_second:
-                        body+=f"""    raw=tl.reshape(tl.join(pr,pi),({rows},{2*tile}))
+                        body += f"""    raw=tl.reshape(tl.join(pr,pi),({rows},{2*tile}))
     dest=batch*{2*n1*n2}+row*{2*width}+word
 """
                     else:
-                        body+=f"""    pr=tl.reshape(tl.trans(tl.reshape(pr,({rows},{tile}))),({chunk},))
+                        body += f"""    pr=tl.reshape(tl.trans(tl.reshape(pr,({rows},{tile}))),({chunk},))
     pi=tl.reshape(tl.trans(tl.reshape(pi,({rows},{tile}))),({chunk},))
     raw=tl.reshape(tl.join(pr,pi),({tile},{2*rows}))
     col=tl.program_id(0)*{tile}+tl.arange(0,{tile})[:,None]
     dest=batch*{2*n1*n2}+col*{2*l}+{2*start//tile}+tl.arange(0,{2*rows})[None,:]
 """
                 else:
-                    body+=f"""    raw=tl.reshape(tl.join(pr,pi),({rows},{2*tile}))
+                    body += f"""    raw=tl.reshape(tl.join(pr,pi),({rows},{2*tile}))
     dest=batch*{2*n1*n2}+row*{2*width}+word
 """
-                body+='    tl.store(out_ptr+dest,raw)\n'
-        kind='four_step_row' if first else 'four_step_col'
+                body += "    tl.store(out_ptr+dest,raw)\n"
+        kind = "four_step_row" if first else "four_step_col"
     if global_inverse:
-        parts=body.split('    if True: i=-i\n')
-        if len(parts)!=3:raise ValueError('Unexpected structured conjugation layout')
-        body=parts[0]+('    if True: i=-i\n' if first else '')+parts[1]+('' if first else '    if True: i=-i\n')+parts[2]
-        old_name=name;name+='_globalconj';body=body.replace('def '+old_name+'(','def '+name+'(')
+        parts = body.split("    if True: i=-i\n")
+        if len(parts) != 3:
+            raise ValueError("Unexpected structured conjugation layout")
+        body = (
+            parts[0]
+            + ("    if True: i=-i\n" if first else "")
+            + parts[1]
+            + ("" if first else "    if True: i=-i\n")
+            + parts[2]
+        )
+        old_name = name
+        name += "_globalconj"
+        body = body.replace("def " + old_name + "(", "def " + name + "(")
     if dense_second:
-        previous_name=name
-        name+='_dense_second'
-        body=body.replace(f'def {previous_name}(',f'def {name}(')
-    source=('import torch\nimport torch_npu\nimport triton\nimport triton.language as tl\n'
-            'import triton.language.extra.cann.extension as al\n\n'+FFT_HELPERS+body)
-    out_dir=Path(out_dir);out_dir.mkdir(parents=True,exist_ok=True)
-    path=out_dir/(name+'.py');write_text_atomic(path,source)
-    meta=dict(module_path=str(path),kernel_name=name,signature=signature,num_warps=4,
-        num_stages=1,batch_per_block=1,arg_names=args,kernel_type=kind,length=length,
-        inner_pack=tile if first is not None else 1,tle_fused_twiddle=first is not None,
-        dtype='complex64',direction=direction,dense_second=dense_second)
-    write_text_atomic(path.with_suffix('.json'),json.dumps(meta,sort_keys=True))
+        previous_name = name
+        name += "_dense_second"
+        body = body.replace(f"def {previous_name}(", f"def {name}(")
+    source = (
+        "import torch\nimport torch_npu\nimport triton\nimport triton.language as tl\n"
+        "import triton.language.extra.cann.extension as al\n\n" + FFT_HELPERS + body
+    )
+    out_dir = Path(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    path = out_dir / (name + ".py")
+    write_text_atomic(path, source)
+    meta = dict(
+        module_path=str(path),
+        kernel_name=name,
+        signature=signature,
+        num_warps=4,
+        num_stages=1,
+        batch_per_block=1,
+        arg_names=args,
+        kernel_type=kind,
+        length=length,
+        inner_pack=tile if first is not None else 1,
+        tle_fused_twiddle=first is not None,
+        dtype="complex64",
+        direction=direction,
+        dense_second=dense_second,
+    )
+    write_text_atomic(path.with_suffix(".json"), json.dumps(meta, sort_keys=True))
     return meta

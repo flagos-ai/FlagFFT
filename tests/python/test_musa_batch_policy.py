@@ -1,7 +1,6 @@
 from pathlib import Path
 
 import pytest
-
 from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
 from flagfft_codegen.kernels_common import (
     LeafPlan,
@@ -42,12 +41,14 @@ def test_musa_1d_batch_pack_is_scoped_resource_bounded_and_matches_metadata(
         assert contiguous_batch_pack_for(plan, real_boundary=True) == 1
         expected_c2r_pack = 4 if dtype == "complex128" else 1
         expected_r2c_pack = 2 if dtype == "complex128" else 1
-        assert contiguous_batch_pack_for(
-            plan, real_boundary=True, real_transform="c2r"
-        ) == expected_c2r_pack
-        assert contiguous_batch_pack_for(
-            plan, real_boundary=True, real_transform="r2c"
-        ) == expected_r2c_pack
+        assert (
+            contiguous_batch_pack_for(plan, real_boundary=True, real_transform="c2r")
+            == expected_c2r_pack
+        )
+        assert (
+            contiguous_batch_pack_for(plan, real_boundary=True, real_transform="r2c")
+            == expected_r2c_pack
+        )
 
         name, source = _build_leaf_kernel_source_for_io(plan, io_mode="contiguous")
         for kernel_type, expected in (
@@ -119,9 +120,7 @@ def test_musa_1d_batch_pack_is_scoped_resource_bounded_and_matches_metadata(
             )
         )
         try:
-            assert contiguous_batch_pack_for(plan) == (
-                2 if dtype == "complex64" else 1
-            )
+            assert contiguous_batch_pack_for(plan) == (2 if dtype == "complex64" else 1)
         finally:
             reset_profile(bounded_profile)
     finally:
@@ -152,8 +151,12 @@ def test_musa_1d_batch_pack_does_not_change_unscoped_leaves(monkeypatch):
 
 @pytest.mark.parametrize(
     "length,factors,lanes",
-    [(600, (3, 10, 20), 32), (512, (32, 16), 32),
-     (128, (8, 4, 4), 16), (64, (4, 4, 4), 16)],
+    [
+        (600, (3, 10, 20), 32),
+        (512, (32, 16), 32),
+        (128, (8, 4, 4), 16),
+        (64, (4, 4, 4), 16),
+    ],
 )
 def test_musa_1d_batch_warp_override_covers_short_fourstep_leaves(
     monkeypatch, length, factors, lanes
@@ -232,7 +235,9 @@ def test_musa_fourstep_inner_pack_override_is_bounded_and_scoped(monkeypatch, pa
         reset_profile(profile_token)
 
 
-def test_musa_fourstep_row_col_pack_overrides_can_be_screened_independently(monkeypatch):
+def test_musa_fourstep_row_col_pack_overrides_can_be_screened_independently(
+    monkeypatch,
+):
     monkeypatch.delenv("FLAGFFT_MUSA_1D_FOURSTEP_PACK", raising=False)
     monkeypatch.setenv("FLAGFFT_MUSA_1D_FOURSTEP_ROW_PACK", "1")
     monkeypatch.setenv("FLAGFFT_MUSA_1D_FOURSTEP_COL_PACK", "8")

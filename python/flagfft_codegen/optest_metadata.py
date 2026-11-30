@@ -55,7 +55,9 @@ __version__, vendor_name, device = _build_metadata()
 
 
 def main():
-    parser = argparse.ArgumentParser(description="Print the FlagFFT CMake backend for an OpTest vendor")
+    parser = argparse.ArgumentParser(
+        description="Print the FlagFFT CMake backend for an OpTest vendor"
+    )
     parser.add_argument("vendor", choices=BACKENDS)
     vendor = parser.parse_args().vendor
     print(BACKENDS[vendor][0])

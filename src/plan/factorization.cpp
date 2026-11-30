@@ -14,8 +14,8 @@
 
 #include "flagfft/core.hpp"
 
-#include <cstdlib>
 #include <charconv>
+#include <cstdlib>
 #include <sstream>
 
 namespace flagfft {
@@ -90,15 +90,15 @@ int64_t PlanBuilder::choose_lanes(int64_t n, const std::vector<int64_t> &factors
   for (std::size_t i = 1; i < factors.size(); ++i) {
     gcd_all = std::gcd(gcd_all, n / factors[i]);
   }
-  const bool ix_wide_4096 =
-      request_context_.has_value() && request_context_->device_type == "ix" &&
-      request_context_->batch == 1 && request_context_->input_dtype == "complex64" &&
-      request_context_->output_dtype == "complex64" && n == 4096;
+  const bool ix_wide_4096 = request_context_.has_value() && request_context_->device_type == "ix" &&
+                            request_context_->batch == 1 && request_context_->input_dtype == "complex64" &&
+                            request_context_->output_dtype == "complex64" && n == 4096;
   const char *cuda_wide = std::getenv("FLAGFFT_CUDA_WIDE_LEAF");
   const bool cuda_wide_leaf = request_context_.has_value() && request_context_->device_type == "cuda" &&
-      request_context_->device_arch == "sm_80" && request_context_->input_dtype == "complex64" &&
-      (n == 4096 || n == 8192) && cuda_wide && std::string(cuda_wide) == "1";
-  int64_t upper = std::min(gcd_all, (ix_wide_4096 || cuda_wide_leaf) ? int64_t{256} : kMaxLanes);
+                              request_context_->device_arch == "sm_80" &&
+                              request_context_->input_dtype == "complex64" && (n == 4096 || n == 8192) &&
+                              cuda_wide && std::string(cuda_wide) == "1";
+  int64_t upper = std::min(gcd_all, (ix_wide_4096 || cuda_wide_leaf) ? int64_t {256} : kMaxLanes);
   for (int64_t candidate = upper; candidate > 0; --candidate) {
     if (gcd_all % candidate == 0) {
       return candidate;
@@ -129,10 +129,9 @@ std::vector<int64_t> PlanBuilder::score_leaf_factorization(int64_t n, const std:
 
 std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
   const RequestContext &context = request_context();
-  if (context.hcu_fourstep_radix_cap && context.origin_rank == 1 &&
-      context.requested_n >= 65536 &&
-      (context.requested_n & (context.requested_n - 1)) == 0 &&
-      n >= 64 && n <= 4096 && n < context.requested_n && (n & (n - 1)) == 0) {
+  if (context.hcu_fourstep_radix_cap && context.origin_rank == 1 && context.requested_n >= 65536 &&
+      (context.requested_n & (context.requested_n - 1)) == 0 && n >= 64 && n <= 4096 &&
+      n < context.requested_n && (n & (n - 1)) == 0) {
     // Balance the exponent across bounded register butterflies. This fills
     // HCU's 64-lane waves without a large radix-32 per-thread live set or a
     // radix-2 tail. The root-size domain excludes prime convolution children.
@@ -146,8 +145,8 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
     }
     return factors;
   }
-  if (context.hcu_fourstep_radix_cap && context.origin_rank == 1 &&
-      context.requested_n >= 65536 && n >= 64 && n <= 4096 && n < context.requested_n &&
+  if (context.hcu_fourstep_radix_cap && context.origin_rank == 1 && context.requested_n >= 65536 && n >= 64 &&
+      n <= 4096 && n < context.requested_n &&
       factorize_supported_radices(context.requested_n).remainder == 1) {
     const int64_t cap = context.hcu_fourstep_radix_cap;
     std::vector<int64_t> best, best_score;
@@ -159,7 +158,8 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
             for (int64_t divisor = 2; divisor <= radix / divisor; ++divisor)
               if (radix % divisor == 0) return false;
             return true;
-          })) continue;
+          }))
+        continue;
       auto score = score_leaf_factorization(n, candidate);
       if (best.empty() || score > best_score) {
         best = candidate;
@@ -169,47 +169,48 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
     if (!best.empty()) return best;
   }
   const char *cuda_wide = std::getenv("FLAGFFT_CUDA_WIDE_LEAF");
-  if (context.device_type == "cuda" && context.device_arch == "sm_80" &&
-      context.input_dtype == "complex64" && cuda_wide && std::string(cuda_wide) == "1") {
+  if (context.device_type == "cuda" && context.device_arch == "sm_80" && context.input_dtype == "complex64" &&
+      cuda_wide && std::string(cuda_wide) == "1") {
     if (n == 4096) return {16, 16, 16};
     if (n == 8192) return {16, 16, 32};
   }
-  if (context.device_type == "ix" && context.device_arch == "71" &&
-      context.input_dtype == "complex64" && context.output_dtype == "complex64") {
+  if (context.device_type == "ix" && context.device_arch == "71" && context.input_dtype == "complex64" &&
+      context.output_dtype == "complex64") {
     if (const char *value = std::getenv("FLAGFFT_IX_LEAF_FACTORS")) {
       const std::string text(value);
       const auto fail = []() -> void {
-        throw std::runtime_error("FLAGFFT_IX_LEAF_FACTORS requires <length>:<supported radices separated by x>");
+        throw std::runtime_error(
+            "FLAGFFT_IX_LEAF_FACTORS requires <length>:<supported radices separated by x>");
       };
       const auto parse = [&](const std::string &token) {
-        int64_t parsed=0;
-        const auto result=std::from_chars(token.data(),token.data()+token.size(),parsed);
-        if (result.ec!=std::errc{} || result.ptr!=token.data()+token.size()) fail();
+        int64_t parsed = 0;
+        const auto result = std::from_chars(token.data(), token.data() + token.size(), parsed);
+        if (result.ec != std::errc {} || result.ptr != token.data() + token.size()) fail();
         return parsed;
       };
-      const auto colon=text.find(':');
-      if (colon==std::string::npos || text.find(':',colon+1)!=std::string::npos) fail();
-      const int64_t length=parse(text.substr(0,colon));
-      if (length<2 || length>4096) fail();
+      const auto colon = text.find(':');
+      if (colon == std::string::npos || text.find(':', colon + 1) != std::string::npos) fail();
+      const int64_t length = parse(text.substr(0, colon));
+      if (length < 2 || length > 4096) fail();
       std::vector<int64_t> factors;
-      int64_t product=1;
-      std::size_t start=colon+1;
-      while (start<=text.size()) {
-        auto end=text.find('x',start);
-        if (end==std::string::npos) end=text.size();
-        const auto radix=parse(text.substr(start,end-start));
-        if (!contains(kSupportedRadices,radix) || product>length/radix) fail();
-        product*=radix; factors.push_back(radix);
-        if (end==text.size()) break;
-        start=end+1;
+      int64_t product = 1;
+      std::size_t start = colon + 1;
+      while (start <= text.size()) {
+        auto end = text.find('x', start);
+        if (end == std::string::npos) end = text.size();
+        const auto radix = parse(text.substr(start, end - start));
+        if (!contains(kSupportedRadices, radix) || product > length / radix) fail();
+        product *= radix;
+        factors.push_back(radix);
+        if (end == text.size()) break;
+        start = end + 1;
       }
-      if (product!=length) fail();
-      if (length==n) return factors;
+      if (product != length) fail();
+      if (length == n) return factors;
     }
   }
-  if (context.device_type == "ix" && context.device_arch == "71" &&
-      context.input_dtype == "complex64" && context.output_dtype == "complex64" &&
-      n >= 64 && n <= 4096 && (n & (n - 1)) == 0) {
+  if (context.device_type == "ix" && context.device_arch == "71" && context.input_dtype == "complex64" &&
+      context.output_dtype == "complex64" && n >= 64 && n <= 4096 && (n & (n - 1)) == 0) {
     const char *small_radix = std::getenv("FLAGFFT_IX_RADIX8");
     if (small_radix && std::string(small_radix) != "0" && std::string(small_radix) != "1") {
       throw std::runtime_error("FLAGFFT_IX_RADIX8 must be 0 or 1");
@@ -219,14 +220,17 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
       // Keep a radix-2/4 tail rather than putting a large codelet in one lane.
       std::vector<int64_t> factors;
       int64_t remaining = n;
-      while (remaining >= 8) { factors.push_back(8); remaining /= 8; }
+      while (remaining >= 8) {
+        factors.push_back(8);
+        remaining /= 8;
+      }
       if (remaining > 1) factors.push_back(remaining);
       return factors;
     }
   }
-  if (context.device_type == "ix" && context.device_arch == "71" &&
-      context.input_dtype == "complex64" && context.output_dtype == "complex64" &&
-      context.ix_fourstep_preset == 11 && n == 1024 && context.requested_n == n) {
+  if (context.device_type == "ix" && context.device_arch == "71" && context.input_dtype == "complex64" &&
+      context.output_dtype == "complex64" && context.ix_fourstep_preset == 11 && n == 1024 &&
+      context.requested_n == n) {
     return {16, 8, 8};
   }
   if (context.device_type == "hcu" && context.origin_rank == 3 && n == 256) {
@@ -252,23 +256,23 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
       if (choice == "16,8") return {16, 8};
       if (choice == "8,16") return {8, 16};
       if (choice != "auto") {
-        throw std::runtime_error("FLAGFFT_HCU_3D_128_FACTORS must be auto, 4,4,8, 4,8,4, 8,8,2, 16,8 or 8,16");
+        throw std::runtime_error(
+            "FLAGFFT_HCU_3D_128_FACTORS must be auto, 4,4,8, 4,8,4, 8,8,2, 16,8 or 8,16");
       }
     }
   }
   if (context.device_type == "hcu" && context.origin_rank == 3 && n == 2048) {
-    const bool c2r_fp64 = (context.origin_real_transform_kind == "c2r" ||
-                           context.origin_real_transform_kind == "z2d") &&
-                          context.input_dtype == "complex128" && context.requested_n == n;
-    const bool r2c_fp64 = (context.origin_real_transform_kind == "r2c" ||
-                           context.origin_real_transform_kind == "d2z") &&
-                          context.input_dtype == "complex128" && context.requested_n == n;
+    const bool c2r_fp64 =
+        (context.origin_real_transform_kind == "c2r" || context.origin_real_transform_kind == "z2d") &&
+        context.input_dtype == "complex128" && context.requested_n == n;
+    const bool r2c_fp64 =
+        (context.origin_real_transform_kind == "r2c" || context.origin_real_transform_kind == "d2z") &&
+        context.input_dtype == "complex128" && context.requested_n == n;
     const char *c2r_fp64_override =
         c2r_fp64 ? performance_env("FLAGFFT_HCU_3D_C2R_FP64_2048_FACTORS") : nullptr;
     const char *r2c_fp64_override =
         r2c_fp64 ? performance_env("FLAGFFT_HCU_3D_R2C_FP64_2048_FACTORS") : nullptr;
-    const char *fp64_override =
-        r2c_fp64_override != nullptr ? r2c_fp64_override : c2r_fp64_override;
+    const char *fp64_override = r2c_fp64_override != nullptr ? r2c_fp64_override : c2r_fp64_override;
     const char *override_value =
         fp64_override != nullptr ? fp64_override : performance_env("FLAGFFT_HCU_3D_2048_FACTORS");
     if (c2r_fp64_override != nullptr && std::string(c2r_fp64_override) != "auto" &&
@@ -287,20 +291,17 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
     // axis. A global override also changes Bluestein's internal 2048 FFT for
     // n=997, where this factor order fails accuracy checks. An explicit "auto"
     // override retains the planner's previous choice.
-    const std::string choice = override_value == nullptr
-                                   ? ((c2r_fp64 || r2c_fp64) ? "8,16,16" : "auto")
-                                   : override_value;
+    const std::string choice =
+        override_value == nullptr ? ((c2r_fp64 || r2c_fp64) ? "8,16,16" : "auto") : override_value;
     if (choice == "8,16,16") return {8, 16, 16};
     if (choice == "16,8,16") return {16, 8, 16};
-    if (choice == "auto" &&
-        (context.real_transform_kind == "r2c" || context.real_transform_kind == "c2r")) {
+    if (choice == "auto" && (context.real_transform_kind == "r2c" || context.real_transform_kind == "c2r")) {
       // This order improves the measured HCU long-axis single real paths and
       // does not perturb C2C's default order.
       return {8, 16, 16};
     }
     if (choice != "auto" && choice != "16,16,8") {
-      throw std::runtime_error(
-          "FLAGFFT_HCU_3D_2048_FACTORS must be auto, 16,16,8, 8,16,16 or 16,8,16");
+      throw std::runtime_error("FLAGFFT_HCU_3D_2048_FACTORS must be auto, 16,16,8, 8,16,16 or 16,8,16");
     }
   }
   if (context.maca_3d_c2c32_single_cube && n == 32) {
@@ -324,19 +325,18 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
     }
   }
   // Use two short codelets for 32^3 axes instead of five radix-two stages.
-  if ((context.device_type == "musa" || context.device_type == "hcu") &&
-      context.origin_rank == 3 && n == 32) {
+  if ((context.device_type == "musa" || context.device_type == "hcu") && context.origin_rank == 3 &&
+      n == 32) {
     return {4, 8};
   }
   const char *ix_3d_32_factors = std::getenv("FLAGFFT_IX_3D_32_FACTORS");
-  if (context.device_type == "ix" && context.device_arch == "71" &&
-      context.origin_rank == 3 && context.input_dtype == "complex64" &&
-      n == 32 && (ix_3d_32_factors == nullptr ||
-                  std::string(ix_3d_32_factors) == "1")) {
+  if (context.device_type == "ix" && context.device_arch == "71" && context.origin_rank == 3 &&
+      context.input_dtype == "complex64" && n == 32 &&
+      (ix_3d_32_factors == nullptr || std::string(ix_3d_32_factors) == "1")) {
     return {4, 8};
   }
-  if (context.device_type == "ix" && context.device_arch == "71" &&
-      context.origin_rank == 3 && context.input_dtype == "complex64") {
+  if (context.device_type == "ix" && context.device_arch == "71" && context.origin_rank == 3 &&
+      context.input_dtype == "complex64") {
     if (n == 64) {
       const char *value = std::getenv("FLAGFFT_IX_3D_64_FACTORS");
       if (value != nullptr && std::string(value) == "8x8") return {8, 8};
@@ -357,16 +357,13 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
     }
   }
   const bool ix_fp32_real_batch =
-      context.device_type == "ix" && context.device_arch == "71" &&
-      context.origin_rank <= 1 && context.requested_n == n &&
-      context.batch == 64 && context.input_dtype == "complex64" &&
+      context.device_type == "ix" && context.device_arch == "71" && context.origin_rank <= 1 &&
+      context.requested_n == n && context.batch == 64 && context.input_dtype == "complex64" &&
       context.output_dtype == "complex64" &&
-      (context.real_transform_kind == "r2c" ||
-       context.real_transform_kind == "c2r");
+      (context.real_transform_kind == "r2c" || context.real_transform_kind == "c2r");
   if (ix_fp32_real_batch && n == 1024) return {8, 4, 8, 4};
   if (ix_fp32_real_batch && n == 2048) return {16, 8, 16};
-  if (context.ix_ct_batch && context.requested_n == n && n == 2048 &&
-      context.real_transform_kind.empty()) {
+  if (context.ix_ct_batch && context.requested_n == n && n == 2048 && context.real_transform_kind.empty()) {
     // At batch 64, moving the radix-8 stage to the middle lowers both C2C
     // directions by about 14% on BI-V150 with the portable exchange.
     return {16, 8, 16};
@@ -377,8 +374,7 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
     // batch leaf on V150. The code generator separately selects tensor exchange.
     return {8, 8, 4, 4};
   }
-  if (context.device_type == "hcu" &&
-      (context.origin_rank <= 1 || context.origin_rank == 3) &&
+  if (context.device_type == "hcu" && (context.origin_rank <= 1 || context.origin_rank == 3) &&
       context.requested_n == n && n == 16) {
     if (context.origin_rank == 3) {
       if (const char *override_value = performance_env("FLAGFFT_HCU_3D_16_FACTORS")) {
@@ -390,7 +386,8 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
         if (choice == "2,8") return {2, 8};
         if (choice == "8,2") return {8, 2};
         if (choice != "16") {
-          throw std::runtime_error("FLAGFFT_HCU_3D_16_FACTORS must be 16, 4,4, 2,2,2,2, 4,2,2, 2,2,4, 2,8 or 8,2");
+          throw std::runtime_error(
+              "FLAGFFT_HCU_3D_16_FACTORS must be 16, 4,4, 2,2,2,2, 4,2,2, 2,2,4, 2,8 or 8,2");
         }
       } else if (context.batch >= 10000) {
         // Long-axis 3D plans run enough short outer FFTs to amortize the
@@ -401,14 +398,13 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
     // The direct radix-16 codelet avoids a shared-memory round trip.
     return {16};
   }
-  if (context.device_type == "hcu" && context.origin_rank <= 1 &&
-      context.requested_n == n && n == 1024 && context.batch == 64) {
+  if (context.device_type == "hcu" && context.origin_rank <= 1 && context.requested_n == n && n == 1024 &&
+      context.batch == 64) {
     // Two radix-32 stages underuse BW1000's 64-lane wavefront for batch=64.
     return {16, 8, 8};
   }
-  if (context.device_type == "ix" && context.device_arch == "71" &&
-      context.input_dtype == "complex64" && context.output_dtype == "complex64" &&
-      n >= 64 && n <= 4096 && (n & (n - 1)) == 0) {
+  if (context.device_type == "ix" && context.device_arch == "71" && context.input_dtype == "complex64" &&
+      context.output_dtype == "complex64" && n >= 64 && n <= 4096 && (n & (n - 1)) == 0) {
     const char *setting = std::getenv("FLAGFFT_IX_BALANCED_RADICES");
     if (setting && std::string(setting) != "0" && std::string(setting) != "1") {
       throw std::runtime_error("FLAGFFT_IX_BALANCED_RADICES must be 0 or 1");
@@ -424,7 +420,8 @@ std::vector<int64_t> PlanBuilder::select_leaf_factors(int64_t n) {
       for (const auto &candidate : enumerate_supported_factorizations(n)) {
         if (!std::all_of(candidate.begin(), candidate.end(), [](int64_t radix) {
               return radix == 8 || radix == 16;
-            })) continue;
+            }))
+          continue;
         auto score = score_leaf_factorization(n, candidate);
         if (best.empty() || score > best_score) {
           best = candidate;
@@ -519,7 +516,8 @@ bool PlanBuilder::should_use_leaf(int64_t n, const std::vector<int64_t> &factors
   auto smem_bytes = leaf_smem_bytes(n, factors, context.input_dtype);
   const char *cuda_wide = std::getenv("FLAGFFT_CUDA_WIDE_LEAF");
   const bool cuda_large_leaf = context.device_type == "cuda" && context.device_arch == "sm_80" &&
-      context.input_dtype == "complex64" && n == 8192 && cuda_wide && std::string(cuda_wide) == "1";
+                               context.input_dtype == "complex64" && n == 8192 && cuda_wide &&
+                               std::string(cuda_wide) == "1";
   return (n <= kLeafMaxN || cuda_large_leaf) && smem_bytes.has_value() &&
          *smem_bytes <= context.max_dynamic_smem_bytes;
 }
@@ -533,12 +531,10 @@ PlanNodePtr PlanBuilder::make_leaf_plan(int64_t n, const std::vector<int64_t> &f
         "inputs");
   }
   int64_t lanes = choose_lanes(n, factors);
-  if (context.device_type == "ix" && context.device_arch == "71" &&
-      context.input_dtype == "complex64" && n >= 64 && n <= 4096 &&
-      std::getenv("FLAGFFT_IX_RADIX8") && std::string(std::getenv("FLAGFFT_IX_RADIX8")) == "1" &&
-      !factors.empty() && std::all_of(factors.begin(), factors.end(), [](int64_t r) {
-        return r == 2 || r == 4 || r == 8;
-      })) {
+  if (context.device_type == "ix" && context.device_arch == "71" && context.input_dtype == "complex64" &&
+      n >= 64 && n <= 4096 && std::getenv("FLAGFFT_IX_RADIX8") &&
+      std::string(std::getenv("FLAGFFT_IX_RADIX8")) == "1" && !factors.empty() &&
+      std::all_of(factors.begin(), factors.end(), [](int64_t r) { return r == 2 || r == 4 || r == 8; })) {
     lanes = n / *std::max_element(factors.begin(), factors.end());
   }
   int64_t execution_lanes = lanes;

@@ -1,10 +1,8 @@
 from pathlib import Path
 
 import pytest
-
 from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
-from flagfft_codegen.kernels_common import LeafPlan
-from flagfft_codegen.kernels_common import permuted_store_batch_pack_for
+from flagfft_codegen.kernels_common import LeafPlan, permuted_store_batch_pack_for
 from flagfft_codegen.kernels_leaf import _build_leaf_kernel_source_for_io
 from flagfft_codegen.metadata import _metadata
 
@@ -54,8 +52,10 @@ def test_hcu_permuted_store_grid_matches_generated_batch_pack(monkeypatch, pack)
 @pytest.mark.parametrize("dtype, expected_pack", (("complex64", 4), ("complex128", 2)))
 @pytest.mark.parametrize(
     "io_mode,kernel_type",
-    (("permuted_store", "leaf_permuted_store"),
-     ("strided_permuted_store", "leaf_strided_permuted_store")),
+    (
+        ("permuted_store", "leaf_permuted_store"),
+        ("strided_permuted_store", "leaf_strided_permuted_store"),
+    ),
 )
 def test_musa_permuted_store_launch_pack_matches_generated_batch_pack(
     monkeypatch, dtype, expected_pack, io_mode, kernel_type
@@ -183,24 +183,38 @@ def test_hcu_middle_warp_override_is_scoped_to_inner_permuted_store(monkeypatch)
         reset_profile(token)
 
 
-@pytest.mark.parametrize("dtype, requested, expected", [
-    ("complex64", "16", 16),
-    ("complex128", "8", 8),
-])
-def test_hcu_permuted_store_full_shared_memory_pack(monkeypatch, dtype, requested, expected):
+@pytest.mark.parametrize(
+    "dtype, requested, expected",
+    [
+        ("complex64", "16", 16),
+        ("complex128", "8", 8),
+    ],
+)
+def test_hcu_permuted_store_full_shared_memory_pack(
+    monkeypatch, dtype, requested, expected
+):
     monkeypatch.setenv("FLAGFFT_HCU_3D_PACK", requested)
     monkeypatch.setenv("FLAGFFT_HCU_3D_FULL_SMEM", "1")
     token = set_profile(
         BackendProfile(
-            backend="hcu", device_arch="gfx936", warp_size=64,
-            max_threads_per_block=1024, max_dynamic_shared_memory=65536,
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_threads_per_block=1024,
+            max_dynamic_shared_memory=65536,
             policy="native",
         )
     )
     try:
         plan = LeafPlan(
-            length=256, factors=(16, 16), remainder=1, lanes=16,
-            num_warps=1, generic_radices=(), smem_size=256, dtype=dtype,
+            length=256,
+            factors=(16, 16),
+            remainder=1,
+            lanes=16,
+            num_warps=1,
+            generic_radices=(),
+            smem_size=256,
+            dtype=dtype,
         )
         assert permuted_store_batch_pack_for(plan) == expected
     finally:
@@ -212,15 +226,23 @@ def test_hcu_full_shared_memory_pack_keeps_three_stage_budget(monkeypatch):
     monkeypatch.setenv("FLAGFFT_HCU_3D_FULL_SMEM", "1")
     token = set_profile(
         BackendProfile(
-            backend="hcu", device_arch="gfx936", warp_size=64,
-            max_threads_per_block=1024, max_dynamic_shared_memory=65536,
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_threads_per_block=1024,
+            max_dynamic_shared_memory=65536,
             policy="native",
         )
     )
     try:
         plan = LeafPlan(
-            length=128, factors=(8, 4, 4), remainder=1, lanes=16,
-            num_warps=1, generic_radices=(), smem_size=128,
+            length=128,
+            factors=(8, 4, 4),
+            remainder=1,
+            lanes=16,
+            num_warps=1,
+            generic_radices=(),
+            smem_size=128,
         )
         assert permuted_store_batch_pack_for(plan) == 16
     finally:
@@ -230,23 +252,42 @@ def test_hcu_full_shared_memory_pack_keeps_three_stage_budget(monkeypatch):
 def test_hcu_r2c_permuted_store_writes_compact_transposed_rows(monkeypatch):
     token = set_profile(
         BackendProfile(
-            backend="hcu", device_arch="gfx936", warp_size=64,
-            max_threads_per_block=1024, max_dynamic_shared_memory=65536,
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_threads_per_block=1024,
+            max_dynamic_shared_memory=65536,
             policy="native",
         )
     )
     try:
         plan = LeafPlan(
-            length=256, factors=(16, 16), remainder=1, lanes=16,
-            num_warps=1, generic_radices=(), smem_size=256,
+            length=256,
+            factors=(16, 16),
+            remainder=1,
+            lanes=16,
+            num_warps=1,
+            generic_radices=(),
+            smem_size=256,
         )
         kernel_name, source = _build_leaf_kernel_source_for_io(
             plan, io_mode="permuted_r2c"
         )
         metadata = _metadata(
-            module_path=Path("generated.py"), kernel_name=kernel_name,
-            arg_names=["in_ptr", "out_ptr", "input_distance", "output_distance", "perm_span", "nbatch"],
-            plan=plan, kernel_type="leaf_r2c_permuted_store", n1=0, n2=0,
+            module_path=Path("generated.py"),
+            kernel_name=kernel_name,
+            arg_names=[
+                "in_ptr",
+                "out_ptr",
+                "input_distance",
+                "output_distance",
+                "perm_span",
+                "nbatch",
+            ],
+            plan=plan,
+            kernel_type="leaf_r2c_permuted_store",
+            n1=0,
+            n2=0,
             dtype="complex64",
         )
         compile(source, "<r2c_permuted_store>", "exec")
@@ -261,15 +302,23 @@ def test_hcu_r2c_permuted_store_writes_compact_transposed_rows(monkeypatch):
 def test_hcu_r2c_permuted_store_does_not_emit_unused_output_distance(monkeypatch):
     token = set_profile(
         BackendProfile(
-            backend="hcu", device_arch="gfx936", warp_size=64,
-            max_threads_per_block=1024, max_dynamic_shared_memory=65536,
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_threads_per_block=1024,
+            max_dynamic_shared_memory=65536,
             policy="native",
         )
     )
     try:
         plan = LeafPlan(
-            length=256, factors=(16, 16), remainder=1, lanes=16,
-            num_warps=1, generic_radices=(), smem_size=256,
+            length=256,
+            factors=(16, 16),
+            remainder=1,
+            lanes=16,
+            num_warps=1,
+            generic_radices=(),
+            smem_size=256,
         )
         _kernel_name, source = _build_leaf_kernel_source_for_io(
             plan, io_mode="permuted_store_r2c"
@@ -285,23 +334,42 @@ def test_hcu_r2c_permuted_store_uses_first_axis_pack_override(monkeypatch):
     monkeypatch.setenv("FLAGFFT_HCU_3D_FIRST_PACK", "8")
     token = set_profile(
         BackendProfile(
-            backend="hcu", device_arch="gfx936", warp_size=64,
-            max_threads_per_block=1024, max_dynamic_shared_memory=65536,
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_threads_per_block=1024,
+            max_dynamic_shared_memory=65536,
             policy="native",
         )
     )
     try:
         plan = LeafPlan(
-            length=256, factors=(16, 16), remainder=1, lanes=16,
-            num_warps=1, generic_radices=(), smem_size=256,
+            length=256,
+            factors=(16, 16),
+            remainder=1,
+            lanes=16,
+            num_warps=1,
+            generic_radices=(),
+            smem_size=256,
         )
         kernel_name, source = _build_leaf_kernel_source_for_io(
             plan, io_mode="permuted_r2c", perm_form="outer_first"
         )
         metadata = _metadata(
-            module_path=Path("generated.py"), kernel_name=kernel_name,
-            arg_names=["in_ptr", "out_ptr", "input_distance", "output_distance", "perm_span", "nbatch"],
-            plan=plan, kernel_type="leaf_r2c_permuted_store", n1=0, n2=0,
+            module_path=Path("generated.py"),
+            kernel_name=kernel_name,
+            arg_names=[
+                "in_ptr",
+                "out_ptr",
+                "input_distance",
+                "output_distance",
+                "perm_span",
+                "nbatch",
+            ],
+            plan=plan,
+            kernel_type="leaf_r2c_permuted_store",
+            n1=0,
+            n2=0,
             dtype="complex64",
         )
         compile(source, "<r2c_first_axis_pack>", "exec")
@@ -316,23 +384,35 @@ def test_hcu_strided_permuted_store_uses_middle_axis_pack_override(monkeypatch):
     monkeypatch.setenv("FLAGFFT_HCU_3D_MIDDLE_PACK", "8")
     token = set_profile(
         BackendProfile(
-            backend="hcu", device_arch="gfx936", warp_size=64,
-            max_threads_per_block=1024, max_dynamic_shared_memory=65536,
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_threads_per_block=1024,
+            max_dynamic_shared_memory=65536,
             policy="native",
         )
     )
     try:
         plan = LeafPlan(
-            length=256, factors=(16, 16), remainder=1, lanes=16,
-            num_warps=1, generic_radices=(), smem_size=256,
+            length=256,
+            factors=(16, 16),
+            remainder=1,
+            lanes=16,
+            num_warps=1,
+            generic_radices=(),
+            smem_size=256,
         )
         kernel_name, source = _build_leaf_kernel_source_for_io(
             plan, io_mode="strided_permuted_store", perm_form="inner_middle"
         )
         metadata = _metadata(
-            module_path=Path("generated.py"), kernel_name=kernel_name,
+            module_path=Path("generated.py"),
+            kernel_name=kernel_name,
             arg_names=["in_ptr", "out_ptr", "outer_stride", "perm_span", "nbatch"],
-            plan=plan, kernel_type="leaf_strided_permuted_store", n1=0, n2=0,
+            plan=plan,
+            kernel_type="leaf_strided_permuted_store",
+            n1=0,
+            n2=0,
             dtype="complex64",
         )
         compile(source, "<strided_middle_axis_pack>", "exec")
@@ -385,8 +465,12 @@ def test_hcu_f64_permuted_store_auto_swizzles_large_power_of_two_leaves(
         reset_profile(token)
 
 
-@pytest.mark.parametrize("override,dtype,expected", (("0", "complex128", False), ("1", "complex64", True)))
-def test_hcu_smem_swizzle_override_wins_over_auto(monkeypatch, override, dtype, expected):
+@pytest.mark.parametrize(
+    "override,dtype,expected", (("0", "complex128", False), ("1", "complex64", True))
+)
+def test_hcu_smem_swizzle_override_wins_over_auto(
+    monkeypatch, override, dtype, expected
+):
     monkeypatch.setenv("FLAGFFT_HCU_3D_SMEM_SWIZZLE", override)
     token = set_profile(
         BackendProfile(
@@ -468,23 +552,36 @@ def test_hcu_2048_middle_leaf_grid_matches_batch_pack(monkeypatch, pack):
     monkeypatch.setenv("FLAGFFT_HCU_3D_MIDDLE_BATCH_PACK", str(pack))
     token = set_profile(
         BackendProfile(
-            backend="hcu", device_arch="gfx936", warp_size=64,
-            max_threads_per_block=1024, max_dynamic_shared_memory=65536,
+            backend="hcu",
+            device_arch="gfx936",
+            warp_size=64,
+            max_threads_per_block=1024,
+            max_dynamic_shared_memory=65536,
             policy="native",
         )
     )
     try:
         plan = LeafPlan(
-            length=2048, factors=(16, 16, 8), remainder=1, lanes=128,
-            num_warps=8, generic_radices=(), smem_size=2048,
+            length=2048,
+            factors=(16, 16, 8),
+            remainder=1,
+            lanes=128,
+            num_warps=8,
+            generic_radices=(),
+            smem_size=2048,
         )
         kernel_name, source = _build_leaf_kernel_source_for_io(
             plan, io_mode="contiguous"
         )
         metadata = _metadata(
-            module_path=Path("generated.py"), kernel_name=kernel_name,
-            arg_names=["in_ptr", "out_ptr", "nbatch"], plan=plan,
-            kernel_type="leaf", n1=0, n2=0, dtype="complex64",
+            module_path=Path("generated.py"),
+            kernel_name=kernel_name,
+            arg_names=["in_ptr", "out_ptr", "nbatch"],
+            plan=plan,
+            kernel_type="leaf",
+            n1=0,
+            n2=0,
+            dtype="complex64",
         )
         assert metadata["batch_per_block"] == pack
         assert f"batch_id = pid * {pack}" in source

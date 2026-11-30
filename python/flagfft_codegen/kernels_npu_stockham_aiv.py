@@ -30,8 +30,9 @@ TILE = 128
 ROOT_STRIDE = 24
 
 
-def build_npu_stockham_aiv_source(*, length: int, radix: int, span: int,
-                                  tile: int = TILE) -> tuple[str, str]:
+def build_npu_stockham_aiv_source(
+    *, length: int, radix: int, span: int, tile: int = TILE
+) -> tuple[str, str]:
     if tile != TILE:
         raise ValueError("AIV Stockham requires a 128-lane tile")
     if length <= 0 or radix < 2 or length % radix:
@@ -75,7 +76,7 @@ def build_npu_stockham_aiv_source(*, length: int, radix: int, span: int,
         tw_offset = f"(digit * {2 * tw_stride} + j_start * 2)"
     tw_condition = "digit != 0" if span > 1 else "False"
 
-    source = f'''@triton.jit
+    source = f"""@triton.jit
 def {name}(in_ptr, out_ptr, twiddle_ptr, roots_ptr, store_ptr, nbatch):
     pid = tl.program_id(0).to(tl.int64)
     local = tl.arange(0, {tile})
@@ -113,7 +114,7 @@ def {name}(in_ptr, out_ptr, twiddle_ptr, roots_ptr, store_ptr, nbatch):
     output_base = (batch_index * {2 * length} + {radix} * k_start * 2
                    - {radix - 1} * j_start * 2)
     tl.store(out_ptr + output_base + tl.arange(0, {2 * radix * tile}), result)
-'''
+"""
     return name, source
 
 
@@ -125,13 +126,21 @@ def aiv_tiles(*, length: int, radix: int, span: int, tile: int = TILE) -> int:
     return (ndiv // span) * (span // tile)
 
 
-def emit_npu_stockham_aiv(*, length: int, radix: int, span: int,
-                          direction: str, dtype: str, out_dir: Path,
-                          tile: int = TILE) -> dict:
+def emit_npu_stockham_aiv(
+    *,
+    length: int,
+    radix: int,
+    span: int,
+    direction: str,
+    dtype: str,
+    out_dir: Path,
+    tile: int = TILE,
+) -> dict:
     if dtype != "complex64":
         raise ValueError("AIV Stockham requires complex64")
     name, source = build_npu_stockham_aiv_source(
-        length=length, radix=radix, span=span, tile=tile)
+        length=length, radix=radix, span=span, tile=tile
+    )
     out_dir.mkdir(parents=True, exist_ok=True)
     module_path = out_dir / f"{name}.py"
     write_text_atomic(module_path, _module_source(source))
@@ -153,5 +162,7 @@ def emit_npu_stockham_aiv(*, length: int, radix: int, span: int,
         "span": span,
         "tile": tile,
     }
-    write_text_atomic(module_path.with_suffix(".json"), json.dumps(metadata, sort_keys=True))
+    write_text_atomic(
+        module_path.with_suffix(".json"), json.dumps(metadata, sort_keys=True)
+    )
     return metadata

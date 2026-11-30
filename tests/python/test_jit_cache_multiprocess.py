@@ -20,10 +20,27 @@ def test_native_jit_cache_shared_by_processes():
     def run(request):
         shape, direction = request
         completed = subprocess.run(
-            [str(cli), "bench", "--rank", "1", "--shape", shape,
-             "--api", "c2c", "--direction", direction,
-             "--warmup", "1", "--iters", "1", "--json"],
-            capture_output=True, text=True, timeout=180, check=False,
+            [
+                str(cli),
+                "bench",
+                "--rank",
+                "1",
+                "--shape",
+                shape,
+                "--api",
+                "c2c",
+                "--direction",
+                direction,
+                "--warmup",
+                "1",
+                "--iters",
+                "1",
+                "--json",
+            ],
+            capture_output=True,
+            text=True,
+            timeout=180,
+            check=False,
         )
         assert completed.returncode == 0, completed.stderr
         assert json.loads(completed.stdout)["status"] == "passed"

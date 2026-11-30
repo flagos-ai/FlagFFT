@@ -13,7 +13,6 @@
 
 from textwrap import dedent
 
-
 # The current NPU build targets Ascend910B4. Bound independent programs to its
 # vector-core wave and reuse the byte-offset table across grid-stride tiles.
 # This resource policy applies to every eligible matrix and batch.
@@ -24,14 +23,19 @@ def build_npu_table_transpose2d_source(
     rows: int, cols: int, tile: int, programs: int = NPU_TRANSPOSE_PROGRAM_BUDGET
 ) -> tuple[str, str, list[str], int]:
     if rows <= 0 or cols <= 0 or tile not in (16, 32, 64) or programs <= 0:
-        raise ValueError("NPU transpose needs positive dimensions/programs and tile 16, 32 or 64")
+        raise ValueError(
+            "NPU transpose needs positive dimensions/programs and tile 16, 32 or 64"
+        )
     row_tiles = (rows + tile - 1) // tile
     col_tiles = (cols + tile - 1) // tile
     tiles = row_tiles * col_tiles
-    coordinate_type = "int32" if 2 * (rows + tile) * (cols + tile) < 2**31 else "int64"
+    coordinate_type = (
+        "int32" if 2 * (rows + tile) * (cols + tile) < 2**31 else "int64"
+    )
     tile_type = "int32" if tiles < 2**31 else "int64"
     name = f"npu_table_transpose2d_n{rows}_{cols}_t{tile}_p{programs}"
-    source = dedent(f"""
+    source = dedent(
+        f"""
         @triton.jit
         def {name}(in_ptr, out_ptr, idx_ptr, nbatch):
             pid = tl.program_id(0).to(tl.{tile_type})
@@ -57,5 +61,11 @@ def build_npu_table_transpose2d_source(
                 tl.store(target_base + col[:, None] * {2 * rows} + word[None, :], data,
                          (col[:, None] < {cols}) & (word[None, :] < {2 * rows}) & (batch < nbatch))
                 tile_id += tl.num_programs(0)
-    """)
-    return name, source, ["in_ptr", "out_ptr", "idx_ptr", "nbatch"], min(programs, tiles)
+    """
+    )
+    return (
+        name,
+        source,
+        ["in_ptr", "out_ptr", "idx_ptr", "nbatch"],
+        min(programs, tiles),
+    )

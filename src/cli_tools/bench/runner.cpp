@@ -149,12 +149,10 @@ namespace {
       const int input_dist = is_real_inverse_api(spec.api) ? half_total : total;
       const int output_dist = is_real_forward_api(spec.api) ? half_total : total;
       const int padded = n[0] * 2 * (n[1] / 2 + 1);
-      const int plan_input_dist = spec.placement == Placement::InPlace && is_real_forward_api(spec.api)
-                                      ? padded
-                                      : input_dist;
-      const int plan_output_dist = spec.placement == Placement::InPlace && is_real_inverse_api(spec.api)
-                                       ? padded
-                                       : output_dist;
+      const int plan_input_dist =
+          spec.placement == Placement::InPlace && is_real_forward_api(spec.api) ? padded : input_dist;
+      const int plan_output_dist =
+          spec.placement == Placement::InPlace && is_real_inverse_api(spec.api) ? padded : output_dist;
       result = flagfftPlanMany(&raw,
                                2,
                                n,
@@ -173,12 +171,10 @@ namespace {
       const int input_dist = is_real_inverse_api(spec.api) ? half_total : total;
       const int output_dist = is_real_forward_api(spec.api) ? half_total : total;
       const int padded = n[0] * n[1] * 2 * (n[2] / 2 + 1);
-      const int plan_input_dist = spec.placement == Placement::InPlace && is_real_forward_api(spec.api)
-                                      ? padded
-                                      : input_dist;
-      const int plan_output_dist = spec.placement == Placement::InPlace && is_real_inverse_api(spec.api)
-                                       ? padded
-                                       : output_dist;
+      const int plan_input_dist =
+          spec.placement == Placement::InPlace && is_real_forward_api(spec.api) ? padded : input_dist;
+      const int plan_output_dist =
+          spec.placement == Placement::InPlace && is_real_inverse_api(spec.api) ? padded : output_dist;
       result = flagfftPlanMany(&raw,
                                3,
                                n,
@@ -199,8 +195,8 @@ namespace {
     test_adaptor::RefPlanHandle plan;
     // CUDA's dense out-of-place reference uses native multidimensional
     // batching. Keep padded in-place layouts on the per-transform fallback.
-    const bool cuda_inplace_multid = test_adaptor::backend_name() == "cuda" &&
-        spec.rank > 1 && spec.placement == Placement::InPlace;
+    const bool cuda_inplace_multid =
+        test_adaptor::backend_name() == "cuda" && spec.rank > 1 && spec.placement == Placement::InPlace;
     plan.configure_case(spec.direction, cuda_inplace_multid ? 1 : spec.batch);
     if (spec.rank == 1) {
       test_adaptor::ref_plan_1d(plan, layout.innermost, flagfft_type(spec.api), spec.batch);
@@ -291,29 +287,29 @@ namespace {
   }
 
   void exec_ref(test_adaptor::RefPlanHandle& plan, const CaseSpec& spec, void* input, void* output) {
-    const bool cuda_native_batch = test_adaptor::backend_name() == "cuda" &&
-                                  spec.placement == Placement::OutOfPlace;
-    if (spec.rank == 1 || spec.batch == 1 || cuda_native_batch ||
-        test_adaptor::backend_name() == "npu-sip") {
+    const bool cuda_native_batch =
+        test_adaptor::backend_name() == "cuda" && spec.placement == Placement::OutOfPlace;
+    if (spec.rank == 1 || spec.batch == 1 || cuda_native_batch || test_adaptor::backend_name() == "npu-sip") {
       exec_ref_one(plan, spec, input, output);
       return;
     }
-    const std::size_t elements = std::accumulate(spec.shape.begin(), spec.shape.end(), std::size_t{1},
-                                                 [](std::size_t a, int b) { return a * b; });
+    const std::size_t elements =
+        std::accumulate(spec.shape.begin(), spec.shape.end(), std::size_t {1}, [](std::size_t a, int b) {
+          return a * b;
+        });
     const std::size_t half = elements / static_cast<std::size_t>(spec.shape.back()) *
                              static_cast<std::size_t>(spec.shape.back() / 2 + 1);
     const std::size_t scalar_bytes = is_double_api(spec.api) ? sizeof(double) : sizeof(float);
     const bool input_complex = is_complex_api(spec.api) || is_real_inverse_api(spec.api);
     const bool output_complex = is_complex_api(spec.api) || is_real_forward_api(spec.api);
-    const std::size_t input_scalars = is_real_inverse_api(spec.api)
-                                          ? half * 2
-                                          : (input_complex ? elements * 2 : elements);
-    const std::size_t output_scalars = is_real_forward_api(spec.api)
-                                           ? half * 2
-                                           : (output_complex ? elements * 2 : elements);
+    const std::size_t input_scalars =
+        is_real_inverse_api(spec.api) ? half * 2 : (input_complex ? elements * 2 : elements);
+    const std::size_t output_scalars =
+        is_real_forward_api(spec.api) ? half * 2 : (output_complex ? elements * 2 : elements);
     const std::size_t input_stride = input_scalars * scalar_bytes;
     const std::size_t output_stride = output_scalars * scalar_bytes;
-    const std::size_t in_place_stride = layout_for(spec).allocation_bytes / static_cast<std::size_t>(spec.batch);
+    const std::size_t in_place_stride =
+        layout_for(spec).allocation_bytes / static_cast<std::size_t>(spec.batch);
     for (int b = 0; b < spec.batch; ++b) {
       void* batch_input;
       void* batch_output;
@@ -390,8 +386,8 @@ BenchResult run_benchmark(const CaseSpec& spec, int warmup, int iters, bool incl
   auto reset_reference_input = [&]() {
     // SiP may modify out-of-place input for larger power-of-two horizontal FFTs.
     const int n = layout.innermost;
-    const bool sip_mutates_input = test_adaptor::backend_name() == "npu-sip" &&
-                                   spec.rank == 1 && n >= 16384 && (n & (n - 1)) == 0;
+    const bool sip_mutates_input =
+        test_adaptor::backend_name() == "npu-sip" && spec.rank == 1 && n >= 16384 && (n & (n - 1)) == 0;
     if (spec.placement != Placement::InPlace && !sip_mutates_input) return;
     if (reference_uses_host_memory) {
       ref_host_in = ref_host_seed;

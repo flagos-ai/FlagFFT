@@ -36,8 +36,8 @@ def emit_fused_2d_kernel(
     quarter_r, quarter_i = ("bi", "-br") if direction == "forward" else ("-bi", "br")
     store_expr = (
         f"(batch * {n * n} + idx * {n} + row) * 2"
-        if transpose_output else
-        f"(batch * {n * n} + row * {n} + idx) * 2"
+        if transpose_output
+        else f"(batch * {n * n} + row * {n} + idx) * 2"
     )
     suffix = "transpose" if transpose_output else "rowmajor"
     source = f"""

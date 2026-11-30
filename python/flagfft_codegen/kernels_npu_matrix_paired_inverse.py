@@ -3,15 +3,27 @@
 """Hermitian row pairs reduce both odd inverse matrix axes to half work."""
 import json
 from pathlib import Path
+
 from .artifacts import write_text_atomic
 from .metadata import _module_source
 
-def build_paired_inverse(a,b):
-    if not (16<=a<=256 and 16<=b<=256 and a%2==b%2==1):
-        raise ValueError('Paired inverse requires odd matrix axes within 16..256')
-    first_rows,last_rows,last_columns,pack_tile=128,64,64,64
-    pa=1<<(a-1).bit_length();h=b//2+1;ph=1<<(h-1).bit_length();pb=1<<(b-1).bit_length();n=a*b;half=n//2+1;t=pack_tile;bm=first_rows;bn=128;lm=last_rows;ln=last_columns
-    body=f'''
+
+def build_paired_inverse(a, b):
+    if not (16 <= a <= 256 and 16 <= b <= 256 and a % 2 == b % 2 == 1):
+        raise ValueError("Paired inverse requires odd matrix axes within 16..256")
+    first_rows, last_rows, last_columns, pack_tile = 128, 64, 64, 64
+    pa = 1 << (a - 1).bit_length()
+    h = b // 2 + 1
+    ph = 1 << (h - 1).bit_length()
+    pb = 1 << (b - 1).bit_length()
+    n = a * b
+    half = n // 2 + 1
+    t = pack_tile
+    bm = first_rows
+    bn = 128
+    lm = last_rows
+    ln = last_columns
+    body = f"""
 @triton.jit
 def pack_inverse(X,P,ID):
     batch=tl.program_id(2).to(tl.int64)
@@ -67,23 +79,39 @@ def cube1_inverse_half_real(Q,W,Y,OD):
     w=tl.load(W+k[:,None]*{pb}+col[None,:],col[None,:]<{pb},0.)
     value=tl.dot(x,w,input_precision="ieee")
     tl.store(Y+batch*OD+col[:,None]*{a}+row[None,:],tl.trans(value),(col[:,None]<{b})&(row[None,:]<{a}))
-'''
+"""
     return _module_source(body)
 
 
-def emit_paired_inverse(a,b,phase,direction,out_dir):
-    names=('pack_inverse','cube0_inverse_half_pack','cube1_inverse_half_real')
-    if phase not in names or direction!='inverse':
-        raise ValueError('Paired matrix phases require inverse direction')
-    args=({'pack_inverse':['X','P','ID'],
-           'cube0_inverse_half_pack':['P','W','T','Q'],
-           'cube1_inverse_half_real':['Q','W','Y','OD']})[phase]
-    signature=','.join('*fp32:16' if x not in ('ID','OD') else 'i64' for x in args)
-    path=Path(out_dir)/f'npu_matrix_paired_{a}_{b}_{phase}.py'
-    path.parent.mkdir(parents=True,exist_ok=True)
-    write_text_atomic(path,build_paired_inverse(a,b))
-    meta=dict(module_path=str(path),kernel_name=phase,arg_names=args,signature=signature,
-        num_warps=4,num_stages=1,batch_per_block=1,inner_pack=1,tle_fused_twiddle=True,
-        kernel_type='four_step_row',dtype='complex64',direction=direction,length=a*b)
-    write_text_atomic(path.with_suffix('.json'),json.dumps(meta,sort_keys=True))
+def emit_paired_inverse(a, b, phase, direction, out_dir):
+    names = ("pack_inverse", "cube0_inverse_half_pack", "cube1_inverse_half_real")
+    if phase not in names or direction != "inverse":
+        raise ValueError("Paired matrix phases require inverse direction")
+    args = (
+        {
+            "pack_inverse": ["X", "P", "ID"],
+            "cube0_inverse_half_pack": ["P", "W", "T", "Q"],
+            "cube1_inverse_half_real": ["Q", "W", "Y", "OD"],
+        }
+    )[phase]
+    signature = ",".join("*fp32:16" if x not in ("ID", "OD") else "i64" for x in args)
+    path = Path(out_dir) / f"npu_matrix_paired_{a}_{b}_{phase}.py"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    write_text_atomic(path, build_paired_inverse(a, b))
+    meta = dict(
+        module_path=str(path),
+        kernel_name=phase,
+        arg_names=args,
+        signature=signature,
+        num_warps=4,
+        num_stages=1,
+        batch_per_block=1,
+        inner_pack=1,
+        tle_fused_twiddle=True,
+        kernel_type="four_step_row",
+        dtype="complex64",
+        direction=direction,
+        length=a * b,
+    )
+    write_text_atomic(path.with_suffix(".json"), json.dumps(meta, sort_keys=True))
     return meta

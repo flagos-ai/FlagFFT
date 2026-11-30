@@ -1,19 +1,23 @@
 // Copyright 2026 FlagOS Contributors
 // SPDX-License-Identifier: Apache-2.0
 #include <gtest/gtest.h>
+#include "exec/c_api_internal.hpp"
 #include "flagfft/core.hpp"
 #include "flagfft/maca_tail_policy.hpp"
-#include "exec/c_api_internal.hpp"
 
 namespace {
 class TailPolicy : public ::testing::Test {
  protected:
   std::vector<std::pair<std::string, std::optional<std::string>>> saved;
   void SetUp() override {
-    for (const char* name : {"FLAGFFT_MACA_TAIL_POLICY", "FLAGFFT_MACA_TAIL_PLAN",
-                             "FLAGFFT_TUNE_DISABLE", "FLAGFFT_PACKED_REAL",
-                             "FLAGFFT_MACA_REAL_DFT_REDUCTION", "FLAGFFT_MACA_1D_BATCH",
-                             "FLAGFFT_MACA_BATCH_VEC_IO", "FLAGFFT_MACA_BATCH_REAL_PACK2",
+    for (const char* name : {"FLAGFFT_MACA_TAIL_POLICY",
+                             "FLAGFFT_MACA_TAIL_PLAN",
+                             "FLAGFFT_TUNE_DISABLE",
+                             "FLAGFFT_PACKED_REAL",
+                             "FLAGFFT_MACA_REAL_DFT_REDUCTION",
+                             "FLAGFFT_MACA_1D_BATCH",
+                             "FLAGFFT_MACA_BATCH_VEC_IO",
+                             "FLAGFFT_MACA_BATCH_REAL_PACK2",
                              "FLAGFFT_MACA_BATCH_C2C_PACK2",
                              "FLAGFFT_MACA_BATCH_PRIME_VEC_IO",
                              "FLAGFFT_MACA_BATCH_C2C_TREE"}) {
@@ -24,8 +28,10 @@ class TailPolicy : public ::testing::Test {
   }
   void TearDown() override {
     for (const auto& [name, value] : saved) {
-      if (value) setenv(name.c_str(), value->c_str(), 1);
-      else unsetenv(name.c_str());
+      if (value)
+        setenv(name.c_str(), value->c_str(), 1);
+      else
+        unsetenv(name.c_str());
     }
   }
   flagfft::FFTRequest request(int64_t n, const std::string& dtype) {
@@ -42,9 +48,10 @@ class TailPolicy : public ::testing::Test {
 TEST_F(TailPolicy, ExactWhitelistAndSameBuilderToggle) {
   flagfft::PlanBuilder builder;
   for (auto [n, dtype, expected] : {
-      std::tuple<int64_t, std::string, std::string>{997, "complex128", "bs2048"},
-      {1009, "complex64", "bs2048"}, {1048576, "complex128", "ct1024x1024"},
-      }) {
+           std::tuple<int64_t, std::string, std::string> {    997, "complex128",      "bs2048"},
+           {   1009,  "complex64",      "bs2048"},
+           {1048576, "complex128", "ct1024x1024"},
+  }) {
     auto r = request(n, dtype);
     setenv("FLAGFFT_MACA_TAIL_POLICY", "0", 1);
     const auto original = flagfft::PlanKey::from_node(builder.build(n, r)).repr();
@@ -66,9 +73,11 @@ TEST_F(TailPolicy, ExactWhitelistAndSameBuilderToggle) {
     EXPECT_EQ(flagfft::PlanKey::from_node(builder.build(n, r)).repr(), original);
   }
   for (auto [n, dtype, kind] : {
-      std::tuple<int64_t, std::string, std::string>{997, "complex128", "d2z"},
-      {997, "complex128", "z2d"}, {1009, "complex64", "r2c"},
-      {1009, "complex64", "c2r"}}) {
+           std::tuple<int64_t, std::string, std::string> { 997, "complex128", "d2z"},
+           { 997, "complex128", "z2d"},
+           {1009,  "complex64", "r2c"},
+           {1009,  "complex64", "c2r"}
+  }) {
     auto r = request(n, dtype);
     r.real_transform = true;
     r.real_transform_kind = kind;
@@ -144,15 +153,18 @@ TEST_F(TailPolicy, NativeDescriptorKeepsOriginalApiAndRank) {
 TEST_F(TailPolicy, KernelModeIsNarrowAndCacheSeparatesLegacyTree) {
   using flagfft::KernelKind;
   using flagfft::maca_tail_kernel_mode;
-  EXPECT_EQ(maca_tail_kernel_mode("p4w4", KernelKind::FourStepCol,
-                                  "complex128", 1024, 1024, 1024), "p4w4");
-  for (auto kind : {KernelKind::FourStepRealRow, KernelKind::FourStepColStrided,
-                    KernelKind::FourStepR2CCol, KernelKind::FourStepC2RCol,
-                    KernelKind::BluesteinFourStepPointwiseRow, KernelKind::Leaf}) {
+  EXPECT_EQ(maca_tail_kernel_mode("p4w4", KernelKind::FourStepCol, "complex128", 1024, 1024, 1024), "p4w4");
+  for (auto kind : {KernelKind::FourStepRealRow,
+                    KernelKind::FourStepColStrided,
+                    KernelKind::FourStepR2CCol,
+                    KernelKind::FourStepC2RCol,
+                    KernelKind::BluesteinFourStepPointwiseRow,
+                    KernelKind::Leaf}) {
     EXPECT_EQ(maca_tail_kernel_mode("p4w4", kind, "complex128", 1024, 1024, 1024), "off");
   }
   EXPECT_EQ(maca_tail_kernel_mode("real-direct", KernelKind::DirectDft, "complex128", 23, 0, 0), "off");
-  EXPECT_EQ(maca_tail_kernel_mode("real-direct", KernelKind::DirectDftR2C, "complex128", 23, 0, 0), "real-direct");
+  EXPECT_EQ(maca_tail_kernel_mode("real-direct", KernelKind::DirectDftR2C, "complex128", 23, 0, 0),
+            "real-direct");
   const auto baseline = flagfft::maca_tail_codegen_identity("off");
   EXPECT_NE(baseline, flagfft::maca_tail_codegen_identity("p4w4"));
   setenv("FLAGFFT_MACA_REAL_DFT_REDUCTION", "tree", 1);
@@ -183,18 +195,20 @@ TEST_F(TailPolicy, BatchResourceModesStayWithinMeasuredRequestsAndKernels) {
   complex.batch = 64;
   complex.input_strides = {16384, 1};
   EXPECT_EQ(flagfft::maca_tail_codegen_root(complex), "batch-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepRow,
-                                         "complex64", 256, 256, 64), "batch-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepCol,
-                                         "complex64", 64, 256, 64), "batch-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepRow,
-                                         "complex64", 64, 64, 128), "batch-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepCol,
-                                         "complex128", 128, 128, 128), "batch-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepRow,
-                                         "complex128", 512, 512, 512), "batch-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::Leaf,
-                                         "complex64", 256, 256, 64), "off");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepRow, "complex64", 256, 256, 64),
+            "batch-vecio");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepCol, "complex64", 64, 256, 64),
+            "batch-vecio");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepRow, "complex64", 64, 64, 128),
+            "batch-vecio");
+  EXPECT_EQ(
+      flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepCol, "complex128", 128, 128, 128),
+      "batch-vecio");
+  EXPECT_EQ(
+      flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::FourStepRow, "complex128", 512, 512, 512),
+      "batch-vecio");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-vecio", KernelKind::Leaf, "complex64", 256, 256, 64),
+            "off");
   complex.batch = 1;
   EXPECT_EQ(flagfft::maca_tail_codegen_root(complex), "off");
   complex.batch = 64;
@@ -218,8 +232,13 @@ TEST_F(TailPolicy, BatchResourceModesStayWithinMeasuredRequestsAndKernels) {
   real_child.input_strides = {92820, 1};
   real_child.real_transform = real_child.packed_real_child = true;
   EXPECT_EQ(flagfft::maca_tail_codegen_root(real_child), "batch-real-pack2");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-real-pack2", KernelKind::FourStepCol,
-                                         "complex128", 357, 260, 357), "batch-real-pack2");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-real-pack2",
+                                           KernelKind::FourStepCol,
+                                           "complex128",
+                                           357,
+                                           260,
+                                           357),
+            "batch-real-pack2");
   real_child.packed_real_child = false;
   EXPECT_EQ(flagfft::maca_tail_codegen_root(real_child), "off");
   real_child.packed_real_child = true;
@@ -232,8 +251,9 @@ TEST_F(TailPolicy, BatchResourceModesStayWithinMeasuredRequestsAndKernels) {
   c2c.batch = 64;
   c2c.input_strides = {185640, 1};
   EXPECT_EQ(flagfft::maca_tail_codegen_root(c2c), "batch-c2c-pack2");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-c2c-pack2", KernelKind::FourStepRow,
-                                         "complex128", 390, 390, 476), "batch-c2c-pack2");
+  EXPECT_EQ(
+      flagfft::maca_tail_kernel_mode("batch-c2c-pack2", KernelKind::FourStepRow, "complex128", 390, 390, 476),
+      "batch-c2c-pack2");
   setenv("FLAGFFT_MACA_BATCH_C2C_PACK2", "0", 1);
   EXPECT_EQ(flagfft::maca_tail_codegen_root(c2c), "off");
 
@@ -242,18 +262,27 @@ TEST_F(TailPolicy, BatchResourceModesStayWithinMeasuredRequestsAndKernels) {
   prime.batch = 64;
   prime.input_strides = {8191, 1};
   EXPECT_EQ(flagfft::maca_tail_codegen_root(prime), "batch-prime-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::FourStepRow,
-                                         "complex64", 90, 90, 91), "batch-prime-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::FourStepCol,
-                                         "complex128", 180, 91, 180), "batch-prime-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::RaderPrepare,
-                                         "complex64", 0, 0, 0), "batch-prime-rader-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::RaderFinalize,
-                                         "complex128", 0, 0, 0), "batch-prime-rader-vecio");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::RaderPointwise,
-                                         "complex64", 0, 0, 0), "off");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::Leaf,
-                                         "complex64", 90, 90, 91), "off");
+  EXPECT_EQ(
+      flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::FourStepRow, "complex64", 90, 90, 91),
+      "batch-prime-vecio");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio",
+                                           KernelKind::FourStepCol,
+                                           "complex128",
+                                           180,
+                                           91,
+                                           180),
+            "batch-prime-vecio");
+  EXPECT_EQ(
+      flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::RaderPrepare, "complex64", 0, 0, 0),
+      "batch-prime-rader-vecio");
+  EXPECT_EQ(
+      flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::RaderFinalize, "complex128", 0, 0, 0),
+      "batch-prime-rader-vecio");
+  EXPECT_EQ(
+      flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::RaderPointwise, "complex64", 0, 0, 0),
+      "off");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-prime-vecio", KernelKind::Leaf, "complex64", 90, 90, 91),
+            "off");
   setenv("FLAGFFT_MACA_BATCH_PRIME_VEC_IO", "0", 1);
   EXPECT_EQ(flagfft::maca_tail_codegen_root(prime), "off");
 
@@ -262,8 +291,8 @@ TEST_F(TailPolicy, BatchResourceModesStayWithinMeasuredRequestsAndKernels) {
   small_prime.batch = 64;
   small_prime.input_strides = {23, 1};
   EXPECT_EQ(flagfft::maca_tail_codegen_root(small_prime), "batch-c2c-tree");
-  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-c2c-tree", KernelKind::DirectDft,
-                                         "complex128", 23, 0, 0), "batch-c2c-tree");
+  EXPECT_EQ(flagfft::maca_tail_kernel_mode("batch-c2c-tree", KernelKind::DirectDft, "complex128", 23, 0, 0),
+            "batch-c2c-tree");
   setenv("FLAGFFT_MACA_BATCH_C2C_TREE", "0", 1);
   EXPECT_EQ(flagfft::maca_tail_codegen_root(small_prime), "off");
 }

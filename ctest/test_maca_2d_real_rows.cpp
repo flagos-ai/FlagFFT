@@ -55,8 +55,7 @@ std::vector<flagfftReal> BoundaryInput(const Dense2DShape& shape) {
   for (int i = 0; i < shape.n0; ++i) {
     for (int j = 0; j < shape.n1; ++j) {
       const double checker = ((i + j) & 1) == 0 ? 1.0 : -1.0;
-      input[static_cast<std::size_t>(i) * shape.n1 + j] =
-          static_cast<flagfftReal>(dc + nyquist * checker);
+      input[static_cast<std::size_t>(i) * shape.n1 + j] = static_cast<flagfftReal>(dc + nyquist * checker);
     }
   }
   return input;
@@ -65,8 +64,10 @@ std::vector<flagfftReal> BoundaryInput(const Dense2DShape& shape) {
 void AssertRowBoundaryDescription(flagfftHandle forward, flagfftHandle inverse, const Dense2DShape& shape) {
   const char* forward_description = flagfftGetPlanDescription(forward);
   const char* inverse_description = flagfftGetPlanDescription(inverse);
-  ASSERT_NE(forward_description, nullptr) << "missing R2C plan description for " << shape.n0 << "x" << shape.n1;
-  ASSERT_NE(inverse_description, nullptr) << "missing C2R plan description for " << shape.n0 << "x" << shape.n1;
+  ASSERT_NE(forward_description, nullptr)
+      << "missing R2C plan description for " << shape.n0 << "x" << shape.n1;
+  ASSERT_NE(inverse_description, nullptr)
+      << "missing C2R plan description for " << shape.n0 << "x" << shape.n1;
   EXPECT_NE(std::string(forward_description).find("CompiledRaw2DR2CRow("), std::string::npos)
       << forward_description;
   EXPECT_NE(std::string(inverse_description).find("CompiledRaw2DC2RRow("), std::string::npos)
@@ -131,36 +132,13 @@ void AssertRoundtrip(const std::vector<flagfftReal>& output,
   }
 }
 
-void MakeRealPlans(const Dense2DShape& shape,
-                   int batch,
-                   PlanGuard& forward,
-                   PlanGuard& inverse) {
+void MakeRealPlans(const Dense2DShape& shape, int batch, PlanGuard& forward, PlanGuard& inverse) {
   int n[2] = {shape.n0, shape.n1};
   const int total = shape.n0 * shape.n1;
   const int half = shape.n0 * (shape.n1 / 2 + 1);
-  ASSERT_EQ(flagfftPlanMany(&forward.plan,
-                            2,
-                            n,
-                            nullptr,
-                            1,
-                            total,
-                            nullptr,
-                            1,
-                            half,
-                            FLAGFFT_R2C,
-                            batch),
+  ASSERT_EQ(flagfftPlanMany(&forward.plan, 2, n, nullptr, 1, total, nullptr, 1, half, FLAGFFT_R2C, batch),
             FLAGFFT_SUCCESS);
-  ASSERT_EQ(flagfftPlanMany(&inverse.plan,
-                            2,
-                            n,
-                            nullptr,
-                            1,
-                            half,
-                            nullptr,
-                            1,
-                            total,
-                            FLAGFFT_C2R,
-                            batch),
+  ASSERT_EQ(flagfftPlanMany(&inverse.plan, 2, n, nullptr, 1, half, nullptr, 1, total, FLAGFFT_C2R, batch),
             FLAGFFT_SUCCESS);
 }
 
@@ -236,25 +214,11 @@ void RunInPlace(const Dense2DShape& shape) {
   AssertRoundtrip(output, input, shape);
 }
 
-void ExpectFallbackDescription(flagfftType type,
-                               const Dense2DShape& shape,
-                               int batch,
-                               const char* node_name,
-                               int idist,
-                               int odist) {
+void ExpectFallbackDescription(
+    flagfftType type, const Dense2DShape& shape, int batch, const char* node_name, int idist, int odist) {
   int n[2] = {shape.n0, shape.n1};
   PlanGuard plan;
-  ASSERT_EQ(flagfftPlanMany(&plan.plan,
-                            2,
-                            n,
-                            nullptr,
-                            1,
-                            idist,
-                            nullptr,
-                            1,
-                            odist,
-                            type,
-                            batch),
+  ASSERT_EQ(flagfftPlanMany(&plan.plan, 2, n, nullptr, 1, idist, nullptr, 1, odist, type, batch),
             FLAGFFT_SUCCESS);
   const char* raw_description = flagfftGetPlanDescription(plan.plan);
   ASSERT_NE(raw_description, nullptr);
@@ -281,33 +245,17 @@ TEST_P(Maca2DRealRows, DenseInPlaceBoundaryAndRoundtrip) {
   RunInPlace(GetParam());
 }
 
-INSTANTIATE_TEST_SUITE_P(Dense,
-                         Maca2DRealRows,
-                         ::testing::Values(Dense2DShape {512, 1024},
-                                           Dense2DShape {512, 128},
-                                           Dense2DShape {512, 64}),
-                         [](const auto& info) {
-                           return std::to_string(info.param.n0) + "x" + std::to_string(info.param.n1);
-                         });
+INSTANTIATE_TEST_SUITE_P(
+    Dense,
+    Maca2DRealRows,
+    ::testing::Values(Dense2DShape {512, 1024}, Dense2DShape {512, 128}, Dense2DShape {512, 64}),
+    [](const auto& info) { return std::to_string(info.param.n0) + "x" + std::to_string(info.param.n1); });
 
-void ExpectUnitAxisDescription(flagfftType type,
-                               const Dense2DShape& shape,
-                               int idist,
-                               int odist,
-                               const char* forbidden_row_node) {
+void ExpectUnitAxisDescription(
+    flagfftType type, const Dense2DShape& shape, int idist, int odist, const char* forbidden_row_node) {
   int n[2] = {shape.n0, shape.n1};
   PlanGuard plan;
-  ASSERT_EQ(flagfftPlanMany(&plan.plan,
-                            2,
-                            n,
-                            nullptr,
-                            1,
-                            idist,
-                            nullptr,
-                            1,
-                            odist,
-                            type,
-                            1),
+  ASSERT_EQ(flagfftPlanMany(&plan.plan, 2, n, nullptr, 1, idist, nullptr, 1, odist, type, 1),
             FLAGFFT_SUCCESS);
   const char* raw_description = flagfftGetPlanDescription(plan.plan);
   ASSERT_NE(raw_description, nullptr);

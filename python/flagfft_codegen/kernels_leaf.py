@@ -18,9 +18,9 @@ from __future__ import annotations
 
 import math
 import os
-from .backend_profile import current_profile
 from typing import Literal
 
+from .backend_profile import current_profile
 from .kernels_common import (
     _NATURAL_ORDER_CODELET_RADICES,
     _PORTABLE_EXCHANGE_MIN_ELEMENTS,
@@ -29,24 +29,24 @@ from .kernels_common import (
     LeafIoMode,
     LeafPlan,
     _dtype_suffix,
-    _is_double_dtype,
     _hcu_backend_active,
-    _maca_backend_active,
-    _npu_backend_active,
-    _mthreads_backend_active,
+    _is_double_dtype,
     _ix_backend_active,
     _ix_permuted_single_smem,
-    _portable_leaf_backend_active,
+    _maca_backend_active,
     _maca_knob,
+    _mthreads_backend_active,
     _non_nvidia_backend_active,
+    _npu_backend_active,
+    _portable_leaf_backend_active,
     _tl_real_dtype,
     _use_single_smem_buffer,
     contiguous_batch_pack_for,
-    hcu_packed_cta_batch_pack_for,
     cooperative_stage_lanes_for,
     emitted_leaf_factors,
     four_step_col_inner_pack_for,
     four_step_row_inner_pack_for,
+    hcu_packed_cta_batch_pack_for,
     lane_block_for,
     permuted_store_batch_pack_for,
     use_four_step_row_fused_twiddle,
@@ -83,8 +83,14 @@ def _vector_asm_dtype(dtype: str) -> str:
 _COMPLEX_PAIR_OFFSETS = "_fft_pair_offsets"
 
 _IX_BATCH_INTERLEAVE_MODES = {
-    "contiguous", "strided", "permuted_store", "strided_permuted_store",
-    "contiguous_r2c", "contiguous_c2r", "permuted_r2c", "permuted_store_r2c",
+    "contiguous",
+    "strided",
+    "permuted_store",
+    "strided_permuted_store",
+    "contiguous_r2c",
+    "contiguous_c2r",
+    "permuted_r2c",
+    "permuted_store_r2c",
 }
 
 
@@ -101,8 +107,11 @@ def _packed_hcu_fp32_complex_io(dtype: str) -> bool:
     # Preserve one logical lane per complex element through HCU lowering.
     # The pair tensor otherwise introduces a second layout axis at every
     # global access. Bitcasts retain all FP32 bits without arithmetic casts.
-    return (dtype == "complex64" and _hcu_backend_active()
-            and os.getenv("FLAGFFT_HCU_VECTOR_IO", "0") == "packed")
+    return (
+        dtype == "complex64"
+        and _hcu_backend_active()
+        and os.getenv("FLAGFFT_HCU_VECTOR_IO", "0") == "packed"
+    )
 
 
 def _ix_batch_smem_interleave(io_mode: str, portable: bool, pack: int) -> bool:
@@ -111,7 +120,12 @@ def _ix_batch_smem_interleave(io_mode: str, portable: bool, pack: int) -> bool:
     setting = _maca_knob("BATCH_INTERLEAVE", "0")
     if setting not in {"0", "1"}:
         raise ValueError("FLAGFFT_IX_BATCH_INTERLEAVE must be 0 or 1")
-    return setting == "1" and not portable and pack > 1 and io_mode in _IX_BATCH_INTERLEAVE_MODES
+    return (
+        setting == "1"
+        and not portable
+        and pack > 1
+        and io_mode in _IX_BATCH_INTERLEAVE_MODES
+    )
 
 
 def _portable_complex_vector_io(dtype: str = "complex64") -> bool:
@@ -125,7 +139,10 @@ def _portable_complex_vector_io(dtype: str = "complex64") -> bool:
     """
     return (
         (_maca_backend_active() and _maca_knob("VEC_IO", "0") not in {"", "0"})
-        or (_npu_backend_active() and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1")
+        or (
+            _npu_backend_active()
+            and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1"
+        )
         or (_ix_backend_active() and _maca_knob("VEC_IO", "0") == "packed")
         or _hcu_vector_io(dtype)
     )
@@ -139,7 +156,9 @@ def _packed_maca_fp32_complex_io(dtype: str) -> bool:
     )
 
 
-def _emit_npu_matrix_load(indent, ptr, tag, real, imag, lanes, pack, active, offset, width, batch_base):
+def _emit_npu_matrix_load(
+    indent, ptr, tag, real, imag, lanes, pack, active, offset, width, batch_base
+):
     """Keep the row/column DMA shape explicit until after the global load."""
     return [
         f"{indent}{tag}_row = tl.arange(0, {lanes})[:,None]",
@@ -150,8 +169,10 @@ def _emit_npu_matrix_load(indent, ptr, tag, real, imag, lanes, pack, active, off
     ]
 
 
-def _emit_npu_matrix_store(indent, tag, real, imag, lanes, pack, active, offset, width, transposed, output_rows):
-    lines=[f"{indent}{tag} = tl.reshape(tl.join({real}, {imag}), ({lanes},{pack},2))"]
+def _emit_npu_matrix_store(
+    indent, tag, real, imag, lanes, pack, active, offset, width, transposed, output_rows
+):
+    lines = [f"{indent}{tag} = tl.reshape(tl.join({real}, {imag}), ({lanes},{pack},2))"]
     if transposed:
         lines += [
             f"{indent}{tag} = tl.reshape(tl.permute({tag},1,0,2), ({pack},{2*lanes}))",
@@ -277,10 +298,14 @@ def _emit_table_codelet(
 
 def _emit_complex_boundary_load(indent, ptr, mask, real, imag, dtype, packed):
     if packed:
-        return _emit_vectorized_complex_load(indent,ptr,mask,f'{real}, {imag}',dtype)
-    zero='0.0'
-    return [f'{indent}{real} = tl.load({ptr}, mask={mask}, other={zero})',
-            f'{indent}{imag} = tl.load({ptr} + 1, mask={mask}, other={zero})']
+        return _emit_vectorized_complex_load(
+            indent, ptr, mask, f"{real}, {imag}", dtype
+        )
+    zero = "0.0"
+    return [
+        f"{indent}{real} = tl.load({ptr}, mask={mask}, other={zero})",
+        f"{indent}{imag} = tl.load({ptr} + 1, mask={mask}, other={zero})",
+    ]
 
 
 def _emit_natural_order_codelet_call(
@@ -453,7 +478,10 @@ def _emit_input_base(
     lanes: int,
     group_var: str,
 ) -> list[str]:
-    if _npu_backend_active() and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1":
+    if (
+        _npu_backend_active()
+        and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1"
+    ):
         # The mixed-radix digit reconstruction is the identity on active
         # codelets. Preserve that affine address; the GM load already masks
         # padded lanes and CANN can then issue a contiguous transfer.
@@ -490,7 +518,10 @@ def _emit_output_base(
     group_var: str,
 ) -> list[str]:
     last_stage = len(factors) - 1
-    if _npu_backend_active() and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1":
+    if (
+        _npu_backend_active()
+        and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1"
+    ):
         return [f"{indent}output_base = lane + {lanes} * {group_var}"]
     lines = [
         f"{indent}codelet_out = tl.where(lane_mask, lane + {lanes} * {group_var}, 0)",
@@ -630,8 +661,10 @@ def _emit_permuted_store(
     """
     offset = digit * math.prod(factors[: len(factors) - 1])
     base = "output_base_lane" if offset == 0 else f"(output_base_lane + {offset})"
-    vector_store = (current_profile().backend == "cuda" and
-                    os.getenv("FLAGFFT_CUDA_PERMSTORE_VEC_STORE") == "1")
+    vector_store = (
+        current_profile().backend == "cuda"
+        and os.getenv("FLAGFFT_CUDA_PERMSTORE_VEC_STORE") == "1"
+    )
     if pack == 1:
         # A one-slot tile has no real batch dimension.  Avoid materializing a
         # degenerate (lane, 1) transpose: MUSA's legacy lowering can associate
@@ -642,8 +675,15 @@ def _emit_permuted_store(
         if compact_length is not None:
             mask = f"lane_mask & ({base} < {compact_length})"
         if vector_store:
-            return [f"{indent}perm_addr{digit} = {address}"] + _emit_vectorized_complex_store(
-                indent, f"out_ptr + perm_addr{digit} * 2", f"r{digit}", f"i{digit}", mask, dtype
+            return [
+                f"{indent}perm_addr{digit} = {address}"
+            ] + _emit_vectorized_complex_store(
+                indent,
+                f"out_ptr + perm_addr{digit} * 2",
+                f"r{digit}",
+                f"i{digit}",
+                mask,
+                dtype,
             )
         if _packed_maca_fp32_complex_io(dtype):
             return [
@@ -655,8 +695,11 @@ def _emit_permuted_store(
                 "tl.pointer_type(tl.uint64))",
                 f"{indent}tl.store(perm_ptr{digit}, perm_pair{digit}, mask={mask})",
             ]
-        mask = ("lane_mask" if compact_length is None else
-                f"(lane_mask & ({base} < {compact_length}))")
+        mask = (
+            "lane_mask"
+            if compact_length is None
+            else f"(lane_mask & ({base} < {compact_length}))"
+        )
         return [
             f"{indent}perm_addr{digit} = {address}",
             f"{indent}tl.store(out_ptr + perm_addr{digit} * 2, r{digit}, "
@@ -664,8 +707,12 @@ def _emit_permuted_store(
             f"{indent}tl.store(out_ptr + perm_addr{digit} * 2 + 1, i{digit}, "
             f"mask={mask})",
         ]
-    if (_hcu_backend_active() and len(factors) > 1 and compact_length is None
-            and os.getenv("FLAGFFT_HCU_3D_DIRECT_STORE", "0") == "1"):
+    if (
+        _hcu_backend_active()
+        and len(factors) > 1
+        and compact_length is None
+        and os.getenv("FLAGFFT_HCU_3D_DIRECT_STORE", "0") == "1"
+    ):
         address = f"(output_base + {offset}) * perm_k_stride + perm_gbase_vector"
         return [
             f"{indent}perm_addr{digit} = {address}",
@@ -685,13 +732,24 @@ def _emit_permuted_store(
         ]
     else:
         address = f"{base}[:, None] * perm_k_stride + perm_gbase[None, :]"
-        mask = ("perm_store_mask" if compact_length is None else
-                f"(perm_store_mask & ({base} < {compact_length})[:, None])")
+        mask = (
+            "perm_store_mask"
+            if compact_length is None
+            else f"(perm_store_mask & ({base} < {compact_length})[:, None])"
+        )
     pair_store = (
-        (_mthreads_backend_active() and os.getenv("FLAGFFT_MUSA_3D_PAIR_STORE", "1") == "1")
-        or (_hcu_backend_active() and os.getenv("FLAGFFT_HCU_3D_PAIR_STORE", "1") == "1")
-        or (_ix_backend_active() and dtype == "complex64"
-            and os.getenv("FLAGFFT_IX_3D_PAIR_STORE", "0") == "1")
+        (
+            _mthreads_backend_active()
+            and os.getenv("FLAGFFT_MUSA_3D_PAIR_STORE", "1") == "1"
+        )
+        or (
+            _hcu_backend_active() and os.getenv("FLAGFFT_HCU_3D_PAIR_STORE", "1") == "1"
+        )
+        or (
+            _ix_backend_active()
+            and dtype == "complex64"
+            and os.getenv("FLAGFFT_IX_3D_PAIR_STORE", "0") == "1"
+        )
     )
     if vector_store:
         return [
@@ -699,7 +757,12 @@ def _emit_permuted_store(
             f"{indent}zi{digit} = tl.trans(tl.reshape(i{digit}, ({pack}, {lane_block})))",
             f"{indent}perm_addr{digit} = {address}",
         ] + _emit_vectorized_complex_store(
-            indent, f"out_ptr + perm_addr{digit} * 2", f"zr{digit}", f"zi{digit}", mask, dtype
+            indent,
+            f"out_ptr + perm_addr{digit} * 2",
+            f"zr{digit}",
+            f"zi{digit}",
+            mask,
+            dtype,
         )
     if pair_store:
         return [
@@ -744,8 +807,7 @@ def _emit_permuted_store(
         f"{indent}zr{digit} = tl.trans(tl.reshape(r{digit}, ({pack}, {lane_block})))",
         f"{indent}zi{digit} = tl.trans(tl.reshape(i{digit}, ({pack}, {lane_block})))",
         f"{indent}perm_addr{digit} = {address}",
-        f"{indent}tl.store(out_ptr + perm_addr{digit} * 2, zr{digit}, "
-        f"mask={mask})",
+        f"{indent}tl.store(out_ptr + perm_addr{digit} * 2, zr{digit}, " f"mask={mask})",
         f"{indent}tl.store(out_ptr + perm_addr{digit} * 2 + 1, zi{digit}, "
         f"mask={mask})",
     ]
@@ -1036,13 +1098,15 @@ def _mixed_direct_exchange_supported(
         and 0 <= stage < len(factors) - 1
         and any(factor & (factor - 1) for factor in factors)
         and all(factor > 0 for factor in factors)
-        and pack > 0 and pack & (pack - 1) == 0
-        and lane_block > 0 and lane_block & (lane_block - 1) == 0
+        and pack > 0
+        and pack & (pack - 1) == 0
+        and lane_block > 0
+        and lane_block & (lane_block - 1) == 0
         and lane_block >= max(n // factors[stage], n // factors[stage + 1])
         and slot_stride >= n
-        and size >= slot_stride * pack and size & (size - 1) == 0
-        and (register_lane_stride, register_slot_stride)
-        in {(1, lane_block), (pack, 1)}
+        and size >= slot_stride * pack
+        and size & (size - 1) == 0
+        and (register_lane_stride, register_slot_stride) in {(1, lane_block), (pack, 1)}
     )
 
 
@@ -1154,13 +1218,24 @@ def _emit_portable_exchange(
         allow_mixed_direct
         and not natural_order
         and _mixed_direct_exchange_supported(
-            stage, factors, lane_block, size, slot_stride, pack,
-            register_lane_stride, register_slot_stride,
+            stage,
+            factors,
+            lane_block,
+            size,
+            slot_stride,
+            pack,
+            register_lane_stride,
+            register_slot_stride,
         )
     ):
         return _emit_mixed_direct_exchange_registers(
-            buffer, stage, factors, lane_block, pack,
-            register_lane_stride, register_slot_stride,
+            buffer,
+            stage,
+            factors,
+            lane_block,
+            pack,
+            register_lane_stride,
+            register_slot_stride,
         )
     if (
         _maca_knob("EXCHANGE") in {"transpose", "direct", "direct_all"}
@@ -1309,21 +1384,46 @@ def _emit_stage_block(
         else current_lanes
     )
     groups = n // (current_lanes * radix)
-    compact_npu_stage = (portable_exchange and _npu_backend_active()
+    compact_npu_stage = (
+        portable_exchange
+        and _npu_backend_active()
         and os.environ.get("FLAGFFT_NPU_COMPACT_STAGES") == "1"
-        and any(factor & (factor-1) for factor in factors)
-        and io_mode in {"contiguous", "contiguous_r2c", "contiguous_c2r",
-                        "four_step_row", "four_step_col", "four_step_real_row",
-                        "four_step_hermitian_row", "four_step_r2c_col", "four_step_c2r_col"})
+        and any(factor & (factor - 1) for factor in factors)
+        and io_mode
+        in {
+            "contiguous",
+            "contiguous_r2c",
+            "contiguous_c2r",
+            "four_step_row",
+            "four_step_col",
+            "four_step_real_row",
+            "four_step_hermitian_row",
+            "four_step_r2c_col",
+            "four_step_c2r_col",
+        }
+    )
     if compact_npu_stage:
-        lane_block = 1 << (current_lanes-1).bit_length()
-    npu_affine_tables = (portable_exchange and _npu_backend_active()
-        and os.environ.get("FLAGFFT_NPU_AFFINE_MATRIX_IO") == "1")
-    npu_matrix_io = (npu_affine_tables and inner_pack >= 4 and dtype == "complex64"
-        and not fuse_twiddle_into_row and io_mode in {"four_step_row", "four_step_col"})
-    npu_batch_io = (npu_affine_tables and dtype == "complex64"
-        and io_mode in {"contiguous", "contiguous_r2c", "contiguous_c2r"})
-    npu_trig_twiddles = npu_matrix_io and os.environ.get("FLAGFFT_NPU_TRIG_TWIDDLES") == "1"
+        lane_block = 1 << (current_lanes - 1).bit_length()
+    npu_affine_tables = (
+        portable_exchange
+        and _npu_backend_active()
+        and os.environ.get("FLAGFFT_NPU_AFFINE_MATRIX_IO") == "1"
+    )
+    npu_matrix_io = (
+        npu_affine_tables
+        and inner_pack >= 4
+        and dtype == "complex64"
+        and not fuse_twiddle_into_row
+        and io_mode in {"four_step_row", "four_step_col"}
+    )
+    npu_batch_io = (
+        npu_affine_tables
+        and dtype == "complex64"
+        and io_mode in {"contiguous", "contiguous_r2c", "contiguous_c2r"}
+    )
+    npu_trig_twiddles = (
+        npu_matrix_io and os.environ.get("FLAGFFT_NPU_TRIG_TWIDDLES") == "1"
+    )
     hcu_swizzle_override = os.getenv("FLAGFFT_HCU_3D_SMEM_SWIZZLE")
     hcu_swizzle_default = dtype == "complex128" and n >= 64
     hcu_swizzle_enabled = (
@@ -1359,22 +1459,55 @@ def _emit_stage_block(
     cuda_swizzle = os.getenv("FLAGFFT_CUDA_SMEM_SWIZZLE", "0")
     if current_profile().backend == "cuda" and cuda_swizzle not in {"0", "3", "4", "5"}:
         raise ValueError("FLAGFFT_CUDA_SMEM_SWIZZLE must be 0, 3, 4 or 5")
-    cuda_smem_swizzle = (current_profile().backend == "cuda" and cuda_swizzle != "0" and
-                        not portable_exchange and n & (n - 1) == 0)
-    smem_swizzle = fuse_twiddle_into_row or hcu_smem_swizzle or cuda_smem_swizzle or (
-        _ix_backend_active() and not portable_exchange and n & (n - 1) == 0
-        and _maca_knob("SMEM_SWIZZLE", "0") == "1"
+    cuda_smem_swizzle = (
+        current_profile().backend == "cuda"
+        and cuda_swizzle != "0"
+        and not portable_exchange
+        and n & (n - 1) == 0
+    )
+    smem_swizzle = (
+        fuse_twiddle_into_row
+        or hcu_smem_swizzle
+        or cuda_smem_swizzle
+        or (
+            _ix_backend_active()
+            and not portable_exchange
+            and n & (n - 1) == 0
+            and _maca_knob("SMEM_SWIZZLE", "0") == "1"
+        )
     )
     hcu_cyclic_smem = (
-        _hcu_backend_active() and single_smem_buffer and smem_pack > 1
-        and ((os.getenv("FLAGFFT_HCU_3D_STORE_MODE", "auto") == "cyclic"
-              and io_mode in {"permuted_store", "strided_permuted_store",
-                              "permuted_r2c", "permuted_store_r2c"})
-             or (io_mode.startswith(("four_step_", "bluestein_four_step_"))
-                 and os.getenv("FLAGFFT_HCU_FOURSTEP_SINGLE_BUFFER", "0") == "1")
-             or (io_mode in {"contiguous", "strided", "contiguous_r2c", "contiguous_c2r",
-                             "packed_r2c", "packed_c2r"}
-                 and os.getenv("FLAGFFT_HCU_LEAF_SINGLE_BUFFER", "0") == "1"))
+        _hcu_backend_active()
+        and single_smem_buffer
+        and smem_pack > 1
+        and (
+            (
+                os.getenv("FLAGFFT_HCU_3D_STORE_MODE", "auto") == "cyclic"
+                and io_mode
+                in {
+                    "permuted_store",
+                    "strided_permuted_store",
+                    "permuted_r2c",
+                    "permuted_store_r2c",
+                }
+            )
+            or (
+                io_mode.startswith(("four_step_", "bluestein_four_step_"))
+                and os.getenv("FLAGFFT_HCU_FOURSTEP_SINGLE_BUFFER", "0") == "1"
+            )
+            or (
+                io_mode
+                in {
+                    "contiguous",
+                    "strided",
+                    "contiguous_r2c",
+                    "contiguous_c2r",
+                    "packed_r2c",
+                    "packed_c2r",
+                }
+                and os.getenv("FLAGFFT_HCU_LEAF_SINGLE_BUFFER", "0") == "1"
+            )
+        )
     )
     hcu_cyclic_slot = "inner_slot" if inner_pack > 1 else "batch_slot"
     if hcu_cyclic_smem:
@@ -1389,27 +1522,41 @@ def _emit_stage_block(
             hcu_cyclic_slot = f"{hcu_cyclic_slot} * {step}"
     batch_interleave = _ix_batch_smem_interleave(io_mode, portable_exchange, smem_pack)
     smem_interleave = batch_interleave or (
-        _ix_backend_active() and not portable_exchange and inner_pack > 1
-        and (io_mode.startswith("four_step_") or io_mode.startswith("bluestein_four_step_"))
+        _ix_backend_active()
+        and not portable_exchange
+        and inner_pack > 1
+        and (
+            io_mode.startswith("four_step_")
+            or io_mode.startswith("bluestein_four_step_")
+        )
         and _maca_knob("SMEM_INTERLEAVE", "0") == "1"
     )
     interleave_slot = "batch_slot" if batch_interleave else "inner_slot"
     io_layout = (
-        _ix_backend_active() and not portable_exchange and dtype=="complex64"
-        and 64<=n<=256 and len(factors)==2 and inner_pack>1
-        and all(radix & (radix-1)==0 for radix in factors)
-        and all(n//(radix*width)==1 for radix,width in
-                zip(factors,stage_lanes or (lanes,)*len(factors)))
-        and (io_mode.startswith("four_step_") or io_mode.startswith("bluestein_four_step_"))
+        _ix_backend_active()
+        and not portable_exchange
+        and dtype == "complex64"
+        and 64 <= n <= 256
+        and len(factors) == 2
+        and inner_pack > 1
+        and all(radix & (radix - 1) == 0 for radix in factors)
+        and all(
+            n // (radix * width) == 1
+            for radix, width in zip(factors, stage_lanes or (lanes,) * len(factors))
+        )
+        and (
+            io_mode.startswith("four_step_")
+            or io_mode.startswith("bluestein_four_step_")
+        )
         and not io_mode.endswith("_strided")
-        and _maca_knob("TLE_IO_LAYOUT","0")=="1"
+        and _maca_knob("TLE_IO_LAYOUT", "0") == "1"
     )
     if io_layout:
-        smem_swizzle=False
-        smem_interleave=True
-    io_logical_shift=factors[0].bit_length()-1
-    io_slot_shift=max(0,6-(smem_pack.bit_length()-1))
-    io_slot_chunk=64//lane_block
+        smem_swizzle = False
+        smem_interleave = True
+    io_logical_shift = factors[0].bit_length() - 1
+    io_slot_shift = max(0, 6 - (smem_pack.bit_length() - 1))
+    io_slot_chunk = 64 // lane_block
     swizzle_shift = _TLE_SMEM_SWIZZLE_SHIFT
     if cuda_smem_swizzle:
         swizzle_shift = int(cuda_swizzle)
@@ -1432,13 +1579,19 @@ def _emit_stage_block(
         if is_last
         else ("smem_b" if single_smem_buffer or stage % 2 == 0 else "smem_a")
     )
-    if (io_mode in {"bluestein_full_leaf", "rader_full_leaf"} and bluestein_pass == 1
-            and not single_smem_buffer and bluestein_intermediate_buffer == "smem_b"):
+    if (
+        io_mode in {"bluestein_full_leaf", "rader_full_leaf"}
+        and bluestein_pass == 1
+        and not single_smem_buffer
+        and bluestein_intermediate_buffer == "smem_b"
+    ):
         # The pointwise result is still live in B. Starting the next FFT's
         # ping-pong in B corrupts unread inputs when stage zero has groups.
         # Reverse this FFT's buffer parity so each stage reads a distinct
         # buffer from the one it writes.
-        source_buffer = {None: None, "smem_a": "smem_b", "smem_b": "smem_a"}[source_buffer]
+        source_buffer = {None: None, "smem_a": "smem_b", "smem_b": "smem_a"}[
+            source_buffer
+        ]
         dest_buffer = {None: None, "smem_a": "smem_b", "smem_b": "smem_a"}[dest_buffer]
     zero = "0.0"
 
@@ -1451,71 +1604,107 @@ def _emit_stage_block(
         == tuple(n // factor for factor in factors)
     )
     mixed_direct_load = mixed_direct_layout and _mixed_direct_exchange_supported(
-        stage - 1, factors, lane_block, exchange_size, exchange_slot_stride,
-        smem_pack, inner_pack if inner_pack > 1 else 1,
+        stage - 1,
+        factors,
+        lane_block,
+        exchange_size,
+        exchange_slot_stride,
+        smem_pack,
+        inner_pack if inner_pack > 1 else 1,
         1 if inner_pack > 1 else lane_block,
     )
 
     lines: list[str] = []
-    if (_hcu_backend_active() and is_last and len(factors) > 1 and smem_pack > 1
-            and io_mode in {"permuted_store", "strided_permuted_store"}
-            and os.getenv("FLAGFFT_HCU_3D_DIRECT_STORE", "0") == "1"):
+    if (
+        _hcu_backend_active()
+        and is_last
+        and len(factors) > 1
+        and smem_pack > 1
+        and io_mode in {"permuted_store", "strided_permuted_store"}
+        and os.getenv("FLAGFFT_HCU_3D_DIRECT_STORE", "0") == "1"
+    ):
         # Change the thread-to-FFT mapping at the shared-memory boundary.
         # Adjacent lanes now own adjacent FFT slots, so the final butterflies
         # write coalesced output directly without a register-tile transpose.
-        lines.extend([
-            f"    batch_slot = lane_vec % {smem_pack}",
-            f"    lane = lane_vec // {smem_pack}",
-            "    current_batch = " + ("perm_base + batch_slot * perm_span" if perm_inner else "batch_id + batch_slot"),
-            f"    smem_offset = batch_slot * {exchange_slot_stride}",
-            f"    base_lane_mask = (lane < {current_lanes}) & (current_batch < nbatch)",
-            # The original mask used FFT-major lanes. Uniform stage lanes
-            # skip the cooperative-mask refresh below, so update it here
-            # after changing to slot-major lanes, including partial CTAs.
-            "    lane_mask = base_lane_mask",
-            "    perm_i0_vector = current_batch // perm_span",
-            "    perm_i1_vector = current_batch - perm_i0_vector * perm_span",
-        ])
+        lines.extend(
+            [
+                f"    batch_slot = lane_vec % {smem_pack}",
+                f"    lane = lane_vec // {smem_pack}",
+                "    current_batch = "
+                + (
+                    "perm_base + batch_slot * perm_span"
+                    if perm_inner
+                    else "batch_id + batch_slot"
+                ),
+                f"    smem_offset = batch_slot * {exchange_slot_stride}",
+                f"    base_lane_mask = (lane < {current_lanes}) & (current_batch < nbatch)",
+                # The original mask used FFT-major lanes. Uniform stage lanes
+                # skip the cooperative-mask refresh below, so update it here
+                # after changing to slot-major lanes, including partial CTAs.
+                "    lane_mask = base_lane_mask",
+                "    perm_i0_vector = current_batch // perm_span",
+                "    perm_i1_vector = current_batch - perm_i0_vector * perm_span",
+            ]
+        )
         if perm_inner:
             if perm_batched:
-                lines.append(f"    perm_gbase_vector = (perm_i0_vector // perm_outer) * ({n} * rows_per_transform) + perm_i1_vector * perm_outer + perm_i0_vector % perm_outer")
+                lines.append(
+                    f"    perm_gbase_vector = (perm_i0_vector // perm_outer) * ({n} * rows_per_transform) + perm_i1_vector * perm_outer + perm_i0_vector % perm_outer"
+                )
             else:
-                lines.append("    perm_gbase_vector = perm_i1_vector * (nbatch // perm_span) + perm_i0_vector")
+                lines.append(
+                    "    perm_gbase_vector = perm_i1_vector * (nbatch // perm_span) + perm_i0_vector"
+                )
         else:
-            lines.append(f"    perm_gbase_vector = perm_i0_vector * ({n} * perm_span) + perm_i1_vector")
+            lines.append(
+                f"    perm_gbase_vector = perm_i0_vector * ({n} * perm_span) + perm_i1_vector"
+            )
     if compact_npu_stage:
         lines.append(f"    lane_vec = tl.arange(0, {lane_block*smem_pack})")
         if inner_pack > 1:
-            width = four_step_n2 if io_mode in {"four_step_row","four_step_real_row","four_step_hermitian_row"} else four_step_n1
-            lines += [f"    inner_slot = lane_vec % {inner_pack}",
-                      f"    lane = lane_vec // {inner_pack}",
-                      "    four_step_inner = four_step_inner_base + inner_slot",
-                      f"    smem_offset = inner_slot * {exchange_slot_stride}",
-                      f"    base_lane_mask = four_step_inner < {width}"]
+            width = (
+                four_step_n2
+                if io_mode
+                in {"four_step_row", "four_step_real_row", "four_step_hermitian_row"}
+                else four_step_n1
+            )
+            lines += [
+                f"    inner_slot = lane_vec % {inner_pack}",
+                f"    lane = lane_vec // {inner_pack}",
+                "    four_step_inner = four_step_inner_base + inner_slot",
+                f"    smem_offset = inner_slot * {exchange_slot_stride}",
+                f"    base_lane_mask = four_step_inner < {width}",
+            ]
         elif smem_pack > 1:
-            lines += [f"    batch_slot = lane_vec // {lane_block}",
-                      f"    lane = lane_vec - batch_slot * {lane_block}",
-                      "    current_batch = batch_id + batch_slot",
-                      f"    batch_base = current_batch * {n}",
-                      f"    smem_offset = batch_slot * {exchange_slot_stride}",
-                      "    base_lane_mask = current_batch < nbatch"]
-            if io_mode in {"contiguous_r2c","contiguous_c2r"}:
-                lines += ["    input_batch_base = current_batch * input_distance",
-                          "    output_batch_base = current_batch * output_distance"]
+            lines += [
+                f"    batch_slot = lane_vec // {lane_block}",
+                f"    lane = lane_vec - batch_slot * {lane_block}",
+                "    current_batch = batch_id + batch_slot",
+                f"    batch_base = current_batch * {n}",
+                f"    smem_offset = batch_slot * {exchange_slot_stride}",
+                "    base_lane_mask = current_batch < nbatch",
+            ]
+            if io_mode in {"contiguous_r2c", "contiguous_c2r"}:
+                lines += [
+                    "    input_batch_base = current_batch * input_distance",
+                    "    output_batch_base = current_batch * output_distance",
+                ]
         else:
             lines += ["    lane = lane_vec", "    base_lane_mask = lane >= 0"]
-    if io_layout and stage==1 and io_mode.endswith("_row"):
+    if io_layout and stage == 1 and io_mode.endswith("_row"):
         # Shared memory separates the two register mappings: adjacent threads
         # read adjacent input FFT slots, then write adjacent output frequencies.
-        inner_count=four_step_n2 if io_mode.endswith("_row") else four_step_n1
-        lines.extend([
-            f"    inner_slot = lane_vec // {lane_block}",
-            f"    lane = lane_vec % {lane_block}",
-            "    four_step_inner = four_step_inner_base + inner_slot",
-            f"    lane_mask = (lane < {current_lanes}) & (four_step_inner < {inner_count})",
-            "    base_lane_mask = lane_mask",
-            f"    smem_offset = inner_slot * {exchange_slot_stride}",
-        ])
+        inner_count = four_step_n2 if io_mode.endswith("_row") else four_step_n1
+        lines.extend(
+            [
+                f"    inner_slot = lane_vec // {lane_block}",
+                f"    lane = lane_vec % {lane_block}",
+                "    four_step_inner = four_step_inner_base + inner_slot",
+                f"    lane_mask = (lane < {current_lanes}) & (four_step_inner < {inner_count})",
+                "    base_lane_mask = lane_mask",
+                f"    smem_offset = inner_slot * {exchange_slot_stride}",
+            ]
+        )
     if stage_lanes is not None:
         lines.append(f"    lane_mask = base_lane_mask & (lane < {current_lanes})")
     vector_io_allowed = not _non_nvidia_backend_active() or (
@@ -1523,34 +1712,54 @@ def _emit_stage_block(
         and (_maca_knob("VEC_IO", "0") != "packed" or dtype == "complex64")
     )
     vectorized_four_step_complex_io = (
-        (io_mode in {
+        io_mode
+        in {
             "four_step_row",
             "four_step_col",
             "four_step_r2c_col",
             "four_step_c2r_col",
             "four_step_hermitian_row",
-        } or (io_mode in {'four_step_real_row','bluestein_four_step_prepare_row',
-                          'bluestein_four_step_pointwise_row','bluestein_four_step_finish_col'}
-              and _ix_backend_active() and _packed_maca_fp32_complex_io(dtype)))
-        and vector_io_allowed
-    )
+        }
+        or (
+            io_mode
+            in {
+                "four_step_real_row",
+                "bluestein_four_step_prepare_row",
+                "bluestein_four_step_pointwise_row",
+                "bluestein_four_step_finish_col",
+            }
+            and _ix_backend_active()
+            and _packed_maca_fp32_complex_io(dtype)
+        )
+    ) and vector_io_allowed
     vectorized_complex_io = (
-        io_mode in {"contiguous", "contiguous_c2r", "permuted_store"}
-        or (io_mode == "contiguous_r2c" and _npu_backend_active()
-            and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1")
-        or (io_mode in {"contiguous_r2c","packed_c2r"} and _ix_backend_active()
-            and _packed_maca_fp32_complex_io(dtype))
-        or vectorized_four_step_complex_io
-    ) and vector_io_allowed and (
-        not _hcu_backend_active() or io_mode == "permuted_store" or _hcu_vector_io(dtype)
+        (
+            io_mode in {"contiguous", "contiguous_c2r", "permuted_store"}
+            or (
+                io_mode == "contiguous_r2c"
+                and _npu_backend_active()
+                and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1"
+            )
+            or (
+                io_mode in {"contiguous_r2c", "packed_c2r"}
+                and _ix_backend_active()
+                and _packed_maca_fp32_complex_io(dtype)
+            )
+            or vectorized_four_step_complex_io
+        )
+        and vector_io_allowed
+        and (
+            not _hcu_backend_active()
+            or io_mode == "permuted_store"
+            or _hcu_vector_io(dtype)
+        )
     )
     hcu_u64_load = (
-        _hcu_backend_active() and dtype == "complex64" and io_mode == "permuted_store"
+        _hcu_backend_active()
+        and dtype == "complex64"
+        and io_mode == "permuted_store"
         and os.getenv("FLAGFFT_HCU_3D_U64_LOAD", "1") == "1"
     )
-    vector_suffix = "f64" if _is_double_dtype(dtype) else "f32"
-    vector_reg = "d" if _is_double_dtype(dtype) else "f"
-    vector_dtype = "tl.float64" if _is_double_dtype(dtype) else "tl.float32"
     if portable_exchange:
         assert groups == 1
         lines.append(f"    group_{stage} = 0")
@@ -1558,12 +1767,23 @@ def _emit_stage_block(
     else:
         # The bounded mixed-radix experiment enumerates every store group so
         # the LLVM dependence check can still require an acyclic function.
-        mixed_disjoint = (_ix_backend_active() and dtype == "complex64"
-                          and _maca_knob("TLE_DISJOINT_STAGE","0") == "1"
-                          and ((n in {221,425,780,1500,1560}
-                                and _maca_knob("TLE_DISJOINT_MIXED","0") == "1")
-                               or (n==16384 and factors==(16,16,16,4) and io_mode=="contiguous"
-                                   and _maca_knob("TLE_DISJOINT_CTA","0") == "1")))
+        mixed_disjoint = (
+            _ix_backend_active()
+            and dtype == "complex64"
+            and _maca_knob("TLE_DISJOINT_STAGE", "0") == "1"
+            and (
+                (
+                    n in {221, 425, 780, 1500, 1560}
+                    and _maca_knob("TLE_DISJOINT_MIXED", "0") == "1"
+                )
+                or (
+                    n == 16384
+                    and factors == (16, 16, 16, 4)
+                    and io_mode == "contiguous"
+                    and _maca_knob("TLE_DISJOINT_CTA", "0") == "1"
+                )
+            )
+        )
         loop = "static_range" if mixed_disjoint else "range"
         lines.append(f"    for group_{stage} in tl.{loop}(0, {groups}):")
         indent = "        "
@@ -1579,9 +1799,13 @@ def _emit_stage_block(
                 f"(inner_slot ^ (((logical_phys{j} >> {io_slot_shift}) * {io_slot_chunk}) & {smem_pack-1}))"
             )
         elif smem_interleave:
-            lines.append(f"{indent}phys{j} = logical_phys{j} * {smem_pack} + {interleave_slot}")
+            lines.append(
+                f"{indent}phys{j} = logical_phys{j} * {smem_pack} + {interleave_slot}"
+            )
         elif hcu_cyclic_smem:
-            lines.append(f"{indent}phys{j} = ((logical_phys{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset")
+            lines.append(
+                f"{indent}phys{j} = ((logical_phys{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset"
+            )
         elif smem_pack > 1:
             lines.append(f"{indent}phys{j} = logical_phys{j} + smem_offset")
         else:
@@ -1592,9 +1816,13 @@ def _emit_stage_block(
                 f"(logical_phys{j} >> {swizzle_shift})"
             )
             if smem_interleave:
-                lines.append(f"{indent}smem_phys{j} = smem_phys{j} * {smem_pack} + {interleave_slot}")
+                lines.append(
+                    f"{indent}smem_phys{j} = smem_phys{j} * {smem_pack} + {interleave_slot}"
+                )
             elif hcu_cyclic_smem:
-                lines.append(f"{indent}smem_phys{j} = ((smem_phys{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset")
+                lines.append(
+                    f"{indent}smem_phys{j} = ((smem_phys{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset"
+                )
             elif smem_pack > 1:
                 lines.append(f"{indent}smem_phys{j} += smem_offset")
     if stage == 0:
@@ -1603,17 +1831,20 @@ def _emit_stage_block(
         lines.extend(
             _emit_output_base(indent, factors, current_lanes, f"group_{stage}")
         )
-        if io_mode in {"permuted_store", "strided_permuted_store", "permuted_r2c", "permuted_store_r2c"}:
-            active_lanes = max(stage_lanes) if stage_lanes is not None else lanes
+        if io_mode in {
+            "permuted_store",
+            "strided_permuted_store",
+            "permuted_r2c",
+            "permuted_store_r2c",
+        }:
+            _ = max(stage_lanes) if stage_lanes is not None else lanes
             lines.append(f"{indent}lane_only = tl.arange(0, {lane_block})")
             # The last stage may use fewer lanes than an earlier stage. The
             # packed store reshapes its lanes into (lane, batch_slot), so its
             # mask must match this stage's valid lanes or padded lanes can
             # overwrite other transforms' output addresses.
             lines.append(f"{indent}perm_lane_mask = lane_only < {current_lanes}")
-            lines.append(
-                f"{indent}lane_only = tl.where(perm_lane_mask, lane_only, 0)"
-            )
+            lines.append(f"{indent}lane_only = tl.where(perm_lane_mask, lane_only, 0)")
             lines.extend(
                 _emit_lane_output_base(
                     indent,
@@ -1623,9 +1854,7 @@ def _emit_stage_block(
                 )
             )
             if smem_pack == 1:
-                lines.append(
-                    f"{indent}perm_store_mask = perm_lane_mask[:, None]"
-                )
+                lines.append(f"{indent}perm_store_mask = perm_lane_mask[:, None]")
             else:
                 lines.append(
                     f"{indent}perm_store_mask = perm_lane_mask[:, None] & perm_mask[None, :]"
@@ -1636,7 +1865,7 @@ def _emit_stage_block(
         )
 
     if npu_batch_io and stage == 0 and io_mode == "contiguous_c2r":
-        compact_row = 1 << (2*(n//2+1)-1).bit_length()
+        compact_row = 1 << (2 * (n // 2 + 1) - 1).bit_length()
         lines += [
             f"{indent}compact_rows = batch_id + tl.arange(0,{smem_pack})[:,None]",
             f"{indent}compact_cols = tl.arange(0,{compact_row})[None,:]",
@@ -1650,9 +1879,9 @@ def _emit_stage_block(
             if npu_batch_io:
                 offset = j * math.prod(factors[1:])
                 if io_mode == "contiguous_c2r":
-                    half_n = n//2+1
+                    half_n = n // 2 + 1
                     slot = "batch_slot" if smem_pack > 1 else "0"
-                    nyquist = f" | (in{j} == {n//2})" if n%2 == 0 else ""
+                    nyquist = f" | (in{j} == {n//2})" if n % 2 == 0 else ""
                     lines += [
                         f"{indent}compact_freq = tl.where(in{j} < {half_n}, in{j}, {n}-in{j})",
                         f"{indent}compact_lookup = tl.where(lane_mask, ({slot})*{compact_row}+compact_freq*2, 0)",
@@ -1663,7 +1892,9 @@ def _emit_stage_block(
                     ]
                 else:
                     components = 1 if io_mode == "contiguous_r2c" else 2
-                    distance = "input_distance" if io_mode == "contiguous_r2c" else str(n)
+                    distance = (
+                        "input_distance" if io_mode == "contiguous_r2c" else str(n)
+                    )
                     lines += [
                         f"{indent}batch_rows = batch_id + tl.arange(0,{smem_pack})[:,None]",
                         f"{indent}batch_cols = tl.arange(0,{lane_block*components})[None,:]",
@@ -1671,29 +1902,65 @@ def _emit_stage_block(
                         f"+ batch_cols+{offset*components}, (batch_rows < nbatch) & (batch_cols < {current_lanes*components}), 0.0)",
                     ]
                     if components == 1:
-                        lines += [f"{indent}r{j} = tl.reshape(batch_input{j},({smem_pack*lane_block},))",
-                                  f"{indent}i{j} = tl.zeros_like(r{j})"]
+                        lines += [
+                            f"{indent}r{j} = tl.reshape(batch_input{j},({smem_pack*lane_block},))",
+                            f"{indent}i{j} = tl.zeros_like(r{j})",
+                        ]
                     else:
-                        lines.append(f"{indent}r{j}, i{j} = tl.split(tl.reshape(batch_input{j},({smem_pack*lane_block},2)))")
+                        lines.append(
+                            f"{indent}r{j}, i{j} = tl.split(tl.reshape(batch_input{j},({smem_pack*lane_block},2)))"
+                        )
                 continue
             if npu_matrix_io:
                 width = four_step_n2 if io_mode == "four_step_row" else four_step_n1
                 offset = j * math.prod(factors[1:])
-                lines.extend(_emit_npu_matrix_load(indent, "in_ptr", f"matrix_input{j}",
-                    f"r{j}", f"i{j}", lane_block, inner_pack, current_lanes, offset, width,
-                    "four_step_batch_base"))
+                lines.extend(
+                    _emit_npu_matrix_load(
+                        indent,
+                        "in_ptr",
+                        f"matrix_input{j}",
+                        f"r{j}",
+                        f"i{j}",
+                        lane_block,
+                        inner_pack,
+                        current_lanes,
+                        offset,
+                        width,
+                        "four_step_batch_base",
+                    )
+                )
                 if io_mode == "four_step_col":
                     if npu_trig_twiddles:
-                        scale = _direction_sign(direction)*2*math.pi/(four_step_n1*four_step_n2)
+                        scale = (
+                            _direction_sign(direction)
+                            * 2
+                            * math.pi
+                            / (four_step_n1 * four_step_n2)
+                        )
                         lines += [
                             f"{indent}outer_angle{j} = in{j}.to(tl.float32)*four_step_inner.to(tl.float32)*{scale:.17g}",
                             f"{indent}tw_r{j} = tl.cos(outer_angle{j})",
                             f"{indent}tw_i{j} = tl.sin(outer_angle{j})",
                         ]
                     else:
-                        lines.extend(_emit_npu_matrix_load(indent, "twiddle_ptr", f"matrix_phase{j}",
-                            f"tw_r{j}", f"tw_i{j}", lane_block, inner_pack, current_lanes, offset, width, "0"))
-                    lines.append(f"{indent}r{j}, i{j} = _cmul(r{j}, i{j}, tw_r{j}, tw_i{j})")
+                        lines.extend(
+                            _emit_npu_matrix_load(
+                                indent,
+                                "twiddle_ptr",
+                                f"matrix_phase{j}",
+                                f"tw_r{j}",
+                                f"tw_i{j}",
+                                lane_block,
+                                inner_pack,
+                                current_lanes,
+                                offset,
+                                width,
+                                "0",
+                            )
+                        )
+                    lines.append(
+                        f"{indent}r{j}, i{j} = _cmul(r{j}, i{j}, tw_r{j}, tw_i{j})"
+                    )
                 continue
             if io_mode in {"contiguous", "permuted_store"}:
                 if hcu_u64_load:
@@ -1729,7 +1996,11 @@ def _emit_stage_block(
                         f"mask=lane_mask, other={zero})"
                     )
             elif io_mode in {"strided", "strided_permuted_store"}:
-                stride = "perm_span" if io_mode == "strided_permuted_store" else "outer_stride"
+                stride = (
+                    "perm_span"
+                    if io_mode == "strided_permuted_store"
+                    else "outer_stride"
+                )
                 lines.append(
                     f"{indent}r{j} = tl.load(in_ptr + (batch_base + in{j} * {stride}) * 2, "
                     f"mask=lane_mask, other={zero})"
@@ -1744,14 +2015,23 @@ def _emit_stage_block(
                 )
                 lines.append(f"{indent}i{j} = r{j} * 0.0")
             elif io_mode == "packed_r2c":
-                if (_ix_backend_active() and _packed_maca_fp32_complex_io(dtype)
-                        and _maca_knob("PACKED_R2C_INPUT", "0") == "1"):
+                if (
+                    _ix_backend_active()
+                    and _packed_maca_fp32_complex_io(dtype)
+                    and _maca_knob("PACKED_R2C_INPUT", "0") == "1"
+                ):
                     # A packed real input contains adjacent even/odd FP32
                     # samples. Their pair has the same aligned eight-byte
                     # representation as the complex I/O load.
-                    lines.extend(_emit_vectorized_complex_load(
-                        indent, f"in_ptr + input_batch_base + 2 * in{j}",
-                        "lane_mask", f"r{j}, i{j}", dtype))
+                    lines.extend(
+                        _emit_vectorized_complex_load(
+                            indent,
+                            f"in_ptr + input_batch_base + 2 * in{j}",
+                            "lane_mask",
+                            f"r{j}, i{j}",
+                            dtype,
+                        )
+                    )
                 else:
                     lines.append(
                         f"{indent}r{j} = tl.load(in_ptr + input_batch_base + 2 * in{j}, mask=lane_mask, other={zero})"
@@ -1768,30 +2048,45 @@ def _emit_stage_block(
                         f"{indent}packed_q_ptr{j} = in_ptr + (input_batch_base + packed_q{j}) * 2",
                     ]
                 )
-                if ((_ix_backend_active() and _packed_maca_fp32_complex_io(dtype))
-                        or (_hcu_backend_active() and _hcu_vector_io(dtype))):
-                    for ptr,dest in ((f"packed_x_ptr{j}",f"packed_xr{j}, packed_xi{j}"),
-                                     (f"packed_q_ptr{j}",f"packed_qr{j}, packed_qi{j}"),
-                                     (f"packed_twiddle_ptr + packed_k{j} * 2",f"packed_wr{j}, packed_wi{j}")):
-                        lines.extend(_emit_vectorized_complex_load(indent,ptr,"lane_mask",dest,dtype))
+                if (_ix_backend_active() and _packed_maca_fp32_complex_io(dtype)) or (
+                    _hcu_backend_active() and _hcu_vector_io(dtype)
+                ):
+                    for ptr, dest in (
+                        (f"packed_x_ptr{j}", f"packed_xr{j}, packed_xi{j}"),
+                        (f"packed_q_ptr{j}", f"packed_qr{j}, packed_qi{j}"),
+                        (
+                            f"packed_twiddle_ptr + packed_k{j} * 2",
+                            f"packed_wr{j}, packed_wi{j}",
+                        ),
+                    ):
+                        lines.extend(
+                            _emit_vectorized_complex_load(
+                                indent, ptr, "lane_mask", dest, dtype
+                            )
+                        )
                     lines.append(f"{indent}packed_qi{j} = -packed_qi{j}")
                 else:
-                    lines.extend([
-                        f"{indent}packed_xr{j} = tl.load(packed_x_ptr{j}, mask=lane_mask, other={zero})",
-                        f"{indent}packed_xi{j} = tl.load(packed_x_ptr{j} + 1, mask=lane_mask, other={zero})",
-                        f"{indent}packed_qr{j} = tl.load(packed_q_ptr{j}, mask=lane_mask, other={zero})",
-                        f"{indent}packed_qi{j} = -tl.load(packed_q_ptr{j} + 1, mask=lane_mask, other={zero})",
-                        f"{indent}packed_wr{j} = tl.load(packed_twiddle_ptr + packed_k{j} * 2, mask=lane_mask, other={zero})",
-                        f"{indent}packed_wi{j} = tl.load(packed_twiddle_ptr + packed_k{j} * 2 + 1, mask=lane_mask, other={zero})",
-                    ])
+                    lines.extend(
+                        [
+                            f"{indent}packed_xr{j} = tl.load(packed_x_ptr{j}, mask=lane_mask, other={zero})",
+                            f"{indent}packed_xi{j} = tl.load(packed_x_ptr{j} + 1, mask=lane_mask, other={zero})",
+                            f"{indent}packed_qr{j} = tl.load(packed_q_ptr{j}, mask=lane_mask, other={zero})",
+                            f"{indent}packed_qi{j} = -tl.load(packed_q_ptr{j} + 1, mask=lane_mask, other={zero})",
+                            f"{indent}packed_wr{j} = tl.load(packed_twiddle_ptr + packed_k{j} * 2, mask=lane_mask, other={zero})",
+                            f"{indent}packed_wi{j} = tl.load(packed_twiddle_ptr + packed_k{j} * 2 + 1, mask=lane_mask, other={zero})",
+                        ]
+                    )
                 if _ix_backend_active() and dtype == "complex64":
                     # DC and Nyquist are real even when the compact input
                     # contains arbitrary imaginary endpoint values.
-                    lines.extend([
-                        f"{indent}packed_xi{j} = tl.where(packed_k{j} == 0, 0.0, packed_xi{j})",
-                        f"{indent}packed_qi{j} = tl.where(packed_k{j} == 0, 0.0, packed_qi{j})",
-                    ])
-                lines.extend([
+                    lines.extend(
+                        [
+                            f"{indent}packed_xi{j} = tl.where(packed_k{j} == 0, 0.0, packed_xi{j})",
+                            f"{indent}packed_qi{j} = tl.where(packed_k{j} == 0, 0.0, packed_qi{j})",
+                        ]
+                    )
+                lines.extend(
+                    [
                         f"{indent}packed_sum_r{j} = packed_xr{j} + packed_qr{j}",
                         f"{indent}packed_sum_i{j} = packed_xi{j} + packed_qi{j}",
                         f"{indent}packed_diff_r{j} = packed_xr{j} - packed_qr{j}",
@@ -1868,15 +2163,21 @@ def _emit_stage_block(
                 )
                 lines.append(f"{indent}i{j} = -point_i{j}")
             elif io_mode == "rader_prepare_leaf":
-                lines.append(f"{indent}inv_idx{j} = tl.where(in{j} == 0, 0, {n} - in{j})")
+                lines.append(
+                    f"{indent}inv_idx{j} = tl.where(in{j} == 0, 0, {n} - in{j})"
+                )
                 lines.append(
                     f"{indent}src_idx{j} = tl.load(idx_ptr + inv_idx{j}, mask=lane_mask, other=0)"
                 )
                 lines.append(
                     f"{indent}src_ptr{j} = in_ptr + (current_batch * {prime_n} + src_idx{j}) * 2"
                 )
-                lines.append(f"{indent}r{j} = tl.load(src_ptr{j}, mask=lane_mask, other={zero})")
-                lines.append(f"{indent}i{j} = tl.load(src_ptr{j} + 1, mask=lane_mask, other={zero})")
+                lines.append(
+                    f"{indent}r{j} = tl.load(src_ptr{j}, mask=lane_mask, other={zero})"
+                )
+                lines.append(
+                    f"{indent}i{j} = tl.load(src_ptr{j} + 1, mask=lane_mask, other={zero})"
+                )
             elif io_mode == "rader_finish_leaf":
                 lines.append(
                     f"{indent}ar{j} = tl.load(in_ptr + (batch_base + in{j}) * 2, mask=lane_mask, other={zero})"
@@ -1890,7 +2191,9 @@ def _emit_stage_block(
                 lines.append(
                     f"{indent}bi{j} = tl.load(b_fft_ptr + in{j} * 2 + 1, mask=lane_mask, other={zero})"
                 )
-                lines.append(f"{indent}r{j}, point_i{j} = _cmul(ar{j}, ai{j}, br{j}, bi{j})")
+                lines.append(
+                    f"{indent}r{j}, point_i{j} = _cmul(ar{j}, ai{j}, br{j}, bi{j})"
+                )
                 lines.append(f"{indent}i{j} = -point_i{j}")
             elif io_mode == "bluestein_full_leaf":
                 if bluestein_pass == 0:
@@ -1898,19 +2201,39 @@ def _emit_stage_block(
                         f"{indent}prime_mask{j} = lane_mask & (in{j} < {prime_n})"
                     )
                     if bluestein_real_kind == "r2c":
-                        lines.append(f"{indent}src_ptr{j} = in_ptr + current_batch * {prime_n} + in{j}")
-                        lines.append(f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})")
+                        lines.append(
+                            f"{indent}src_ptr{j} = in_ptr + current_batch * {prime_n} + in{j}"
+                        )
+                        lines.append(
+                            f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})"
+                        )
                         lines.append(f"{indent}i{j} = {zero}")
                     elif bluestein_real_kind == "c2r":
-                        lines.append(f"{indent}compact_idx{j} = tl.minimum(in{j}, {prime_n} - in{j})")
-                        lines.append(f"{indent}src_ptr{j} = in_ptr + (current_batch * {prime_n // 2 + 1} + compact_idx{j}) * 2")
-                        lines.append(f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})")
-                        lines.append(f"{indent}loaded_i{j} = tl.load(src_ptr{j} + 1, mask=prime_mask{j}, other={zero})")
-                        lines.append(f"{indent}i{j} = tl.where(in{j} == 0, 0.0, tl.where(in{j} <= {prime_n // 2}, loaded_i{j}, -loaded_i{j}))")
+                        lines.append(
+                            f"{indent}compact_idx{j} = tl.minimum(in{j}, {prime_n} - in{j})"
+                        )
+                        lines.append(
+                            f"{indent}src_ptr{j} = in_ptr + (current_batch * {prime_n // 2 + 1} + compact_idx{j}) * 2"
+                        )
+                        lines.append(
+                            f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})"
+                        )
+                        lines.append(
+                            f"{indent}loaded_i{j} = tl.load(src_ptr{j} + 1, mask=prime_mask{j}, other={zero})"
+                        )
+                        lines.append(
+                            f"{indent}i{j} = tl.where(in{j} == 0, 0.0, tl.where(in{j} <= {prime_n // 2}, loaded_i{j}, -loaded_i{j}))"
+                        )
                     else:
-                        lines.append(f"{indent}src_ptr{j} = in_ptr + (current_batch * {prime_n} + in{j}) * 2")
-                        lines.append(f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})")
-                        lines.append(f"{indent}i{j} = tl.load(src_ptr{j} + 1, mask=prime_mask{j}, other={zero})")
+                        lines.append(
+                            f"{indent}src_ptr{j} = in_ptr + (current_batch * {prime_n} + in{j}) * 2"
+                        )
+                        lines.append(
+                            f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})"
+                        )
+                        lines.append(
+                            f"{indent}i{j} = tl.load(src_ptr{j} + 1, mask=prime_mask{j}, other={zero})"
+                        )
                     lines.append(
                         f"{indent}chirp_r{j} = tl.load(chirp_ptr + in{j} * 2, mask=prime_mask{j}, other={zero})"
                     )
@@ -1938,7 +2261,9 @@ def _emit_stage_block(
                     )
             elif io_mode == "rader_full_leaf":
                 if bluestein_pass == 0:
-                    lines.append(f"{indent}inv_idx{j} = tl.where(in{j} == 0, 0, {n} - in{j})")
+                    lines.append(
+                        f"{indent}inv_idx{j} = tl.where(in{j} == 0, 0, {n} - in{j})"
+                    )
                     lines.append(
                         f"{indent}src_idx{j} = tl.load(idx_ptr + inv_idx{j}, mask=lane_mask, other=0)"
                     )
@@ -1954,41 +2279,113 @@ def _emit_stage_block(
                 else:
                     intermediate_index = f"in{j}"
                     if smem_pack > 1:
-                        lines.append(f"{indent}intermediate_in{j} = in{j} + smem_offset")
+                        lines.append(
+                            f"{indent}intermediate_in{j} = in{j} + smem_offset"
+                        )
                         intermediate_index = f"intermediate_in{j}"
                     lines.extend(
                         _emit_exchange_load(
-                            indent, bluestein_intermediate_buffer,
-                            intermediate_index, j, portable_exchange,
+                            indent,
+                            bluestein_intermediate_buffer,
+                            intermediate_index,
+                            j,
+                            portable_exchange,
                         )
                     )
             elif io_mode == "bluestein_four_step_prepare_row":
-                lines.append(f"{indent}src_idx{j} = in{j} * {four_step_n2} + four_step_inner")
-                lines.append(f"{indent}prime_mask{j} = lane_mask & (src_idx{j} < {prime_n})")
+                lines.append(
+                    f"{indent}src_idx{j} = in{j} * {four_step_n2} + four_step_inner"
+                )
+                lines.append(
+                    f"{indent}prime_mask{j} = lane_mask & (src_idx{j} < {prime_n})"
+                )
                 if bluestein_real_kind == "r2c":
-                    lines.append(f"{indent}src_ptr{j} = in_ptr + four_step_batch * {prime_n} + src_idx{j}")
-                    lines.append(f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})")
+                    lines.append(
+                        f"{indent}src_ptr{j} = in_ptr + four_step_batch * {prime_n} + src_idx{j}"
+                    )
+                    lines.append(
+                        f"{indent}r{j} = tl.load(src_ptr{j}, mask=prime_mask{j}, other={zero})"
+                    )
                     lines.append(f"{indent}i{j} = {zero}")
                 elif bluestein_real_kind == "c2r":
-                    lines.append(f"{indent}compact_idx{j} = tl.minimum(src_idx{j}, {prime_n} - src_idx{j})")
-                    lines.append(f"{indent}src_ptr{j} = in_ptr + (four_step_batch * {prime_n // 2 + 1} + compact_idx{j}) * 2")
-                    lines.extend(_emit_complex_boundary_load(indent,f"src_ptr{j}",f"prime_mask{j}",
-                        f"r{j}",f"loaded_i{j}",dtype,vectorized_complex_io))
-                    lines.append(f"{indent}i{j} = tl.where(src_idx{j} == 0, 0.0, tl.where(src_idx{j} <= {prime_n // 2}, loaded_i{j}, -loaded_i{j}))")
+                    lines.append(
+                        f"{indent}compact_idx{j} = tl.minimum(src_idx{j}, {prime_n} - src_idx{j})"
+                    )
+                    lines.append(
+                        f"{indent}src_ptr{j} = in_ptr + (four_step_batch * {prime_n // 2 + 1} + compact_idx{j}) * 2"
+                    )
+                    lines.extend(
+                        _emit_complex_boundary_load(
+                            indent,
+                            f"src_ptr{j}",
+                            f"prime_mask{j}",
+                            f"r{j}",
+                            f"loaded_i{j}",
+                            dtype,
+                            vectorized_complex_io,
+                        )
+                    )
+                    lines.append(
+                        f"{indent}i{j} = tl.where(src_idx{j} == 0, 0.0, tl.where(src_idx{j} <= {prime_n // 2}, loaded_i{j}, -loaded_i{j}))"
+                    )
                 else:
-                    lines.append(f"{indent}src_ptr{j} = in_ptr + (four_step_batch * {prime_n} + src_idx{j}) * 2")
-                    lines.extend(_emit_complex_boundary_load(indent,f"src_ptr{j}",f"prime_mask{j}",
-                        f"r{j}",f"i{j}",dtype,vectorized_complex_io))
-                lines.extend(_emit_complex_boundary_load(indent,f"chirp_ptr + src_idx{j} * 2",f"prime_mask{j}",
-                    f"chirp_r{j}",f"chirp_i{j}",dtype,vectorized_complex_io))
-                lines.append(f"{indent}r{j}, i{j} = _cmul(r{j}, i{j}, chirp_r{j}, chirp_i{j})")
+                    lines.append(
+                        f"{indent}src_ptr{j} = in_ptr + (four_step_batch * {prime_n} + src_idx{j}) * 2"
+                    )
+                    lines.extend(
+                        _emit_complex_boundary_load(
+                            indent,
+                            f"src_ptr{j}",
+                            f"prime_mask{j}",
+                            f"r{j}",
+                            f"i{j}",
+                            dtype,
+                            vectorized_complex_io,
+                        )
+                    )
+                lines.extend(
+                    _emit_complex_boundary_load(
+                        indent,
+                        f"chirp_ptr + src_idx{j} * 2",
+                        f"prime_mask{j}",
+                        f"chirp_r{j}",
+                        f"chirp_i{j}",
+                        dtype,
+                        vectorized_complex_io,
+                    )
+                )
+                lines.append(
+                    f"{indent}r{j}, i{j} = _cmul(r{j}, i{j}, chirp_r{j}, chirp_i{j})"
+                )
             elif io_mode == "bluestein_four_step_pointwise_row":
-                lines.append(f"{indent}src_idx{j} = in{j} * {four_step_n2} + four_step_inner")
-                lines.extend(_emit_complex_boundary_load(indent,f"in_ptr + (four_step_batch_base + src_idx{j}) * 2",
-                    "lane_mask",f"ar{j}",f"ai{j}",dtype,vectorized_complex_io))
-                lines.extend(_emit_complex_boundary_load(indent,f"b_fft_ptr + src_idx{j} * 2",
-                    "lane_mask",f"br{j}",f"bi{j}",dtype,vectorized_complex_io))
-                lines.append(f"{indent}r{j}, point_i{j} = _cmul(ar{j}, ai{j}, br{j}, bi{j})")
+                lines.append(
+                    f"{indent}src_idx{j} = in{j} * {four_step_n2} + four_step_inner"
+                )
+                lines.extend(
+                    _emit_complex_boundary_load(
+                        indent,
+                        f"in_ptr + (four_step_batch_base + src_idx{j}) * 2",
+                        "lane_mask",
+                        f"ar{j}",
+                        f"ai{j}",
+                        dtype,
+                        vectorized_complex_io,
+                    )
+                )
+                lines.extend(
+                    _emit_complex_boundary_load(
+                        indent,
+                        f"b_fft_ptr + src_idx{j} * 2",
+                        "lane_mask",
+                        f"br{j}",
+                        f"bi{j}",
+                        dtype,
+                        vectorized_complex_io,
+                    )
+                )
+                lines.append(
+                    f"{indent}r{j}, point_i{j} = _cmul(ar{j}, ai{j}, br{j}, bi{j})"
+                )
                 lines.append(f"{indent}i{j} = -point_i{j}")
             elif io_mode == "four_step_row":
                 lines.append(
@@ -2161,7 +2558,11 @@ def _emit_stage_block(
             load_index = f"smem_phys{j}" if smem_swizzle else f"phys{j}"
             lines.extend(
                 _emit_exchange_load(
-                    indent, source_buffer, load_index, j, portable_exchange,
+                    indent,
+                    source_buffer,
+                    load_index,
+                    j,
+                    portable_exchange,
                     mixed_direct=mixed_direct_load,
                     direct=(
                         portable_exchange
@@ -2173,7 +2574,8 @@ def _emit_stage_block(
                 )
             )
             recurrence = (
-                _ix_backend_active() and _maca_knob("RECURRENCE") == "1"
+                _ix_backend_active()
+                and _maca_knob("RECURRENCE") == "1"
                 and dtype == "complex64"
             )
             if recurrence:
@@ -2184,19 +2586,29 @@ def _emit_stage_block(
                     lines += [
                         f"{indent}tw_step_r = tl.load(tw{stage}_r_ptr + logical_phys1, lane_mask, 0.0)",
                         f"{indent}tw_step_i = tl.load(tw{stage}_i_ptr + logical_phys1, lane_mask, 0.0)",
-                        f"{indent}twr = tw_step_r", f"{indent}twi = tw_step_i",
+                        f"{indent}twr = tw_step_r",
+                        f"{indent}twi = tw_step_i",
                     ]
                 elif j > 1:
-                    lines.append(f"{indent}twr, twi = _cmul(twr, twi, tw_step_r, tw_step_i)")
+                    lines.append(
+                        f"{indent}twr, twi = _cmul(twr, twi, tw_step_r, tw_step_i)"
+                    )
                 if j:
                     lines.append(f"{indent}r{j}, i{j} = _cmul(r{j}, i{j}, twr, twi)")
             else:
                 tw_index = f"logical_phys{j}"
-                if _npu_backend_active() and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1":
-                    tw_index = f"(lane + {current_lanes} * (group_{stage} * {radix} + {j}))"
+                if (
+                    _npu_backend_active()
+                    and os.environ.get("FLAGFFT_NPU_PORTABLE_VECTOR_IO") == "1"
+                ):
+                    tw_index = (
+                        f"(lane + {current_lanes} * (group_{stage} * {radix} + {j}))"
+                    )
                 if npu_trig_twiddles:
                     prefix = math.prod(factors[:stage])
-                    scale = _direction_sign(direction)*2*math.pi*j/(prefix*radix)
+                    scale = (
+                        _direction_sign(direction) * 2 * math.pi * j / (prefix * radix)
+                    )
                     lines += [
                         f"{indent}tw_frequency = lane-(lane//{prefix})*{prefix}",
                         f"{indent}tw_angle = tw_frequency.to(tl.float32)*{scale:.17g}",
@@ -2222,23 +2634,31 @@ def _emit_stage_block(
                 lines.append(f"{indent}r{j}, i{j} = _cmul(r{j}, i{j}, twr, twi)")
 
     smem_tail = permuted_smem_store and is_last
-    shared_read = stage > 0 or (io_mode in {"bluestein_full_leaf", "rader_full_leaf"} and bluestein_pass == 1)
-    shared_write = not is_last or (io_mode in {"bluestein_full_leaf", "rader_full_leaf"} and bluestein_pass == 0)
-    if ((single_smem_buffer and shared_read and shared_write) or smem_tail
-            or (packed_smem_alias and is_last)):
+    shared_read = stage > 0 or (
+        io_mode in {"bluestein_full_leaf", "rader_full_leaf"} and bluestein_pass == 1
+    )
+    shared_write = not is_last or (
+        io_mode in {"bluestein_full_leaf", "rader_full_leaf"} and bluestein_pass == 0
+    )
+    if (
+        (single_smem_buffer and shared_read and shared_write)
+        or smem_tail
+        or (packed_smem_alias and is_last)
+    ):
         # Every old shared-memory input must be read before the final stage
         # reuses that buffer for a different, batch-contiguous layout.
         lines.append(f"{indent}tl.debug_barrier()")
 
     ix_register_prime = False
-    if _ix_backend_active() and dtype=='complex64' and radix in {13,17}:
-        setting=_maca_knob('RADER_CODELET','0')
-        if setting not in {'0','1'}:
-            raise ValueError('FLAGFFT_IX_RADER_CODELET must be 0 or 1')
-        ix_register_prime=setting=='1'
+    if _ix_backend_active() and dtype == "complex64" and radix in {13, 17}:
+        setting = _maca_knob("RADER_CODELET", "0")
+        if setting not in {"0", "1"}:
+            raise ValueError("FLAGFFT_IX_RADER_CODELET must be 0 or 1")
+        ix_register_prime = setting == "1"
     if ix_register_prime:
         from .ix_prime_codelets import emit_prime_codelet
-        lines.extend(emit_prime_codelet(indent,radix,direction))
+
+        lines.extend(emit_prime_codelet(indent, radix, direction))
     elif radix == 16:
         lines.extend(_emit_radix16_codelet_call(indent, direction))
     elif radix == 32:
@@ -2254,27 +2674,45 @@ def _emit_stage_block(
         assert not portable_exchange and stage > 0 and groups == 1
         for j in range(radix):
             offset = j * math.prod(factors[:-1])
-            lines.append(f"{indent}tail_dst{j} = (output_base + {offset}) * {smem_pack} + batch_slot")
-            lines.extend(_emit_exchange_store(indent, source_buffer, f"tail_dst{j}", j,
-                                              f"r{j}", f"i{j}", False))
-        out_length = n // 2 + 1 if io_mode in {"permuted_r2c", "permuted_store_r2c"} else n
-        lines.extend([
-            f"{indent}tl.debug_barrier()",
-            f"{indent}tail_flat = tl.arange(0, {n * smem_pack})",
-            f"{indent}tail_slot = tail_flat % {smem_pack}",
-            f"{indent}tail_freq = tail_flat // {smem_pack}",
-            f"{indent}tail_batch = " + ("perm_base + tail_slot * perm_span" if perm_inner else "batch_id + tail_slot"),
-            f"{indent}tail_i0 = tail_batch // perm_span",
-            f"{indent}tail_i1 = tail_batch - tail_i0 * perm_span",
-            f"{indent}tail_gbase = " + ("tail_i1 * (nbatch // perm_span) + tail_i0" if perm_inner
-                                       else f"tail_i0 * ({out_length} * perm_span) + tail_i1"),
-            f"{indent}tail_mask = (tail_batch < nbatch) & (tail_freq < {out_length})",
-            f"{indent}tail_r = tl.load(tle.gpu.local_ptr({source_buffer}_r, (tail_flat,)), mask=tail_mask, other=0.0)",
-            f"{indent}tail_i = tl.load(tle.gpu.local_ptr({source_buffer}_i, (tail_flat,)), mask=tail_mask, other=0.0)",
-            f"{indent}tail_addr = tail_freq * perm_k_stride + tail_gbase",
-            f"{indent}tl.store(out_ptr + tail_addr * 2, tail_r, mask=tail_mask)",
-            f"{indent}tl.store(out_ptr + tail_addr * 2 + 1, tail_i, mask=tail_mask)",
-        ])
+            lines.append(
+                f"{indent}tail_dst{j} = (output_base + {offset}) * {smem_pack} + batch_slot"
+            )
+            lines.extend(
+                _emit_exchange_store(
+                    indent, source_buffer, f"tail_dst{j}", j, f"r{j}", f"i{j}", False
+                )
+            )
+        out_length = (
+            n // 2 + 1 if io_mode in {"permuted_r2c", "permuted_store_r2c"} else n
+        )
+        lines.extend(
+            [
+                f"{indent}tl.debug_barrier()",
+                f"{indent}tail_flat = tl.arange(0, {n * smem_pack})",
+                f"{indent}tail_slot = tail_flat % {smem_pack}",
+                f"{indent}tail_freq = tail_flat // {smem_pack}",
+                f"{indent}tail_batch = "
+                + (
+                    "perm_base + tail_slot * perm_span"
+                    if perm_inner
+                    else "batch_id + tail_slot"
+                ),
+                f"{indent}tail_i0 = tail_batch // perm_span",
+                f"{indent}tail_i1 = tail_batch - tail_i0 * perm_span",
+                f"{indent}tail_gbase = "
+                + (
+                    "tail_i1 * (nbatch // perm_span) + tail_i0"
+                    if perm_inner
+                    else f"tail_i0 * ({out_length} * perm_span) + tail_i1"
+                ),
+                f"{indent}tail_mask = (tail_batch < nbatch) & (tail_freq < {out_length})",
+                f"{indent}tail_r = tl.load(tle.gpu.local_ptr({source_buffer}_r, (tail_flat,)), mask=tail_mask, other=0.0)",
+                f"{indent}tail_i = tl.load(tle.gpu.local_ptr({source_buffer}_i, (tail_flat,)), mask=tail_mask, other=0.0)",
+                f"{indent}tail_addr = tail_freq * perm_k_stride + tail_gbase",
+                f"{indent}tl.store(out_ptr + tail_addr * 2, tail_r, mask=tail_mask)",
+                f"{indent}tl.store(out_ptr + tail_addr * 2 + 1, tail_i, mask=tail_mask)",
+            ]
+        )
         return lines
 
     grouped_maca_cube_store = (
@@ -2305,12 +2743,20 @@ def _emit_stage_block(
 
     for j in range(radix):
         if is_last:
-            if (io_mode == "contiguous_r2c" and _npu_backend_active()
-                    and j * math.prod(factors[:-1]) >= n//2+1):
+            if (
+                io_mode == "contiguous_r2c"
+                and _npu_backend_active()
+                and j * math.prod(factors[:-1]) >= n // 2 + 1
+            ):
                 # These frequencies are outside the compact spectrum. Avoid
                 # constructing an empty masked vector in the CANN lowering.
                 continue
-            if io_mode in {"permuted_store", "strided_permuted_store", "permuted_r2c", "permuted_store_r2c"}:
+            if io_mode in {
+                "permuted_store",
+                "strided_permuted_store",
+                "permuted_r2c",
+                "permuted_store_r2c",
+            }:
                 if grouped_store:
                     continue
                 compact_length = (
@@ -2335,7 +2781,7 @@ def _emit_stage_block(
                 offset = j * math.prod(factors[:-1])
                 real_output = io_mode == "contiguous_c2r"
                 components = 1 if real_output else 2
-                extent = n//2+1 if io_mode == "contiguous_r2c" else n
+                extent = n // 2 + 1 if io_mode == "contiguous_r2c" else n
                 distance = "output_distance" if io_mode != "contiguous" else str(n)
                 value = f"r{j}" if real_output else f"tl.join(r{j},i{j})"
                 lines += [
@@ -2348,12 +2794,29 @@ def _emit_stage_block(
                 ]
                 continue
             if npu_matrix_io:
-                lines.extend(_emit_npu_matrix_store(indent, f"matrix_output{j}",
-                    f"r{j}", f"i{j}", lane_block, inner_pack, current_lanes,
-                    j * math.prod(factors[:-1]), four_step_n1, io_mode == "four_step_row", four_step_n2))
+                lines.extend(
+                    _emit_npu_matrix_store(
+                        indent,
+                        f"matrix_output{j}",
+                        f"r{j}",
+                        f"i{j}",
+                        lane_block,
+                        inner_pack,
+                        current_lanes,
+                        j * math.prod(factors[:-1]),
+                        four_step_n1,
+                        io_mode == "four_step_row",
+                        four_step_n2,
+                    )
+                )
                 continue
-            if io_mode in {"contiguous", "strided", "packed_c2r", "bluestein_prepare_leaf",
-                           "rader_prepare_leaf"}:
+            if io_mode in {
+                "contiguous",
+                "strided",
+                "packed_c2r",
+                "bluestein_prepare_leaf",
+                "rader_prepare_leaf",
+            }:
                 if io_mode == "strided":
                     lines.append(
                         f"{indent}tl.store(out_ptr + (batch_base + out_idx{j} * outer_stride) * 2, "
@@ -2386,24 +2849,44 @@ def _emit_stage_block(
                         )
             elif io_mode == "permuted_r2c":
                 half_n = n // 2 + 1
-                offset = j * math.prod(factors[:len(factors) - 1])
-                base = "output_base_lane" if offset == 0 else f"(output_base_lane + {offset})"
+                offset = j * math.prod(factors[: len(factors) - 1])
+                base = (
+                    "output_base_lane"
+                    if offset == 0
+                    else f"(output_base_lane + {offset})"
+                )
                 if smem_pack == 1:
-                    lines.append(f"{indent}compact_mask{j} = lane_mask & (out_idx{j} < {half_n})")
+                    lines.append(
+                        f"{indent}compact_mask{j} = lane_mask & (out_idx{j} < {half_n})"
+                    )
                     lines.append(
                         f"{indent}dst_idx{j} = {base} * output_distance + perm_gbase_scalar"
                     )
-                    lines.append(f"{indent}tl.store(out_ptr + dst_idx{j} * 2, r{j}, mask=compact_mask{j})")
-                    lines.append(f"{indent}tl.store(out_ptr + dst_idx{j} * 2 + 1, i{j}, mask=compact_mask{j})")
+                    lines.append(
+                        f"{indent}tl.store(out_ptr + dst_idx{j} * 2, r{j}, mask=compact_mask{j})"
+                    )
+                    lines.append(
+                        f"{indent}tl.store(out_ptr + dst_idx{j} * 2 + 1, i{j}, mask=compact_mask{j})"
+                    )
                 else:
-                    lines.append(f"{indent}compact_mask{j} = perm_store_mask & ({base} < {half_n})[:, None]")
-                    lines.append(f"{indent}zr{j} = tl.trans(tl.reshape(r{j}, ({smem_pack}, {lane_block})))")
-                    lines.append(f"{indent}zi{j} = tl.trans(tl.reshape(i{j}, ({smem_pack}, {lane_block})))")
+                    lines.append(
+                        f"{indent}compact_mask{j} = perm_store_mask & ({base} < {half_n})[:, None]"
+                    )
+                    lines.append(
+                        f"{indent}zr{j} = tl.trans(tl.reshape(r{j}, ({smem_pack}, {lane_block})))"
+                    )
+                    lines.append(
+                        f"{indent}zi{j} = tl.trans(tl.reshape(i{j}, ({smem_pack}, {lane_block})))"
+                    )
                     lines.append(
                         f"{indent}dst_idx{j} = {base}[:, None] * output_distance + perm_gbase[None, :]"
                     )
-                    lines.append(f"{indent}tl.store(out_ptr + dst_idx{j} * 2, zr{j}, mask=compact_mask{j})")
-                    lines.append(f"{indent}tl.store(out_ptr + dst_idx{j} * 2 + 1, zi{j}, mask=compact_mask{j})")
+                    lines.append(
+                        f"{indent}tl.store(out_ptr + dst_idx{j} * 2, zr{j}, mask=compact_mask{j})"
+                    )
+                    lines.append(
+                        f"{indent}tl.store(out_ptr + dst_idx{j} * 2 + 1, zi{j}, mask=compact_mask{j})"
+                    )
             elif io_mode == "contiguous_r2c":
                 lines.append(
                     f"{indent}compact_mask{j} = lane_mask & (out_idx{j} < {n // 2 + 1})"
@@ -2412,8 +2895,16 @@ def _emit_stage_block(
                     f"{indent}dst_ptr{j} = out_ptr + (output_batch_base + out_idx{j}) * 2"
                 )
                 if vectorized_complex_io:
-                    lines.extend(_emit_vectorized_complex_store(indent,f"dst_ptr{j}",
-                        f"r{j}",f"i{j}",f"compact_mask{j}",dtype))
+                    lines.extend(
+                        _emit_vectorized_complex_store(
+                            indent,
+                            f"dst_ptr{j}",
+                            f"r{j}",
+                            f"i{j}",
+                            f"compact_mask{j}",
+                            dtype,
+                        )
+                    )
                 else:
                     lines.append(
                         f"{indent}tl.store(dst_ptr{j}, r{j}, mask=compact_mask{j})"
@@ -2426,9 +2917,17 @@ def _emit_stage_block(
                 if not portable_exchange and smem_pack > 1:
                     lines.append(f"{indent}packed_index{j} = out_idx{j} + smem_offset")
                     packed_index = f"packed_index{j}"
-                lines.extend(_emit_exchange_store(
-                    indent, "packed", packed_index, j, f"r{j}", f"i{j}", portable_exchange
-                ))
+                lines.extend(
+                    _emit_exchange_store(
+                        indent,
+                        "packed",
+                        packed_index,
+                        j,
+                        f"r{j}",
+                        f"i{j}",
+                        portable_exchange,
+                    )
+                )
             elif io_mode == "contiguous_c2r":
                 lines.append(
                     f"{indent}tl.store(out_ptr + output_batch_base + out_idx{j}, r{j}, mask=lane_mask)"
@@ -2480,9 +2979,7 @@ def _emit_stage_block(
                     f"{indent}tl.store(dst_ptr{j} + 1, x0i{j} - i{j} / {n}, mask=lane_mask)"
                 )
                 lines.append(f"{indent}dc_mask{j} = lane_mask & (out_idx{j} == 0)")
-                lines.append(
-                    f"{indent}a0_ptr{j} = in_ptr + batch_base * 2"
-                )
+                lines.append(f"{indent}a0_ptr{j} = in_ptr + batch_base * 2")
                 lines.append(
                     f"{indent}dc_ptr{j} = out_ptr + current_batch * {prime_n} * 2"
                 )
@@ -2527,8 +3024,12 @@ def _emit_stage_block(
                         )
                     )
                 else:
-                    output_length = prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
-                    lines.append(f"{indent}prime_mask{j} = lane_mask & (out_idx{j} < {output_length})")
+                    output_length = (
+                        prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
+                    )
+                    lines.append(
+                        f"{indent}prime_mask{j} = lane_mask & (out_idx{j} < {output_length})"
+                    )
                     lines.append(f"{indent}scaled_r{j} = r{j} / {n}")
                     lines.append(f"{indent}scaled_i{j} = -i{j} / {n}")
                     lines.append(
@@ -2541,13 +3042,27 @@ def _emit_stage_block(
                         f"{indent}final_r{j}, final_i{j} = _cmul(scaled_r{j}, scaled_i{j}, chirp_r{j}, chirp_i{j})"
                     )
                     if bluestein_real_kind == "c2r":
-                        lines.append(f"{indent}dst_ptr{j} = out_ptr + current_batch * {prime_n} + out_idx{j}")
-                        lines.append(f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})")
+                        lines.append(
+                            f"{indent}dst_ptr{j} = out_ptr + current_batch * {prime_n} + out_idx{j}"
+                        )
+                        lines.append(
+                            f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})"
+                        )
                     else:
-                        output_distance = prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
-                        lines.append(f"{indent}dst_ptr{j} = out_ptr + (current_batch * {output_distance} + out_idx{j}) * 2")
-                        lines.append(f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})")
-                        lines.append(f"{indent}tl.store(dst_ptr{j} + 1, final_i{j}, mask=prime_mask{j})")
+                        output_distance = (
+                            prime_n // 2 + 1
+                            if bluestein_real_kind == "r2c"
+                            else prime_n
+                        )
+                        lines.append(
+                            f"{indent}dst_ptr{j} = out_ptr + (current_batch * {output_distance} + out_idx{j}) * 2"
+                        )
+                        lines.append(
+                            f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})"
+                        )
+                        lines.append(
+                            f"{indent}tl.store(dst_ptr{j} + 1, final_i{j}, mask=prime_mask{j})"
+                        )
             elif io_mode == "rader_full_leaf":
                 if bluestein_pass == 0:
                     lines.append(
@@ -2561,12 +3076,18 @@ def _emit_stage_block(
                     )
                     intermediate_index = f"out_idx{j}"
                     if smem_pack > 1:
-                        lines.append(f"{indent}intermediate_out{j} = out_idx{j} + smem_offset")
+                        lines.append(
+                            f"{indent}intermediate_out{j} = out_idx{j} + smem_offset"
+                        )
                         intermediate_index = f"intermediate_out{j}"
                     lines.extend(
                         _emit_exchange_store(
-                            indent, bluestein_intermediate_buffer,
-                            intermediate_index, j, f"point_r{j}", f"-point_i{j}",
+                            indent,
+                            bluestein_intermediate_buffer,
+                            intermediate_index,
+                            j,
+                            f"point_r{j}",
+                            f"-point_i{j}",
                             portable_exchange,
                         )
                     )
@@ -2603,31 +3124,64 @@ def _emit_stage_block(
                 lines.append(
                     f"{indent}dst_idx{j} = out_idx{j} * {four_step_n1} + four_step_inner"
                 )
-                output_length = prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
-                lines.append(f"{indent}prime_mask{j} = lane_mask & (dst_idx{j} < {output_length})")
+                output_length = (
+                    prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
+                )
+                lines.append(
+                    f"{indent}prime_mask{j} = lane_mask & (dst_idx{j} < {output_length})"
+                )
                 lines.append(
                     f"{indent}scaled_r{j} = r{j} / {four_step_n1 * four_step_n2}"
                 )
                 lines.append(
                     f"{indent}scaled_i{j} = -i{j} / {four_step_n1 * four_step_n2}"
                 )
-                lines.extend(_emit_complex_boundary_load(indent,f"chirp_ptr + dst_idx{j} * 2",f"prime_mask{j}",
-                    f"chirp_r{j}",f"chirp_i{j}",dtype,vectorized_complex_io))
+                lines.extend(
+                    _emit_complex_boundary_load(
+                        indent,
+                        f"chirp_ptr + dst_idx{j} * 2",
+                        f"prime_mask{j}",
+                        f"chirp_r{j}",
+                        f"chirp_i{j}",
+                        dtype,
+                        vectorized_complex_io,
+                    )
+                )
                 lines.append(
                     f"{indent}final_r{j}, final_i{j} = _cmul(scaled_r{j}, scaled_i{j}, chirp_r{j}, chirp_i{j})"
                 )
                 if bluestein_real_kind == "c2r":
-                    lines.append(f"{indent}dst_ptr{j} = out_ptr + four_step_batch * {prime_n} + dst_idx{j}")
-                    lines.append(f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})")
+                    lines.append(
+                        f"{indent}dst_ptr{j} = out_ptr + four_step_batch * {prime_n} + dst_idx{j}"
+                    )
+                    lines.append(
+                        f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})"
+                    )
                 else:
-                    output_distance = prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
-                    lines.append(f"{indent}dst_ptr{j} = out_ptr + (four_step_batch * {output_distance} + dst_idx{j}) * 2")
+                    output_distance = (
+                        prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
+                    )
+                    lines.append(
+                        f"{indent}dst_ptr{j} = out_ptr + (four_step_batch * {output_distance} + dst_idx{j}) * 2"
+                    )
                     if vectorized_complex_io:
-                        lines.extend(_emit_vectorized_complex_store(indent,f"dst_ptr{j}",
-                            f"final_r{j}",f"final_i{j}",f"prime_mask{j}",dtype))
+                        lines.extend(
+                            _emit_vectorized_complex_store(
+                                indent,
+                                f"dst_ptr{j}",
+                                f"final_r{j}",
+                                f"final_i{j}",
+                                f"prime_mask{j}",
+                                dtype,
+                            )
+                        )
                     else:
-                        lines.append(f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})")
-                        lines.append(f"{indent}tl.store(dst_ptr{j} + 1, final_i{j}, mask=prime_mask{j})")
+                        lines.append(
+                            f"{indent}tl.store(dst_ptr{j}, final_r{j}, mask=prime_mask{j})"
+                        )
+                        lines.append(
+                            f"{indent}tl.store(dst_ptr{j} + 1, final_i{j}, mask=prime_mask{j})"
+                        )
             elif io_mode == "four_step_row_strided":
                 lines.append(
                     f"{indent}dst_idx{j} = four_step_inner * {four_step_n1} + out_idx{j}"
@@ -2792,21 +3346,28 @@ def _emit_stage_block(
             store_index = f"dst{j}"
             if smem_swizzle:
                 lines.append(
-                    f"{indent}smem_dst{j} = dst{j} ^ "
-                    f"(dst{j} >> {swizzle_shift})"
+                    f"{indent}smem_dst{j} = dst{j} ^ " f"(dst{j} >> {swizzle_shift})"
                 )
                 if smem_interleave:
-                    lines.append(f"{indent}smem_dst{j} = smem_dst{j} * {smem_pack} + {interleave_slot}")
+                    lines.append(
+                        f"{indent}smem_dst{j} = smem_dst{j} * {smem_pack} + {interleave_slot}"
+                    )
                 elif hcu_cyclic_smem:
-                    lines.append(f"{indent}smem_dst{j} = ((smem_dst{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset")
+                    lines.append(
+                        f"{indent}smem_dst{j} = ((smem_dst{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset"
+                    )
                 elif smem_pack > 1:
                     lines.append(f"{indent}smem_dst{j} += smem_offset")
                 store_index = f"smem_dst{j}"
             elif smem_interleave:
-                lines.append(f"{indent}smem_dst{j} = dst{j} * {smem_pack} + {interleave_slot}")
+                lines.append(
+                    f"{indent}smem_dst{j} = dst{j} * {smem_pack} + {interleave_slot}"
+                )
                 store_index = f"smem_dst{j}"
             elif hcu_cyclic_smem:
-                lines.append(f"{indent}smem_dst{j} = ((dst{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset")
+                lines.append(
+                    f"{indent}smem_dst{j} = ((dst{j} + {hcu_cyclic_slot}) & {n - 1}) + smem_offset"
+                )
                 store_index = f"smem_dst{j}"
             elif smem_pack > 1:
                 lines.append(f"{indent}smem_dst{j} = dst{j} + smem_offset")
@@ -2817,7 +3378,7 @@ def _emit_stage_block(
                     f"{indent}io_dst{j} = (dst{j} ^ (dst{j} >> {io_logical_shift})) * {smem_pack} + "
                     f"(inner_slot ^ (((dst{j} >> {io_slot_shift}) * {io_slot_chunk}) & {smem_pack-1}))"
                 )
-                store_index=f"io_dst{j}"
+                store_index = f"io_dst{j}"
             lines.extend(
                 _emit_exchange_store(
                     indent,
@@ -2832,9 +3393,12 @@ def _emit_stage_block(
 
     if portable_exchange:
         buffer = (
-            "packed" if is_last and io_mode == "packed_r2c" else
-            bluestein_intermediate_buffer
-            if is_last and io_mode in {"bluestein_full_leaf", "rader_full_leaf"} and bluestein_pass == 0
+            "packed"
+            if is_last and io_mode == "packed_r2c"
+            else bluestein_intermediate_buffer
+            if is_last
+            and io_mode in {"bluestein_full_leaf", "rader_full_leaf"}
+            and bluestein_pass == 0
             else dest_buffer
         )
         if buffer is not None:
@@ -2965,9 +3529,12 @@ def _use_thread_local_mixed_leaf(
     if len(plan.factors) != 2:
         return False
     register_radix, cross_radix = plan.factors
-    power2_register = (current_profile().backend == "cuda"
+    power2_register = (
+        current_profile().backend == "cuda"
         and os.getenv("FLAGFFT_CUDA_POWER2_REGISTER") == "1"
-        and register_radix in {16,32} and cross_radix in {16,32})
+        and register_radix in {16, 32}
+        and cross_radix in {16, 32}
+    )
     row_modes = {
         "four_step_row",
         "bluestein_four_step_prepare_row",
@@ -3150,36 +3717,60 @@ def _build_thread_local_mixed_four_step_kernel_source(
             body.append(f"    prime_mask{idx} = lane_mask & (src_idx{idx} < {prime_n})")
             if bluestein_real_kind == "r2c":
                 offset = f"four_step_batch * {prime_n} + src_idx{idx}"
-                body.append(f"    r{idx} = tl.load(in_ptr + {offset}, mask=prime_mask{idx}, other=0.0)")
+                body.append(
+                    f"    r{idx} = tl.load(in_ptr + {offset}, mask=prime_mask{idx}, other=0.0)"
+                )
                 body.append(f"    i{idx} = r{idx} * 0.0")
             else:
                 if bluestein_real_kind == "c2r":
-                    body.append(f"    compact_idx{idx} = tl.minimum(src_idx{idx}, {prime_n} - src_idx{idx})")
-                    offset = f"(four_step_batch * {prime_n // 2 + 1} + compact_idx{idx}) * 2"
+                    body.append(
+                        f"    compact_idx{idx} = tl.minimum(src_idx{idx}, {prime_n} - src_idx{idx})"
+                    )
+                    offset = (
+                        f"(four_step_batch * {prime_n // 2 + 1} + compact_idx{idx}) * 2"
+                    )
                 else:
                     offset = f"(four_step_batch * {prime_n} + src_idx{idx}) * 2"
                 body.append(f"    input_offset{idx} = {offset}")
-                body.append(f"    r{idx} = tl.load(in_ptr + input_offset{idx}, mask=prime_mask{idx}, other=0.0)")
-                body.append(f"    i{idx} = tl.load(in_ptr + input_offset{idx} + 1, mask=prime_mask{idx}, other=0.0)")
+                body.append(
+                    f"    r{idx} = tl.load(in_ptr + input_offset{idx}, mask=prime_mask{idx}, other=0.0)"
+                )
+                body.append(
+                    f"    i{idx} = tl.load(in_ptr + input_offset{idx} + 1, mask=prime_mask{idx}, other=0.0)"
+                )
                 if bluestein_real_kind == "c2r":
-                    body.append(f"    i{idx} = tl.where(src_idx{idx} == 0, 0.0, tl.where(src_idx{idx} <= {prime_n // 2}, i{idx}, -i{idx}))")
-            body.append(f"    chirp_r{idx} = tl.load(chirp_ptr + src_idx{idx} * 2, mask=prime_mask{idx}, other=0.0)")
-            body.append(f"    chirp_i{idx} = tl.load(chirp_ptr + src_idx{idx} * 2 + 1, mask=prime_mask{idx}, other=0.0)")
-            body.append(f"    r{idx}, i{idx} = _cmul(r{idx}, i{idx}, chirp_r{idx}, chirp_i{idx})")
+                    body.append(
+                        f"    i{idx} = tl.where(src_idx{idx} == 0, 0.0, tl.where(src_idx{idx} <= {prime_n // 2}, i{idx}, -i{idx}))"
+                    )
+            body.append(
+                f"    chirp_r{idx} = tl.load(chirp_ptr + src_idx{idx} * 2, mask=prime_mask{idx}, other=0.0)"
+            )
+            body.append(
+                f"    chirp_i{idx} = tl.load(chirp_ptr + src_idx{idx} * 2 + 1, mask=prime_mask{idx}, other=0.0)"
+            )
+            body.append(
+                f"    r{idx}, i{idx} = _cmul(r{idx}, i{idx}, chirp_r{idx}, chirp_i{idx})"
+            )
         elif io_mode == "bluestein_four_step_pointwise_row":
-            body.append(f"    input_offset{idx} = (four_step_batch_base + src_idx{idx}) * 2")
+            body.append(
+                f"    input_offset{idx} = (four_step_batch_base + src_idx{idx}) * 2"
+            )
             body.append(f"    ar{idx} = tl.load(in_ptr + input_offset{idx})")
             body.append(f"    ai{idx} = tl.load(in_ptr + input_offset{idx} + 1)")
             body.append(f"    br{idx} = tl.load(b_fft_ptr + src_idx{idx} * 2)")
             body.append(f"    bi{idx} = tl.load(b_fft_ptr + src_idx{idx} * 2 + 1)")
-            body.append(f"    r{idx}, point_i{idx} = _cmul(ar{idx}, ai{idx}, br{idx}, bi{idx})")
+            body.append(
+                f"    r{idx}, point_i{idx} = _cmul(ar{idx}, ai{idx}, br{idx}, bi{idx})"
+            )
             body.append(f"    i{idx} = -point_i{idx}")
         elif io_mode == "four_step_real_row":
             body.append(
                 f"    input_offset{idx} = "
                 f"four_step_batch * input_distance + src_idx{idx}"
             )
-            body.append(f"    r{idx} = tl.load(in_ptr + input_offset{idx}, mask=input_lane_mask, other=0.0)")
+            body.append(
+                f"    r{idx} = tl.load(in_ptr + input_offset{idx}, mask=input_lane_mask, other=0.0)"
+            )
             body.append(f"    i{idx} = r{idx} * 0.0")
         elif io_mode == "four_step_hermitian_row":
             full_n = four_step_n1 * four_step_n2
@@ -3196,8 +3787,15 @@ def _build_thread_local_mixed_four_step_kernel_source(
                 f"(four_step_batch * input_distance + compact_idx{idx}) * 2"
             )
             if cross_radix < 32:
-                body.extend(_emit_vectorized_complex_load("    ", f"in_ptr + input_offset{idx}",
-                    "input_lane_mask", f"r{idx}, i{idx}", plan.dtype))
+                body.extend(
+                    _emit_vectorized_complex_load(
+                        "    ",
+                        f"in_ptr + input_offset{idx}",
+                        "input_lane_mask",
+                        f"r{idx}, i{idx}",
+                        plan.dtype,
+                    )
+                )
             else:
                 body.append(
                     f"    r{idx}, i{idx} = tl.inline_asm_elementwise("
@@ -3218,8 +3816,15 @@ def _build_thread_local_mixed_four_step_kernel_source(
                 f"    input_offset{idx} = " f"(four_step_batch_base + src_idx{idx}) * 2"
             )
             if cross_radix < 32:
-                body.extend(_emit_vectorized_complex_load("    ", f"in_ptr + input_offset{idx}",
-                    "input_lane_mask", f"r{idx}, i{idx}", plan.dtype))
+                body.extend(
+                    _emit_vectorized_complex_load(
+                        "    ",
+                        f"in_ptr + input_offset{idx}",
+                        "input_lane_mask",
+                        f"r{idx}, i{idx}",
+                        plan.dtype,
+                    )
+                )
             else:
                 body.append(
                     # The selected leaves and pack=4 cover every input lane exactly.
@@ -3230,8 +3835,11 @@ def _build_thread_local_mixed_four_step_kernel_source(
                     f"dtype=({vector_dtype}, {vector_dtype}), is_pure=False, pack=1)"
                 )
 
-    body.extend(_emit_radix16_codelet_call("    ",plan.direction) if register_radix == 16
-                else _emit_local_mixed_codelet_call("    ", register_radix, plan.direction))
+    body.extend(
+        _emit_radix16_codelet_call("    ", plan.direction)
+        if register_radix == 16
+        else _emit_local_mixed_codelet_call("    ", register_radix, plan.direction)
+    )
 
     body.append(
         f"    smem_store_mask = tl.broadcast_to("
@@ -3303,7 +3911,10 @@ def _build_thread_local_mixed_four_step_kernel_source(
         chunk_indices = range(chunk_base, chunk_base + smem_chunk)
         for idx in chunk_indices:
             second_input = 2 * (idx % 16) + idx // 16 if cross_radix == 32 else idx
-            body.append(f"    smem_logical{idx} = fft_thread * {cross_radix} + " f"{second_input}")
+            body.append(
+                f"    smem_logical{idx} = fft_thread * {cross_radix} + "
+                f"{second_input}"
+            )
             body.append(
                 f"    smem_phys{idx} = smem_logical{idx} ^ "
                 f"(smem_logical{idx} >> {_TLE_SMEM_SWIZZLE_SHIFT})"
@@ -3346,8 +3957,11 @@ def _build_thread_local_mixed_four_step_kernel_source(
             )
         )
 
-    body.extend(_emit_radix16_codelet_call("    ",plan.direction) if cross_radix == 16
-                else _emit_local_radix32_codelet_call("    ", plan.direction))
+    body.extend(
+        _emit_radix16_codelet_call("    ", plan.direction)
+        if cross_radix == 16
+        else _emit_local_radix32_codelet_call("    ", plan.direction)
+    )
 
     if include_outer_twiddle:
         body.extend(
@@ -3391,7 +4005,7 @@ def _build_thread_local_mixed_four_step_kernel_source(
                 f"    r{idx}, i{idx} = "
                 f"_cmul(r{idx}, i{idx}, outer_tw_r, outer_tw_i)"
             )
-            if idx < cross_radix-1:
+            if idx < cross_radix - 1:
                 body.extend(
                     [
                         (
@@ -3412,20 +4026,40 @@ def _build_thread_local_mixed_four_step_kernel_source(
                 f"out_idx{idx} * {four_step_n1} + four_step_inner"
             )
         if io_mode == "bluestein_four_step_finish_col":
-            output_length = prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
-            body.append(f"    prime_mask{idx} = output_lane_mask & (dst_idx{idx} < {output_length})")
+            output_length = (
+                prime_n // 2 + 1 if bluestein_real_kind == "r2c" else prime_n
+            )
+            body.append(
+                f"    prime_mask{idx} = output_lane_mask & (dst_idx{idx} < {output_length})"
+            )
             body.append(f"    scaled_r{idx} = r{idx} / {four_step_n1 * four_step_n2}")
             body.append(f"    scaled_i{idx} = -i{idx} / {four_step_n1 * four_step_n2}")
-            body.append(f"    chirp_r{idx} = tl.load(chirp_ptr + dst_idx{idx} * 2, mask=prime_mask{idx}, other=0.0)")
-            body.append(f"    chirp_i{idx} = tl.load(chirp_ptr + dst_idx{idx} * 2 + 1, mask=prime_mask{idx}, other=0.0)")
-            body.append(f"    final_r{idx}, final_i{idx} = _cmul(scaled_r{idx}, scaled_i{idx}, chirp_r{idx}, chirp_i{idx})")
+            body.append(
+                f"    chirp_r{idx} = tl.load(chirp_ptr + dst_idx{idx} * 2, mask=prime_mask{idx}, other=0.0)"
+            )
+            body.append(
+                f"    chirp_i{idx} = tl.load(chirp_ptr + dst_idx{idx} * 2 + 1, mask=prime_mask{idx}, other=0.0)"
+            )
+            body.append(
+                f"    final_r{idx}, final_i{idx} = _cmul(scaled_r{idx}, scaled_i{idx}, chirp_r{idx}, chirp_i{idx})"
+            )
             if bluestein_real_kind == "c2r":
-                body.append(f"    output_offset{idx} = four_step_batch * {prime_n} + dst_idx{idx}")
-                body.append(f"    tl.store(out_ptr + output_offset{idx}, final_r{idx}, mask=prime_mask{idx})")
+                body.append(
+                    f"    output_offset{idx} = four_step_batch * {prime_n} + dst_idx{idx}"
+                )
+                body.append(
+                    f"    tl.store(out_ptr + output_offset{idx}, final_r{idx}, mask=prime_mask{idx})"
+                )
             else:
-                body.append(f"    output_offset{idx} = (four_step_batch * {output_length} + dst_idx{idx}) * 2")
-                body.append(f"    tl.store(out_ptr + output_offset{idx}, final_r{idx}, mask=prime_mask{idx})")
-                body.append(f"    tl.store(out_ptr + output_offset{idx} + 1, final_i{idx}, mask=prime_mask{idx})")
+                body.append(
+                    f"    output_offset{idx} = (four_step_batch * {output_length} + dst_idx{idx}) * 2"
+                )
+                body.append(
+                    f"    tl.store(out_ptr + output_offset{idx}, final_r{idx}, mask=prime_mask{idx})"
+                )
+                body.append(
+                    f"    tl.store(out_ptr + output_offset{idx} + 1, final_i{idx}, mask=prime_mask{idx})"
+                )
         elif io_mode == "four_step_r2c_col":
             half_n = four_step_n1 * four_step_n2 // 2 + 1
             body.append(
@@ -3498,74 +4132,168 @@ def _build_leaf_kernel_source_for_io(
     batched_permutation = perm_form.endswith("_batched")
     if batched_permutation:
         perm_form = perm_form.removesuffix("_batched")
-        if io_mode not in {"permuted_store", "strided_permuted_store"} or not perm_form.startswith("inner"):
+        if io_mode not in {
+            "permuted_store",
+            "strided_permuted_store",
+        } or not perm_form.startswith("inner"):
             raise ValueError("batched permutation requires an inner permuted store")
     kernel_io_mode = io_mode
-    if permutation_span < 0 or (permutation_span and io_mode not in {
-        "permuted_store", "strided_permuted_store", "permuted_r2c", "permuted_store_r2c"
-    }):
+    if permutation_span < 0 or (
+        permutation_span
+        and io_mode
+        not in {
+            "permuted_store",
+            "strided_permuted_store",
+            "permuted_r2c",
+            "permuted_store_r2c",
+        }
+    ):
         raise ValueError("a static permutation span requires a permuted-store leaf")
     if permutation_batch < 0 or (permutation_batch and not permutation_span):
         raise ValueError("a static permutation batch requires a positive span")
-    from .kernels_hcu_small import small_wave_pack, build_small_wave
+    from .kernels_hcu_small import build_small_wave, small_wave_pack
+
     short_pack = small_wave_pack(plan, io_mode)
     if short_pack:
-        return build_small_wave(plan, io_mode, _leaf_kernel_params_for_io(plan, io_mode=io_mode), short_pack)
-    from .kernels_hcu_warp import (hcu_warp_store_pack, build_hcu_warp_store,
-                                   hcu_dense_wave_pack, build_hcu_dense_wave,
-                                   hcu_packed_transposed_pack)
-    native_packed_cta = (_hcu_backend_active()
-                         and os.getenv("FLAGFFT_HCU_PACKED_REAL_CTA", "0") == "1")
+        return build_small_wave(
+            plan, io_mode, _leaf_kernel_params_for_io(plan, io_mode=io_mode), short_pack
+        )
+    from .kernels_hcu_warp import (
+        build_hcu_dense_wave,
+        build_hcu_warp_store,
+        hcu_dense_wave_pack,
+        hcu_packed_transposed_pack,
+        hcu_warp_store_pack,
+    )
+
+    native_packed_cta = (
+        _hcu_backend_active() and os.getenv("FLAGFFT_HCU_PACKED_REAL_CTA", "0") == "1"
+    )
     packed_transpose = io_mode == "packed_r2c" and perm_form == "outer_packed"
-    wave_transpose = (native_packed_cta and packed_transpose
+    wave_transpose = (
+        native_packed_cta
+        and packed_transpose
         and os.getenv("FLAGFFT_HCU_PACKED_WAVE_LAYOUT", "wave") == "resource"
-        and hcu_packed_cta_batch_pack_for(plan, io_mode) < (8 if plan.dtype == "complex128" else 16))
+        and hcu_packed_cta_batch_pack_for(plan, io_mode)
+        < (8 if plan.dtype == "complex128" else 16)
+    )
     if packed_transpose and (not native_packed_cta or wave_transpose):
         pack = hcu_packed_transposed_pack(plan)
         if not pack:
-            raise ValueError("transposed packed real boundary requires a supported HCU wave leaf")
-        return build_hcu_dense_wave(plan, io_mode,
-            _leaf_kernel_params_for_io(plan, io_mode=io_mode), pack, packed_transpose=True)
+            raise ValueError(
+                "transposed packed real boundary requires a supported HCU wave leaf"
+            )
+        return build_hcu_dense_wave(
+            plan,
+            io_mode,
+            _leaf_kernel_params_for_io(plan, io_mode=io_mode),
+            pack,
+            packed_transpose=True,
+        )
     dense_wave_pack = hcu_dense_wave_pack(plan, io_mode, four_step_n1, four_step_n2)
     if dense_wave_pack:
         return build_hcu_dense_wave(
-            plan, io_mode, _leaf_kernel_params_for_io(
-                plan, io_mode=io_mode, include_four_step_twiddle=io_mode in {
-                    "four_step_row", "four_step_real_row", "four_step_hermitian_row"}),
-            dense_wave_pack, four_step_n1, four_step_n2,
+            plan,
+            io_mode,
+            _leaf_kernel_params_for_io(
+                plan,
+                io_mode=io_mode,
+                include_four_step_twiddle=io_mode
+                in {"four_step_row", "four_step_real_row", "four_step_hermitian_row"},
+            ),
+            dense_wave_pack,
+            four_step_n1,
+            four_step_n2,
         )
     hcu_warp_pack = hcu_warp_store_pack(
-        plan, io_mode, kernel_perm_form, permutation_span, permutation_batch,
+        plan,
+        io_mode,
+        kernel_perm_form,
+        permutation_span,
+        permutation_batch,
     )
     if hcu_warp_pack:
         return build_hcu_warp_store(
-            plan, kernel_perm_form, _leaf_kernel_params_for_io(
-                plan, io_mode=io_mode, batched_permutation=batched_permutation),
-            hcu_warp_pack, permutation_span, permutation_batch, io_mode,
+            plan,
+            kernel_perm_form,
+            _leaf_kernel_params_for_io(
+                plan, io_mode=io_mode, batched_permutation=batched_permutation
+            ),
+            hcu_warp_pack,
+            permutation_span,
+            permutation_batch,
+            io_mode,
         )
     bluestein_real_kind = ""
     if io_mode.startswith("bluestein_") and io_mode.endswith(("_r2c", "_c2r")):
         bluestein_real_kind = io_mode.rsplit("_", 1)[1]
         io_mode = io_mode.rsplit("_", 1)[0]
     from .target import ix_warp_fft_pack
+
     warp_pack = ix_warp_fft_pack()
     from .backend_profile import current_profile
-    if (warp_pack and _ix_backend_active() and current_profile().device_arch=='71'
-            and current_profile().warp_size==64 and plan.dtype=='complex64'
-            and io_mode in {'four_step_row','four_step_col','four_step_real_row',
-                            'four_step_hermitian_row','four_step_r2c_col','four_step_c2r_col'}):
+
+    if (
+        warp_pack
+        and _ix_backend_active()
+        and current_profile().device_arch == "71"
+        and current_profile().warp_size == 64
+        and plan.dtype == "complex64"
+        and io_mode
+        in {
+            "four_step_row",
+            "four_step_col",
+            "four_step_real_row",
+            "four_step_hermitian_row",
+            "four_step_r2c_col",
+            "four_step_c2r_col",
+        }
+    ):
         from .kernels_ix_warp import build_ix_warp_four_step_source
-        return build_ix_warp_four_step_source(plan,io_mode,four_step_n1,four_step_n2,
-            _leaf_kernel_params_for_io(plan,io_mode=io_mode,
-                include_four_step_twiddle=io_mode in {'four_step_row','four_step_real_row','four_step_hermitian_row'}),warp_pack)
-    if (warp_pack and _ix_backend_active() and current_profile().device_arch == "71"
-            and current_profile().warp_size == 64 and plan.dtype == "complex64" and plan.length in {16,64,128,256,512,1024,2048}
-            and io_mode in {"contiguous", "contiguous_c2r", "contiguous_r2c", "packed_r2c", "packed_c2r", "permuted_store", "permuted_r2c", "permuted_store_r2c"}
-            and perm_form in {"outer", "inner"}):
+
+        return build_ix_warp_four_step_source(
+            plan,
+            io_mode,
+            four_step_n1,
+            four_step_n2,
+            _leaf_kernel_params_for_io(
+                plan,
+                io_mode=io_mode,
+                include_four_step_twiddle=io_mode
+                in {"four_step_row", "four_step_real_row", "four_step_hermitian_row"},
+            ),
+            warp_pack,
+        )
+    if (
+        warp_pack
+        and _ix_backend_active()
+        and current_profile().device_arch == "71"
+        and current_profile().warp_size == 64
+        and plan.dtype == "complex64"
+        and plan.length in {16, 64, 128, 256, 512, 1024, 2048}
+        and io_mode
+        in {
+            "contiguous",
+            "contiguous_c2r",
+            "contiguous_r2c",
+            "packed_r2c",
+            "packed_c2r",
+            "permuted_store",
+            "permuted_r2c",
+            "permuted_store_r2c",
+        }
+        and perm_form in {"outer", "inner"}
+    ):
         from .kernels_ix_warp import build_ix_warp256_leaf_source
+
         return build_ix_warp256_leaf_source(
-            plan,io_mode,perm_form,_leaf_kernel_params_for_io(plan,io_mode=io_mode),
-            warp_pack,permutation_span)
+            plan,
+            io_mode,
+            perm_form,
+            _leaf_kernel_params_for_io(plan, io_mode=io_mode),
+            warp_pack,
+            permutation_span,
+        )
     if _use_thread_local_mixed_leaf(
         plan,
         io_mode=io_mode,
@@ -3582,12 +4310,18 @@ def _build_leaf_kernel_source_for_io(
         )
 
     portable_exchange = _portable_leaf_backend_active()
-    native_packed_r2c = (io_mode == "packed_r2c" and (
-        (current_profile().backend == "cuda" and os.getenv("FLAGFFT_CUDA_FUSED_PACKED_REAL") == "1")
+    native_packed_r2c = io_mode == "packed_r2c" and (
+        (
+            current_profile().backend == "cuda"
+            and os.getenv("FLAGFFT_CUDA_FUSED_PACKED_REAL") == "1"
+        )
         or (_hcu_backend_active() and os.getenv("FLAGFFT_HCU_FUSED_PACKED_REAL") == "1")
-        or native_packed_cta))
+        or native_packed_cta
+    )
     if io_mode == "packed_r2c" and not portable_exchange and not native_packed_r2c:
-        raise ValueError("packed R2C leaf requires portable exchange or an enabled native packed boundary")
+        raise ValueError(
+            "packed R2C leaf requires portable exchange or an enabled native packed boundary"
+        )
     factors = emitted_leaf_factors(plan, io_mode)
     n = plan.length
     inner_perm_form = perm_form in {"inner", "inner_middle", "inner_middle_c2r_cube"}
@@ -3620,7 +4354,12 @@ def _build_leaf_kernel_source_for_io(
         "rader_prepare_leaf",
         "rader_finish_leaf",
     }
-    if io_mode in {"permuted_store", "strided_permuted_store", "permuted_r2c", "permuted_store_r2c"}:
+    if io_mode in {
+        "permuted_store",
+        "strided_permuted_store",
+        "permuted_r2c",
+        "permuted_store_r2c",
+    }:
         final_pack = None
         if _hcu_backend_active():
             pack_knob = {
@@ -3635,14 +4374,18 @@ def _build_leaf_kernel_source_for_io(
             elif _hcu_backend_active() and perm_form == "inner_middle_c2r_cube":
                 final_pack = 8
         batch_pack = permuted_store_batch_pack_for(
-            plan, force_full_smem=hcu_full_smem, pack_override=final_pack,
-            permutation_span=permutation_span, permutation_batch=permutation_batch,
+            plan,
+            force_full_smem=hcu_full_smem,
+            pack_override=final_pack,
+            permutation_span=permutation_span,
+            permutation_batch=permutation_batch,
             inner=inner_perm_form,
         )
     elif io_mode in contiguous_modes:
         real_transform = (
             "r2c"
-            if io_mode in {"contiguous_r2c", "permuted_r2c", "permuted_store_r2c", "packed_r2c"}
+            if io_mode
+            in {"contiguous_r2c", "permuted_r2c", "permuted_store_r2c", "packed_r2c"}
             else "c2r"
             if io_mode in {"packed_c2r", "contiguous_c2r"}
             else None
@@ -3700,8 +4443,13 @@ def _build_leaf_kernel_source_for_io(
         four_step_n1=four_step_n1,
         four_step_n2=four_step_n2,
     )
-    packed_smem_alias = (native_packed_cta and native_packed_r2c and single_smem_buffer
-                         and len(factors) > 1 and n == stage_lanes[-1] * factors[-1])
+    packed_smem_alias = (
+        native_packed_cta
+        and native_packed_r2c
+        and single_smem_buffer
+        and len(factors) > 1
+        and n == stage_lanes[-1] * factors[-1]
+    )
     smem_pack = max(batch_pack, inner_pack)
     if portable_exchange and len(factors) > 1:
         # The MetaX plugin cannot lower the warp-shuffle path, so the exchange
@@ -3712,18 +4460,39 @@ def _build_leaf_kernel_source_for_io(
         lane_block = max(lane_block, _portable_exchange_lane_floor(smem_pack))
     vector_block = lane_block * smem_pack
     smem_slot_stride = plan.smem_size + 1 if batch_pack >= 4 else plan.smem_size
-    if (_hcu_backend_active() and single_smem_buffer and
-            os.getenv("FLAGFFT_HCU_LEAF_SINGLE_BUFFER", "0") == "1" and
-            io_mode in {"contiguous", "strided", "contiguous_r2c", "contiguous_c2r",
-                        "packed_r2c", "packed_c2r"}):
+    if (
+        _hcu_backend_active()
+        and single_smem_buffer
+        and os.getenv("FLAGFFT_HCU_LEAF_SINGLE_BUFFER", "0") == "1"
+        and io_mode
+        in {
+            "contiguous",
+            "strided",
+            "contiguous_r2c",
+            "contiguous_c2r",
+            "packed_r2c",
+            "packed_c2r",
+        }
+    ):
         smem_slot_stride = plan.smem_size
-    if (_hcu_backend_active() and single_smem_buffer
-            and os.getenv("FLAGFFT_HCU_3D_STORE_MODE", "auto") == "cyclic"
-            and io_mode in {"permuted_store", "strided_permuted_store",
-                            "permuted_r2c", "permuted_store_r2c"}):
+    if (
+        _hcu_backend_active()
+        and single_smem_buffer
+        and os.getenv("FLAGFFT_HCU_3D_STORE_MODE", "auto") == "cyclic"
+        and io_mode
+        in {
+            "permuted_store",
+            "strided_permuted_store",
+            "permuted_r2c",
+            "permuted_store_r2c",
+        }
+    ):
         smem_slot_stride = plan.smem_size
     if current_profile().backend == "cuda" and io_mode in {
-        "permuted_store", "strided_permuted_store", "permuted_r2c", "permuted_store_r2c"
+        "permuted_store",
+        "strided_permuted_store",
+        "permuted_r2c",
+        "permuted_store_r2c",
     }:
         padding = os.getenv("FLAGFFT_CUDA_PERMSTORE_PAD", "1")
         if padding not in {"0", "1"}:
@@ -3736,13 +4505,22 @@ def _build_leaf_kernel_source_for_io(
         smem_slot_stride = plan.smem_size
     smem_n = lane_block_for(smem_slot_stride * smem_pack)
     permuted_smem_store = (
-        _ix_backend_active() and os.getenv("FLAGFFT_IX_3D_SMEM_STORE", "0") == "1"
+        _ix_backend_active()
+        and os.getenv("FLAGFFT_IX_3D_SMEM_STORE", "0") == "1"
         and _ix_batch_smem_interleave(io_mode, portable_exchange, batch_pack)
-        and plan.dtype == "complex64" and (64 <= n <= 256 or _ix_permuted_single_smem(plan))
+        and plan.dtype == "complex64"
+        and (64 <= n <= 256 or _ix_permuted_single_smem(plan))
         and n & (n - 1) == 0
-        and len(factors) >= 2 and batch_pack > 1
+        and len(factors) >= 2
+        and batch_pack > 1
         and n == stage_lanes[-1] * factors[-1]
-        and io_mode in {"permuted_store", "strided_permuted_store", "permuted_r2c", "permuted_store_r2c"}
+        and io_mode
+        in {
+            "permuted_store",
+            "strided_permuted_store",
+            "permuted_r2c",
+            "permuted_store_r2c",
+        }
     )
     # Reuse the final stage's input allocation after every input has been
     # consumed. One batch-contiguous exchange replaces per-digit layout
@@ -3753,8 +4531,10 @@ def _build_leaf_kernel_source_for_io(
         and os.getenv("FLAGFFT_HCU_3D_STORE_MODE", "auto") == "smem"
         and not portable_exchange
         and not batched_permutation
-        and n > 0 and n & (n - 1) == 0
-        and len(factors) >= 2 and batch_pack > 1
+        and n > 0
+        and n & (n - 1) == 0
+        and len(factors) >= 2
+        and batch_pack > 1
         and n == stage_lanes[-1] * factors[-1]
         and io_mode in {"permuted_store", "strided_permuted_store"}
     )
@@ -3800,7 +4580,9 @@ def _build_leaf_kernel_source_for_io(
         kernel_name = f"r2c_permuted_store{perm_tag}_leaf_kernel_{suffix}_l{plan.lanes}_b{lane_block}"
     elif io_mode == "packed_r2c":
         tag = "_transpose" if packed_transpose else ""
-        kernel_name = f"packed_r2c{tag}_leaf_kernel_{suffix}_l{plan.lanes}_b{lane_block}"
+        kernel_name = (
+            f"packed_r2c{tag}_leaf_kernel_{suffix}_l{plan.lanes}_b{lane_block}"
+        )
     elif io_mode == "packed_c2r":
         kernel_name = f"packed_c2r_leaf_kernel_{suffix}_l{plan.lanes}_b{lane_block}"
     elif io_mode == "contiguous_c2r":
@@ -3845,32 +4627,65 @@ def _build_leaf_kernel_source_for_io(
         kernel_name += f"_s{permutation_span}"
     if permutation_batch:
         kernel_name += f"_nb{permutation_batch}"
-    cta_disjoint = (n==16384 and factors==(16,16,16,4) and batch_pack==1
-        and io_mode=="contiguous"
-        and math.prod(factors)==n
-        and all(n % (radix*width)==0 for radix,width in zip(factors,stage_lanes))
-        and _maca_knob("TLE_DISJOINT_CTA","0")=="1")
+    cta_disjoint = (
+        n == 16384
+        and factors == (16, 16, 16, 4)
+        and batch_pack == 1
+        and io_mode == "contiguous"
+        and math.prod(factors) == n
+        and all(n % (radix * width) == 0 for radix, width in zip(factors, stage_lanes))
+        and _maca_knob("TLE_DISJOINT_CTA", "0") == "1"
+    )
     real_disjoint = (
-        io_mode == "contiguous_r2c" and n == 210 and factors == (7,6,5)
-        and batch_pack == 16 and _maca_knob("WARPS", "") == "16"
-        and all(n == radix * width for radix,width in zip(factors,stage_lanes))
+        io_mode == "contiguous_r2c"
+        and n == 210
+        and factors == (7, 6, 5)
+        and batch_pack == 16
+        and _maca_knob("WARPS", "") == "16"
+        and all(n == radix * width for radix, width in zip(factors, stage_lanes))
         and _maca_knob("TLE_REAL_DISJOINT", "0") == "1"
     )
     disjoint_stage = (
-        _ix_backend_active() and not portable_exchange and plan.dtype=="complex64"
-        and (real_disjoint or cta_disjoint or (inner_pack>1
-        and ((64<=n<=256 and len(factors)==2
-              and all(radix & (radix-1)==0 for radix in factors)
-              and all(n==radix*lanes for radix,lanes in zip(factors,stage_lanes)))
-             or (n in {221,425,780,1500,1560} and 2<=len(factors)<=3
-                 and all(n % (radix*lanes)==0 for radix,lanes in zip(factors,stage_lanes))
-                 and _maca_knob("TLE_DISJOINT_MIXED","0")=="1"))
-        and (io_mode.startswith("four_step_") or io_mode.startswith("bluestein_four_step_"))
-        and not io_mode.endswith("_strided")))
-        and _maca_knob("TLE_DISJOINT_STAGE","0")=="1"
+        _ix_backend_active()
+        and not portable_exchange
+        and plan.dtype == "complex64"
+        and (
+            real_disjoint
+            or cta_disjoint
+            or (
+                inner_pack > 1
+                and (
+                    (
+                        64 <= n <= 256
+                        and len(factors) == 2
+                        and all(radix & (radix - 1) == 0 for radix in factors)
+                        and all(
+                            n == radix * lanes
+                            for radix, lanes in zip(factors, stage_lanes)
+                        )
+                    )
+                    or (
+                        n in {221, 425, 780, 1500, 1560}
+                        and 2 <= len(factors) <= 3
+                        and all(
+                            n % (radix * lanes) == 0
+                            for radix, lanes in zip(factors, stage_lanes)
+                        )
+                        and _maca_knob("TLE_DISJOINT_MIXED", "0") == "1"
+                    )
+                )
+                and (
+                    io_mode.startswith("four_step_")
+                    or io_mode.startswith("bluestein_four_step_")
+                )
+                and not io_mode.endswith("_strided")
+            )
+        )
+        and _maca_knob("TLE_DISJOINT_STAGE", "0") == "1"
     )
     if disjoint_stage:
         from .ix_disjoint_stage import pass_tag
+
         kernel_name += "_" + pass_tag()
     body: list[str] = [
         "@triton.jit",
@@ -3880,11 +4695,16 @@ def _build_leaf_kernel_source_for_io(
         suffix = "," if idx < len(params) - 1 else ""
         body.append(f"    {param}{suffix}")
     body.append("):")
-    if current_profile().backend == "cuda" and io_mode in {"permuted_store", "strided_permuted_store"}:
+    if current_profile().backend == "cuda" and io_mode in {
+        "permuted_store",
+        "strided_permuted_store",
+    }:
         span = int(os.getenv("FLAGFFT_CUDA_PERMUTE_SPAN", "0"))
         batch = int(os.getenv("FLAGFFT_CUDA_PERMUTE_BATCH", "0"))
         if span < 0 or batch < 0 or bool(span) != bool(batch):
-            raise ValueError("CUDA permutation specialization requires positive span and batch together")
+            raise ValueError(
+                "CUDA permutation specialization requires positive span and batch together"
+            )
         if span:
             body.extend([f"    perm_span = {span}", f"    nbatch = {batch}"])
     if permutation_span:
@@ -3894,10 +4714,14 @@ def _build_leaf_kernel_source_for_io(
     if _portable_complex_vector_io(plan.dtype):
         body.append(f"    {_COMPLEX_PAIR_OFFSETS} = tl.arange(0, 2)[None, :]")
     from .target import ix_ct_single_default_enabled
+
     static_single = (
-        _ix_backend_active() and ix_ct_single_default_enabled()
-        and n in {1024, 2048} and plan.dtype == "complex64"
-        and io_mode in {"contiguous", "contiguous_r2c", "contiguous_c2r"} and batch_pack == 1
+        _ix_backend_active()
+        and ix_ct_single_default_enabled()
+        and n in {1024, 2048}
+        and plan.dtype == "complex64"
+        and io_mode in {"contiguous", "contiguous_r2c", "contiguous_c2r"}
+        and batch_pack == 1
         and _maca_knob("STATIC_SINGLE", "0") == "1"
     )
     if io_mode in contiguous_modes:
@@ -3924,13 +4748,20 @@ def _build_leaf_kernel_source_for_io(
             body.append("    current_batch = batch_id")
             body.append("    lane = lane_vec")
             body.append(f"    lane_mask = lane < {active_lanes}")
-            if io_mode in {"permuted_store", "strided_permuted_store"} and inner_perm_form:
+            if (
+                io_mode in {"permuted_store", "strided_permuted_store"}
+                and inner_perm_form
+            ):
                 # The packed path derives perm_base from pid below.  With one
                 # batch slot, pid already is the row index, but the common
                 # inner-form address equations still consume this name.
                 body.append("    perm_base = batch_id")
             if io_mode in {"strided", "strided_permuted_store"}:
-                stride = "perm_span" if io_mode == "strided_permuted_store" else "outer_stride"
+                stride = (
+                    "perm_span"
+                    if io_mode == "strided_permuted_store"
+                    else "outer_stride"
+                )
                 body.append(f"    batch_index = current_batch // {stride}")
                 body.append(
                     f"    batch_base = batch_index * ({n} * {stride}) + "
@@ -3940,7 +4771,10 @@ def _build_leaf_kernel_source_for_io(
             body.append(f"    batch_slot = lane_vec // {lane_block}")
             body.append(f"    lane = lane_vec - batch_slot * {lane_block}")
             body.append("    current_batch = batch_id + batch_slot")
-            if io_mode in {"permuted_store", "strided_permuted_store"} and inner_perm_form:
+            if (
+                io_mode in {"permuted_store", "strided_permuted_store"}
+                and inner_perm_form
+            ):
                 # This pass permutes an axis whose output position is scaled by
                 # the *other* cube dimension, so a block has to span that
                 # dimension rather than consecutive rows: its rows are strided
@@ -3955,7 +4789,11 @@ def _build_leaf_kernel_source_for_io(
                 f"    lane_mask = (lane < {active_lanes}) & (current_batch < nbatch)"
             )
             if io_mode in {"strided", "strided_permuted_store"}:
-                stride = "perm_span" if io_mode == "strided_permuted_store" else "outer_stride"
+                stride = (
+                    "perm_span"
+                    if io_mode == "strided_permuted_store"
+                    else "outer_stride"
+                )
                 body.append(f"    batch_index = current_batch // {stride}")
                 body.append(
                     f"    batch_base = batch_index * ({n} * {stride}) + "
@@ -3967,11 +4805,28 @@ def _build_leaf_kernel_source_for_io(
         if batch_pack == 1:
             if io_mode not in {"strided", "strided_permuted_store"}:
                 body.append(f"    batch_base = current_batch * {n}")
-        if io_mode in {"contiguous_r2c", "permuted_r2c", "permuted_store_r2c", "packed_r2c", "packed_c2r", "contiguous_c2r"}:
+        if io_mode in {
+            "contiguous_r2c",
+            "permuted_r2c",
+            "permuted_store_r2c",
+            "packed_r2c",
+            "packed_c2r",
+            "contiguous_c2r",
+        }:
             body.append("    input_batch_base = current_batch * input_distance")
-        if io_mode in {"contiguous_r2c", "permuted_r2c", "packed_r2c", "contiguous_c2r"}:
+        if io_mode in {
+            "contiguous_r2c",
+            "permuted_r2c",
+            "packed_r2c",
+            "contiguous_c2r",
+        }:
             body.append("    output_batch_base = current_batch * output_distance")
-        if io_mode in {"permuted_store", "strided_permuted_store", "permuted_r2c", "permuted_store_r2c"}:
+        if io_mode in {
+            "permuted_store",
+            "strided_permuted_store",
+            "permuted_r2c",
+            "permuted_store_r2c",
+        }:
             # `perm_gbase` is the output address of each batch slot's row start
             # and `perm_k_stride` the stride of the FFT output index; the store
             # adds the two.  The two forms differ in which of the row index's
@@ -3983,42 +4838,69 @@ def _build_leaf_kernel_source_for_io(
                 body.append("    perm_i1 = perm_batch - perm_i0 * perm_span")
                 if batched_permutation:
                     body.append("    perm_outer = rows_per_transform // perm_span")
-                    body.append(f"    perm_gbase = (perm_i0 // perm_outer) * ({n} * rows_per_transform) + perm_i1 * perm_outer + perm_i0 % perm_outer")
+                    body.append(
+                        f"    perm_gbase = (perm_i0 // perm_outer) * ({n} * rows_per_transform) + perm_i1 * perm_outer + perm_i0 % perm_outer"
+                    )
                     body.append("    perm_k_stride = rows_per_transform")
                 else:
-                    body.append("    perm_gbase = perm_i1 * (nbatch // perm_span) + perm_i0")
+                    body.append(
+                        "    perm_gbase = perm_i1 * (nbatch // perm_span) + perm_i0"
+                    )
                     body.append("    perm_k_stride = nbatch")
             else:
                 body.append("    perm_batch = batch_id + perm_slot")
                 body.append("    perm_i0 = perm_batch // perm_span")
                 body.append("    perm_i1 = perm_batch - perm_i0 * perm_span")
-                out_length = n // 2 + 1 if io_mode in {"permuted_r2c", "permuted_store_r2c"} else n
+                out_length = (
+                    n // 2 + 1
+                    if io_mode in {"permuted_r2c", "permuted_store_r2c"}
+                    else n
+                )
                 body.append(
                     f"    perm_gbase = perm_i0 * ({out_length} * perm_span) + perm_i1"
                 )
                 body.append("    perm_k_stride = perm_span")
             body.append("    perm_mask = perm_batch < nbatch")
             contiguous_slots = (
-                permutation_span > 0 and permutation_batch > 0
-                and not batched_permutation and batch_pack > 1
-                and (permutation_batch % permutation_span == 0
-                     and (permutation_batch // permutation_span) % batch_pack == 0
-                     if inner_perm_form else permutation_span % batch_pack == 0)
+                permutation_span > 0
+                and permutation_batch > 0
+                and not batched_permutation
+                and batch_pack > 1
+                and (
+                    permutation_batch % permutation_span == 0
+                    and (permutation_batch // permutation_span) % batch_pack == 0
+                    if inner_perm_form
+                    else permutation_span % batch_pack == 0
+                )
             )
             if contiguous_slots:
                 # The plan proves that no tile crosses an output row.  Each
                 # tile starts on a pack boundary and its FFT slots are adjacent.
-                body.append(f"    perm_gbase = tl.max_contiguous(tl.multiple_of(perm_gbase, {batch_pack}), {batch_pack})")
-            if batch_pack > 1 and _ix_backend_active() and os.getenv("FLAGFFT_IX_3D_DIRECT_STORE") == "1":
+                body.append(
+                    f"    perm_gbase = tl.max_contiguous(tl.multiple_of(perm_gbase, {batch_pack}), {batch_pack})"
+                )
+            if (
+                batch_pack > 1
+                and _ix_backend_active()
+                and os.getenv("FLAGFFT_IX_3D_DIRECT_STORE") == "1"
+            ):
                 body.append("    perm_i0_vector = current_batch // perm_span")
-                body.append("    perm_i1_vector = current_batch - perm_i0_vector * perm_span")
+                body.append(
+                    "    perm_i1_vector = current_batch - perm_i0_vector * perm_span"
+                )
                 if inner_perm_form:
                     if batched_permutation:
-                        body.append(f"    perm_gbase_vector = (perm_i0_vector // perm_outer) * ({n} * rows_per_transform) + perm_i1_vector * perm_outer + perm_i0_vector % perm_outer")
+                        body.append(
+                            f"    perm_gbase_vector = (perm_i0_vector // perm_outer) * ({n} * rows_per_transform) + perm_i1_vector * perm_outer + perm_i0_vector % perm_outer"
+                        )
                     else:
-                        body.append("    perm_gbase_vector = perm_i1_vector * (nbatch // perm_span) + perm_i0_vector")
+                        body.append(
+                            "    perm_gbase_vector = perm_i1_vector * (nbatch // perm_span) + perm_i0_vector"
+                        )
                 else:
-                    body.append(f"    perm_gbase_vector = perm_i0_vector * ({n} * perm_span) + perm_i1_vector")
+                    body.append(
+                        f"    perm_gbase_vector = perm_i0_vector * ({n} * perm_span) + perm_i1_vector"
+                    )
             if batch_pack == 1:
                 # Keep the singleton row address scalar.  On MUSA this avoids
                 # a degenerate [1] tensor layout being broadcast into the
@@ -4034,14 +4916,20 @@ def _build_leaf_kernel_source_for_io(
                 )
                 if inner_perm_form:
                     if batched_permutation:
-                        body.append(f"    perm_gbase_scalar = (perm_i0_scalar // perm_outer) * ({n} * rows_per_transform) + perm_i1_scalar * perm_outer + perm_i0_scalar % perm_outer")
+                        body.append(
+                            f"    perm_gbase_scalar = (perm_i0_scalar // perm_outer) * ({n} * rows_per_transform) + perm_i1_scalar * perm_outer + perm_i0_scalar % perm_outer"
+                        )
                     else:
                         body.append(
                             "    perm_gbase_scalar = perm_i1_scalar * "
                             "(nbatch // perm_span) + perm_i0_scalar"
                         )
                 else:
-                    out_length = n // 2 + 1 if io_mode in {"permuted_r2c", "permuted_store_r2c"} else n
+                    out_length = (
+                        n // 2 + 1
+                        if io_mode in {"permuted_r2c", "permuted_store_r2c"}
+                        else n
+                    )
                     body.append(
                         f"    perm_gbase_scalar = perm_i0_scalar * "
                         f"({out_length} * perm_span) + perm_i1_scalar"
@@ -4102,14 +4990,22 @@ def _build_leaf_kernel_source_for_io(
         if packed_smem_alias:
             body.extend(["    packed_r = smem_b_r", "    packed_i = smem_b_i"])
         else:
-            body.append(f"    packed_r = tle.gpu.alloc([{smem_n}], dtype={tl_dtype}, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)")
-            body.append(f"    packed_i = tle.gpu.alloc([{smem_n}], dtype={tl_dtype}, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)")
+            body.append(
+                f"    packed_r = tle.gpu.alloc([{smem_n}], dtype={tl_dtype}, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)"
+            )
+            body.append(
+                f"    packed_i = tle.gpu.alloc([{smem_n}], dtype={tl_dtype}, layout=None, scope=tle.gpu.smem, nv_mma_shared_layout=False)"
+            )
 
     if io_mode in {"bluestein_full_leaf", "rader_full_leaf"}:
         if len(factors) < 2:
             raise ValueError("fused convolution leaf requires at least two FFT stages")
         last_source = "smem_b" if (len(factors) - 1) % 2 == 1 else "smem_a"
-        intermediate_buffer = "smem_b" if single_smem_buffer else ("smem_a" if last_source == "smem_b" else "smem_b")
+        intermediate_buffer = (
+            "smem_b"
+            if single_smem_buffer
+            else ("smem_a" if last_source == "smem_b" else "smem_b")
+        )
 
     for stage in range(len(factors)):
         body.extend(
@@ -4151,67 +5047,93 @@ def _build_leaf_kernel_source_for_io(
         # without a second kernel launch or a global intermediate buffer.
         if not portable_exchange:
             body.append("    tl.debug_barrier()")
-        body.extend([
-            f"    packed_pos = tl.arange(0, {smem_n})",
-            f"    packed_slot = packed_pos // {smem_slot_stride}",
-            f"    packed_k = packed_pos % {smem_slot_stride}",
-            f"    packed_mask = (packed_slot < {batch_pack}) & (packed_k < {n}) & (batch_id + packed_slot < nbatch)",
-            f"    packed_partner = packed_slot * {smem_slot_stride} + tl.where(packed_k == 0, 0, {n} - packed_k)",
-            "    packed_partner = tl.where(packed_mask, packed_partner, 0)",
-            *( ["    packed_ar = packed_r", "    packed_ai = packed_i",
-                "    packed_br = tl.gather(packed_r, packed_partner, 0)",
-                "    packed_bi = tl.gather(packed_i, packed_partner, 0)"] if portable_exchange else [
-                "    packed_ar = tl.load(tle.gpu.local_ptr(packed_r, (packed_pos,)), mask=packed_mask, other=0.0)",
-                "    packed_ai = tl.load(tle.gpu.local_ptr(packed_i, (packed_pos,)), mask=packed_mask, other=0.0)",
-                "    packed_br = tl.load(tle.gpu.local_ptr(packed_r, (packed_partner,)), mask=packed_mask, other=0.0)",
-                "    packed_bi = tl.load(tle.gpu.local_ptr(packed_i, (packed_partner,)), mask=packed_mask, other=0.0)"]),
-            "    packed_twiddle_k = tl.where(packed_mask, packed_k, 0)",
-            "    packed_wr = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2, mask=packed_mask, other=0.0)",
-            "    packed_wi = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2 + 1, mask=packed_mask, other=0.0)",
-            "    packed_dr = packed_ar - packed_br",
-            "    packed_di = packed_ai + packed_bi",
-            "    packed_xr = 0.5 * (packed_ar + packed_br + packed_wi * packed_dr + packed_wr * packed_di)",
-            "    packed_xi = 0.5 * (packed_ai - packed_bi - packed_wr * packed_dr + packed_wi * packed_di)",
-            "    packed_dst = (batch_id + packed_slot) * output_distance + packed_k",
-            "    tl.store(out_ptr + packed_dst * 2, packed_xr, mask=packed_mask)",
-            "    tl.store(out_ptr + packed_dst * 2 + 1, packed_xi, mask=packed_mask)",
-            f"    packed_nyquist = (batch_id + packed_slot) * output_distance + {n}",
-            "    tl.store(out_ptr + packed_nyquist * 2, packed_ar - packed_ai, mask=packed_mask & (packed_k == 0))",
-            "    tl.store(out_ptr + packed_nyquist * 2 + 1, 0.0, mask=packed_mask & (packed_k == 0))",
-        ])
+        body.extend(
+            [
+                f"    packed_pos = tl.arange(0, {smem_n})",
+                f"    packed_slot = packed_pos // {smem_slot_stride}",
+                f"    packed_k = packed_pos % {smem_slot_stride}",
+                f"    packed_mask = (packed_slot < {batch_pack}) & (packed_k < {n}) & (batch_id + packed_slot < nbatch)",
+                f"    packed_partner = packed_slot * {smem_slot_stride} + tl.where(packed_k == 0, 0, {n} - packed_k)",
+                "    packed_partner = tl.where(packed_mask, packed_partner, 0)",
+                *(
+                    [
+                        "    packed_ar = packed_r",
+                        "    packed_ai = packed_i",
+                        "    packed_br = tl.gather(packed_r, packed_partner, 0)",
+                        "    packed_bi = tl.gather(packed_i, packed_partner, 0)",
+                    ]
+                    if portable_exchange
+                    else [
+                        "    packed_ar = tl.load(tle.gpu.local_ptr(packed_r, (packed_pos,)), mask=packed_mask, other=0.0)",
+                        "    packed_ai = tl.load(tle.gpu.local_ptr(packed_i, (packed_pos,)), mask=packed_mask, other=0.0)",
+                        "    packed_br = tl.load(tle.gpu.local_ptr(packed_r, (packed_partner,)), mask=packed_mask, other=0.0)",
+                        "    packed_bi = tl.load(tle.gpu.local_ptr(packed_i, (packed_partner,)), mask=packed_mask, other=0.0)",
+                    ]
+                ),
+                "    packed_twiddle_k = tl.where(packed_mask, packed_k, 0)",
+                "    packed_wr = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2, mask=packed_mask, other=0.0)",
+                "    packed_wi = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2 + 1, mask=packed_mask, other=0.0)",
+                "    packed_dr = packed_ar - packed_br",
+                "    packed_di = packed_ai + packed_bi",
+                "    packed_xr = 0.5 * (packed_ar + packed_br + packed_wi * packed_dr + packed_wr * packed_di)",
+                "    packed_xi = 0.5 * (packed_ai - packed_bi - packed_wr * packed_dr + packed_wi * packed_di)",
+                "    packed_dst = (batch_id + packed_slot) * output_distance + packed_k",
+                "    tl.store(out_ptr + packed_dst * 2, packed_xr, mask=packed_mask)",
+                "    tl.store(out_ptr + packed_dst * 2 + 1, packed_xi, mask=packed_mask)",
+                f"    packed_nyquist = (batch_id + packed_slot) * output_distance + {n}",
+                "    tl.store(out_ptr + packed_nyquist * 2, packed_ar - packed_ai, mask=packed_mask & (packed_k == 0))",
+                "    tl.store(out_ptr + packed_nyquist * 2 + 1, 0.0, mask=packed_mask & (packed_k == 0))",
+            ]
+        )
 
         if packed_transpose:
             # Adjacent output lanes own adjacent FFT rows. Source rows may
             # cross matrix boundaries, including a final partial CTA.
             replacements = {
-                f"    packed_slot = packed_pos // {smem_slot_stride}":
-                    f"    packed_slot = packed_pos % {batch_pack}",
-                f"    packed_k = packed_pos % {smem_slot_stride}":
-                    f"    packed_k = packed_pos // {batch_pack}",
-                "    packed_ar = tl.load(tle.gpu.local_ptr(packed_r, (packed_pos,)), mask=packed_mask, other=0.0)":
-                    f"    packed_ar = tl.load(tle.gpu.local_ptr(packed_r, (packed_slot * {smem_slot_stride} + packed_k,)), mask=packed_mask, other=0.0)",
-                "    packed_ai = tl.load(tle.gpu.local_ptr(packed_i, (packed_pos,)), mask=packed_mask, other=0.0)":
-                    f"    packed_ai = tl.load(tle.gpu.local_ptr(packed_i, (packed_slot * {smem_slot_stride} + packed_k,)), mask=packed_mask, other=0.0)",
-                "    packed_dst = (batch_id + packed_slot) * output_distance + packed_k":
-                    f"    packed_dst = ((batch_id + packed_slot) // output_distance) * ({n+1} * output_distance) + packed_k * output_distance + (batch_id + packed_slot) % output_distance",
-                f"    packed_nyquist = (batch_id + packed_slot) * output_distance + {n}":
-                    f"    packed_nyquist = ((batch_id + packed_slot) // output_distance) * ({n+1} * output_distance) + {n} * output_distance + (batch_id + packed_slot) % output_distance",
+                f"    packed_slot = packed_pos // {smem_slot_stride}": f"    packed_slot = packed_pos % {batch_pack}",
+                f"    packed_k = packed_pos % {smem_slot_stride}": f"    packed_k = packed_pos // {batch_pack}",
+                "    packed_ar = tl.load(tle.gpu.local_ptr(packed_r, (packed_pos,)), mask=packed_mask, other=0.0)": f"    packed_ar = tl.load(tle.gpu.local_ptr(packed_r, (packed_slot * {smem_slot_stride} + packed_k,)), mask=packed_mask, other=0.0)",
+                "    packed_ai = tl.load(tle.gpu.local_ptr(packed_i, (packed_pos,)), mask=packed_mask, other=0.0)": f"    packed_ai = tl.load(tle.gpu.local_ptr(packed_i, (packed_slot * {smem_slot_stride} + packed_k,)), mask=packed_mask, other=0.0)",
+                "    packed_dst = (batch_id + packed_slot) * output_distance + packed_k": f"    packed_dst = ((batch_id + packed_slot) // output_distance) * ({n+1} * output_distance) + packed_k * output_distance + (batch_id + packed_slot) % output_distance",
+                f"    packed_nyquist = (batch_id + packed_slot) * output_distance + {n}": f"    packed_nyquist = ((batch_id + packed_slot) // output_distance) * ({n+1} * output_distance) + {n} * output_distance + (batch_id + packed_slot) % output_distance",
             }
             body = [replacements.get(line, line) for line in body]
 
-        if ((_ix_backend_active() and _packed_maca_fp32_complex_io(plan.dtype))
-                or (_hcu_backend_active() and _hcu_vector_io(plan.dtype))):
-            for old_lines,new_lines in (
-                (["    packed_wr = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2, mask=packed_mask, other=0.0)",
-                  "    packed_wi = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2 + 1, mask=packed_mask, other=0.0)"],
-                 _emit_vectorized_complex_load("    ","packed_twiddle_ptr + packed_twiddle_k * 2","packed_mask","packed_wr, packed_wi",plan.dtype)),
-                (["    tl.store(out_ptr + packed_dst * 2, packed_xr, mask=packed_mask)",
-                  "    tl.store(out_ptr + packed_dst * 2 + 1, packed_xi, mask=packed_mask)"],
-                 _emit_vectorized_complex_store("    ","out_ptr + packed_dst * 2","packed_xr","packed_xi","packed_mask",plan.dtype)),
+        if (_ix_backend_active() and _packed_maca_fp32_complex_io(plan.dtype)) or (
+            _hcu_backend_active() and _hcu_vector_io(plan.dtype)
+        ):
+            for old_lines, new_lines in (
+                (
+                    [
+                        "    packed_wr = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2, mask=packed_mask, other=0.0)",
+                        "    packed_wi = tl.load(packed_twiddle_ptr + packed_twiddle_k * 2 + 1, mask=packed_mask, other=0.0)",
+                    ],
+                    _emit_vectorized_complex_load(
+                        "    ",
+                        "packed_twiddle_ptr + packed_twiddle_k * 2",
+                        "packed_mask",
+                        "packed_wr, packed_wi",
+                        plan.dtype,
+                    ),
+                ),
+                (
+                    [
+                        "    tl.store(out_ptr + packed_dst * 2, packed_xr, mask=packed_mask)",
+                        "    tl.store(out_ptr + packed_dst * 2 + 1, packed_xi, mask=packed_mask)",
+                    ],
+                    _emit_vectorized_complex_store(
+                        "    ",
+                        "out_ptr + packed_dst * 2",
+                        "packed_xr",
+                        "packed_xi",
+                        "packed_mask",
+                        plan.dtype,
+                    ),
+                ),
             ):
-                index=body.index(old_lines[0])
-                assert body[index:index+len(old_lines)]==old_lines
-                body[index:index+len(old_lines)]=new_lines
+                index = body.index(old_lines[0])
+                assert body[index : index + len(old_lines)] == old_lines
+                body[index : index + len(old_lines)] = new_lines
 
     if io_mode in {"bluestein_full_leaf", "rader_full_leaf"}:
         body.append("    tl.debug_barrier()")
@@ -4243,15 +5165,16 @@ def _build_leaf_kernel_source_for_io(
                 )
             )
 
-    source="\n".join(body)
+    source = "\n".join(body)
     if disjoint_stage:
         import hashlib
+
         # Separate source contracts even when historical radix names coincide.
-        digest=hashlib.sha256(source.encode()).hexdigest()[:12]
-        base,tag=kernel_name.rsplit("_ixdisjoint_",1)
-        renamed=base+"_s"+digest+"_ixdisjoint_"+tag
-        source=source.replace(f"def {kernel_name}(",f"def {renamed}(",1)
-        kernel_name=renamed
+        digest = hashlib.sha256(source.encode()).hexdigest()[:12]
+        base, tag = kernel_name.rsplit("_ixdisjoint_", 1)
+        renamed = base + "_s" + digest + "_ixdisjoint_" + tag
+        source = source.replace(f"def {kernel_name}(", f"def {renamed}(", 1)
+        kernel_name = renamed
     return kernel_name, source
 
 

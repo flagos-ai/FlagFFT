@@ -21,7 +21,7 @@ void CheckNativeBatch(const std::vector<int>& shape,
     const bool real_output = type == inverse_type;
     const int input_scalars = real_input ? total : 2 * (real_output ? half : total);
     const int output_scalars = real_output ? total : 2 * (real_input ? half : total);
-    std::vector<Scalar> input(batch * input_scalars, Scalar{0});
+    std::vector<Scalar> input(batch * input_scalars, Scalar {0});
     std::vector<Scalar> output(batch * output_scalars);
     // Distinct DC/impulse amplitudes detect an incorrect batch distance or
     // executing only batch zero. A single execution must fill all batches.
@@ -45,19 +45,25 @@ void CheckNativeBatch(const std::vector<int>& shape,
     auto* input_complex = reinterpret_cast<Complex*>(input_real);
     auto* output_complex = reinterpret_cast<Complex*>(output_real);
     if constexpr (sizeof(Scalar) == sizeof(float)) {
-      if (real_input) flagfft::test_adaptor::ref_exec_r2c(plan, input_real, output_complex);
-      else if (real_output) flagfft::test_adaptor::ref_exec_c2r(plan, input_complex, output_real);
-      else flagfft::test_adaptor::ref_exec_c2c(plan, input_complex, output_complex, FLAGFFT_FORWARD);
+      if (real_input)
+        flagfft::test_adaptor::ref_exec_r2c(plan, input_real, output_complex);
+      else if (real_output)
+        flagfft::test_adaptor::ref_exec_c2r(plan, input_complex, output_real);
+      else
+        flagfft::test_adaptor::ref_exec_c2c(plan, input_complex, output_complex, FLAGFFT_FORWARD);
     } else {
-      if (real_input) flagfft::test_adaptor::ref_exec_d2z(plan, input_real, output_complex);
-      else if (real_output) flagfft::test_adaptor::ref_exec_z2d(plan, input_complex, output_real);
-      else flagfft::test_adaptor::ref_exec_z2z(plan, input_complex, output_complex, FLAGFFT_FORWARD);
+      if (real_input)
+        flagfft::test_adaptor::ref_exec_d2z(plan, input_real, output_complex);
+      else if (real_output)
+        flagfft::test_adaptor::ref_exec_z2d(plan, input_complex, output_real);
+      else
+        flagfft::test_adaptor::ref_exec_z2z(plan, input_complex, output_complex, FLAGFFT_FORWARD);
     }
     stream.sync();
     device_output.copy_to_host(output.data(), output.size() * sizeof(Scalar));
     for (int b = 0; b < batch; ++b) {
       for (int i = 0; i < output_scalars; ++i) {
-        const Scalar expected = real_output || i % 2 == 0 ? Scalar(b + 1) : Scalar{0};
+        const Scalar expected = real_output || i % 2 == 0 ? Scalar(b + 1) : Scalar {0};
         ASSERT_NEAR(output[b * output_scalars + i], expected, 1e-6)
             << "rank=" << shape.size() << " type=" << type << " batch=" << b << " index=" << i;
       }
@@ -67,7 +73,10 @@ void CheckNativeBatch(const std::vector<int>& shape,
 
 TEST(CudaMultidReference, DenseBatchDistancesAndMovedMetadata) {
   if (flagfft::adaptor::device_count() == 0) GTEST_SKIP() << "requires CUDA";
-  for (const std::vector<int>& shape : {std::vector<int>{4, 8}, std::vector<int>{4, 8, 16}}) {
+  for (const std::vector<int>& shape : {
+           std::vector<int> {4, 8 },
+           std::vector<int> { 4, 8,16}
+  }) {
     CheckNativeBatch<float, flagfftComplex>(shape, FLAGFFT_C2C, FLAGFFT_R2C, FLAGFFT_C2R);
     CheckNativeBatch<double, flagfftDoubleComplex>(shape, FLAGFFT_Z2Z, FLAGFFT_D2Z, FLAGFFT_Z2D);
   }

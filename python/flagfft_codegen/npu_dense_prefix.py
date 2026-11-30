@@ -5,21 +5,36 @@
 Real-basis symmetry computes both frequency halves from one product. A single
 padding lane permits contiguous output rows without a separate padding kernel.
 """
-import math,re
+import math
+import re
 
 
-def replace_prefix(source,specs,factors,conjugate_output=False,columns=32,frequencies=32):
-    n=math.prod(factors);r=factors[0]*factors[1];assert r%2==1 and r<=255
-    m=n//r;pad=1<<(r-1).bit_length();h=r//2+1
-    c,f=columns,frequencies
-    if c not in (16,32,64) or f not in (32,64,128) or c*f>4096:
-        raise ValueError('Unsupported dense-prefix tile')
-    ftiles=math.ceil(h/f)
-    if pad-r!=1:raise ValueError('Dense prefix requires one padding lane')
-    ix=next(i for i,s in enumerate(specs) if s['phase']=='transpose');pn=specs[ix]['physical_n']
-    for old in specs[:ix+1]:
-        source=re.sub(r'@triton.jit\ndef '+old['name']+r'\([^\n]*\):\n[\s\S]*?(?=\n@triton.jit|\Z)','',source)
-    body=f'''@triton.jit
+def replace_prefix(
+    source, specs, factors, conjugate_output=False, columns=32, frequencies=32
+):
+    n = math.prod(factors)
+    r = factors[0] * factors[1]
+    assert r % 2 == 1 and r <= 255
+    m = n // r
+    pad = 1 << (r - 1).bit_length()
+    h = r // 2 + 1
+    c, f = columns, frequencies
+    if c not in (16, 32, 64) or f not in (32, 64, 128) or c * f > 4096:
+        raise ValueError("Unsupported dense-prefix tile")
+    ftiles = math.ceil(h / f)
+    if pad - r != 1:
+        raise ValueError("Dense prefix requires one padding lane")
+    ix = next(i for i, s in enumerate(specs) if s["phase"] == "transpose")
+    pn = specs[ix]["physical_n"]
+    for old in specs[: ix + 1]:
+        source = re.sub(
+            r"@triton.jit\ndef "
+            + old["name"]
+            + r"\([^\n]*\):\n[\s\S]*?(?=\n@triton.jit|\Z)",
+            "",
+            source,
+        )
+    body = f"""@triton.jit
 def dense_prefix_half(X,TW,Y):
     batch=tl.program_id(1).to(tl.int64)
     tile=tl.program_id(0)%{ftiles}
@@ -47,15 +62,28 @@ def dense_prefix_half(X,TW,Y):
     ndst=sample*{pad}+negfreq
     tl.store(Y+batch*{2*pn}+dst,posr,(sample<{m})&(freq<{h}))
     tl.store(Y+batch*{2*pn}+{pn}+dst,posi,(sample<{m})&(freq<{h}))
-'''
-    if pad-r==1:
-        body+=f'''    negr=tl.where(negfreq<{r},negr,0.)
+"""
+    if pad - r == 1:
+        body += f"""    negr=tl.where(negfreq<{r},negr,0.)
     negi=tl.where(negfreq<{r},negi,0.)
     tl.store(Y+batch*{2*pn}+ndst,negr,(sample<{m})&(negfreq>={h})&(negfreq<{pad}))
     tl.store(Y+batch*{2*pn}+{pn}+ndst,negi,(sample<{m})&(negfreq>={h})&(negfreq<{pad}))
-'''
+"""
     if conjugate_output:
-        body=body.replace('tl.reshape(ci+sr,','tl.reshape(-ci-sr,').replace('tl.gather(ci-sr,reverse,0)','tl.gather(sr-ci,reverse,0)')
-    source+='\n'+body
-    first=dict(name='dense_prefix_half',phase='early',stage=0,r=r,m=m,prefix=1,physical_n=pn,grid=(math.ceil(m/c)*ftiles,),auto=True,dense_prefix=(r,pad,c,f,ftiles))
-    return source,[first]+specs[ix+1:]
+        body = body.replace("tl.reshape(ci+sr,", "tl.reshape(-ci-sr,").replace(
+            "tl.gather(ci-sr,reverse,0)", "tl.gather(sr-ci,reverse,0)"
+        )
+    source += "\n" + body
+    first = dict(
+        name="dense_prefix_half",
+        phase="early",
+        stage=0,
+        r=r,
+        m=m,
+        prefix=1,
+        physical_n=pn,
+        grid=(math.ceil(m / c) * ftiles,),
+        auto=True,
+        dense_prefix=(r, pad, c, f, ftiles),
+    )
+    return source, [first] + specs[ix + 1 :]

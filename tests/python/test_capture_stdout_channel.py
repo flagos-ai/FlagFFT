@@ -1,9 +1,9 @@
 """Compiler/runtime diagnostics must never enter the binary capture pipe."""
 
-from pathlib import Path
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 
 import pytest
 
@@ -14,7 +14,8 @@ def test_binary_stdout_isolated_from_runtime_logs(tmp_path):
     if compiler is None:
         pytest.skip("a host C++ compiler is required")
     source = tmp_path / "capture_stdout.cpp"
-    source.write_text(r'''
+    source.write_text(
+        r"""
 #include "stdout_channel.hpp"
 #include <cstdlib>
 
@@ -34,14 +35,29 @@ int main() {
   channel.stream().flush();
   return channel.stream() ? 0 : 2;
 }
-''')
+"""
+    )
     root = Path(__file__).resolve().parents[2]
     executable = tmp_path / "capture_stdout"
-    subprocess.run([compiler, "-std=c++17", "-I",
-        str(root / "tools/numpy_fft_validation"), str(source), "-o", str(executable)],
-        check=True, capture_output=True)
+    subprocess.run(
+        [
+            compiler,
+            "-std=c++17",
+            "-I",
+            str(root / "tools/numpy_fft_validation"),
+            str(source),
+            "-o",
+            str(executable),
+        ],
+        check=True,
+        capture_output=True,
+    )
     result = subprocess.run([str(executable)], capture_output=True, check=True)
     assert result.stdout == b"\0\xff\n\x7f"
-    for message in (b"C runtime log", b"C++ runtime log", b"compiler subprocess log",
-                    b"late runtime log"):
+    for message in (
+        b"C runtime log",
+        b"C++ runtime log",
+        b"compiler subprocess log",
+        b"late runtime log",
+    ):
         assert message in result.stderr

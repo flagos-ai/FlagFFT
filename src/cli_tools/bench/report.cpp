@@ -78,8 +78,7 @@ nlohmann::json format_json(const std::vector<CaseSpec>& cases,
     const char* samples = std::getenv("FLAGFFT_BENCH_SAMPLES");
     if (samples && std::string(samples) == "1") {
       entry["timing"]["flagfft_samples_ms"] = r.flagfft.samples;
-      entry["timing"]["ref_samples_ms"] =
-          r.reference_available ? json(r.reference.samples) : json(nullptr);
+      entry["timing"]["ref_samples_ms"] = r.reference_available ? json(r.reference.samples) : json(nullptr);
     }
     if (!r.plan_description.empty()) {
       entry["plan_description"] = r.plan_description;

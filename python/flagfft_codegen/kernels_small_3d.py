@@ -239,7 +239,9 @@ def emit_fused_rect_plane_kernel(
     (n0,n2,n1), so the long middle-axis FFT can consume contiguous rows.
     """
     if plane_n0 != 16 or plane_n1 != 64 or middle_size != 997:
-        raise ValueError("fused rectangular plane currently supports 16x64 with middle size 997")
+        raise ValueError(
+            "fused rectangular plane currently supports 16x64 with middle size 997"
+        )
     plane_elements = plane_n0 * plane_n1
     stages0 = plane_n0.bit_length() - 1
     stages1 = plane_n1.bit_length() - 1
@@ -434,9 +436,11 @@ def fused_16_cube_fft_kernel(in_ptr, out_ptr, tw_r_ptr, tw_i_ptr):
     return metadata
 
 
-def emit_fused_16_real_cube_kernel(*, dtype: str, direction: str, out_dir: Path) -> dict:
+def emit_fused_16_real_cube_kernel(
+    *, dtype: str, direction: str, out_dir: Path
+) -> dict:
     """Compute one compact real-to-complex frequency plane per block."""
-    source = f"""
+    source = """
 @triton.jit
 def fused_16_cube_fft_kernel(in_ptr, out_ptr, tw_r_ptr, tw_i_ptr):
     pid = tl.program_id(0)
@@ -707,14 +711,22 @@ def {kernel_name}(in_ptr, out_ptr, tw_r_ptr, tw_i_ptr):
     return metadata
 
 
-def emit_fused_16_real_plane_kernel(*, dtype: str, direction: str, out_dir: Path) -> dict:
+def emit_fused_16_real_plane_kernel(
+    *, dtype: str, direction: str, out_dir: Path
+) -> dict:
     """Emit one fused 16x16 R2C/C2R plane for the small-cube experiment."""
-    return _emit_fused_real_plane_kernel(n=16, dtype=dtype, direction=direction, out_dir=out_dir)
+    return _emit_fused_real_plane_kernel(
+        n=16, dtype=dtype, direction=direction, out_dir=out_dir
+    )
 
 
-def emit_fused_32_real_plane_kernel(*, dtype: str, direction: str, out_dir: Path) -> dict:
+def emit_fused_32_real_plane_kernel(  # noqa: F811
+    *, dtype: str, direction: str, out_dir: Path
+) -> dict:
     """Emit one fused 32x32 R2C/C2R plane for the small-cube experiment."""
-    return _emit_fused_real_plane_kernel(n=32, dtype=dtype, direction=direction, out_dir=out_dir)
+    return _emit_fused_real_plane_kernel(
+        n=32, dtype=dtype, direction=direction, out_dir=out_dir
+    )
 
 
 def emit_fused_32_column_kernel(*, dtype: str, direction: str, out_dir: Path) -> dict:

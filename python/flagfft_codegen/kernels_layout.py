@@ -36,7 +36,9 @@ def npu_reshape_pack_grid(n1: int, n2: int) -> int:
     return min(NPU_RESHAPE_PROGRAMS, tiles)
 
 
-def _npu_reshape_pack_source(n1: int, n2: int, *, twiddle: bool) -> tuple[str, list[str], list[str]]:
+def _npu_reshape_pack_source(
+    n1: int, n2: int, *, twiddle: bool
+) -> tuple[str, list[str], list[str]]:
     """Tile-local transpose pack using the 2D transpose byte-offset table.
 
     The portable pack stores every element to a row-strided address, which the
@@ -62,65 +64,79 @@ def _npu_reshape_pack_source(n1: int, n2: int, *, twiddle: bool) -> tuple[str, l
     if twiddle:
         lines.append("    twiddle_ptr,")
     lines.extend(["    idx_ptr,", "    out_ptr,", "    nbatch,", "):"])
-    lines.extend([
-        "    pid = tl.program_id(0)",
-        "    batch = tl.program_id(1).to(tl.int64)",
-        f"    src_base = in_ptr + batch * {2 * total}",
-        f"    dst_base = out_ptr + batch * {2 * total}",
-    ])
+    lines.extend(
+        [
+            "    pid = tl.program_id(0)",
+            "    batch = tl.program_id(1).to(tl.int64)",
+            f"    src_base = in_ptr + batch * {2 * total}",
+            f"    dst_base = out_ptr + batch * {2 * total}",
+        ]
+    )
     if twiddle:
         # The twiddle table is shared by every batch row.
         lines.append("    tw_base = twiddle_ptr")
-    lines.extend([
-        f"    flat_lane = tl.arange(0, {n_flat})",
-        "    perm = tl.load(idx_ptr + flat_lane) >> 2",
-    ])
+    lines.extend(
+        [
+            f"    flat_lane = tl.arange(0, {n_flat})",
+            "    perm = tl.load(idx_ptr + flat_lane) >> 2",
+        ]
+    )
     if twiddle:
-        lines.extend([
-            "    swap = flat_lane ^ 1",
-            "    even = (flat_lane % 2) == 0",
-        ])
-    lines.extend([
-        f"    row_lane = tl.arange(0, {tile})",
-        f"    word_lane = tl.arange(0, {half})",
-        f"    for tile_id in range(pid, {tiles}, tl.num_programs(0)):",
-        f"        tile_row = tile_id // {col_tiles}",
-        f"        tile_col = tile_id % {col_tiles}",
-        f"        row = tile_row * {tile} + row_lane",
-        f"        word = tile_col * {half} + word_lane",
-        f"        src_mask = ((row[:, None] < {R}) & (word[None, :] < {2 * C}) &",
-        "                    (batch < nbatch))",
-        f"        data = tl.load(src_base + row[:, None] * {2 * C} + word[None, :],",
-        "                       mask=src_mask, other=0.0)",
-        f"        flat_data = tl.reshape(data, ({n_flat},))",
-    ])
+        lines.extend(
+            [
+                "    swap = flat_lane ^ 1",
+                "    even = (flat_lane % 2) == 0",
+            ]
+        )
+    lines.extend(
+        [
+            f"    row_lane = tl.arange(0, {tile})",
+            f"    word_lane = tl.arange(0, {half})",
+            f"    for tile_id in range(pid, {tiles}, tl.num_programs(0)):",
+            f"        tile_row = tile_id // {col_tiles}",
+            f"        tile_col = tile_id % {col_tiles}",
+            f"        row = tile_row * {tile} + row_lane",
+            f"        word = tile_col * {half} + word_lane",
+            f"        src_mask = ((row[:, None] < {R}) & (word[None, :] < {2 * C}) &",
+            "                    (batch < nbatch))",
+            f"        data = tl.load(src_base + row[:, None] * {2 * C} + word[None, :],",
+            "                       mask=src_mask, other=0.0)",
+            f"        flat_data = tl.reshape(data, ({n_flat},))",
+        ]
+    )
     if twiddle:
-        lines.extend([
-            f"        tw = tl.load(tw_base + row[:, None] * {2 * C} + word[None, :],",
-            "                      mask=src_mask, other=0.0)",
-            f"        tw_flat = tl.reshape(tw, ({n_flat},))",
-            "        x_partner = tl.gather(flat_data, swap, 0)",
-            "        w_partner = tl.gather(tw_flat, swap, 0)",
-            "        x_r = tl.where(even, flat_data, x_partner)",
-            "        x_i = tl.where(even, x_partner, flat_data)",
-            "        w_r = tl.where(even, tw_flat, w_partner)",
-            "        w_i = tl.where(even, w_partner, tw_flat)",
-            "        product = tl.where(even, x_r * w_r - x_i * w_i,",
-            "                           x_r * w_i + x_i * w_r)",
-            f"        data = tl.reshape(tl.gather(product, perm, 0), ({tile}, {half}))",
-        ])
+        lines.extend(
+            [
+                f"        tw = tl.load(tw_base + row[:, None] * {2 * C} + word[None, :],",
+                "                      mask=src_mask, other=0.0)",
+                f"        tw_flat = tl.reshape(tw, ({n_flat},))",
+                "        x_partner = tl.gather(flat_data, swap, 0)",
+                "        w_partner = tl.gather(tw_flat, swap, 0)",
+                "        x_r = tl.where(even, flat_data, x_partner)",
+                "        x_i = tl.where(even, x_partner, flat_data)",
+                "        w_r = tl.where(even, tw_flat, w_partner)",
+                "        w_i = tl.where(even, w_partner, tw_flat)",
+                "        product = tl.where(even, x_r * w_r - x_i * w_i,",
+                "                           x_r * w_i + x_i * w_r)",
+                f"        data = tl.reshape(tl.gather(product, perm, 0), ({tile}, {half}))",
+            ]
+        )
     else:
-        lines.extend([
-            f"        data = tl.reshape(tl.gather(flat_data, perm, 0), ({tile}, {half}))",
-        ])
-    lines.extend([
-        f"        col = tile_col * {tile} + row_lane",
-        f"        out_word = tile_row * {half} + word_lane",
-        f"        dst_mask = ((col[:, None] < {C}) & (out_word[None, :] < {2 * R}) &",
-        "                    (batch < nbatch))",
-        f"        tl.store(dst_base + col[:, None] * {2 * R} + out_word[None, :],",
-        "                 data, mask=dst_mask)",
-    ])
+        lines.extend(
+            [
+                f"        data = tl.reshape(tl.gather(flat_data, perm, 0), ({tile}, {half}))",
+            ]
+        )
+    lines.extend(
+        [
+            f"        col = tile_col * {tile} + row_lane",
+            f"        out_word = tile_row * {half} + word_lane",
+            f"        dst_mask = ((col[:, None] < {C}) & (out_word[None, :] < {2 * R}) &",
+            "                    (batch < nbatch))",
+            f"        tl.store(dst_base + col[:, None] * {2 * R} + out_word[None, :],",
+            "                 data, mask=dst_mask)",
+        ]
+    )
     args = ["in_ptr"]
     if twiddle:
         args.append("twiddle_ptr")
@@ -701,8 +717,12 @@ def _build_tiled_transpose3d_slice_group_kernel_source(
 
 
 def _build_tiled_transpose_kernel_source(
-    n0: int, n1: int, dtype: str, tile_size: int = 32,
-    *, register_transpose: bool | None = None,
+    n0: int,
+    n1: int,
+    dtype: str,
+    tile_size: int = 32,
+    *,
+    register_transpose: bool | None = None,
 ) -> tuple[str, list[str], list[str]]:
     """Emit a tiled (batch, M=n0, N=n1) -> (batch, N, M) transpose kernel.
 
@@ -717,7 +737,8 @@ def _build_tiled_transpose_kernel_source(
     kernel_name = f"_tiled_transpose_kernel_n{n0}_{n1}_{suffix}"
     use_register_transpose = (
         total_complex <= 128 * 1024
-        if register_transpose is None else register_transpose
+        if register_transpose is None
+        else register_transpose
     )
     if use_register_transpose:
         transpose_lines = (
@@ -815,6 +836,7 @@ def _build_packed_transpose_kernel_source(
         """
     )
     return kernel_name, source, ["in_ptr", "out_ptr", "nbatch"]
+
 
 def _build_tiled_transpose3d_pair_slice_group_kernel_source(
     s0: int,
@@ -968,9 +990,7 @@ def _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
     else:
         tile_row_group_expr = f"tile_in_slice // {tile_cols}"
         tile_col_expr = f"tile_in_slice % {tile_cols}"
-    grid_x = (
-        (num_slices + slice_group - 1) // slice_group
-    ) * tiles_per_slice
+    grid_x = ((num_slices + slice_group - 1) // slice_group) * tiles_per_slice
     total_complex = s0 * s1 * s2
     kernel_name = (
         f"_tiled_transpose3d_kernel_{order}_n{s0}_{s1}_{s2}_f32_t{tile}"
@@ -1031,239 +1051,6 @@ def _build_tiled_transpose3d_pair_slice_row_group_kernel_source(
         """
     )
     return kernel_name, source, ["in_ptr", "out_ptr", "nbatch"], grid_x
-
-
-def _build_tiled_transpose_kernel_source(
-    n0: int, n1: int, dtype: str, tile_size: int = 32,
-    *, register_transpose: bool | None = None,
-) -> tuple[str, list[str], list[str]]:
-    """Emit a tiled (batch, M=n0, N=n1) -> (batch, N, M) transpose kernel.
-
-    Decomposes the matrix into tile_size x tile_size blocks across the grid — each
-    program loads one coalesced tile from global memory, transposes it in registers
-    with tl.trans, and writes it back with coalesced stores.
-    """
-    zero = _zero_other(dtype)
-    suffix = _dtype_suffix(dtype)
-    total_complex = n0 * n1
-    total_float = total_complex * 2  # interleaved complex: 2 floats per element
-    kernel_name = f"_tiled_transpose_kernel_n{n0}_{n1}_{suffix}"
-    use_register_transpose = (
-        total_complex <= 128 * 1024
-        if register_transpose is None else register_transpose
-    )
-    if use_register_transpose:
-        transpose_lines = (
-            "\n            # Transpose the register tile so the flattened store axis is the\n"
-            "            # contiguous destination row.\n"
-            "            src_real = tl.trans(src_real)\n"
-            "            src_imag = tl.trans(src_imag)\n"
-            f"            row_mask_t = row_offsets[None, :] < {n0}\n"
-            f"            col_mask_t = col_offsets[:, None] < {n1}\n"
-            "            mask = col_mask_t & row_mask_t\n"
-        )
-        dst_offsets_expr = f"(safe_col[:, None] * {n0} + safe_row[None, :]) * 2"
-    else:
-        transpose_lines = ""
-        dst_offsets_expr = f"(safe_col[None, :] * {n0} + safe_row[:, None]) * 2"
-    source = dedent(
-        f"""
-        @triton.jit
-        def {kernel_name}(
-            in_ptr,
-            out_ptr,
-            nbatch,
-        ):
-            # Program IDs
-            pid_tile_col = tl.program_id(0)
-            pid_tile_row = tl.program_id(1)
-            pid_batch = tl.program_id(2)
-
-            # Tile offsets
-            tile_row_start = pid_tile_row * {tile_size}
-            tile_col_start = pid_tile_col * {tile_size}
-
-            # Row and column offsets within tile
-            row_offsets = tile_row_start + tl.arange(0, {tile_size})
-            col_offsets = tile_col_start + tl.arange(0, {tile_size})
-
-            # Mask for valid elements
-            row_mask = row_offsets < {n0}
-            col_mask = col_offsets < {n1}
-            mask = row_mask[:, None] & col_mask[None, :]
-
-            # Clamp offsets to valid range to avoid out-of-bounds addresses
-            safe_row = tl.minimum(row_offsets, {n0 - 1})
-            safe_col = tl.minimum(col_offsets, {n1 - 1})
-
-            # Source element offsets in floats (row-major: batch * n0 * n1 * 2 + (row * n1 + col) * 2)
-            src_elem_offsets = pid_batch * {total_float} + (safe_row[:, None] * {n1} + safe_col[None, :]) * 2
-
-            # Load from source (complex elements are interleaved: real, imag)
-            src_real = tl.load(in_ptr + src_elem_offsets, mask=mask, other={zero})
-            src_imag = tl.load(in_ptr + src_elem_offsets + 1, mask=mask, other={zero})
-
-            {transpose_lines}
-
-            # Destination element offsets in floats (transposed: batch * n0 * n1 * 2 + (col * n0 + row) * 2)
-            dst_elem_offsets = pid_batch * {total_float} + {dst_offsets_expr}
-
-            # Store to destination (transposed)
-            tl.store(out_ptr + dst_elem_offsets, src_real, mask=mask)
-            tl.store(out_ptr + dst_elem_offsets + 1, src_imag, mask=mask)
-        """
-    )
-    return kernel_name, source, ["in_ptr", "out_ptr", "nbatch"]
-
-
-def _build_packed_transpose_kernel_source(
-    n0: int, n1: int, tile_size: int = 32
-) -> tuple[str, str, list[str]]:
-    """Transpose complex64 bitwise with one 64-bit load/store per element.
-
-    No arithmetic is performed on the payload. Explicit masks preserve tails
-    without duplicate stores, including an odd half-spectrum row pitch.
-    """
-    kernel_name = f"_packed_transpose_kernel_n{n0}_{n1}_t{tile_size}"
-    source = dedent(
-        f"""
-        @triton.jit
-        def {kernel_name}(in_ptr, out_ptr, nbatch):
-            row = tl.program_id(1) * {tile_size} + tl.arange(0, {tile_size})
-            col = tl.program_id(0) * {tile_size} + tl.arange(0, {tile_size})
-            batch = tl.program_id(2)
-            src = in_ptr.to(tl.pointer_type(tl.uint64))
-            dst = out_ptr.to(tl.pointer_type(tl.uint64))
-            value = tl.load(
-                src + batch * {n0 * n1} + row[:, None] * {n1} + col[None, :],
-                mask=(row[:, None] < {n0}) & (col[None, :] < {n1}) & (batch < nbatch),
-                other=0,
-            )
-            value = tl.trans(value)
-            tl.store(
-                dst + batch * {n0 * n1} + col[:, None] * {n0} + row[None, :],
-                value,
-                mask=(col[:, None] < {n1}) & (row[None, :] < {n0}) & (batch < nbatch),
-            )
-        """
-    )
-    return kernel_name, source, ["in_ptr", "out_ptr", "nbatch"]
-
-def _build_tiled_transpose_kernel_source(
-    n0: int, n1: int, dtype: str, tile_size: int = 32,
-    *, register_transpose: bool | None = None,
-) -> tuple[str, list[str], list[str]]:
-    """Emit a tiled (batch, M=n0, N=n1) -> (batch, N, M) transpose kernel.
-
-    Decomposes the matrix into tile_size x tile_size blocks across the grid — each
-    program loads one coalesced tile from global memory, transposes it in registers
-    with tl.trans, and writes it back with coalesced stores.
-    """
-    zero = _zero_other(dtype)
-    suffix = _dtype_suffix(dtype)
-    total_complex = n0 * n1
-    total_float = total_complex * 2  # interleaved complex: 2 floats per element
-    kernel_name = f"_tiled_transpose_kernel_n{n0}_{n1}_{suffix}"
-    use_register_transpose = (
-        total_complex <= 128 * 1024
-        if register_transpose is None else register_transpose
-    )
-    if use_register_transpose:
-        transpose_lines = (
-            "\n            # Transpose the register tile so the flattened store axis is the\n"
-            "            # contiguous destination row.\n"
-            "            src_real = tl.trans(src_real)\n"
-            "            src_imag = tl.trans(src_imag)\n"
-            f"            row_mask_t = row_offsets[None, :] < {n0}\n"
-            f"            col_mask_t = col_offsets[:, None] < {n1}\n"
-            "            mask = col_mask_t & row_mask_t\n"
-        )
-        dst_offsets_expr = f"(safe_col[:, None] * {n0} + safe_row[None, :]) * 2"
-    else:
-        transpose_lines = ""
-        dst_offsets_expr = f"(safe_col[None, :] * {n0} + safe_row[:, None]) * 2"
-    source = dedent(
-        f"""
-        @triton.jit
-        def {kernel_name}(
-            in_ptr,
-            out_ptr,
-            nbatch,
-        ):
-            # Program IDs
-            pid_tile_col = tl.program_id(0)
-            pid_tile_row = tl.program_id(1)
-            pid_batch = tl.program_id(2)
-
-            # Tile offsets
-            tile_row_start = pid_tile_row * {tile_size}
-            tile_col_start = pid_tile_col * {tile_size}
-
-            # Row and column offsets within tile
-            row_offsets = tile_row_start + tl.arange(0, {tile_size})
-            col_offsets = tile_col_start + tl.arange(0, {tile_size})
-
-            # Mask for valid elements
-            row_mask = row_offsets < {n0}
-            col_mask = col_offsets < {n1}
-            mask = row_mask[:, None] & col_mask[None, :]
-
-            # Clamp offsets to valid range to avoid out-of-bounds addresses
-            safe_row = tl.minimum(row_offsets, {n0 - 1})
-            safe_col = tl.minimum(col_offsets, {n1 - 1})
-
-            # Source element offsets in floats (row-major: batch * n0 * n1 * 2 + (row * n1 + col) * 2)
-            src_elem_offsets = pid_batch * {total_float} + (safe_row[:, None] * {n1} + safe_col[None, :]) * 2
-
-            # Load from source (complex elements are interleaved: real, imag)
-            src_real = tl.load(in_ptr + src_elem_offsets, mask=mask, other={zero})
-            src_imag = tl.load(in_ptr + src_elem_offsets + 1, mask=mask, other={zero})
-
-            {transpose_lines}
-
-            # Destination element offsets in floats (transposed: batch * n0 * n1 * 2 + (col * n0 + row) * 2)
-            dst_elem_offsets = pid_batch * {total_float} + {dst_offsets_expr}
-
-            # Store to destination (transposed)
-            tl.store(out_ptr + dst_elem_offsets, src_real, mask=mask)
-            tl.store(out_ptr + dst_elem_offsets + 1, src_imag, mask=mask)
-        """
-    )
-    return kernel_name, source, ["in_ptr", "out_ptr", "nbatch"]
-
-
-def _build_packed_transpose_kernel_source(
-    n0: int, n1: int, tile_size: int = 32
-) -> tuple[str, str, list[str]]:
-    """Transpose complex64 bitwise with one 64-bit load/store per element.
-
-    No arithmetic is performed on the payload. Explicit masks preserve tails
-    without duplicate stores, including an odd half-spectrum row pitch.
-    """
-    kernel_name = f"_packed_transpose_kernel_n{n0}_{n1}_t{tile_size}"
-    source = dedent(
-        f"""
-        @triton.jit
-        def {kernel_name}(in_ptr, out_ptr, nbatch):
-            row = tl.program_id(1) * {tile_size} + tl.arange(0, {tile_size})
-            col = tl.program_id(0) * {tile_size} + tl.arange(0, {tile_size})
-            batch = tl.program_id(2)
-            src = in_ptr.to(tl.pointer_type(tl.uint64))
-            dst = out_ptr.to(tl.pointer_type(tl.uint64))
-            value = tl.load(
-                src + batch * {n0 * n1} + row[:, None] * {n1} + col[None, :],
-                mask=(row[:, None] < {n0}) & (col[None, :] < {n1}) & (batch < nbatch),
-                other=0,
-            )
-            value = tl.trans(value)
-            tl.store(
-                dst + batch * {n0 * n1} + col[:, None] * {n0} + row[None, :],
-                value,
-                mask=(col[:, None] < {n1}) & (row[None, :] < {n0}) & (batch < nbatch),
-            )
-        """
-    )
-    return kernel_name, source, ["in_ptr", "out_ptr", "nbatch"]
 
 
 def _build_tiled_transpose3d_kernel_source(
@@ -1348,13 +1135,18 @@ def _build_complex_pair_transpose_kernel_source(
     the original FFT plan, scratch buffers and launch grid.
     """
     if n0 < 1 or n1 < 1 or tile_size < 1 or tile_size & (tile_size - 1):
-        raise ValueError("transpose dimensions must be positive and tile_size a power of two")
+        raise ValueError(
+            "transpose dimensions must be positive and tile_size a power of two"
+        )
     name = f"_complex_pair_transpose_n{n0}_{n1}_t{tile_size}"
     log_tile = tile_size.bit_length() - 1
     # Keep per-matrix coordinates narrow when even masked tile offsets fit.
     # The outer batch address remains 64-bit for every matrix size.
-    index_type = "int32" if 2 * (n0 + tile_size) * (n1 + tile_size) < 2**31 else "int64"
-    source = dedent(f"""
+    index_type = (
+        "int32" if 2 * (n0 + tile_size) * (n1 + tile_size) < 2**31 else "int64"
+    )
+    source = dedent(
+        f"""
         @triton.jit
         def {name}(in_ptr, out_ptr, nbatch):
             row = tl.program_id(1).to(tl.{index_type}) * {tile_size} + tl.arange(0, {tile_size})
@@ -1378,7 +1170,8 @@ def _build_complex_pair_transpose_kernel_source(
             target = col[:, None] * {2 * n0} + word[None, :]
             mask = (col[:, None] < {n1}) & (word[None, :] < {2 * n0}) & (batch < nbatch)
             tl.store(output_batch + target, point, mask)
-    """)
+    """
+    )
     return name, source, ["in_ptr", "out_ptr", "nbatch"]
 
 

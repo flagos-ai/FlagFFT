@@ -224,8 +224,7 @@ void CudaGraph::begin_capture(StreamHandle stream) {
   if (status != ACL_MODEL_RI_CAPTURE_STATUS_NONE) {
     throw std::runtime_error("NPU stream is already being captured");
   }
-  check(aclmdlRICaptureBegin(as_stream(stream), ACL_MODEL_RI_CAPTURE_MODE_RELAXED),
-        "aclmdlRICaptureBegin");
+  check(aclmdlRICaptureBegin(as_stream(stream), ACL_MODEL_RI_CAPTURE_MODE_RELAXED), "aclmdlRICaptureBegin");
   graph_ = stream;
 }
 
@@ -240,8 +239,7 @@ void CudaGraph::end_capture(StreamHandle stream) {
 void CudaGraph::launch(StreamHandle stream) {
   ensure_current_device();
   if (exec_ == nullptr) throw std::runtime_error("NPU graph replay requires a captured model");
-  check(aclmdlRIExecuteAsync(reinterpret_cast<aclmdlRI>(exec_), as_stream(stream)),
-        "aclmdlRIExecuteAsync");
+  check(aclmdlRIExecuteAsync(reinterpret_cast<aclmdlRI>(exec_), as_stream(stream)), "aclmdlRIExecuteAsync");
 }
 
 bool CudaGraph::valid() const noexcept {

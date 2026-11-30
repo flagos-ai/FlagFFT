@@ -17,12 +17,10 @@ import textwrap
 
 import numpy as np
 import pytest
-
-from test_maca_exchange import TensorLanguage
+from flagfft_codegen import kernels_leaf as leaf
 from flagfft_codegen.backend_profile import BackendProfile, reset_profile, set_profile
 from flagfft_codegen.kernels_common import LeafPlan
-from flagfft_codegen import kernels_leaf as leaf
-
+from test_maca_exchange import TensorLanguage
 
 FACTORS = [(17, 13, 8), (9, 9, 9), (10, 9, 5), (7, 6, 6, 4)]
 BOUNDARIES = [(f, stage) for f in FACTORS for stage in range(len(f) - 1)]
@@ -242,10 +240,10 @@ def test_leaf_producer_consumer_and_source_size(
 ):
     # Keep resource policy out of this prototype; force each supported packing
     # through the real builder independently of current plan heuristics.
+    monkeypatch.setattr(leaf, "contiguous_batch_pack_for", lambda plan, **kwargs: pack)
     monkeypatch.setattr(
-        leaf, "contiguous_batch_pack_for", lambda plan, **kwargs: pack
+        leaf, "permuted_store_batch_pack_for", lambda plan, **kwargs: pack
     )
-    monkeypatch.setattr(leaf, "permuted_store_batch_pack_for", lambda plan, **kwargs: pack)
     monkeypatch.setattr(leaf, "four_step_row_inner_pack_for", lambda *args: pack)
     monkeypatch.setattr(leaf, "four_step_col_inner_pack_for", lambda *args: pack)
     monkeypatch.setattr(

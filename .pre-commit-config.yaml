@@ -23,11 +23,15 @@ repos:
     exclude: ^python/flagfft_codegen/codelet/
   - id: flake8
     exclude: ^python/flagfft_codegen/codelet/
-    args: ["--ignore=F405,E731,W503,E203", --max-line-length=120]
+    args:
+      - "--extend-ignore=F405,E731,W503,E203,E501"
+      - "--per-file-ignores=tests/*:E402,F401,F811 tools/*:E402"
+      - "--max-line-length=120"
     # F405 : Name may be undefined, or defined from star imports: module
     # E731 : Do not assign a lambda expression, use a def
     # W503 : Line break before binary operator
     # E203 : Whitespace before ':'
+    # E501 : Line length is enforced by black (leaves long DSL strings intact)
 
 - repo: https://github.com/pre-commit/mirrors-clang-format
   rev: v13.0.0

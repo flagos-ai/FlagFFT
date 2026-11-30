@@ -8,7 +8,9 @@ from pathlib import Path
 import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
-spec = importlib.util.spec_from_file_location("operator_gate", ROOT / "tools/check_operator_gate.py")
+spec = importlib.util.spec_from_file_location(
+    "operator_gate", ROOT / "tools/check_operator_gate.py"
+)
 gate = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(gate)
 
@@ -20,30 +22,62 @@ def fixture(tmp_path, speedups=(1.25, 0.8)):
     requests, accuracy, platform, timing = [], {}, {}, {}
     for size, speedup in zip((4, 8), speedups):
         key = f"{op}__fp32__n{size}x{size}__b1__forward__outofplace"
-        request = dict(case_id=key + "__s1", op_id=op, api="c2c", dtype="torch.float32", rank=2,
-                       shape=[size, size], batch=1, placement="out-of-place", direction="forward", scale=1.0)
+        request = dict(
+            case_id=key + "__s1",
+            op_id=op,
+            api="c2c",
+            dtype="torch.float32",
+            rank=2,
+            shape=[size, size],
+            batch=1,
+            placement="out-of-place",
+            direction="forward",
+            scale=1.0,
+        )
         requests.append(request)
-        measured = dict(request, status="Passed", plan=f"rank=2 n=[{size},{size}] batch=1 type=41\nbody",
-                        input_sha256="source", output_sha256="output", metric=dict(passed=True, finite=True))
+        measured = dict(
+            request,
+            status="Passed",
+            plan=f"rank=2 n=[{size},{size}] batch=1 type=41\nbody",
+            input_sha256="source",
+            output_sha256="output",
+            metric=dict(passed=True, finite=True),
+        )
         accuracy[request["case_id"]] = measured
         platform[request["case_id"]] = copy.deepcopy(measured)
-        perf = dict(measured, case_id=key, flagfft_median_ms=1.0, ref_median_ms=speedup, speedup=speedup,
-                    reference_available=True, baseline_valid=True)
+        perf = dict(
+            measured,
+            case_id=key,
+            flagfft_median_ms=1.0,
+            ref_median_ms=speedup,
+            speedup=speedup,
+            reference_available=True,
+            baseline_valid=True,
+        )
         perf.pop("scale")
         timing[key] = perf
     return dict(cases=requests, reference_skips={}), accuracy, platform, timing
 
 
 def write(tmp_path, accuracy, platform, timing):
-    for name, records in (("accuracy", accuracy), ("platform_accuracy", platform), ("performance", timing)):
-        (tmp_path / "2d_c2c" / f"{name}_result.json").write_text(json.dumps(dict(cases=records)))
+    for name, records in (
+        ("accuracy", accuracy),
+        ("platform_accuracy", platform),
+        ("performance", timing),
+    ):
+        (tmp_path / "2d_c2c" / f"{name}_result.json").write_text(
+            json.dumps(dict(cases=records))
+        )
 
 
 def test_gate_accepts_operator_mean_and_case_floor_together(tmp_path):
     manifest, accuracy, platform, timing = fixture(tmp_path)
     write(tmp_path, accuracy, platform, timing)
     result = gate.audit(manifest, tmp_path, tmp_path)
-    assert result["passed"] and result["operators"]["2d_c2c"]["geometric_mean_speedup"] == 1.0
+    assert (
+        result["passed"]
+        and result["operators"]["2d_c2c"]["geometric_mean_speedup"] == 1.0
+    )
     assert result["operator_count"] == 1 and result["expected_accuracy_count"] == 2
 
 
@@ -103,9 +137,21 @@ def test_unlisted_reference_skip_fails(tmp_path):
     assert not gate.audit(manifest, tmp_path, tmp_path)["passed"]
 
 
-@pytest.mark.parametrize("field,value", [("speedup", float("nan")), ("flagfft_median_ms", 0),
-    ("ref_median_ms", -1), ("speedup", True), ("speedup", 7), ("baseline_valid", False),
-    ("reference_available", False), ("batch", 7), ("case_id", "wrong"), ("plan", "different plan")])
+@pytest.mark.parametrize(
+    "field,value",
+    [
+        ("speedup", float("nan")),
+        ("flagfft_median_ms", 0),
+        ("ref_median_ms", -1),
+        ("speedup", True),
+        ("speedup", 7),
+        ("baseline_valid", False),
+        ("reference_available", False),
+        ("batch", 7),
+        ("case_id", "wrong"),
+        ("plan", "different plan"),
+    ],
+)
 def test_invalid_or_inconsistent_timing_fails(tmp_path, field, value):
     manifest, accuracy, platform, timing = fixture(tmp_path)
     next(iter(timing.values()))[field] = value
@@ -175,12 +221,17 @@ def test_operators_are_not_averaged_together(tmp_path):
     # Split records into their declared operators, preserving individual means.
     other = tmp_path / "another_op"
     other.mkdir()
-    groups = {}
-    for label, records in (("accuracy", accuracy), ("platform_accuracy", platform), ("performance", timing)):
+    for label, records in (
+        ("accuracy", accuracy),
+        ("platform_accuracy", platform),
+        ("performance", timing),
+    ):
         key = gate.performance_id(second_key) if label == "performance" else second_key
         record = records.pop(key)
         record["op_id"] = "another_op"
-        (other / f"{label}_result.json").write_text(json.dumps(dict(cases={key:record})))
+        (other / f"{label}_result.json").write_text(
+            json.dumps(dict(cases={key: record}))
+        )
     write(tmp_path, accuracy, platform, timing)
     result = gate.audit(manifest, tmp_path, tmp_path)
     assert not result["passed"]

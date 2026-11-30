@@ -118,10 +118,15 @@ struct KernelKey {
                                     int64_t middle_size);
   static KernelKey fused_16_cube(std::string target, std::string direction, std::string dtype);
   static KernelKey fused_16_real_cube(std::string target, std::string direction, std::string dtype);
-  static KernelKey fused_32_column(std::string target, std::string direction, std::string dtype,
+  static KernelKey fused_32_column(std::string target,
+                                   std::string direction,
+                                   std::string dtype,
                                    int64_t columns = 16);
-  static KernelKey fused_2d(std::string target, std::string direction, std::string dtype,
-                            int64_t length, bool transpose_output = false);
+  static KernelKey fused_2d(std::string target,
+                            std::string direction,
+                            std::string dtype,
+                            int64_t length,
+                            bool transpose_output = false);
   static KernelKey fused_32_plane(std::string target, std::string direction, std::string dtype);
   static KernelKey fused_16_real_plane(std::string target, std::string direction, std::string dtype);
 
@@ -343,8 +348,11 @@ struct KernelKey {
   static KernelKey reshape_pack(std::string target, std::string dtype, int64_t n1, int64_t n2);
   static KernelKey twiddle_reshape_pack(std::string target, std::string dtype, int64_t n1, int64_t n2);
   static KernelKey tiled_transpose(std::string target, std::string dtype, int64_t n0, int64_t n1);
-  static KernelKey npu_grouped_fft64(std::string target, std::string direction,
-                                     int64_t group, int64_t stride, int64_t mode,
+  static KernelKey npu_grouped_fft64(std::string target,
+                                     std::string direction,
+                                     int64_t group,
+                                     int64_t stride,
+                                     int64_t mode,
                                      int64_t length = 64);
   static KernelKey transpose3d(
       std::string target, std::string dtype, int64_t n0, int64_t n1, int64_t n2, std::string order);

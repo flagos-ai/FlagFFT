@@ -19,17 +19,17 @@ from __future__ import annotations
 import os
 from textwrap import dedent
 
+from .backend_profile import current_profile
 from .kernels_common import (
-    _ix_backend_active,
-    _maca_knob,
     _dtype_suffix,
+    _ix_backend_active,
     _maca_backend_active,
+    _maca_knob,
     _next_power_of_two,
     _zero_other,
     direct_dft_batch_tile,
 )
 from .maca_tail_policy import real_tree_default
-from .backend_profile import current_profile
 
 
 def _build_real_direct_dft_kernel_source(
@@ -46,13 +46,22 @@ def _build_real_direct_dft_kernel_source(
         raise ValueError("real DirectDFT requires 1 <= length <= 128")
     if dtype not in {"complex64", "complex128"}:
         raise ValueError("real DirectDFT requires complex64 or complex128")
-    if (dtype == "complex64" and 2 <= n <= 32 and current_profile().backend == "npu"
-            and os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PREFETCH") == "1"
-            and direct_dft_batch_tile(n, dtype=dtype) in (8, 16, 32)):
+    if (
+        dtype == "complex64"
+        and 2 <= n <= 32
+        and current_profile().backend == "npu"
+        and os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PREFETCH") == "1"
+        and direct_dft_batch_tile(n, dtype=dtype) in (8, 16, 32)
+    ):
         from .kernels_npu_direct_prefetch import build_prefetched_direct_dft
-        return build_prefetched_direct_dft(n, "c2r" if inverse else "r2c",
-            "inverse" if inverse else "forward", direct_dft_batch_tile(n, dtype=dtype),
-            pair=os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PAIR") == "1")
+
+        return build_prefetched_direct_dft(
+            n,
+            "c2r" if inverse else "r2c",
+            "inverse" if inverse else "forward",
+            direct_dft_batch_tile(n, dtype=dtype),
+            pair=os.environ.get("FLAGFFT_NPU_DIRECT_DFT_PAIR") == "1",
+        )
     half = n // 2 + 1
     outputs = n if inverse else half
     block = _next_power_of_two(outputs)
@@ -60,12 +69,21 @@ def _build_real_direct_dft_kernel_source(
     kind = "c2r" if inverse else "r2c"
     name = f"direct_dft_{kind}_kernel_n{n}_{_dtype_suffix(dtype)}_b{block}"
     tree = (
-        dtype == "complex128" and n <= 32
-        and os.environ.get("FLAGFFT_MACA_REAL_DFT_REDUCTION", "tree" if real_tree_default(n) else "kahan") == "tree"
+        dtype == "complex128"
+        and n <= 32
+        and os.environ.get(
+            "FLAGFFT_MACA_REAL_DFT_REDUCTION",
+            "tree" if real_tree_default(n) else "kahan",
+        )
+        == "tree"
         and _maca_backend_active()
     )
-    tree = tree or (dtype == "complex128" and n <= 32 and current_profile().backend == "cuda"
-                    and os.getenv("FLAGFFT_CUDA_DIRECT_DFT_TREE") == "1")
+    tree = tree or (
+        dtype == "complex128"
+        and n <= 32
+        and current_profile().backend == "cuda"
+        and os.getenv("FLAGFFT_CUDA_DIRECT_DFT_TREE") == "1"
+    )
     if tree:
         name += "_tree"
     # Scalar FP64 loads and vector FP32 loads share the same boundary rules.
@@ -96,11 +114,13 @@ def _build_real_direct_dft_kernel_source(
         for j in range(n):
             lines.extend([f"j = {j}", f"j_mask = j < {n}"])
             lines.extend(dedent(loads).strip().splitlines())
-            lines.extend([
-                f"wr = tl.load(dft_r_ptr + j * {n} + k, mask=mask, other=0.0)",
-                f"wi = tl.load(dft_i_ptr + j * {n} + k, mask=mask, other=0.0)",
-                f"tree_r_0_{j} = {term_r}",
-            ])
+            lines.extend(
+                [
+                    f"wr = tl.load(dft_r_ptr + j * {n} + k, mask=mask, other=0.0)",
+                    f"wi = tl.load(dft_i_ptr + j * {n} + k, mask=mask, other=0.0)",
+                    f"tree_r_0_{j} = {term_r}",
+                ]
+            )
             if not inverse:
                 lines.append(f"tree_i_0_{j} = xr * wi")
         for component in ("r",) if inverse else ("r", "i"):
@@ -122,12 +142,16 @@ def _build_real_direct_dft_kernel_source(
         init = f"comp_r = tl.zeros(({block},), dtype={acc_dtype})"
         if not inverse:
             init += f"\ncomp_i = tl.zeros(({block},), dtype={acc_dtype})"
-        imag = "" if inverse else """
+        imag = (
+            ""
+            if inverse
+            else """
                 corrected_i = xr * wi - comp_i
                 next_i = acc_i + corrected_i
                 comp_i = (next_i - acc_i) - corrected_i
                 acc_i = next_i
         """
+        )
         loop = f"""
             for j in tl.range(0, {n}):
                 j_mask = j < {n}
@@ -216,13 +240,15 @@ def _build_real_direct_dft_kernel_source(
         else:
             statements.append(f"acc_i = tl.zeros(({bt}, {block}), dtype={acc_dtype})")
             for j in range(n):
-                statements.extend([
-                    f"xr = tl.load(in_ptr + (batch * {n} + {j}), mask=bmask, other=0.0)",
-                    f"wr = tl.load(dft_r_ptr + {j} * {n} + k, mask=mask, other=0.0)",
-                    f"wi = tl.load(dft_i_ptr + {j} * {n} + k, mask=mask, other=0.0)",
-                    "acc_r += xr[:, None] * wr[None, :]",
-                    "acc_i += xr[:, None] * wi[None, :]",
-                ])
+                statements.extend(
+                    [
+                        f"xr = tl.load(in_ptr + (batch * {n} + {j}), mask=bmask, other=0.0)",
+                        f"wr = tl.load(dft_r_ptr + {j} * {n} + k, mask=mask, other=0.0)",
+                        f"wi = tl.load(dft_i_ptr + {j} * {n} + k, mask=mask, other=0.0)",
+                        "acc_r += xr[:, None] * wr[None, :]",
+                        "acc_i += xr[:, None] * wi[None, :]",
+                    ]
+                )
         statements.append("store_mask = bmask[:, None] & mask[None, :]")
         if inverse:
             statements.append(
@@ -230,12 +256,14 @@ def _build_real_direct_dft_kernel_source(
                 "mask=store_mask)"
             )
         else:
-            statements.extend([
-                f"dst = out_ptr + (batch[:, None] * {half} + k[None, :]) * 2",
-                "acc_i = tl.where(k[None, :] == 0, 0.0, acc_i)",
-                "tl.store(dst, acc_r, mask=store_mask)",
-                "tl.store(dst + 1, acc_i, mask=store_mask)",
-            ])
+            statements.extend(
+                [
+                    f"dst = out_ptr + (batch[:, None] * {half} + k[None, :]) * 2",
+                    "acc_i = tl.where(k[None, :] == 0, 0.0, acc_i)",
+                    "tl.store(dst, acc_r, mask=store_mask)",
+                    "tl.store(dst + 1, acc_i, mask=store_mask)",
+                ]
+            )
     else:
         statements = [
             "pid_batch = tl.program_id(0)",
@@ -311,9 +339,12 @@ def _build_real_to_complex_kernel_source(
                 )
             """
         )
-        return (kernel_name, source,
-                ["in_ptr", "out_ptr", "input_distance", "nbatch"],
-                rows_per_block)
+        return (
+            kernel_name,
+            source,
+            ["in_ptr", "out_ptr", "input_distance", "nbatch"],
+            rows_per_block,
+        )
     source = dedent(
         f"""
         @triton.jit
@@ -391,9 +422,12 @@ def _build_r2c_half_pack_kernel_source(
                 )
             """
         )
-        return (kernel_name, source,
-                ["in_ptr", "out_ptr", "output_distance", "nbatch"],
-                rows_per_block)
+        return (
+            kernel_name,
+            source,
+            ["in_ptr", "out_ptr", "output_distance", "nbatch"],
+            rows_per_block,
+        )
     source = dedent(
         f"""
         @triton.jit
@@ -428,7 +462,9 @@ def _build_r2c_half_pack_kernel_source(
 
 def _npu_packed_boundary_groups(n, paired):
     """Amortize adjacent windows without increasing a window's UB state."""
-    groups = int(os.getenv("FLAGFFT_NPU_REAL_BOUNDARY_GROUP", "2" if n >= 65536 else "1"))
+    groups = int(
+        os.getenv("FLAGFFT_NPU_REAL_BOUNDARY_GROUP", "2" if n >= 65536 else "1")
+    )
     if groups not in (1, 2):
         raise ValueError("NPU real boundary group must be 1 or 2")
     return groups if paired else 1
@@ -438,24 +474,32 @@ def _npu_packed_boundary_direct_midpoint(n, paired, count):
     # Only split off the exact self-conjugate value when it removes a whole
     # program. Otherwise retain the existing vector window and launch shape.
     groups = _npu_packed_boundary_groups(n, paired)
-    return (paired and n % 4 == 0 and n // 4 > 0
-            and (n // 4) % (count * groups) == 0
-            and os.getenv("FLAGFFT_NPU_REAL_MIDPOINT_DIRECT", "1") != "0")
+    return (
+        paired
+        and n % 4 == 0
+        and n // 4 > 0
+        and (n // 4) % (count * groups) == 0
+        and os.getenv("FLAGFFT_NPU_REAL_MIDPOINT_DIRECT", "1") != "0"
+    )
 
 
 def _build_npu_packed_boundary(n, inverse, count=256, paired=False):
     """Use contiguous complex windows and local reversal for the real boundary."""
-    packed=n//2;half=packed+1
-    if count not in (256,512,1024,2048):
+    packed = n // 2
+    half = packed + 1
+    if count not in (256, 512, 1024, 2048):
         raise ValueError("NPU packed boundary tile must be 256, 512, 1024 or 2048")
-    name=f"_{'c2r_packed_preprocess' if inverse else 'r2c_packed_postprocess'}_kernel_n{n}_f32"
-    if paired: name += "_paired"
+    name = f"_{'c2r_packed_preprocess' if inverse else 'r2c_packed_postprocess'}_kernel_n{n}_f32"
+    if paired:
+        name += "_paired"
     groups = _npu_packed_boundary_groups(n, paired)
     direct_midpoint = _npu_packed_boundary_direct_midpoint(n, paired, count)
-    if direct_midpoint: name += "_midpoint"
-    if groups > 1: name += f"_g{groups}"
-    distance='input_distance' if inverse else 'output_distance'
-    source=f'''@triton.jit
+    if direct_midpoint:
+        name += "_midpoint"
+    if groups > 1:
+        name += f"_g{groups}"
+    distance = "input_distance" if inverse else "output_distance"
+    source = f"""@triton.jit
 def {name}(in_ptr,twiddle_ptr,out_ptr,{distance},nbatch):
     batch=tl.program_id(1).to(tl.int64)
     start=tl.program_id(0)*{count}
@@ -474,37 +518,37 @@ def {name}(in_ptr,twiddle_ptr,out_ptr,{distance},nbatch):
     reverse_index=tl.minimum(tl.where({packed}-k-reverse_start>0,{packed}-k-reverse_start,0),{count-1})
     br=tl.gather(br0,reverse_index,0)
     bi=-tl.gather(bi0,reverse_index,0)
-'''
+"""
     if inverse:
-        source+='    ai=tl.where(k==0,0.,ai);bi=tl.where(k==0,0.,bi)\n'
+        source += "    ai=tl.where(k==0,0.,ai);bi=tl.where(k==0,0.,bi)\n"
     if not inverse:
-        source+=f'''    dc_r=tl.load(in_ptr+batch*{2*packed},batch<nbatch,0.)
+        source += f"""    dc_r=tl.load(in_ptr+batch*{2*packed},batch<nbatch,0.)
     dc_i=tl.load(in_ptr+batch*{2*packed}+1,batch<nbatch,0.)
     ar=tl.where(k=={packed},dc_r,ar);ai=tl.where(k=={packed},dc_i,ai)
     br=tl.where((k==0)|(k=={packed}),dc_r,br)
     bi=tl.where((k==0)|(k=={packed}),-dc_i,bi)
-'''
-    source+=f'''    phase=tl.load(twiddle_ptr+start*2+word,start*2+word<{2*half},0.)
+"""
+    source += f"""    phase=tl.load(twiddle_ptr+start*2+word,start*2+word<{2*half},0.)
     wr,wi=tl.split(tl.reshape(phase,({count},2)))
     sr=ar+br;si=ai+bi;dr=ar-br;di=ai-bi
-'''
+"""
     if inverse:
-        source+='    real=sr-(di*wr-dr*wi)\n    imag=si+(dr*wr+di*wi)\n'
-        destination=f'batch*{2*packed}+start*2+word'
+        source += "    real=sr-(di*wr-dr*wi)\n    imag=si+(dr*wr+di*wi)\n"
+        destination = f"batch*{2*packed}+start*2+word"
     else:
-        source+='    real=0.5*(sr+di*wr+dr*wi)\n    imag=0.5*(si-dr*wr+di*wi)\n'
-        destination='batch*output_distance*2+start*2+word'
+        source += "    real=0.5*(sr+di*wr+dr*wi)\n    imag=0.5*(si-dr*wr+di*wi)\n"
+        destination = "batch*output_distance*2+start*2+word"
     if paired:
         # One pair of loads determines both partners. Store two disjoint
         # contiguous windows, with DC/Nyquist and the midpoint written once.
-        center=packed//2
+        center = packed // 2
         if inverse:
-            source+='    mr=sr+(di*wr-dr*wi)\n    mi=-si+(dr*wr+di*wi)\n'
-            base=f'batch*{2*packed}'
+            source += "    mr=sr+(di*wr-dr*wi)\n    mi=-si+(dr*wr+di*wi)\n"
+            base = f"batch*{2*packed}"
         else:
-            source+='    mr=0.5*(sr-di*wr-dr*wi)\n    mi=-0.5*(si+dr*wr-di*wi)\n'
-            base='batch*output_distance*2'
-        source+=f'''    value=tl.reshape(tl.join(real,imag),({2*count},))
+            source += "    mr=0.5*(sr-di*wr-dr*wi)\n    mi=-0.5*(si+dr*wr-di*wi)\n"
+            base = "batch*output_distance*2"
+        source += f"""    value=tl.reshape(tl.join(real,imag),({2*count},))
     tl.store(out_ptr+{base}+start*2+word,value,(batch<nbatch)&(start*2+word<{2*(center if direct_midpoint else center+1)}))
     mirror_start=tl.maximum({packed}-start-{count}+1,0)
     mirror_k=mirror_start+lane
@@ -514,58 +558,78 @@ def {name}(in_ptr,twiddle_ptr,out_ptr,{distance},nbatch):
     mirror_value=tl.reshape(tl.join(mr,mi),({2*count},))
     mask=(batch<nbatch)&(mirror_start*2+word>={2*(center+1)})&(mirror_start*2+word<{2*packed if inverse else 2*half})
     tl.store(out_ptr+{base}+mirror_start*2+word,mirror_value,mask)
-'''
+"""
     else:
-        source+=f'''    value=tl.reshape(tl.join(real,imag),({2*count},))
+        source += f"""    value=tl.reshape(tl.join(real,imag),({2*count},))
     tl.store(out_ptr+{destination},value,(batch<nbatch)&(start*2+word<{2*packed if inverse else 2*half}))
-'''
+"""
     if groups > 1:
         lines = source.splitlines()
         start = next(i for i, line in enumerate(lines) if line.startswith("    start="))
         # Repeat the last active window when the group has an empty tail.
         # Both stores then write identical values within the same program.
         # This keeps every DMA window active without a branch or a wider UB tile.
-        lines = (lines[:start] + [f"    for window in tl.static_range({groups}):",
-                 f"        start=tl.minimum((tl.program_id(0)*{groups}+window)*{count},{((packed//2-int(direct_midpoint))//count)*count})"] +
-                 ["    " + line for line in lines[start + 1:]])
+        lines = (
+            lines[:start]
+            + [
+                f"    for window in tl.static_range({groups}):",
+                f"        start=tl.minimum((tl.program_id(0)*{groups}+window)*{count},{((packed//2-int(direct_midpoint))//count)*count})",
+            ]
+            + ["    " + line for line in lines[start + 1 :]]
+        )
         source = "\n".join(lines) + "\n"
     if direct_midpoint:
         # At k=N/4 the quarter-turn reduces exactly to a conjugation.
         # The inverse boundary is unnormalized and contributes a factor of 2.
-        src_stride = 'input_distance*2' if inverse else str(2*packed)
-        dst_stride = str(2*packed) if inverse else 'output_distance*2'
-        factor = 2. if inverse else 1.
-        source += f'''    if tl.program_id(0)==0:
+        src_stride = "input_distance*2" if inverse else str(2 * packed)
+        dst_stride = str(2 * packed) if inverse else "output_distance*2"
+        factor = 2.0 if inverse else 1.0
+        source += f"""    if tl.program_id(0)==0:
         midpoint_real=tl.load(in_ptr+batch*{src_stride}+{packed},batch<nbatch,0.)
         midpoint_imag=tl.load(in_ptr+batch*{src_stride}+{packed+1},batch<nbatch,0.)
         tl.store(out_ptr+batch*{dst_stride}+{packed},{factor}*midpoint_real,batch<nbatch)
         tl.store(out_ptr+batch*{dst_stride}+{packed+1},{-factor}*midpoint_imag,batch<nbatch)
-'''
-    return name,source,['in_ptr','twiddle_ptr','out_ptr',distance,'nbatch'],1
+"""
+    return name, source, ["in_ptr", "twiddle_ptr", "out_ptr", distance, "nbatch"], 1
+
+
 def packed_real_boundary_block(n: int, dtype: str) -> int:
-    if not (_ix_backend_active() and dtype=="complex64" and n in {16384,663000}): return 256
-    value=_maca_knob("REAL_BOUNDARY_BLOCK","256")
-    if value not in {"256","512","1024","2048"}:
-        raise ValueError("FLAGFFT_IX_REAL_BOUNDARY_BLOCK must be 256, 512, 1024 or 2048")
+    if not (_ix_backend_active() and dtype == "complex64" and n in {16384, 663000}):
+        return 256
+    value = _maca_knob("REAL_BOUNDARY_BLOCK", "256")
+    if value not in {"256", "512", "1024", "2048"}:
+        raise ValueError(
+            "FLAGFFT_IX_REAL_BOUNDARY_BLOCK must be 256, 512, 1024 or 2048"
+        )
     return int(value)
 
 
 def _ix_boundary_pair_io(source: str, pairs: tuple, real: str, imag: str) -> str:
-    for ptr,r,i,negate in pairs:
-        old=(f"    {r} = tl.load({ptr}, mask=mask, other=0.0)\n"
-             f"    {i} = {'-' if negate else ''}tl.load({ptr} + 1, mask=mask, other=0.0)")
-        new=(f"    pair = tl.load(tl.cast({ptr},tl.pointer_type(tl.uint64)),mask=mask,other=0)\n"
-             f"    {r} = tl.cast(tl.cast(pair,tl.uint32),tl.float32,bitcast=True)\n"
-             f"    {i} = {'-' if negate else ''}tl.cast(tl.cast(pair >> 32,tl.uint32),tl.float32,bitcast=True)")
-        if old not in source: raise ValueError("missing packed-real pair load")
-        source=source.replace(old,new,1)
-    old=(f"    tl.store(dst, {real}, mask=mask)\n"
-         f"    tl.store(dst + 1, {imag}, mask=mask)")
-    new=(f"    pair = tl.cast(tl.cast({real},tl.uint32,bitcast=True),tl.uint64) | "
-         f"(tl.cast(tl.cast({imag},tl.uint32,bitcast=True),tl.uint64) << 32)\n"
-         "    tl.store(tl.cast(dst,tl.pointer_type(tl.uint64)),pair,mask=mask)")
-    if old not in source: raise ValueError("missing packed-real pair store")
-    return source.replace(old,new,1)
+    for ptr, r, i, negate in pairs:
+        old = (
+            f"    {r} = tl.load({ptr}, mask=mask, other=0.0)\n"
+            f"    {i} = {'-' if negate else ''}tl.load({ptr} + 1, mask=mask, other=0.0)"
+        )
+        new = (
+            f"    pair = tl.load(tl.cast({ptr},tl.pointer_type(tl.uint64)),mask=mask,other=0)\n"
+            f"    {r} = tl.cast(tl.cast(pair,tl.uint32),tl.float32,bitcast=True)\n"
+            f"    {i} = {'-' if negate else ''}tl.cast(tl.cast(pair >> 32,tl.uint32),tl.float32,bitcast=True)"
+        )
+        if old not in source:
+            raise ValueError("missing packed-real pair load")
+        source = source.replace(old, new, 1)
+    old = (
+        f"    tl.store(dst, {real}, mask=mask)\n"
+        f"    tl.store(dst + 1, {imag}, mask=mask)"
+    )
+    new = (
+        f"    pair = tl.cast(tl.cast({real},tl.uint32,bitcast=True),tl.uint64) | "
+        f"(tl.cast(tl.cast({imag},tl.uint32,bitcast=True),tl.uint64) << 32)\n"
+        "    tl.store(tl.cast(dst,tl.pointer_type(tl.uint64)),pair,mask=mask)"
+    )
+    if old not in source:
+        raise ValueError("missing packed-real pair store")
+    return source.replace(old, new, 1)
 
 
 def _build_r2c_packed_postprocess_kernel_source(
@@ -573,20 +637,30 @@ def _build_r2c_packed_postprocess_kernel_source(
 ) -> tuple[str, list[str], list[str]]:
     if n % 2 != 0:
         raise ValueError("packed real FFT requires an even length")
-    if current_profile().backend=="npu" and dtype=="complex64" and n>=512:
-        return _build_npu_packed_boundary(n,False,int(os.getenv("FLAGFFT_NPU_REAL_BOUNDARY_TILE","256")),os.getenv("FLAGFFT_NPU_PAIRED_REAL_BOUNDARY","0")=="1")
+    if current_profile().backend == "npu" and dtype == "complex64" and n >= 512:
+        return _build_npu_packed_boundary(
+            n,
+            False,
+            int(os.getenv("FLAGFFT_NPU_REAL_BOUNDARY_TILE", "256")),
+            os.getenv("FLAGFFT_NPU_PAIRED_REAL_BOUNDARY", "0") == "1",
+        )
     packed = n // 2
     half = packed + 1
-    block = packed_real_boundary_block(n,dtype)
+    block = packed_real_boundary_block(n, dtype)
     block_cols, rows_per_block = _packed_layout(half, block)
     zero = _zero_other(dtype)
     suffix = _dtype_suffix(dtype)
     kernel_name = f"_r2c_packed_postprocess_kernel_n{n}_{suffix}"
-    packed_io = (_ix_backend_active() and dtype=="complex64"
-                 and (n==16384 or (n==663000 and bool(_maca_knob("REAL_BOUNDARY_BLOCK"))))
-                 and _maca_knob("VEC_IO","0")=="packed")
-    if block!=256: kernel_name+=f"_b{block}"
-    if packed_io: kernel_name+="_u64"
+    packed_io = (
+        _ix_backend_active()
+        and dtype == "complex64"
+        and (n == 16384 or (n == 663000 and bool(_maca_knob("REAL_BOUNDARY_BLOCK"))))
+        and _maca_knob("VEC_IO", "0") == "packed"
+    )
+    if block != 256:
+        kernel_name += f"_b{block}"
+    if packed_io:
+        kernel_name += "_u64"
     source = dedent(
         f"""
         @triton.jit
@@ -628,8 +702,16 @@ def _build_r2c_packed_postprocess_kernel_source(
         """
     )
     if packed_io:
-        source=_ix_boundary_pair_io(source,(("a_ptr","ar","ai",False),("b_ptr","br","bi",True),
-            ("twiddle_ptr + k * 2","wr","wi",False)),"out_r","out_i")
+        source = _ix_boundary_pair_io(
+            source,
+            (
+                ("a_ptr", "ar", "ai", False),
+                ("b_ptr", "br", "bi", True),
+                ("twiddle_ptr + k * 2", "wr", "wi", False),
+            ),
+            "out_r",
+            "out_i",
+        )
     return (
         kernel_name,
         source,
@@ -643,19 +725,29 @@ def _build_c2r_packed_preprocess_kernel_source(
 ) -> tuple[str, list[str], list[str]]:
     if n % 2 != 0:
         raise ValueError("packed real FFT requires an even length")
-    if current_profile().backend=="npu" and dtype=="complex64" and n>=512:
-        return _build_npu_packed_boundary(n,True,int(os.getenv("FLAGFFT_NPU_REAL_BOUNDARY_TILE","256")),os.getenv("FLAGFFT_NPU_PAIRED_REAL_BOUNDARY","0")=="1")
+    if current_profile().backend == "npu" and dtype == "complex64" and n >= 512:
+        return _build_npu_packed_boundary(
+            n,
+            True,
+            int(os.getenv("FLAGFFT_NPU_REAL_BOUNDARY_TILE", "256")),
+            os.getenv("FLAGFFT_NPU_PAIRED_REAL_BOUNDARY", "0") == "1",
+        )
     packed = n // 2
-    block = packed_real_boundary_block(n,dtype)
+    block = packed_real_boundary_block(n, dtype)
     block_cols, rows_per_block = _packed_layout(packed, block)
     zero = _zero_other(dtype)
     suffix = _dtype_suffix(dtype)
     kernel_name = f"_c2r_packed_preprocess_kernel_n{n}_{suffix}"
-    packed_io = (_ix_backend_active() and dtype=="complex64"
-                 and (n==16384 or (n==663000 and bool(_maca_knob("REAL_BOUNDARY_BLOCK"))))
-                 and _maca_knob("VEC_IO","0")=="packed")
-    if block!=256: kernel_name+=f"_b{block}"
-    if packed_io: kernel_name+="_u64"
+    packed_io = (
+        _ix_backend_active()
+        and dtype == "complex64"
+        and (n == 16384 or (n == 663000 and bool(_maca_knob("REAL_BOUNDARY_BLOCK"))))
+        and _maca_knob("VEC_IO", "0") == "packed"
+    )
+    if block != 256:
+        kernel_name += f"_b{block}"
+    if packed_io:
+        kernel_name += "_u64"
     source = dedent(
         f"""
         @triton.jit
@@ -699,11 +791,23 @@ def _build_c2r_packed_preprocess_kernel_source(
         """
     )
     if packed_io:
-        source=_ix_boundary_pair_io(source,(("x_ptr","xr","xi",False),("q_ptr","qr","qi",True),
-            ("twiddle_ptr + k * 2","wr","wi",False)),"packed_r","packed_i")
-    if _ix_backend_active() and dtype=="complex64":
+        source = _ix_boundary_pair_io(
+            source,
+            (
+                ("x_ptr", "xr", "xi", False),
+                ("q_ptr", "qr", "qi", True),
+                ("twiddle_ptr + k * 2", "wr", "wi", False),
+            ),
+            "packed_r",
+            "packed_i",
+        )
+    if _ix_backend_active() and dtype == "complex64":
         # The imaginary endpoints do not participate in a real inverse FFT.
-        source=source.replace("    sum_r = xr + qr", "    xi = tl.where(k == 0,0.0,xi)\n    qi = tl.where(k == 0,0.0,qi)\n    sum_r = xr + qr",1)
+        source = source.replace(
+            "    sum_r = xr + qr",
+            "    xi = tl.where(k == 0,0.0,xi)\n    qi = tl.where(k == 0,0.0,qi)\n    sum_r = xr + qr",
+            1,
+        )
     return (
         kernel_name,
         source,
@@ -765,9 +869,12 @@ def _build_compact_to_hermitian_full_kernel_source(
                 )
             """
         )
-        return (kernel_name, source,
-                ["in_ptr", "out_ptr", "input_distance", "nbatch"],
-                rows_per_block)
+        return (
+            kernel_name,
+            source,
+            ["in_ptr", "out_ptr", "input_distance", "nbatch"],
+            rows_per_block,
+        )
     source = dedent(
         f"""
         @triton.jit
@@ -845,7 +952,12 @@ def _build_complex_to_real_kernel_source(
                 )
             """
         )
-        return kernel_name, source, ["in_ptr", "out_ptr", "output_distance", "nbatch"], rows_per_block
+        return (
+            kernel_name,
+            source,
+            ["in_ptr", "out_ptr", "output_distance", "nbatch"],
+            rows_per_block,
+        )
     source = dedent(
         f"""
         @triton.jit
@@ -890,55 +1002,77 @@ __all__ = [
 
 def _build_real_pair_kernel_source(n: int, dtype: str, mode: str):
     """Pack two real transforms into one complex transform, with odd-batch masking."""
-    if n <= 0 or mode not in {'r2c_pair_pack', 'r2c_pair_unpack', 'c2r_pair_pack', 'c2r_pair_unpack'}:
-        raise ValueError('invalid real-pair kernel')
-    name = f'_{mode}_kernel_n{n}_{_dtype_suffix(dtype)}'
+    if n <= 0 or mode not in {
+        "r2c_pair_pack",
+        "r2c_pair_unpack",
+        "c2r_pair_pack",
+        "c2r_pair_unpack",
+    }:
+        raise ValueError("invalid real-pair kernel")
+    name = f"_{mode}_kernel_n{n}_{_dtype_suffix(dtype)}"
     half = n // 2 + 1
-    extent = half if mode == 'r2c_pair_unpack' else n
-    body = [f'@triton.jit\ndef {name}(in_ptr, out_ptr, input_distance, output_distance, nbatch):',
-            '    pair = tl.program_id(1)',
-            '    k = tl.program_id(0) * 256 + tl.arange(0, 256)',
-            f'    valid = k < {extent}',
-            '    row = pair * 2',
-            '    mask_a = valid & (row < nbatch)',
-            '    mask_b = valid & (row + 1 < nbatch)']
-    if mode == 'r2c_pair_pack':
-        body += ['    ar = tl.load(in_ptr + row * input_distance + k, mask=mask_a, other=0.0)',
-                 '    br = tl.load(in_ptr + (row + 1) * input_distance + k, mask=mask_b, other=0.0)',
-                 f'    dst = out_ptr + (pair * {n} + k) * 2',
-                 '    tl.store(dst, ar, mask=valid)', '    tl.store(dst + 1, br, mask=valid)']
-    elif mode == 'r2c_pair_unpack':
-        body += [f'    partner = tl.where(k == 0, 0, {n} - k)',
-                 f'    src = in_ptr + (pair * {n} + k) * 2',
-                 f'    other_src = in_ptr + (pair * {n} + partner) * 2',
-                 '    ar = tl.load(src, mask=valid, other=0.0)',
-                 '    ai = tl.load(src + 1, mask=valid, other=0.0)',
-                 '    br = tl.load(other_src, mask=valid, other=0.0)',
-                 '    bi = tl.load(other_src + 1, mask=valid, other=0.0)',
-                 '    dst_a = out_ptr + (row * output_distance + k) * 2',
-                 '    dst_b = out_ptr + ((row + 1) * output_distance + k) * 2',
-                 '    tl.store(dst_a, (ar + br) * 0.5, mask=mask_a)',
-                 '    tl.store(dst_a + 1, (ai - bi) * 0.5, mask=mask_a)',
-                 '    tl.store(dst_b, (ai + bi) * 0.5, mask=mask_b)',
-                 '    tl.store(dst_b + 1, (br - ar) * 0.5, mask=mask_b)']
-    elif mode == 'c2r_pair_pack':
-        self_conjugate = f'(k == 0) | (k == {n // 2})' if n % 2 == 0 else '(k == 0)'
-        body += [f'    compact = tl.minimum(k, {n} - k)',
-                 f'    sign = tl.where(k <= {n // 2}, 1.0, -1.0)',
-                 '    src_a = in_ptr + (row * input_distance + compact) * 2',
-                 '    src_b = in_ptr + ((row + 1) * input_distance + compact) * 2',
-                 '    ar = tl.load(src_a, mask=mask_a, other=0.0)',
-                 '    ai = tl.load(src_a + 1, mask=mask_a, other=0.0)',
-                 '    br = tl.load(src_b, mask=mask_b, other=0.0)',
-                 '    bi = tl.load(src_b + 1, mask=mask_b, other=0.0)',
-                 f'    ai = tl.where({self_conjugate}, 0.0, ai * sign)',
-                 f'    bi = tl.where({self_conjugate}, 0.0, bi * sign)',
-                 f'    dst = out_ptr + (pair * {n} + k) * 2',
-                 '    tl.store(dst, ar - bi, mask=valid)', '    tl.store(dst + 1, ai + br, mask=valid)']
+    extent = half if mode == "r2c_pair_unpack" else n
+    body = [
+        f"@triton.jit\ndef {name}(in_ptr, out_ptr, input_distance, output_distance, nbatch):",
+        "    pair = tl.program_id(1)",
+        "    k = tl.program_id(0) * 256 + tl.arange(0, 256)",
+        f"    valid = k < {extent}",
+        "    row = pair * 2",
+        "    mask_a = valid & (row < nbatch)",
+        "    mask_b = valid & (row + 1 < nbatch)",
+    ]
+    if mode == "r2c_pair_pack":
+        body += [
+            "    ar = tl.load(in_ptr + row * input_distance + k, mask=mask_a, other=0.0)",
+            "    br = tl.load(in_ptr + (row + 1) * input_distance + k, mask=mask_b, other=0.0)",
+            f"    dst = out_ptr + (pair * {n} + k) * 2",
+            "    tl.store(dst, ar, mask=valid)",
+            "    tl.store(dst + 1, br, mask=valid)",
+        ]
+    elif mode == "r2c_pair_unpack":
+        body += [
+            f"    partner = tl.where(k == 0, 0, {n} - k)",
+            f"    src = in_ptr + (pair * {n} + k) * 2",
+            f"    other_src = in_ptr + (pair * {n} + partner) * 2",
+            "    ar = tl.load(src, mask=valid, other=0.0)",
+            "    ai = tl.load(src + 1, mask=valid, other=0.0)",
+            "    br = tl.load(other_src, mask=valid, other=0.0)",
+            "    bi = tl.load(other_src + 1, mask=valid, other=0.0)",
+            "    dst_a = out_ptr + (row * output_distance + k) * 2",
+            "    dst_b = out_ptr + ((row + 1) * output_distance + k) * 2",
+            "    tl.store(dst_a, (ar + br) * 0.5, mask=mask_a)",
+            "    tl.store(dst_a + 1, (ai - bi) * 0.5, mask=mask_a)",
+            "    tl.store(dst_b, (ai + bi) * 0.5, mask=mask_b)",
+            "    tl.store(dst_b + 1, (br - ar) * 0.5, mask=mask_b)",
+        ]
+    elif mode == "c2r_pair_pack":
+        self_conjugate = f"(k == 0) | (k == {n // 2})" if n % 2 == 0 else "(k == 0)"
+        body += [
+            f"    compact = tl.minimum(k, {n} - k)",
+            f"    sign = tl.where(k <= {n // 2}, 1.0, -1.0)",
+            "    src_a = in_ptr + (row * input_distance + compact) * 2",
+            "    src_b = in_ptr + ((row + 1) * input_distance + compact) * 2",
+            "    ar = tl.load(src_a, mask=mask_a, other=0.0)",
+            "    ai = tl.load(src_a + 1, mask=mask_a, other=0.0)",
+            "    br = tl.load(src_b, mask=mask_b, other=0.0)",
+            "    bi = tl.load(src_b + 1, mask=mask_b, other=0.0)",
+            f"    ai = tl.where({self_conjugate}, 0.0, ai * sign)",
+            f"    bi = tl.where({self_conjugate}, 0.0, bi * sign)",
+            f"    dst = out_ptr + (pair * {n} + k) * 2",
+            "    tl.store(dst, ar - bi, mask=valid)",
+            "    tl.store(dst + 1, ai + br, mask=valid)",
+        ]
     else:
-        body += [f'    src = in_ptr + (pair * {n} + k) * 2',
-                 '    ar = tl.load(src, mask=valid, other=0.0)',
-                 '    ai = tl.load(src + 1, mask=valid, other=0.0)',
-                 '    tl.store(out_ptr + row * output_distance + k, ar, mask=mask_a)',
-                 '    tl.store(out_ptr + (row + 1) * output_distance + k, ai, mask=mask_b)']
-    return name, '\n'.join(body), ['in_ptr', 'out_ptr', 'input_distance', 'output_distance', 'nbatch'], 1
+        body += [
+            f"    src = in_ptr + (pair * {n} + k) * 2",
+            "    ar = tl.load(src, mask=valid, other=0.0)",
+            "    ai = tl.load(src + 1, mask=valid, other=0.0)",
+            "    tl.store(out_ptr + row * output_distance + k, ar, mask=mask_a)",
+            "    tl.store(out_ptr + (row + 1) * output_distance + k, ai, mask=mask_b)",
+        ]
+    return (
+        name,
+        "\n".join(body),
+        ["in_ptr", "out_ptr", "input_distance", "output_distance", "nbatch"],
+        1,
+    )

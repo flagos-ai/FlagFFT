@@ -4,8 +4,14 @@ from .kernels_common import _NATURAL_ORDER_CODELET_RADICES, _dtype_suffix
 from .kernels_leaf import _emit_natural_order_codelet_call
 
 
-def build_stockham_stage(n: int, radix: int, direction: str, dtype: str, stage_span: int = 0,
-                        block: int = 128):
+def build_stockham_stage(
+    n: int,
+    radix: int,
+    direction: str,
+    dtype: str,
+    stage_span: int = 0,
+    block: int = 128,
+):
     if radix not in _NATURAL_ORDER_CODELET_RADICES or n % radix:
         raise ValueError(f"unsupported Stockham stage n={n}, radix={radix}")
     if stage_span < 0 or (stage_span and n % (radix * stage_span)):
@@ -54,7 +60,9 @@ def build_stockham_stage(n: int, radix: int, direction: str, dtype: str, stage_s
     return name, "\n".join(body) + "\n"
 
 
-def _build_vector_stage(n: int, radix: int, direction: str, dtype: str, stage_span: int, block: int):
+def _build_vector_stage(
+    n: int, radix: int, direction: str, dtype: str, stage_span: int, block: int
+):
     """Pair both input and output digits to bound the NPU scheduling DAG.
 
     For complex inputs, sum/difference pairs share their cosine/sine terms.
@@ -76,7 +84,7 @@ def _build_vector_stage(n: int, radix: int, direction: str, dtype: str, stage_sp
         vi = tl.load(twiddle_ptr + tw_pair + 1, mask, 0)
         yr, yi = _cmul(yr, yi, vr, vi)
 """
-    source = f'''@triton.jit
+    source = f"""@triton.jit
 def {name}(in_ptr, out_ptr, twiddle_ptr, span, nbatch):
 {span_line}    index = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})
     mask = index < nbatch.to(tl.int64) * {n // radix}
@@ -116,5 +124,5 @@ def {name}(in_ptr, out_ptr, twiddle_ptr, span, nbatch):
     mirror_valid = valid & (output[:, None] > 0)
     tl.store(out_ptr + mirror * 2, cosine_r + sine_i, mirror_valid)
     tl.store(out_ptr + mirror * 2 + 1, cosine_i - sine_r, mirror_valid)
-'''
+"""
     return name, source

@@ -24,17 +24,16 @@
 namespace flagfft {
 #if defined(BACKEND_NPU)
 namespace {
-triton_jit::CompileOptions npu_compile_options(const JitKernel &kernel) {
-  triton_jit::CompileOptions options;
-  options.num_warps = static_cast<int>(kernel.num_warps);
-  options.num_stages = static_cast<int>(kernel.num_stages);
-  options.extra["structured_join_lowering"] = kernel.npu_join_lowering;
-  options.extra["enable_auto_blockify"] = kernel.npu_auto_blockify ? "true" : "false";
-  if (kernel.npu_single_buffer)
-    options.extra["multibuffer"] = "false";
-  return options;
-}
-}
+  triton_jit::CompileOptions npu_compile_options(const JitKernel &kernel) {
+    triton_jit::CompileOptions options;
+    options.num_warps = static_cast<int>(kernel.num_warps);
+    options.num_stages = static_cast<int>(kernel.num_stages);
+    options.extra["structured_join_lowering"] = kernel.npu_join_lowering;
+    options.extra["enable_auto_blockify"] = kernel.npu_auto_blockify ? "true" : "false";
+    if (kernel.npu_single_buffer) options.extra["multibuffer"] = "false";
+    return options;
+  }
+}  // namespace
 #endif
 
 JitKernelArg JitKernelArg::device(adaptor::DevicePtr value) {
@@ -92,8 +91,7 @@ void JitKernel::compile() {
   jit_function = &triton_jit::TritonJITFunction::get_instance(module_path, kernel_name);
   auto *function = static_cast<triton_jit::TritonJITFunction *>(jit_function);
 #if defined(BACKEND_NPU)
-  function->compile(signature,npu_compile_options(*this),
-                    triton_jit::DefaultBackend::get_device_index());
+  function->compile(signature, npu_compile_options(*this), triton_jit::DefaultBackend::get_device_index());
 #else
   function->compile(signature,
                     static_cast<unsigned int>(num_warps),
@@ -157,7 +155,7 @@ void JitKernel::launch(adaptor::StreamHandle stream,
   {
     std::lock_guard<std::mutex> lock(mutex);
     if (direct_launch == nullptr) {
-      direct_launch = function->prepare_direct_launch(signature,npu_compile_options(*this));
+      direct_launch = function->prepare_direct_launch(signature, npu_compile_options(*this));
     }
   }
 #endif
@@ -196,13 +194,21 @@ void JitKernel::launch(adaptor::StreamHandle stream,
       !triton_jit::detail::get_launch_hooks_snapshot()) {
     const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get());
     prepared.launch(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
-        static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
-        static_cast<unsigned int>(grid_z), static_cast<unsigned int>(num_warps), args);
+                    static_cast<unsigned int>(grid_x),
+                    static_cast<unsigned int>(grid_y),
+                    static_cast<unsigned int>(grid_z),
+                    static_cast<unsigned int>(num_warps),
+                    args);
   } else {
     function->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
-        static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
-        static_cast<unsigned int>(grid_z), static_cast<unsigned int>(num_warps),
-        static_cast<unsigned int>(num_stages), signature, args, num_args);
+                                   static_cast<unsigned int>(grid_x),
+                                   static_cast<unsigned int>(grid_y),
+                                   static_cast<unsigned int>(grid_z),
+                                   static_cast<unsigned int>(num_warps),
+                                   static_cast<unsigned int>(num_stages),
+                                   signature,
+                                   args,
+                                   num_args);
   }
 #else
   function->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream),

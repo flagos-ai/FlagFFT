@@ -16,7 +16,6 @@
 
 #include <sstream>
 
-
 extern "C" flagfftResult flagfftExecC2C(flagfftHandle handle,
                                         flagfftComplex *idata,
                                         flagfftComplex *odata,
@@ -226,7 +225,6 @@ extern "C" const char *flagfftGetPlanDescription(flagfftHandle handle) {
     oss << "," << plan->desc.n[i];
   }
   oss << "] batch=" << plan->desc.batch << " type=" << static_cast<int>(plan->desc.type) << "\n";
-
 
   oss << "\n-- Plan tree --\n";
   if (plan->executable.root) {

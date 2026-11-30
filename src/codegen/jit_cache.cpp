@@ -15,11 +15,11 @@
 #include "flagfft/core.hpp"
 #include "flagfft/maca_tail_policy.hpp"
 
-#include <cerrno>
 #include <fcntl.h>
-#include <iomanip>
 #include <sys/file.h>
 #include <unistd.h>
+#include <cerrno>
+#include <iomanip>
 
 #if defined(BACKEND_MACA)
 #include "triton_jit/jit_utils.h"
@@ -29,26 +29,28 @@ namespace flagfft {
 namespace {
 
   bool npu_auto_blockify_for(const KernelKey &key) {
-    if (key.perm_form=="npu_paired_real_boundary_auto") return true;
-    if (key.perm_form=="npu_frequency_dft") return true;
-    const bool matrix=key.perm_form.rfind("npu_matrix_fourstep_",0)==0 ||
-        key.perm_form=="npu_matrix_pack" || key.perm_form=="npu_matrix_cube";
-    const bool long_power2 = key.length >= 512 &&
-        (key.perm_form == "structured_power2" || key.perm_form == "structured_recursive_power2");
-    const bool structured_fourstep = key.perm_form.rfind("npu_structured_recursive_axis_planar",0)==0;
-    const bool vector_dif = key.perm_form.rfind("npu_vector_dif_",0)==0;
+    if (key.perm_form == "npu_paired_real_boundary_auto") return true;
+    if (key.perm_form == "npu_frequency_dft") return true;
+    const bool matrix = key.perm_form.rfind("npu_matrix_fourstep_", 0) == 0 ||
+                        key.perm_form == "npu_matrix_pack" || key.perm_form == "npu_matrix_cube";
+    const bool long_power2 = key.length >= 512 && (key.perm_form == "structured_power2" ||
+                                                   key.perm_form == "structured_recursive_power2");
+    const bool structured_fourstep = key.perm_form.rfind("npu_structured_recursive_axis_planar", 0) == 0;
+    const bool vector_dif = key.perm_form.rfind("npu_vector_dif_", 0) == 0;
     // The planner records scheduling per pass, so batch-only choices cannot
     // silently change another plan that shares the same transform length.
-    if (vector_dif && key.perm_form.size()>=5 &&
-        key.perm_form.compare(key.perm_form.size()-5,5,"_auto")==0) return true;
-    const char *policy = matrix ? "FLAGFFT_NPU_MATRIX_AUTO_BLOCK" :
-                         long_power2 ? "FLAGFFT_NPU_POWER2_AUTO_BLOCK" :
-                         structured_fourstep ? "FLAGFFT_NPU_FOURSTEP_AUTO_BLOCK" :
-                         vector_dif ? "FLAGFFT_NPU_DIF_AUTO_BLOCK" : nullptr;
+    if (vector_dif && key.perm_form.size() >= 5 &&
+        key.perm_form.compare(key.perm_form.size() - 5, 5, "_auto") == 0)
+      return true;
+    const char *policy = matrix                ? "FLAGFFT_NPU_MATRIX_AUTO_BLOCK"
+                         : long_power2         ? "FLAGFFT_NPU_POWER2_AUTO_BLOCK"
+                         : structured_fourstep ? "FLAGFFT_NPU_FOURSTEP_AUTO_BLOCK"
+                         : vector_dif          ? "FLAGFFT_NPU_DIF_AUTO_BLOCK"
+                                               : nullptr;
     if (policy != nullptr) {
-      if (const char *value=performance_env(policy)) {
+      if (const char *value = performance_env(policy)) {
         const std::string setting(value);
-        if (setting!="0" && setting!="1")
+        if (setting != "0" && setting != "1")
           throw std::runtime_error(std::string(policy) + " must be 0 or 1");
         if (setting == "1" && structured_fourstep) {
           const auto pack_pos = key.perm_form.find("_pack_");
@@ -57,15 +59,15 @@ namespace {
           const int64_t width = row ? key.four_step_n2 : key.four_step_n1;
           const int64_t budget = axis >= 512 ? 4096 : 2048;
           const int64_t pack = pack_pos != std::string::npos
-              ? std::stoll(key.perm_form.substr(pack_pos + 6))
-              : std::min({int64_t{8}, width, std::max<int64_t>(1, budget / axis)});
+                                   ? std::stoll(key.perm_form.substr(pack_pos + 6))
+                                   : std::min({int64_t {8}, width, std::max<int64_t>(1, budget / axis)});
           // Narrow structured slices currently fail under CANN loop scheduling.
           // Keep their full logical grid; wider groups have native replay coverage.
-          const bool dense_col=!row && key.four_step_n1>=512 && key.four_step_n2>=512 &&
-              env_flag_enabled(performance_env("FLAGFFT_NPU_FOURSTEP_DENSE_SECOND"));
-          if (pack < 8 && !(dense_col && pack>=4 && axis*pack==budget)) return false;
+          const bool dense_col = !row && key.four_step_n1 >= 512 && key.four_step_n2 >= 512 &&
+                                 env_flag_enabled(performance_env("FLAGFFT_NPU_FOURSTEP_DENSE_SECOND"));
+          if (pack < 8 && !(dense_col && pack >= 4 && axis * pack == budget)) return false;
         }
-        return setting=="1";
+        return setting == "1";
       }
     }
     return env_flag_enabled(std::getenv("TRITON_ALL_BLOCKS_PARALLEL"));
@@ -82,8 +84,7 @@ namespace {
       second = (second ^ byte) * prime;
     }
     std::ostringstream out;
-    out << std::hex << std::setfill('0') << std::setw(16) << first
-        << std::setw(16) << second;
+    out << std::hex << std::setfill('0') << std::setw(16) << first << std::setw(16) << second;
     return out.str();
   }
 
@@ -93,15 +94,13 @@ namespace {
       std::filesystem::create_directories(path.parent_path());
       fd_ = open(path.c_str(), O_CREAT | O_RDWR | O_CLOEXEC, 0666);
       if (fd_ < 0) {
-        throw std::runtime_error("cannot open JIT lock " + path.string() + ": " +
-                                 std::strerror(errno));
+        throw std::runtime_error("cannot open JIT lock " + path.string() + ": " + std::strerror(errno));
       }
       while (flock(fd_, LOCK_EX) != 0) {
         if (errno == EINTR) continue;
         const int error = errno;
         close(fd_);
-        throw std::runtime_error("cannot lock JIT request " + path.string() + ": " +
-                                 std::strerror(error));
+        throw std::runtime_error("cannot lock JIT request " + path.string() + ": " + std::strerror(error));
       }
     }
 
@@ -231,26 +230,28 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
   reject_legacy_backend_env();
   const auto device_profile = adaptor::device_capabilities_json();
   const char *policy_env = std::getenv("FLAGFFT_EXECUTION_POLICY");
-  const std::string default_policy = adaptor::backend_name() == "ix"
-                                         ? "balanced"
-                                         : (adaptor::backend_name() == "hcu" ? "native" : "legacy");
+  const std::string default_policy =
+      adaptor::backend_name() == "ix" ? "balanced" : (adaptor::backend_name() == "hcu" ? "native" : "legacy");
   const std::string policy = policy_env ? policy_env : default_policy;
-  const auto tail_mode = maca_tail_kernel_mode(maca_tail_policy_, key.kind, key.dtype,
-                                               key.length, key.four_step_n1, key.four_step_n2);
-  std::string cache_key = key.repr() + device_profile + policy + ";profile-v1;maca-1d-single=" +
-                                (maca_1d_single_policy_ ? "1" : "0") + ";maca-1d-batch=" +
-                                (maca_1d_batch_policy_ ? "1" : "0") + ";maca-2d-single=" +
-                                (maca_2d_single_policy_ ? "1" : "0") + ";maca-3d=" +
-                                (maca_3d_policy_ ? "1" : "0") + ";maca-3d-c2c32-single-cube=" +
-                                (maca_3d_c2c32_single_cube_policy_ ? "1" : "0") + ";ix-ct-single=" +
-                                (ix_ct_single_policy_ ? "1" : "0") + ";ix-ct-single-tle=" +
-                                std::to_string(ix_ct_single_tle_policy_) + ";ix-ct-batch=" +
-                                (ix_ct_batch_policy_ ? "1" : "0") + ";ix-real-single-pack=" +
-                                (ix_real_single_pack_ ? "1" : "0") +
-                                ";ix-prime-3d=" + (ix_prime_3d_policy_ ? "1" : "0") +
-                                ";ix-fourstep-preset=" + std::to_string(ix_fourstep_preset_) +
-                                (adaptor::backend_name() == "maca"
-                                     ? maca_tail_codegen_identity(tail_mode) : "");
+  const auto tail_mode = maca_tail_kernel_mode(maca_tail_policy_,
+                                               key.kind,
+                                               key.dtype,
+                                               key.length,
+                                               key.four_step_n1,
+                                               key.four_step_n2);
+  std::string cache_key = key.repr() + device_profile + policy +
+                          ";profile-v1;maca-1d-single=" + (maca_1d_single_policy_ ? "1" : "0") +
+                          ";maca-1d-batch=" + (maca_1d_batch_policy_ ? "1" : "0") +
+                          ";maca-2d-single=" + (maca_2d_single_policy_ ? "1" : "0") +
+                          ";maca-3d=" + (maca_3d_policy_ ? "1" : "0") +
+                          ";maca-3d-c2c32-single-cube=" + (maca_3d_c2c32_single_cube_policy_ ? "1" : "0") +
+                          ";ix-ct-single=" + (ix_ct_single_policy_ ? "1" : "0") +
+                          ";ix-ct-single-tle=" + std::to_string(ix_ct_single_tle_policy_) +
+                          ";ix-ct-batch=" + (ix_ct_batch_policy_ ? "1" : "0") +
+                          ";ix-real-single-pack=" + (ix_real_single_pack_ ? "1" : "0") +
+                          ";ix-prime-3d=" + (ix_prime_3d_policy_ ? "1" : "0") +
+                          ";ix-fourstep-preset=" + std::to_string(ix_fourstep_preset_) +
+                          (adaptor::backend_name() == "maca" ? maca_tail_codegen_identity(tail_mode) : "");
   if (adaptor::backend_name() == "hcu") {
     cache_key += ";" + hcu_performance_identity();
     const char *vector_io = performance_env("FLAGFFT_HCU_VECTOR_IO");
@@ -293,8 +294,10 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     const char *transpose_2d = performance_env("FLAGFFT_HCU_2D_TRANSPOSE");
     cache_key += ";hcu-2d-transpose-v1=" + std::string(transpose_2d ? transpose_2d : "auto");
     if (key.kind == KernelKind::Transpose3D) {
-      for (const char *name : {"FLAGFFT_HCU_3D_TRANSPOSE_MODE", "FLAGFFT_HCU_3D_TRANSPOSE_TILE",
-                               "FLAGFFT_HCU_3D_TRANSPOSE_PAIR", "FLAGFFT_HCU_3D_TRANSPOSE_SLICE_GROUP"}) {
+      for (const char *name : {"FLAGFFT_HCU_3D_TRANSPOSE_MODE",
+                               "FLAGFFT_HCU_3D_TRANSPOSE_TILE",
+                               "FLAGFFT_HCU_3D_TRANSPOSE_PAIR",
+                               "FLAGFFT_HCU_3D_TRANSPOSE_SLICE_GROUP"}) {
         const char *value = performance_env(name);
         cache_key += ";" + std::string(name) + "=" + (value ? value : "auto");
       }
@@ -321,94 +324,96 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     const char *fourstep_pack = std::getenv("FLAGFFT_MUSA_1D_FOURSTEP_PACK");
     const char *fourstep_row_pack = std::getenv("FLAGFFT_MUSA_1D_FOURSTEP_ROW_PACK");
     const char *fourstep_col_pack = std::getenv("FLAGFFT_MUSA_1D_FOURSTEP_COL_PACK");
-    cache_key += ";musa-1d-batch=1;pack=" +
-        std::string(batch_pack != nullptr ? batch_pack : "auto") + ";warps=" +
-        std::string(batch_warps != nullptr ? batch_warps : "auto") + ";fourstep-pack=" +
-        std::string(fourstep_pack != nullptr ? fourstep_pack : "auto") + ";row-pack=" +
-        std::string(fourstep_row_pack != nullptr ? fourstep_row_pack : "auto") + ";col-pack=" +
-        std::string(fourstep_col_pack != nullptr ? fourstep_col_pack : "auto");
+    cache_key += ";musa-1d-batch=1;pack=" + std::string(batch_pack != nullptr ? batch_pack : "auto") +
+                 ";warps=" + std::string(batch_warps != nullptr ? batch_warps : "auto") +
+                 ";fourstep-pack=" + std::string(fourstep_pack != nullptr ? fourstep_pack : "auto") +
+                 ";row-pack=" + std::string(fourstep_row_pack != nullptr ? fourstep_row_pack : "auto") +
+                 ";col-pack=" + std::string(fourstep_col_pack != nullptr ? fourstep_col_pack : "auto");
   }
   if (adaptor::backend_name() == "npu") {
     cache_key += ";" + npu_performance_identity();
     if (key.perm_form == "npu_matrix_cube" || key.perm_form.rfind("npu_matrix_fourstep_", 0) == 0)
       cache_key += ";npu-ieee-dot-partials-v2";
     if (key.kind == KernelKind::R2CPackedPostprocess || key.kind == KernelKind::C2RPackedPreprocess) {
-      const char *group=performance_env("FLAGFFT_NPU_REAL_BOUNDARY_GROUP");
-      cache_key += ";npu-real-boundary-group-v5=" + std::string(group!=nullptr?group:"auto");
-      const char *midpoint=performance_env("FLAGFFT_NPU_REAL_MIDPOINT_DIRECT");
-      cache_key += ";npu-real-midpoint=" + std::string(midpoint!=nullptr?midpoint:"1");
+      const char *group = performance_env("FLAGFFT_NPU_REAL_BOUNDARY_GROUP");
+      cache_key += ";npu-real-boundary-group-v5=" + std::string(group != nullptr ? group : "auto");
+      const char *midpoint = performance_env("FLAGFFT_NPU_REAL_MIDPOINT_DIRECT");
+      cache_key += ";npu-real-midpoint=" + std::string(midpoint != nullptr ? midpoint : "1");
     }
-    if (key.perm_form.rfind("npu_vector_dif_aligned_cube_",0)==0) {
+    if (key.perm_form.rfind("npu_vector_dif_aligned_cube_", 0) == 0) {
       cache_key += ";npu-dif-cube-prefix-v6";
-      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_",0)==0 &&
-          key.perm_form.find("_dense_batch_f64_c64")!=std::string::npos) {
-        const char *pipeline=performance_env("FLAGFFT_NPU_DIF_BATCH_DENSE_PIPELINE");
-        cache_key += ";npu-dif-batch-dense-pipeline-v1=" +
-                     std::string(pipeline!=nullptr?pipeline:"1");
+      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_", 0) == 0 &&
+          key.perm_form.find("_dense_batch_f64_c64") != std::string::npos) {
+        const char *pipeline = performance_env("FLAGFFT_NPU_DIF_BATCH_DENSE_PIPELINE");
+        cache_key += ";npu-dif-batch-dense-pipeline-v1=" + std::string(pipeline != nullptr ? pipeline : "1");
       }
-      const char *fast9=performance_env("FLAGFFT_NPU_DIF_FAST9");
-      cache_key += ";npu-dif-radix9-v1=" + std::string(fast9!=nullptr?fast9:"1");
-      const char *pack13=performance_env("FLAGFFT_NPU_DIF_BATCH_PACK13");
-      cache_key += ";npu-dif-batch13-v1=" + std::string(pack13!=nullptr?pack13:"1");
-      const char *coprime=performance_env("FLAGFFT_NPU_DIF_COPRIME");
-      cache_key += ";npu-dif-coprime-v2=" + std::string(coprime!=nullptr?coprime:"1");
-      if (key.perm_form.find("_vector17")!=std::string::npos)
-        cache_key += ";npu-dif-vector17-codelet-v1";
-      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_",0)==0 &&
-          key.perm_form.find("_vectorbasis")!=std::string::npos &&
-          key.perm_form.find("_batchpack")!=std::string::npos &&
-          key.perm_form.find("_half17")!=std::string::npos &&
-          key.direction=="forward" && !key.factors.empty() &&
-          key.factors.front()==17 && (key.length/17+511)/512>=64) {
-        const char *pipeline=performance_env("FLAGFFT_NPU_DIF_PREFIX_PIPELINE");
-        cache_key += ";npu-dif-prefix-pipeline-v1=" +
-                     std::string(pipeline!=nullptr?pipeline:"1");
+      const char *fast9 = performance_env("FLAGFFT_NPU_DIF_FAST9");
+      cache_key += ";npu-dif-radix9-v1=" + std::string(fast9 != nullptr ? fast9 : "1");
+      const char *pack13 = performance_env("FLAGFFT_NPU_DIF_BATCH_PACK13");
+      cache_key += ";npu-dif-batch13-v1=" + std::string(pack13 != nullptr ? pack13 : "1");
+      const char *coprime = performance_env("FLAGFFT_NPU_DIF_COPRIME");
+      cache_key += ";npu-dif-coprime-v2=" + std::string(coprime != nullptr ? coprime : "1");
+      if (key.perm_form.find("_vector17") != std::string::npos) cache_key += ";npu-dif-vector17-codelet-v1";
+      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_", 0) == 0 &&
+          key.perm_form.find("_vectorbasis") != std::string::npos &&
+          key.perm_form.find("_batchpack") != std::string::npos &&
+          key.perm_form.find("_half17") != std::string::npos && key.direction == "forward" &&
+          !key.factors.empty() && key.factors.front() == 17 && (key.length / 17 + 511) / 512 >= 64) {
+        const char *pipeline = performance_env("FLAGFFT_NPU_DIF_PREFIX_PIPELINE");
+        cache_key += ";npu-dif-prefix-pipeline-v1=" + std::string(pipeline != nullptr ? pipeline : "1");
       }
-      const char *component17=performance_env("FLAGFFT_NPU_DIF_COMPONENT17");
-      const char *wide7=performance_env("FLAGFFT_NPU_DIF_FIRST7_WIDE");
-      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_",0)==0 &&
-          key.perm_form.find("_batchpack")!=std::string::npos &&
-          key.perm_form.size()>=5 &&
-          key.perm_form.compare(key.perm_form.size()-5,5,"_auto")==0 &&
-          !key.factors.empty() && key.factors.front()==7 &&
-          (wide7==nullptr || std::string(wide7)!="0"))
+      const char *component17 = performance_env("FLAGFFT_NPU_DIF_COMPONENT17");
+      const char *wide7 = performance_env("FLAGFFT_NPU_DIF_FIRST7_WIDE");
+      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_", 0) == 0 &&
+          key.perm_form.find("_batchpack") != std::string::npos && key.perm_form.size() >= 5 &&
+          key.perm_form.compare(key.perm_form.size() - 5, 5, "_auto") == 0 && !key.factors.empty() &&
+          key.factors.front() == 7 && (wide7 == nullptr || std::string(wide7) != "0"))
         cache_key += ";npu-dif-first7-wide-v1";
-      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_",0)==0 &&
-          key.perm_form.find("_vector17")!=std::string::npos &&
-          key.perm_form.find("_batchpack")!=std::string::npos &&
-          (component17==nullptr || std::string(component17)!="0"))
+      if (key.perm_form.rfind("npu_vector_dif_aligned_cube_0_", 0) == 0 &&
+          key.perm_form.find("_vector17") != std::string::npos &&
+          key.perm_form.find("_batchpack") != std::string::npos &&
+          (component17 == nullptr || std::string(component17) != "0"))
         cache_key += ";npu-dif-component17-v1";
-      const char *group_branches=performance_env("FLAGFFT_NPU_DIF_GROUP_BRANCHES");
-      cache_key += ";npu-dif-group-branches-v2=" +
-                   std::string(group_branches!=nullptr?group_branches:"1");
+      const char *group_branches = performance_env("FLAGFFT_NPU_DIF_GROUP_BRANCHES");
+      cache_key +=
+          ";npu-dif-group-branches-v2=" + std::string(group_branches != nullptr ? group_branches : "1");
     }
-    if (key.perm_form.rfind("npu_structured_recursive_axis_planar",0)==0)
+    if (key.perm_form.rfind("npu_structured_recursive_axis_planar", 0) == 0)
       cache_key += ";npu-structured-contiguous-slices-v1";
-    if (key.perm_form.rfind("npu_vector_dif_flat_power2_",0)==0)
-      cache_key += ";npu-flat-power-dif-v1";
-    if (key.perm_form.rfind("npu_vector_dif_aligned_",0)==0) {
-      const char *dense_transpose=performance_env("FLAGFFT_NPU_DIF_DENSE_TRANSPOSE");
-      cache_key += ";npu-dif-dense-transpose-v2=" +
-                   std::string(dense_transpose!=nullptr?dense_transpose:"1");
-      const char *transpose_points=performance_env("FLAGFFT_NPU_DIF_TRANSPOSE_POINTS");
-      cache_key += ";npu-dif-transpose-points=" +
-                   std::string(transpose_points!=nullptr?transpose_points:"auto");
-      const char *single_gather=performance_env("FLAGFFT_NPU_DIF_SINGLE_GATHER_FINISH");
-      cache_key += ";npu-dif-single-gather-finish-v1=" +
-                   std::string(single_gather!=nullptr?single_gather:"1");
+    if (key.perm_form.rfind("npu_vector_dif_flat_power2_", 0) == 0) cache_key += ";npu-flat-power-dif-v1";
+    if (key.perm_form.rfind("npu_vector_dif_aligned_", 0) == 0) {
+      const char *dense_transpose = performance_env("FLAGFFT_NPU_DIF_DENSE_TRANSPOSE");
+      cache_key +=
+          ";npu-dif-dense-transpose-v2=" + std::string(dense_transpose != nullptr ? dense_transpose : "1");
+      const char *transpose_points = performance_env("FLAGFFT_NPU_DIF_TRANSPOSE_POINTS");
+      cache_key +=
+          ";npu-dif-transpose-points=" + std::string(transpose_points != nullptr ? transpose_points : "auto");
+      const char *single_gather = performance_env("FLAGFFT_NPU_DIF_SINGLE_GATHER_FINISH");
+      cache_key +=
+          ";npu-dif-single-gather-finish-v1=" + std::string(single_gather != nullptr ? single_gather : "1");
     }
-    const char *symmetric_codelets=performance_env("FLAGFFT_NPU_SYMMETRIC_CODELETS");
-    cache_key += ";npu-symmetric-codelets-v1=" +
-                 std::string(symmetric_codelets!=nullptr?symmetric_codelets:"1");
+    const char *symmetric_codelets = performance_env("FLAGFFT_NPU_SYMMETRIC_CODELETS");
+    cache_key +=
+        ";npu-symmetric-codelets-v1=" + std::string(symmetric_codelets != nullptr ? symmetric_codelets : "1");
     const char *join = performance_env("FLAGFFT_NPU_JOIN_MODE");
     cache_key += ";npu-join-mode=" + std::string(join != nullptr ? join : "auto");
     cache_key += ";npu-auto-blockify=" + std::string(npu_auto_blockify_for(key) ? "1" : "0");
-    if (key.perm_form.rfind("npu_vector_dif_aligned_",0)==0 &&
+    if (key.perm_form.rfind("npu_vector_dif_aligned_", 0) == 0 &&
         env_flag_enabled(performance_env("FLAGFFT_NPU_DIF_FUSED_FINISH")))
       cache_key += ";npu-dif-fused-finish=3";
     const char *vector_remainder = performance_env("FLAGFFT_NPU_VECTOR_REMAINDER");
     cache_key += ";npu-source-remainder=" + std::string(vector_remainder != nullptr ? vector_remainder : "0");
-    for (const char *name : {"FLAGFFT_NPU_FOURSTEP_DENSE_SECOND", "FLAGFFT_NPU_DIRECT_DFT_PAIR", "FLAGFFT_NPU_DIRECT_DFT_PREFETCH", "FLAGFFT_NPU_DIF_TRANSPOSE_TILE", "FLAGFFT_NPU_DIRECT_DFT_BT", "FLAGFFT_NPU_PAIRED_REAL_BOUNDARY", "FLAGFFT_NPU_REAL_BOUNDARY_TILE", "FLAGFFT_NPU_COMPACT_STAGES", "FLAGFFT_NPU_FOURSTEP_PACK", "FLAGFFT_NPU_AFFINE_MATRIX_IO", "FLAGFFT_NPU_TRIG_TWIDDLES"}) {
+    for (const char *name : {"FLAGFFT_NPU_FOURSTEP_DENSE_SECOND",
+                             "FLAGFFT_NPU_DIRECT_DFT_PAIR",
+                             "FLAGFFT_NPU_DIRECT_DFT_PREFETCH",
+                             "FLAGFFT_NPU_DIF_TRANSPOSE_TILE",
+                             "FLAGFFT_NPU_DIRECT_DFT_BT",
+                             "FLAGFFT_NPU_PAIRED_REAL_BOUNDARY",
+                             "FLAGFFT_NPU_REAL_BOUNDARY_TILE",
+                             "FLAGFFT_NPU_COMPACT_STAGES",
+                             "FLAGFFT_NPU_FOURSTEP_PACK",
+                             "FLAGFFT_NPU_AFFINE_MATRIX_IO",
+                             "FLAGFFT_NPU_TRIG_TWIDDLES"}) {
       const char *value = performance_env(name);
       cache_key += ";" + std::string(name) + "=" + (value != nullptr ? value : "default");
     }
@@ -417,10 +422,10 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     const char *direct_store = std::getenv("FLAGFFT_IX_3D_DIRECT_STORE");
     const char *pair_store = std::getenv("FLAGFFT_IX_3D_PAIR_STORE");
     const char *pack = std::getenv("FLAGFFT_IX_3D_PACK");
-    cache_key += ";ix-3d-direct-store=" + std::string(direct_store != nullptr &&
-                                                       std::string(direct_store) == "1" ? "1" : "0");
-    cache_key += ";ix-3d-pair-store=" + std::string(pair_store != nullptr &&
-                                                     std::string(pair_store) == "1" ? "1" : "0");
+    cache_key += ";ix-3d-direct-store=" +
+                 std::string(direct_store != nullptr && std::string(direct_store) == "1" ? "1" : "0");
+    cache_key += ";ix-3d-pair-store=" +
+                 std::string(pair_store != nullptr && std::string(pair_store) == "1" ? "1" : "0");
     cache_key += ";ix-3d-pack=" + std::string(pack != nullptr ? pack : "auto");
   }
   if (key.kind == KernelKind::LeafPermutedStore && adaptor::backend_name() == "npu") {
@@ -431,8 +436,7 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
                  std::string(transpose_store != nullptr && std::string(transpose_store) == "1" ? "1" : "0");
     cache_key += ";npu-portable-leaf=" +
                  std::string(portable_leaf != nullptr && std::string(portable_leaf) == "1" ? "1" : "0");
-    cache_key += ";npu-2d-transpose-pack=" +
-                 std::string(transpose_pack != nullptr ? transpose_pack : "auto");
+    cache_key += ";npu-2d-transpose-pack=" + std::string(transpose_pack != nullptr ? transpose_pack : "auto");
   }
   if (adaptor::backend_name() == "npu" &&
       (key.kind == KernelKind::Leaf || key.kind == KernelKind::LeafStrided ||
@@ -447,8 +451,8 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     const char *vector_io = performance_env("FLAGFFT_NPU_PORTABLE_VECTOR_IO");
     cache_key += ";npu-vector-io=" + std::string(vector_io != nullptr ? vector_io : "0");
     const char *portable_leaf = performance_env("FLAGFFT_NPU_FOURSTEP_LEAF");
-    const bool use_portable_leaf = key.npu_portable_leaf ||
-                                   (portable_leaf != nullptr && std::string(portable_leaf) == "1");
+    const bool use_portable_leaf =
+        key.npu_portable_leaf || (portable_leaf != nullptr && std::string(portable_leaf) == "1");
     cache_key += ";npu-portable-leaf=" + std::string(use_portable_leaf ? "1" : "0");
     if (key.npu_portable_leaf) {
       const char *exchange = performance_env("FLAGFFT_NPU_2D_EXCHANGE");
@@ -462,21 +466,20 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
       cache_key += ";npu-2d-exchange=" + std::string(exchange != nullptr ? exchange : "auto");
       cache_key += ";npu-2d-lane-min=" + std::string(lane_min != nullptr ? lane_min : "auto");
       cache_key += ";npu-2d-batch-pack=" + std::string(batch_pack != nullptr ? batch_pack : "auto");
-      cache_key += ";npu-2d-split-order=" +
-                   std::string(split_order != nullptr ? split_order : "auto");
+      cache_key += ";npu-2d-split-order=" + std::string(split_order != nullptr ? split_order : "auto");
     }
   }
   if (key.kind == KernelKind::LeafPackedR2C && adaptor::backend_name() == "ix") {
     const char *packed_3d = std::getenv("FLAGFFT_IX_3D_PACKED_R2C");
-    cache_key += ";ix-3d-packed-r2c=" + std::string(packed_3d != nullptr &&
-                                                     std::string(packed_3d) == "1" ? "1" : "0");
+    cache_key +=
+        ";ix-3d-packed-r2c=" + std::string(packed_3d != nullptr && std::string(packed_3d) == "1" ? "1" : "0");
   }
   if (key.kind == KernelKind::Transpose3D && adaptor::backend_name() == "ix") {
     const char *tile = std::getenv("FLAGFFT_IX_3D_TRANSPOSE_TILE");
     const char *packed = std::getenv("FLAGFFT_IX_3D_PACKED_TRANSPOSE");
     cache_key += ";ix-3d-transpose-tile=" + std::string(tile != nullptr ? tile : "16");
-    cache_key += ";ix-3d-packed-transpose=" + std::string(packed != nullptr &&
-                                                         std::string(packed) == "1" ? "1" : "0");
+    cache_key +=
+        ";ix-3d-packed-transpose=" + std::string(packed != nullptr && std::string(packed) == "1" ? "1" : "0");
   }
   if (adaptor::backend_name() == "cuda") {
     const char *fused_packed = std::getenv("FLAGFFT_CUDA_FUSED_PACKED_REAL");
@@ -775,15 +778,12 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
   }
   if (key.target.rfind("hcu:", 0) == 0) {
     if (key.kind == KernelKind::Transpose3D)
-      jit_command << "FLAGFFT_HCU_TRANSPOSE_COMPACT="
-                  << (key.perm_form == "compact_spectrum" ? "1 " : "0 ");
+      jit_command << "FLAGFFT_HCU_TRANSPOSE_COMPACT=" << (key.perm_form == "compact_spectrum" ? "1 " : "0 ");
     jit_command << "FLAGFFT_HCU_PACKED_CTA_MAX_PACK="
-                << (key.hcu_packed_max_pack > 0 ? std::to_string(key.hcu_packed_max_pack) : "auto")
-                << " ";
+                << (key.hcu_packed_max_pack > 0 ? std::to_string(key.hcu_packed_max_pack) : "auto") << " ";
     jit_command << "FLAGFFT_HCU_3D_MIDDLE_BATCH_PACK="
-                << (key.hcu_3d_middle_batch_pack > 0
-                        ? std::to_string(key.hcu_3d_middle_batch_pack)
-                        : std::string("auto"))
+                << (key.hcu_3d_middle_batch_pack > 0 ? std::to_string(key.hcu_3d_middle_batch_pack)
+                                                     : std::string("auto"))
                 << " ";
   }
   if (key.npu_batch_pack > 0) {
@@ -822,15 +822,12 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
   }
 #endif
   if (key.kind == KernelKind::Leaf || key.kind == KernelKind::LeafStrided ||
-      key.kind == KernelKind::LeafPermutedStore ||
-      key.kind == KernelKind::LeafStridedPermutedStore ||
+      key.kind == KernelKind::LeafPermutedStore || key.kind == KernelKind::LeafStridedPermutedStore ||
       key.kind == KernelKind::LeafR2C || key.kind == KernelKind::LeafR2CPermutedStore ||
-      key.kind == KernelKind::LeafPackedR2C ||
-      key.kind == KernelKind::LeafC2R ||
-      key.kind == KernelKind::LeafPackedC2R ||
-      key.kind == KernelKind::LeafBluestein || key.kind == KernelKind::LeafRaderFull ||
-      key.kind == KernelKind::LeafRaderPrepare || key.kind == KernelKind::LeafRaderFinish ||
-      key.kind == KernelKind::LeafBluesteinPrepare ||
+      key.kind == KernelKind::LeafPackedR2C || key.kind == KernelKind::LeafC2R ||
+      key.kind == KernelKind::LeafPackedC2R || key.kind == KernelKind::LeafBluestein ||
+      key.kind == KernelKind::LeafRaderFull || key.kind == KernelKind::LeafRaderPrepare ||
+      key.kind == KernelKind::LeafRaderFinish || key.kind == KernelKind::LeafBluesteinPrepare ||
       key.kind == KernelKind::LeafBluesteinFinish || key.kind == KernelKind::BluesteinFourStepPrepareRow ||
       key.kind == KernelKind::BluesteinFourStepPointwiseRow ||
       key.kind == KernelKind::BluesteinFourStepFinishCol || key.kind == KernelKind::FourStepRow ||
@@ -846,8 +843,7 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
       jit_command << " --npu-portable-leaf";
     }
   }
-  if (key.kind == KernelKind::LeafPermutedStore ||
-      key.kind == KernelKind::LeafStridedPermutedStore ||
+  if (key.kind == KernelKind::LeafPermutedStore || key.kind == KernelKind::LeafStridedPermutedStore ||
       key.kind == KernelKind::LeafR2CPermutedStore ||
       (key.kind == KernelKind::LeafPackedR2C && key.perm_form == "outer_packed")) {
     jit_command << " --perm-form " << shell_quote(key.perm_form);
@@ -858,8 +854,8 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
   if (key.kind == KernelKind::DirectDft || key.kind == KernelKind::DirectDftStrided ||
       key.kind == KernelKind::DirectDftCube || key.kind == KernelKind::DirectDftCubeTransposed ||
       key.kind == KernelKind::DirectDftCubeStrided || key.kind == KernelKind::DirectDftCube2DRow ||
-      key.kind == KernelKind::DirectDftCube2DCol ||
-      key.kind == KernelKind::DirectDftR2C || key.kind == KernelKind::DirectDftC2R) {
+      key.kind == KernelKind::DirectDftCube2DCol || key.kind == KernelKind::DirectDftR2C ||
+      key.kind == KernelKind::DirectDftC2R) {
     jit_command << " --length " << key.length << " --direction " << shell_quote(key.direction);
   }
   if (key.kind == KernelKind::StockhamStage) {
@@ -885,8 +881,7 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
   }
   if (key.kind == KernelKind::LeafRaderFull || key.kind == KernelKind::LeafRaderPrepare ||
       key.kind == KernelKind::LeafRaderFinish || key.kind == KernelKind::RaderPrepare ||
-      key.kind == KernelKind::RaderPointwise ||
-      key.kind == KernelKind::RaderFinalize) {
+      key.kind == KernelKind::RaderPointwise || key.kind == KernelKind::RaderFinalize) {
     jit_command << " --rader-n " << key.rader_n << " --rader-m " << key.rader_m;
   }
   if (key.kind == KernelKind::ReshapePack || key.kind == KernelKind::TwiddleReshapePack ||
@@ -900,12 +895,9 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     jit_command << " --npu-vector-transpose";
   }
   if (key.kind == KernelKind::Hcu3DCTFirst || key.kind == KernelKind::Hcu3DCTLast) {
-    jit_command << " --transpose3d-n0 " << key.transpose3d_n0
-                << " --transpose3d-n1 " << key.transpose3d_n1
-                << " --transpose3d-n2 " << key.transpose3d_n2
-                << " --four-step-n1 " << key.four_step_n1
-                << " --four-step-n2 " << key.four_step_n2
-                << " --direction " << shell_quote(key.direction);
+    jit_command << " --transpose3d-n0 " << key.transpose3d_n0 << " --transpose3d-n1 " << key.transpose3d_n1
+                << " --transpose3d-n2 " << key.transpose3d_n2 << " --four-step-n1 " << key.four_step_n1
+                << " --four-step-n2 " << key.four_step_n2 << " --direction " << shell_quote(key.direction);
   }
   if (key.kind == KernelKind::Transpose3D) {
     jit_command << " --transpose3d-n0 " << key.transpose3d_n0 << " --transpose3d-n1 " << key.transpose3d_n1
@@ -930,8 +922,7 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     jit_command << " --length " << key.length;
   }
   if (key.kind == KernelKind::FusedRectPlane) {
-    jit_command << " --fused-plane-n0 " << key.fused_plane_n0
-                << " --fused-plane-n1 " << key.fused_plane_n1
+    jit_command << " --fused-plane-n0 " << key.fused_plane_n0 << " --fused-plane-n1 " << key.fused_plane_n1
                 << " --fused-plane-middle " << key.fused_plane_middle;
   }
   if (key.kind == KernelKind::Fused32Column) {
@@ -955,11 +946,9 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     if (key.target.rfind("npu:", 0) != 0 || key.dtype != "complex64") {
       throw std::runtime_error("Grouped FFT64 body requires NPU FP32");
     }
-    jit_command << " --npu-fft-group " << key.lanes
-                << " --npu-fft-stride " << key.reshape_n1
-                << " --npu-fft-mode " << key.reshape_n2
-                << " --length " << key.length
-                << " --direction " << shell_quote(key.direction);
+    jit_command << " --npu-fft-group " << key.lanes << " --npu-fft-stride " << key.reshape_n1
+                << " --npu-fft-mode " << key.reshape_n2 << " --length " << key.length << " --direction "
+                << shell_quote(key.direction);
     if (key.perm_form == "radix4_pair") jit_command << " --npu-fft-radix4-pair";
     if (key.perm_form == "npu_matrix_pack") jit_command << " --npu-matrix-phase pack";
     if (key.perm_form == "npu_matrix_cube") jit_command << " --npu-matrix-phase cube";
@@ -977,159 +966,154 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     }
   }
 
-  if (key.perm_form=="npu_frequency_dft") jit_command << " --npu-frequency-dft";
-  if (key.perm_form.rfind("npu_vector_dif_",0)==0) {
-    const bool coarse=key.perm_form.rfind("npu_vector_dif_coarse_",0)==0;
-    const bool aligned=key.perm_form.rfind("npu_vector_dif_aligned_",0)==0;
-    const bool flat=key.perm_form.rfind("npu_vector_dif_flat_power2_",0)==0;
-    const bool cube=key.perm_form.rfind("npu_vector_dif_aligned_cube_",0)==0;
-    std::string phase=key.perm_form.substr(coarse?22:flat?27:cube?28:aligned?23:15);
-    if (phase.size()>=5 && phase.compare(phase.size()-5,5,"_auto")==0)
-      phase.resize(phase.size()-5);
-    const std::string chain_tag="_matrixchain";
-    const auto chain_pos=phase.rfind(chain_tag);
-    if (cube && chain_pos!=std::string::npos) {
-      const auto columns=phase.substr(chain_pos+chain_tag.size());
-      if (columns!="128" && columns!="256")
-        throw std::runtime_error("Unsupported matrix-chain columns");
+  if (key.perm_form == "npu_frequency_dft") jit_command << " --npu-frequency-dft";
+  if (key.perm_form.rfind("npu_vector_dif_", 0) == 0) {
+    const bool coarse = key.perm_form.rfind("npu_vector_dif_coarse_", 0) == 0;
+    const bool aligned = key.perm_form.rfind("npu_vector_dif_aligned_", 0) == 0;
+    const bool flat = key.perm_form.rfind("npu_vector_dif_flat_power2_", 0) == 0;
+    const bool cube = key.perm_form.rfind("npu_vector_dif_aligned_cube_", 0) == 0;
+    std::string phase = key.perm_form.substr(coarse ? 22 : flat ? 27 : cube ? 28 : aligned ? 23 : 15);
+    if (phase.size() >= 5 && phase.compare(phase.size() - 5, 5, "_auto") == 0) phase.resize(phase.size() - 5);
+    const std::string chain_tag = "_matrixchain";
+    const auto chain_pos = phase.rfind(chain_tag);
+    if (cube && chain_pos != std::string::npos) {
+      const auto columns = phase.substr(chain_pos + chain_tag.size());
+      if (columns != "128" && columns != "256") throw std::runtime_error("Unsupported matrix-chain columns");
       phase.resize(chain_pos);
       jit_command << " --npu-vector-dif-matrix-chain-columns " << columns;
     }
-    const std::string late_batch_tag="_latepairbatch8";
-    if (phase.size()>=late_batch_tag.size() &&
-        phase.compare(phase.size()-late_batch_tag.size(),late_batch_tag.size(),late_batch_tag)==0) {
-      phase.resize(phase.size()-late_batch_tag.size());
+    const std::string late_batch_tag = "_latepairbatch8";
+    if (phase.size() >= late_batch_tag.size() &&
+        phase.compare(phase.size() - late_batch_tag.size(), late_batch_tag.size(), late_batch_tag) == 0) {
+      phase.resize(phase.size() - late_batch_tag.size());
       jit_command << " --npu-vector-dif-late-pair-batch 8";
     }
-    const std::string late_pair_tag="_latepair91";
-    if (phase.size()>=late_pair_tag.size() &&
-        phase.compare(phase.size()-late_pair_tag.size(),late_pair_tag.size(),late_pair_tag)==0) {
-      phase.resize(phase.size()-late_pair_tag.size());
+    const std::string late_pair_tag = "_latepair91";
+    if (phase.size() >= late_pair_tag.size() &&
+        phase.compare(phase.size() - late_pair_tag.size(), late_pair_tag.size(), late_pair_tag) == 0) {
+      phase.resize(phase.size() - late_pair_tag.size());
       jit_command << " --npu-vector-dif-dense-late-pair";
     }
-    const std::string terminal_tag="_terminalpair";
-    if (phase.size()>=terminal_tag.size() &&
-        phase.compare(phase.size()-terminal_tag.size(),terminal_tag.size(),terminal_tag)==0) {
-      phase.resize(phase.size()-terminal_tag.size());
+    const std::string terminal_tag = "_terminalpair";
+    if (phase.size() >= terminal_tag.size() &&
+        phase.compare(phase.size() - terminal_tag.size(), terminal_tag.size(), terminal_tag) == 0) {
+      phase.resize(phase.size() - terminal_tag.size());
       jit_command << " --npu-vector-dif-terminal-pair";
     }
-    const std::string basis_tag="_vectorbasis";
-    if (phase.size()>=basis_tag.size() &&
-        phase.compare(phase.size()-basis_tag.size(),basis_tag.size(),basis_tag)==0) {
-      phase.resize(phase.size()-basis_tag.size());
+    const std::string basis_tag = "_vectorbasis";
+    if (phase.size() >= basis_tag.size() &&
+        phase.compare(phase.size() - basis_tag.size(), basis_tag.size(), basis_tag) == 0) {
+      phase.resize(phase.size() - basis_tag.size());
       jit_command << " --npu-vector-dif-vector-basis";
     }
-    const std::string finish_tag="_finishbatch4";
-    if (phase.size()>=finish_tag.size() &&
-        phase.compare(phase.size()-finish_tag.size(),finish_tag.size(),finish_tag)==0) {
-      phase.resize(phase.size()-finish_tag.size());
+    const std::string finish_tag = "_finishbatch4";
+    if (phase.size() >= finish_tag.size() &&
+        phase.compare(phase.size() - finish_tag.size(), finish_tag.size(), finish_tag) == 0) {
+      phase.resize(phase.size() - finish_tag.size());
       jit_command << " --npu-vector-dif-finish-batch4";
     }
-    if (phase.size()>=13 && phase.compare(phase.size()-13,13,"_codeletreuse")==0) {
-      phase.resize(phase.size()-13);
+    if (phase.size() >= 13 && phase.compare(phase.size() - 13, 13, "_codeletreuse") == 0) {
+      phase.resize(phase.size() - 13);
       jit_command << " --npu-vector-dif-codelet-reuse";
     }
-    if (flat && phase.size()>=10 && phase.compare(phase.size()-10,10,"_terminal8")==0) {
-      phase.resize(phase.size()-10);
+    if (flat && phase.size() >= 10 && phase.compare(phase.size() - 10, 10, "_terminal8") == 0) {
+      phase.resize(phase.size() - 10);
       jit_command << " --npu-vector-dif-terminal8";
     }
-    const std::string dense_batch_tag="_dense_batch_f";
-    const auto dense_batch_pos=phase.rfind(dense_batch_tag);
-    if (dense_batch_pos!=std::string::npos) {
-      const auto tile=phase.substr(dense_batch_pos+dense_batch_tag.size());
-      const auto separator=tile.find("_c");
-      if (separator==std::string::npos)
-        throw std::runtime_error("Malformed batch dense-prefix tile key");
-      const auto frequencies=tile.substr(0,separator), columns=tile.substr(separator+2);
-      if ((frequencies!="32" && frequencies!="64" && frequencies!="128") ||
-          (columns!="16" && columns!="32" && columns!="64"))
+    const std::string dense_batch_tag = "_dense_batch_f";
+    const auto dense_batch_pos = phase.rfind(dense_batch_tag);
+    if (dense_batch_pos != std::string::npos) {
+      const auto tile = phase.substr(dense_batch_pos + dense_batch_tag.size());
+      const auto separator = tile.find("_c");
+      if (separator == std::string::npos) throw std::runtime_error("Malformed batch dense-prefix tile key");
+      const auto frequencies = tile.substr(0, separator), columns = tile.substr(separator + 2);
+      if ((frequencies != "32" && frequencies != "64" && frequencies != "128") ||
+          (columns != "16" && columns != "32" && columns != "64"))
         throw std::runtime_error("Unsupported batch dense-prefix tile key");
       phase.resize(dense_batch_pos);
       jit_command << " --npu-vector-dif-dense-prefix"
                   << " --npu-vector-dif-dense-prefix-columns " << columns
                   << " --npu-vector-dif-dense-prefix-frequencies " << frequencies;
-    } else if (phase.size()>=12 && phase.compare(phase.size()-12,12,"_dense_short")==0) {
-      phase.resize(phase.size()-12);
+    } else if (phase.size() >= 12 && phase.compare(phase.size() - 12, 12, "_dense_short") == 0) {
+      phase.resize(phase.size() - 12);
       jit_command << " --npu-vector-dif-dense-prefix";
     }
-    if (phase.size()>=8 && phase.compare(phase.size()-8,8,"_pitch32")==0) {
-      phase.resize(phase.size()-8);
+    if (phase.size() >= 8 && phase.compare(phase.size() - 8, 8, "_pitch32") == 0) {
+      phase.resize(phase.size() - 8);
       jit_command << " --npu-vector-dif-prefix-pitch 32";
     }
-    if (phase.size()>=7 && phase.compare(phase.size()-7,7,"_half17")==0) {
-      phase.resize(phase.size()-7);
+    if (phase.size() >= 7 && phase.compare(phase.size() - 7, 7, "_half17") == 0) {
+      phase.resize(phase.size() - 7);
       jit_command << " --npu-vector-dif-matrix-first17";
     }
-    if (phase.size()>=11 && phase.compare(phase.size()-11,11,"_globalconj")==0) {
-      phase.resize(phase.size()-11);
+    if (phase.size() >= 11 && phase.compare(phase.size() - 11, 11, "_globalconj") == 0) {
+      phase.resize(phase.size() - 11);
       jit_command << " --npu-vector-dif-global-inverse";
     }
-    const std::string first_phase_tag="_firstphase";
-    if (flat && phase.size()>=first_phase_tag.size() &&
-        phase.compare(phase.size()-first_phase_tag.size(),first_phase_tag.size(),first_phase_tag)==0) {
-      phase.resize(phase.size()-first_phase_tag.size());
+    const std::string first_phase_tag = "_firstphase";
+    if (flat && phase.size() >= first_phase_tag.size() &&
+        phase.compare(phase.size() - first_phase_tag.size(), first_phase_tag.size(), first_phase_tag) == 0) {
+      phase.resize(phase.size() - first_phase_tag.size());
       jit_command << " --npu-vector-dif-power-first-phase";
     }
-    const std::string first_batch_tag="_firstbatch";
-    const auto first_batch_pos=phase.rfind(first_batch_tag);
-    if (flat && first_batch_pos!=std::string::npos) {
-      const auto group=phase.substr(first_batch_pos+first_batch_tag.size());
-      if (group!="8" && group!="16")
-        throw std::runtime_error("Unsupported power first-axis batch group");
+    const std::string first_batch_tag = "_firstbatch";
+    const auto first_batch_pos = phase.rfind(first_batch_tag);
+    if (flat && first_batch_pos != std::string::npos) {
+      const auto group = phase.substr(first_batch_pos + first_batch_tag.size());
+      if (group != "8" && group != "16") throw std::runtime_error("Unsupported power first-axis batch group");
       phase.resize(first_batch_pos);
       jit_command << " --npu-vector-dif-power-first-batch " << group;
     }
-    const std::string middle_tag="_middle8";
-    if (flat && phase.size()>=middle_tag.size() &&
-        phase.compare(phase.size()-middle_tag.size(),middle_tag.size(),middle_tag)==0) {
-      phase.resize(phase.size()-middle_tag.size());
+    const std::string middle_tag = "_middle8";
+    if (flat && phase.size() >= middle_tag.size() &&
+        phase.compare(phase.size() - middle_tag.size(), middle_tag.size(), middle_tag) == 0) {
+      phase.resize(phase.size() - middle_tag.size());
       jit_command << " --npu-vector-dif-power-middle-radix8";
     }
-    const std::string cube_batch_tag="_cubebatch";
-    const auto cube_batch_pos=phase.rfind(cube_batch_tag);
-    if (flat && cube_batch_pos!=std::string::npos) {
-      const auto group=phase.substr(cube_batch_pos+cube_batch_tag.size());
-      if (group!="8" && group!="32")
-        throw std::runtime_error("Unsupported power Cube batch group");
+    const std::string cube_batch_tag = "_cubebatch";
+    const auto cube_batch_pos = phase.rfind(cube_batch_tag);
+    if (flat && cube_batch_pos != std::string::npos) {
+      const auto group = phase.substr(cube_batch_pos + cube_batch_tag.size());
+      if (group != "8" && group != "32") throw std::runtime_error("Unsupported power Cube batch group");
       phase.resize(cube_batch_pos);
       jit_command << " --npu-vector-dif-power-cube-batch " << group;
     }
-    if (flat && phase.size()>=11 && phase.compare(phase.size()-11,11,"_cubefinish")==0) {
-      phase.resize(phase.size()-11);
+    if (flat && phase.size() >= 11 && phase.compare(phase.size() - 11, 11, "_cubefinish") == 0) {
+      phase.resize(phase.size() - 11);
       jit_command << " --npu-vector-dif-power-cube-finish";
     }
-    if (flat && phase.size()>=16 && phase.compare(phase.size()-16,16,"_workspacepad512")==0) {
-      phase.resize(phase.size()-16);
+    if (flat && phase.size() >= 16 && phase.compare(phase.size() - 16, 16, "_workspacepad512") == 0) {
+      phase.resize(phase.size() - 16);
       jit_command << " --npu-vector-dif-workspace-padding 512";
     }
-    const std::string natural_tag="_natural126";
-    if (coarse && phase.size()>=natural_tag.size() &&
-        phase.compare(phase.size()-natural_tag.size(),natural_tag.size(),natural_tag)==0) {
-      phase.resize(phase.size()-natural_tag.size());
+    const std::string natural_tag = "_natural126";
+    if (coarse && phase.size() >= natural_tag.size() &&
+        phase.compare(phase.size() - natural_tag.size(), natural_tag.size(), natural_tag) == 0) {
+      phase.resize(phase.size() - natural_tag.size());
       jit_command << " --npu-vector-dif-natural-prefix";
     }
-    if (coarse && phase.size()>=6 && phase.compare(phase.size()-6,6,"_dense")==0) {
-      phase.resize(phase.size()-6);
+    if (coarse && phase.size() >= 6 && phase.compare(phase.size() - 6, 6, "_dense") == 0) {
+      phase.resize(phase.size() - 6);
       jit_command << " --npu-vector-dif-coarse-dense";
     }
-    if (coarse && phase.size()>=3 && phase.compare(phase.size()-3,3,"_gt")==0) {
-      phase.resize(phase.size()-3);
+    if (coarse && phase.size() >= 3 && phase.compare(phase.size() - 3, 3, "_gt") == 0) {
+      phase.resize(phase.size() - 3);
       jit_command << " --npu-vector-dif-coarse-gt";
     }
-    if (coarse && phase.size()>=7 && phase.compare(phase.size()-7,7,"_single")==0) {
-      phase.resize(phase.size()-7);
+    if (coarse && phase.size() >= 7 && phase.compare(phase.size() - 7, 7, "_single") == 0) {
+      phase.resize(phase.size() - 7);
       jit_command << " --npu-vector-dif-coarse-single";
     }
-    if (phase.size()>=10 && phase.compare(phase.size()-10,10,"_batchpack")==0) {
-      phase.resize(phase.size()-10);
+    if (phase.size() >= 10 && phase.compare(phase.size() - 10, 10, "_batchpack") == 0) {
+      phase.resize(phase.size() - 10);
       jit_command << " --npu-vector-dif-batch-pack";
     }
-    if (phase.size()>=9 && phase.compare(phase.size()-9,9,"_vector17")==0) {
-      phase.resize(phase.size()-9);
+    if (phase.size() >= 9 && phase.compare(phase.size() - 9, 9, "_vector17") == 0) {
+      phase.resize(phase.size() - 9);
       jit_command << " --npu-vector-dif-vector-first17";
     }
-    if (phase.size()>=9 && phase.compare(phase.size()-9,9,"_vector15")==0) {
-      phase.resize(phase.size()-9);
+    if (phase.size() >= 9 && phase.compare(phase.size() - 9, 9, "_vector15") == 0) {
+      phase.resize(phase.size() - 9);
       jit_command << " --npu-vector-dif-vector-second15";
     }
     jit_command << " --npu-vector-dif-phase " << shell_quote(phase);
@@ -1138,26 +1122,27 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
     if (flat) jit_command << " --npu-vector-dif-flat-power2";
     if (coarse) jit_command << " --npu-vector-dif-coarse";
   }
-  if (key.perm_form.rfind("npu_matrix_fourstep_",0)==0) {
-    const std::string phase=key.perm_form.substr(20);
-    const bool wide=phase.size()>5 && phase.substr(phase.size()-5)=="_wide";
-    jit_command << " --npu-matrix-fourstep-phase " << shell_quote(wide?phase.substr(0,phase.size()-5):phase);
+  if (key.perm_form.rfind("npu_matrix_fourstep_", 0) == 0) {
+    const std::string phase = key.perm_form.substr(20);
+    const bool wide = phase.size() > 5 && phase.substr(phase.size() - 5) == "_wide";
+    jit_command << " --npu-matrix-fourstep-phase "
+                << shell_quote(wide ? phase.substr(0, phase.size() - 5) : phase);
     if (wide) jit_command << " --npu-matrix-fourstep-wide";
   }
   if (key.perm_form == "npu_packed_mixed_planar") jit_command << " --npu-packed-mixed-axis";
-  const auto structured_pack=key.perm_form.find("_pack_");
-  std::string structured_form=key.perm_form.substr(0,structured_pack);
-  const bool structured_global=structured_form.size()>=11 &&
-      structured_form.compare(structured_form.size()-11,11,"_globalconj")==0;
-  if (structured_global) structured_form.resize(structured_form.size()-11);
-  if (structured_form=="npu_structured" || structured_form=="npu_structured_planar" ||
-      structured_form=="npu_structured_recursive_axis_planar") {
+  const auto structured_pack = key.perm_form.find("_pack_");
+  std::string structured_form = key.perm_form.substr(0, structured_pack);
+  const bool structured_global = structured_form.size() >= 11 &&
+                                 structured_form.compare(structured_form.size() - 11, 11, "_globalconj") == 0;
+  if (structured_global) structured_form.resize(structured_form.size() - 11);
+  if (structured_form == "npu_structured" || structured_form == "npu_structured_planar" ||
+      structured_form == "npu_structured_recursive_axis_planar") {
     jit_command << " --npu-structured-fft";
     if (structured_global) jit_command << " --npu-structured-global-inverse";
-    if (structured_form=="npu_structured_recursive_axis_planar")
+    if (structured_form == "npu_structured_recursive_axis_planar")
       jit_command << " --npu-structured-recursive";
-    if (structured_pack!=std::string::npos)
-      jit_command << " --npu-structured-pack " << shell_quote(key.perm_form.substr(structured_pack+6));
+    if (structured_pack != std::string::npos)
+      jit_command << " --npu-structured-pack " << shell_quote(key.perm_form.substr(structured_pack + 6));
   }
 
   std::string artifact_json = run_command_capture_stdout(jit_command.str());
@@ -1168,8 +1153,7 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
   kernel->binary_dir = json_string_field(artifact_json, "binary_dir");
 #endif
   if (adaptor::backend_name() == "npu") {
-    if (key.perm_form.rfind("npu_vector_dif_aligned_cube_",0)==0)
-      cache_key += ";npu-dif-cube-prefix-v2";
+    if (key.perm_form.rfind("npu_vector_dif_aligned_cube_", 0) == 0) cache_key += ";npu-dif-cube-prefix-v2";
     const char *join = performance_env("FLAGFFT_NPU_JOIN_MODE");
     kernel->npu_join_lowering = join != nullptr ? join : "auto";
     if (kernel->npu_join_lowering != "auto" && kernel->npu_join_lowering != "native" &&
@@ -1182,16 +1166,14 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
   kernel->warp_size = json_int_field(artifact_json, "warp_size");
   kernel->profile_id = json_string_field(artifact_json, "profile_id");
   kernel->num_stages = json_int_field(artifact_json, "num_stages");
-  kernel->npu_single_buffer = adaptor::backend_name() == "npu" && kernel->num_stages == 1 &&
+  kernel->npu_single_buffer =
+      adaptor::backend_name() == "npu" && kernel->num_stages == 1 &&
       ((kernel->kernel_name == "dense_prefix_half" &&
         key.perm_form.find("_dense_batch_f") != std::string::npos) ||
-       kernel->kernel_name == "coarse_dense_prefix" ||
-       kernel->kernel_name == "matrix_chain_finish_batch" ||
-       kernel->kernel_name == "power_cube_finish" ||
-       kernel->kernel_name == "power_cube_finish_batch");
+       kernel->kernel_name == "coarse_dense_prefix" || kernel->kernel_name == "matrix_chain_finish_batch" ||
+       kernel->kernel_name == "power_cube_finish" || kernel->kernel_name == "power_cube_finish_batch");
   kernel->batch_per_block = json_int_field(artifact_json, "batch_per_block");
-  if (key.kind == KernelKind::LeafStridedPermutedStore &&
-      kernel->kernel_name.rfind("hcu_warp", 0) == 0 &&
+  if (key.kind == KernelKind::LeafStridedPermutedStore && kernel->kernel_name.rfind("hcu_warp", 0) == 0 &&
       kernel->kernel_name.find("_stridedinput") != std::string::npos) {
     kernel->grid_x_override = json_int_field(artifact_json, "grid_x_override");
     if (kernel->grid_x_override <= 0)
@@ -1203,8 +1185,8 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
       throw std::runtime_error("HCU CT requires a positive, tile-derived launch grid");
     }
   }
-  if (key.kind == KernelKind::DirectDftCubeTransposed ||
-      key.kind == KernelKind::DirectDftCube2DRow || key.kind == KernelKind::DirectDftCube2DCol) {
+  if (key.kind == KernelKind::DirectDftCubeTransposed || key.kind == KernelKind::DirectDftCube2DRow ||
+      key.kind == KernelKind::DirectDftCube2DCol) {
     kernel->grid_y_override = json_int_field(artifact_json, "grid_y_override");
   }
   if (key.kind == KernelKind::StockhamStage) {
@@ -1226,9 +1208,9 @@ std::shared_ptr<JitKernel> TritonCompiler::compile_kernel(const KernelKey &key) 
       key.kind == KernelKind::CompactToHermitianFull || key.kind == KernelKind::ComplexToReal) {
     kernel->rows_per_block = json_int_field(artifact_json, "rows_per_block");
     kernel->grid_x_override = json_int_field(artifact_json, "grid_x_override");
-    if (key.kind==KernelKind::R2CPackedPostprocess || key.kind==KernelKind::C2RPackedPreprocess) {
-      kernel->column_block=json_int_field(artifact_json,"block");
-      if (kernel->column_block<=0) throw std::runtime_error("invalid packed-real column block");
+    if (key.kind == KernelKind::R2CPackedPostprocess || key.kind == KernelKind::C2RPackedPreprocess) {
+      kernel->column_block = json_int_field(artifact_json, "block");
+      if (kernel->column_block <= 0) throw std::runtime_error("invalid packed-real column block");
     }
   }
   if (key.kind == KernelKind::FourStepRow || key.kind == KernelKind::FourStepRowStrided ||

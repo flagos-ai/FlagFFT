@@ -12,22 +12,30 @@ def ieee_matmul(reduction, rows, columns, lhs, rhs, *, index="k", result="y"):
     so dot/add combining cannot turn the partials back into one long reduction.
     """
     if reduction <= 256:
-        return (f"    {index}=tl.arange(0,{reduction})\n"
-                f"    _lhs=tl.load({lhs})\n"
-                f"    _rhs=tl.load({rhs})\n"
-                f'    {result}=tl.dot(_lhs,_rhs,input_precision="ieee")\n')
+        return (
+            f"    {index}=tl.arange(0,{reduction})\n"
+            f"    _lhs=tl.load({lhs})\n"
+            f"    _rhs=tl.load({rhs})\n"
+            f'    {result}=tl.dot(_lhs,_rhs,input_precision="ieee")\n'
+        )
     code = ""
     for offset in range(0, reduction, 256):
-        code += (f"    {index}=tl.arange(0,256)+{offset}\n"
-                 f"    _lhs=tl.load({lhs})\n"
-                 f"    _rhs=tl.load({rhs})\n"
-                 '    _partial=tl.dot(_lhs,_rhs,input_precision="ieee")\n')
+        code += (
+            f"    {index}=tl.arange(0,256)+{offset}\n"
+            f"    _lhs=tl.load({lhs})\n"
+            f"    _rhs=tl.load({rhs})\n"
+            '    _partial=tl.dot(_lhs,_rhs,input_precision="ieee")\n'
+        )
         if offset == 0:
-            code += (f"    {result}=_partial\n"
-                     f"    _error=tl.full(({rows},{columns}),0.,tl.float32)\n")
+            code += (
+                f"    {result}=_partial\n"
+                f"    _error=tl.full(({rows},{columns}),0.,tl.float32)\n"
+            )
         else:
-            code += (f"    _rounded={result}+_partial\n"
-                     f"    _virtual=_rounded-{result}\n"
-                     f"    _error=_error+(({result}-(_rounded-_virtual))+(_partial-_virtual))\n"
-                     f"    {result}=_rounded\n")
+            code += (
+                f"    _rounded={result}+_partial\n"
+                f"    _virtual=_rounded-{result}\n"
+                f"    _error=_error+(({result}-(_rounded-_virtual))+(_partial-_virtual))\n"
+                f"    {result}=_rounded\n"
+            )
     return code + f"    {result}={result}+_error\n"
