@@ -1475,7 +1475,10 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     for length, count, layout in ((n1, n2, "fourstep_row"),
                                                   (n2, n1, "fourstep_col"))
                 ]
-                kernels = [generate_kernel(spec, select_config(caps, spec), caps) for spec in axes]
+                kernels = [
+                    generate_kernel(spec, select_config(caps, spec, overrides={"inner_pack": 4}), caps)
+                    for spec in axes
+                ]
                 if dtype == "complex128":
                     TestV2ArchitectureGates()._check_phase_products(kernels[0])
                 for inplace in (False, True):

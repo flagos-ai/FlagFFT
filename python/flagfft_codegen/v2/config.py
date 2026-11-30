@@ -469,6 +469,37 @@ def _choose_batch_pack(
     return pack
 
 
+def _select_fourstep_config(
+    caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
+) -> OptimizationConfig:
+    col = spec.io_layout == "fourstep_col"
+    other = spec.n1 if col else spec.n2
+    # Fill the device before packing adjacent transforms. A column FFT has
+    # contiguous loads and uses a smaller pack to balance the transposed stores.
+    max_pack = min(4 if col else 8, next_power_of_two(other))
+    pack = _choose_batch_pack(
+        caps, spec, max_elements_per_block=32768 // spec.complex_bytes, max_pack=max_pack,
+    )
+    warps = cfg.num_warps
+    work = cfg.block_size
+    if cfg.algorithm == "coop_smem":
+        factors = cooperative_radices(spec.length)
+        per_transform = cooperative_smem_bytes(spec, 1, len(factors), cfg.smem_buffers)
+        while pack > 1 and pack * per_transform * 2 > caps.max_shared_memory_bytes:
+            pack //= 2
+        work = max(next_power_of_two(spec.length // r) for r in factors) * pack
+        warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
+    elif cfg.algorithm == "wave_dif":
+        warps = _clamp_warps(caps, pack)
+    elif cfg.algorithm == "thread_local":
+        work = pack
+    else:
+        tile_bytes = 2 * work * spec.complex_bytes * pack
+        wave_registers = caps.warp_size * caps.register_file_bytes_per_thread
+        warps = _clamp_warps(caps, max(warps, math.ceil(tile_bytes / wave_registers)))
+    return replace(cfg, batch_pack=1, inner_pack=pack, num_warps=warps, block_size=work)
+
+
 def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
@@ -489,31 +520,18 @@ def select_config(
 
     cfg = replace(cfg, io_layout=spec.io_layout, real_boundary=spec.real_boundary)
     if spec.io_layout != "contiguous":
-        # Neighboring transforms share a CTA. Their pack is independent of the
-        # number of actual batches in the launch.
-        axis_contiguous = spec.io_layout == "fourstep_col"
-        other = spec.n1 if axis_contiguous else spec.n2
-        footprint = cfg.block_size * spec.complex_bytes
-        pack = min(8 if not axis_contiguous else 4, next_power_of_two(other))
-        while pack > 1 and pack * footprint > 32768:
-            pack //= 2
-        if cfg.algorithm == "thread_local":
-            pack = min(cfg.batch_pack, next_power_of_two(other))
-        if cfg.algorithm == "coop_smem":
-            factors = cooperative_radices(spec.length)
-            while pack > 1 and cooperative_smem_bytes(
-                spec, pack, len(factors), cfg.smem_buffers
-            ) > caps.max_shared_memory_bytes:
-                pack //= 2
-        cfg = replace(cfg, batch_pack=1, inner_pack=pack)
+        cfg = _select_fourstep_config(caps, spec, cfg)
     if spec.real_boundary == "packed_r2c":
         if cfg.algorithm == "wave_dif":
             cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)
-        if cfg.algorithm == "coop_smem" and cooperative_smem_bytes(
-            spec, cfg.batch_pack, len(cooperative_radices(spec.length)) + 1, cfg.smem_buffers
-        ) > caps.max_shared_memory_bytes:
-            cfg = replace(cfg, algorithm="dif_register", exchange="register_permute",
-                          twiddle_mode="table")
+        if cfg.algorithm == "coop_smem":
+            stages = len(cooperative_radices(spec.length)) + 1
+            if cooperative_smem_bytes(spec, cfg.batch_pack, stages, cfg.smem_buffers) > caps.max_shared_memory_bytes:
+                cfg = replace(cfg, smem_buffers=1)
+            while cooperative_smem_bytes(spec, cfg.batch_pack, stages, 1) > caps.max_shared_memory_bytes:
+                if cfg.batch_pack == 1:
+                    raise ValueError("packed real pairing exceeds the shared-memory budget")
+                cfg = replace(cfg, batch_pack=cfg.batch_pack // 2)
     if mode != "fallback" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}

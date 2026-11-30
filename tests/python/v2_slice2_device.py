@@ -191,6 +191,24 @@ def verify(lib, case, inplace, *, cross=False, signal="random"):
         plan.close()
 
 
+def verify_strict_rejection(lib):
+    def plan_status(n, api):
+        handle = ct.c_void_p()
+        result = lib.flagfftPlan1d(ct.byref(handle), n, API_TYPES[api], 1)
+        if handle:
+            lib.flagfftDestroy(handle)
+        return result
+
+    miss = plan_status(31, "r2c")
+    os.environ["FLAGFFT_V2_OPT_NUM_WARPS"] = "3"
+    try:
+        failure = plan_status(16384, "c2c")
+    finally:
+        del os.environ["FLAGFFT_V2_OPT_NUM_WARPS"]
+    print(json.dumps(dict(strict_miss=miss, strict_compile_failure=failure)), flush=True)
+    return miss == failure == 14
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("library", type=Path)
@@ -246,6 +264,8 @@ def main():
                        passed=False)
         print(json.dumps(row), flush=True)
         ok &= row["passed"]
+    if args.phase == "smoke":
+        ok &= verify_strict_rejection(lib)
     return int(not ok)
 
 

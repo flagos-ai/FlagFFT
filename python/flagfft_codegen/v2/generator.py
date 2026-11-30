@@ -1134,6 +1134,8 @@ def _emit_coop_smem_leaf(
         if cfg.swizzle_smem:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
+        if cfg.io_layout == "fourstep_row":
+            return f"({index}) * {pack} + slot"
         return f"slot * {pitch} + {index}"
 
     span = 1
@@ -1822,10 +1824,14 @@ def generate_kernel(
     header = emit_module_header(cfg, radices)
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
-    signature = ",".join(arg_signature(p, spec) for p in params)
-    if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
-        # Odd complex64 batch strides can produce an 8-byte-aligned chunk base.
-        signature = signature.replace("*fp32:16", "*fp32:8")
+    unaligned_chunk = spec.dtype == "complex64" and (
+        cfg.real_boundary != "none"
+        or (cfg.io_layout != "contiguous" and spec.n1 * spec.n2 % 2 != 0)
+    )
+    signature = ",".join(
+        "*fp32" if unaligned_chunk and p in ("in_ptr", "out_ptr") else arg_signature(p, spec)
+        for p in params
+    )
     requires_root_table = "roots_ptr" in params
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
 

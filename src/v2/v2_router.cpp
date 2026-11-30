@@ -227,7 +227,8 @@ std::string build_device_json(const std::string &device_arch) {
 V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    const std::string &device_arch,
                                    V2Mode mode) {
-  const std::string mode_str = mode == V2Mode::Fallback ? "fallback" : "auto";
+  const std::string mode_str =
+      mode == V2Mode::Fallback || mode == V2Mode::Slice2 ? v2_mode_name(mode) : "auto";
   const std::string device_json = build_device_json(device_arch);
   const std::string spec_str = spec_json.dump();
   const std::string cache_key =
@@ -581,6 +582,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2FusedFourStep(n=" << n1_ * n2_ << "=" << n1_ << "x" << n2_
+        << ", input=j1*n2+j2, scratch=k1*n2+j2, output=k2*n1+k1"
         << ", row=[" << row_.describe() << "], col=[" << col_.describe() << "]"
         << ", batch_chunk=" << chunk_
         << ", workspace_bytes=" << chunk_ * n1_ * n2_ * elem_bytes_
