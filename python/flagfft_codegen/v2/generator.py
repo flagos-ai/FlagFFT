@@ -1166,7 +1166,8 @@ def _emit_coop_smem_leaf(
     params = _leaf_parameters(spec, cfg, use_table)
 
     pitch = next_power_of_two(n)
-    unpack = cfg.real_boundary == "packed_r2c"
+    pair_in_wave = cfg.real_pair_exchange == "wave"
+    unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     io = _LeafIO(spec, cfg, lines)
@@ -1242,13 +1243,28 @@ def _emit_coop_smem_leaf(
             "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
         ))
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
+        if pair_in_wave and last:
+            # For a nonzero residue j, -(j + d*span) has residue span-j
+            # and quotient radix-1-d. At j=0 the partner stays in this lane.
+            lines.append(f"    peer_lane = slot * {lanes} + ({span} - j) % {span}")
         for d in range(radix):
             index = f"dst + {d * span}"
             if pfa and last:
                 residue = f"frequency + {d * stride_b % n}"
                 index = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if last and not unpack:
-                io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch")
+                peer = None
+                if pair_in_wave:
+                    mirrored = radix - 1 - d
+                    same_lane = (-d) % radix
+                    for c in "ri":
+                        lines.append(
+                            f"    peer_{c} = tl.where(j == 0, {c}{same_lane}, "
+                            f"tl.gather({c}{mirrored}, peer_lane, axis=0))"
+                        )
+                    peer = ("peer_r", "peer_i")
+                io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch",
+                         peer=peer, may_store_dc=(d == 0))
             else:
                 dst_index = shared_index(index, span, radix)
                 for component in ("r", "i"):

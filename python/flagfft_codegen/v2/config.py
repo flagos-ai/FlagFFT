@@ -43,7 +43,7 @@ def _composite_codelet_axes(radix: int) -> tuple[int, int] | None:
 
 
 COMPOSITE_CODELET_AXES = {
-    radix: axes for radix in range(17, 33)
+    radix: axes for radix in range(2, 33)
     if radix not in SUPPORTED_CODELET_RADICES and (axes := _composite_codelet_axes(radix))
 }
 COOPERATIVE_CODELET_RADICES = tuple(sorted((*SUPPORTED_CODELET_RADICES, *COMPOSITE_CODELET_AXES)))
@@ -132,7 +132,7 @@ def cooperative_radices(length: int, radix_limit: int = 19, *, fused: bool = Fal
         return (1 << (per_stage + 1),) * extra + (1 << per_stage,) * (stages - extra)
 
     candidates = []
-    for radix in COOPERATIVE_CODELET_RADICES:
+    for radix in COOPERATIVE_CODELET_RADICES if fused else SUPPORTED_CODELET_RADICES:
         if radix > radix_limit or length % radix:
             continue
         remainder = length // radix
@@ -242,6 +242,7 @@ class OptimizationConfig:
     inner_pack: int = 1
     smem_buffers: int = 2
     swizzle_smem: bool = False
+    real_pair_exchange: Literal["smem", "wave"] = "smem"
 
     def uses_real_roots(self, spec: TransformSpec) -> bool:
         return self.real_boundary != "none" and self.algorithm != "thread_local" and (
@@ -412,6 +413,13 @@ def validate_config(
 
     if cfg.twiddle_mode == "table_recurrence" and (spec.kind != "leaf_c2c" or cfg.algorithm != "coop_smem"):
         raise ValueError("table_recurrence twiddles require a coop_smem leaf")
+    if cfg.real_pair_exchange not in ("smem", "wave"):
+        raise ValueError(f"invalid real pair exchange: {cfg.real_pair_exchange}")
+    if cfg.real_pair_exchange == "wave" and (
+        cfg.algorithm != "coop_smem" or cfg.real_boundary != "packed_r2c"
+        or not caps.supports_wave_gather or not is_power_of_two(spec.length)
+    ):
+        raise ValueError("wave pairing requires power-of-two cooperative real output and wave gather")
     if cfg.exchange == "tle_smem" and (spec.kind != "leaf_c2c" or cfg.algorithm != "coop_smem"):
         raise ValueError("tle_smem exchange requires a coop_smem leaf")
     if spec.kind == "leaf_c2c":
@@ -437,7 +445,10 @@ def validate_config(
                 raise ValueError("coop_smem requires one or two shared-memory buffers")
             if cfg.swizzle_smem and (not caps.supports_smem_swizzle or not is_power_of_two(spec.length)):
                 raise ValueError("shared-memory swizzling requires support and a power-of-two length")
-            if cooperative_smem_bytes(spec, cfg.leaf_pack, len(factors) + (cfg.real_boundary == "packed_r2c"), cfg.smem_buffers) > caps.max_shared_memory_bytes:
+            if cfg.real_pair_exchange == "wave" and spec.length // factors[-1] > caps.warp_size:
+                raise ValueError("real partners must fit in one wave")
+            unpack = cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem"
+            if cooperative_smem_bytes(spec, cfg.leaf_pack, len(factors) + unpack, cfg.smem_buffers) > caps.max_shared_memory_bytes:
                 raise ValueError("coop_smem buffers exceed the device shared-memory budget")
         elif cfg.algorithm == "wave_dif":
             if not caps.is_simt or not caps.supports_wave_gather:

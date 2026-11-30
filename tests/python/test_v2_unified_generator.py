@@ -1513,17 +1513,19 @@ class TestV2Slice2Numerical(unittest.TestCase):
         n = 1024
         spec = TransformSpec("leaf_c2c", n // 2, "forward", "complex128",
                              real_boundary="packed_r2c")
-        cfg = select_config(caps, spec)
-        self.assertEqual((cfg.algorithm, cfg.smem_buffers), ("coop_smem", 1))
-        kernel = generate_kernel(spec, cfg, caps)
-        self.assertNotIn("tl.gather(", kernel.source)
         values = [complex(math.sin(0.017 * j) + 0.3 * math.cos(0.038 * j)) for j in range(n)]
         expected = _naive_dft_1d(values, "forward")[:n // 2 + 1]
-        in_place = [z.real for z in values] + [0.0, 0.0]
-        self._launch(kernel, spec, in_place, in_place, (1, 1, 1), 1, n + 2, n // 2 + 1)
-        self.assertLess(_max_rel_error(
-            _unpack_complex_flat(in_place, 1, n // 2 + 1, n // 2 + 1), [expected]
-        ), 2e-12)
+        for exchange in ("smem", "wave"):
+            with self.subTest(exchange=exchange):
+                cfg = select_config(caps, spec, overrides={"real_pair_exchange": exchange})
+                self.assertEqual((cfg.algorithm, cfg.smem_buffers), ("coop_smem", 1))
+                kernel = generate_kernel(spec, cfg, caps)
+                self.assertEqual("tl.gather(" in kernel.source, exchange == "wave")
+                in_place = [z.real for z in values] + [0.0, 0.0]
+                self._launch(kernel, spec, in_place, in_place, (1, 1, 1), 1, n + 2, n // 2 + 1)
+                self.assertLess(_max_rel_error(
+                    _unpack_complex_flat(in_place, 1, n // 2 + 1, n // 2 + 1), [expected]
+                ), 2e-12)
 
     def test_packed_real_independent_oracles_and_padded_inplace(self):
         batch = 3

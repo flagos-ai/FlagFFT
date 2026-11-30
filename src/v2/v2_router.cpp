@@ -221,6 +221,7 @@ std::string env_overrides_fingerprint() {
       "FLAGFFT_V2_OPT_IO_MODE",
       "FLAGFFT_V2_OPT_TWIDDLE_MODE",
       "FLAGFFT_V2_OPT_FOURSTEP_TWIDDLE",
+      "FLAGFFT_V2_OPT_REAL_PAIR_EXCHANGE",
       "FLAGFFT_V2_OPT_BATCH_PACK",
       "FLAGFFT_V2_OPT_INNER_PACK",
       "FLAGFFT_V2_OPT_SMEM_BUFFERS",
@@ -342,8 +343,11 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
   result.requires_fourstep_twiddles = std::find(args.begin(), args.end(), "twiddle_ptr") != args.end();
   result.fourstep_twiddle_group_size = meta.at("fourstep_twiddle_group_size").get<int64_t>();
-  if (result.requires_fourstep_twiddles) {
+  if (cfg.at("io_layout") == "fourstep_row") {
     summary << ",fourstep_twiddle=" << cfg.at("fourstep_twiddle").get<std::string>();
+  }
+  if (cfg.at("real_boundary") == "packed_r2c" && cfg.at("algorithm") == "coop_smem") {
+    summary << ",real_pair_exchange=" << cfg.at("real_pair_exchange").get<std::string>();
   }
   result.config_summary = summary.str();
 
