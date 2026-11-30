@@ -1660,6 +1660,14 @@ class TestV2Slice2Numerical(unittest.TestCase):
         got = _unpack_complex_flat(data, batch, n // 2 + 1, n // 2 + 1)
         self.assertLess(_max_rel_error(got, expected), 2e-12)
 
+    def test_sparse_packed_real_uses_one_wave_per_transform(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, multiprocessor_count=80)
+        spec = TransformSpec("leaf_c2c", 91, real_boundary="packed_r2c", batch_hint=53)
+        cfg = select_config(caps, spec)
+        self.assertEqual((cfg.algorithm, cfg.batch_pack, cfg.num_warps), ("coop_smem", 1, 1))
+        dense = select_config(caps, dataclasses.replace(spec, batch_hint=640))
+        self.assertGreater(dense.batch_pack, 1)
+
     def test_long_real_forward_reuses_cta_exchange(self):
         caps = HardwareCapabilities(supports_tle_smem=True, supports_smem_swizzle=True)
         n = 1024

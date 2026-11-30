@@ -631,6 +631,12 @@ def _select_fused_cooperative(
         grid_pack = max(1, spec.batch_hint // max(1, caps.multiprocessor_count // 2))
         wanted = min(max_pack, grid_pack)
         pack = 1 << (wanted.bit_length() - 1)
+    elif (spec.real_boundary == "packed_r2c" and caps.warp_size >= 64
+          and spec.batch_hint < caps.multiprocessor_count
+          and len(factors) == 2 and lanes <= caps.warp_size // 4):
+        # Each short transform can occupy its own wave. Independent CTAs
+        # distribute the final spectrum exchange across the sparse grid.
+        pack = 1
     else:
         pack = _choose_batch_pack(
             caps, spec, max_elements_per_block=max_pack * spec.length, max_pack=max_pack,
