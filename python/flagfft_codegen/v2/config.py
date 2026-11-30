@@ -111,11 +111,17 @@ def factorize_radices(length: int) -> tuple[int, ...]:
     return tuple(factors)
 
 
+def cooperative_register_budget(caps: HardwareCapabilities, spec: TransformSpec) -> int:
+    if spec.cooperative_register_budget:
+        return min(caps.register_file_bytes_per_thread, spec.cooperative_register_budget)
+    return caps.register_file_bytes_per_thread
+
+
 def cooperative_radix_limit(caps: HardwareCapabilities, spec: TransformSpec) -> int:
     # The capability reports an occupancy budget. A single butterfly may
     # use a larger live tile because composite groups are consumed in phases.
     if spec.io_layout != "contiguous" or spec.real_boundary != "none":
-        return min(32, max(2, 4 * caps.register_file_bytes_per_thread // spec.complex_bytes))
+        return min(32, max(2, 4 * cooperative_register_budget(caps, spec) // spec.complex_bytes))
     return 19
 
 
@@ -194,7 +200,7 @@ def choose_ct2d_split(length: int) -> tuple[int, int] | None:
 
 
 IoLayout = Literal["contiguous", "fourstep_row", "fourstep_col"]
-RealBoundary = Literal["none", "packed_r2c", "packed_c2r"]
+RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct"]
 
 
 @dataclass(frozen=True)
@@ -215,6 +221,8 @@ class TransformSpec:
     conv_length: int = 0
     apply_twiddle: bool = False
     batch_hint: int = 1
+    single_outer_batch: bool = False
+    cooperative_register_budget: int = 0
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
 
@@ -225,6 +233,12 @@ class TransformSpec:
             raise ValueError(f"invalid dtype: {self.dtype}")
         if self.length <= 0:
             raise ValueError(f"invalid length: {self.length}")
+        if self.single_outer_batch and (
+            self.io_layout == "contiguous" or not 0 < 2 * self.n1 * self.n2 < (1 << 31)
+        ):
+            raise ValueError("single outer batch requires a bounded FourStep tile")
+        if self.cooperative_register_budget < 0:
+            raise ValueError("the cooperative register budget must be nonnegative")
         if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
             raise ValueError(f"invalid 3D permutation: {self.perm!r}")
 
@@ -250,6 +264,8 @@ class OptimizationConfig:
     io_mode: IoMode = "scalar"
     twiddle_mode: TwiddleMode = "compute"
     fourstep_twiddle: FourStepTwiddle = "compute"
+    reuse_fourstep_table: bool = False
+    reverse_fourstep_axis: Literal["none", "row", "column", "both"] = "none"
     batch_pack: int = 1
     block_size: int = 128
     tile_size: int = 16
@@ -266,7 +282,7 @@ class OptimizationConfig:
     real_pair_exchange: Literal["smem", "wave"] = "smem"
 
     def uses_real_roots(self, spec: TransformSpec) -> bool:
-        return self.real_boundary != "none" and self.algorithm != "thread_local" and (
+        return self.real_boundary in ("packed_r2c", "packed_c2r") and self.algorithm != "thread_local" and (
             spec.dtype == "complex128" or self.twiddle_mode in ("table", "table_recurrence")
         )
 
@@ -383,7 +399,7 @@ def validate_config(
         raise ValueError("complex128 requested on hardware without FP64 support")
     if cfg.io_layout not in ("contiguous", "fourstep_row", "fourstep_col"):
         raise ValueError(f"invalid IO layout: {cfg.io_layout}")
-    if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r"):
+    if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r", "packed_r2c_direct"):
         raise ValueError(f"invalid real boundary: {cfg.real_boundary}")
     if not is_power_of_two(cfg.inner_pack):
         raise ValueError(f"inner_pack must be a positive power of two, got {cfg.inner_pack}")
@@ -395,8 +411,10 @@ def validate_config(
             raise ValueError("FourStep leaves pack inner transforms and require complex IO")
     elif cfg.inner_pack != 1:
         raise ValueError("inner packing requires a FourStep axis")
+    if cfg.real_boundary == "packed_r2c_direct" and spec.length % 2:
+        raise ValueError("full-length real input requires an even transform")
     if cfg.real_boundary != "none":
-        direction = "forward" if cfg.real_boundary == "packed_r2c" else "inverse"
+        direction = "inverse" if cfg.real_boundary == "packed_c2r" else "forward"
         if spec.kind != "leaf_c2c" or spec.direction != direction:
             raise ValueError("packed real boundary requires a leaf with matching direction")
     if cfg.algorithm == "direct" and (cfg.io_layout != "contiguous" or cfg.real_boundary != "none"):
@@ -424,6 +442,8 @@ def validate_config(
         raise ValueError(f"invalid twiddle mode: {cfg.twiddle_mode}")
     if cfg.fourstep_twiddle not in ("compute", "fast_trig", "recurrence", "table"):
         raise ValueError(f"invalid FourStep twiddle mode: {cfg.fourstep_twiddle}")
+    if cfg.reverse_fourstep_axis not in ("none", "row", "column", "both"):
+        raise ValueError(f"invalid FourStep radix order: {cfg.reverse_fourstep_axis}")
     if cfg.fourstep_twiddle != "compute" and cfg.io_layout == "contiguous":
         raise ValueError("FourStep twiddles require a FourStep layout")
     if "fast_trig" in (cfg.twiddle_mode, cfg.fourstep_twiddle):
@@ -432,8 +452,10 @@ def validate_config(
         if not caps.supports_fast_trig:
             raise ValueError("fast_trig requested on hardware without fast_trig support")
 
-    if cfg.twiddle_mode == "table_recurrence" and (spec.kind != "leaf_c2c" or cfg.algorithm != "coop_smem"):
-        raise ValueError("table_recurrence twiddles require a coop_smem leaf")
+    if cfg.twiddle_mode == "table_recurrence" and (
+        spec.kind != "leaf_c2c" or cfg.algorithm not in ("coop_smem", "dif_register")
+    ):
+        raise ValueError("table_recurrence twiddles require a cooperative or DIF leaf")
     if cfg.real_pair_exchange not in ("smem", "wave"):
         raise ValueError(f"invalid real pair exchange: {cfg.real_pair_exchange}")
     if cfg.real_pair_exchange == "wave" and (
@@ -464,8 +486,11 @@ def validate_config(
                 raise ValueError("unsupported coop_smem twiddle mode")
             if cfg.smem_buffers not in (1, 2):
                 raise ValueError("coop_smem requires one or two shared-memory buffers")
-            if cfg.swizzle_smem and (not caps.supports_smem_swizzle or not is_power_of_two(spec.length)):
-                raise ValueError("shared-memory swizzling requires support and a power-of-two length")
+            swizzle_layout = is_power_of_two(spec.length) or (
+                cfg.io_layout == "fourstep_row" and len(factors) == 2
+            )
+            if cfg.swizzle_smem and not (caps.supports_smem_swizzle and swizzle_layout):
+                raise ValueError("shared-memory swizzling requires a supported cooperative layout")
             if cfg.real_pair_exchange == "wave" and spec.length // factors[-1] > caps.warp_size:
                 raise ValueError("real partners must fit in one wave")
             unpack = cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem"
@@ -575,18 +600,29 @@ def _select_fused_cooperative(
     if smem_per_fft > caps.max_shared_memory_bytes:
         return cfg
     wide_tile = fourstep and lanes > 128
-    target_threads = min(256 if wide_tile else 128, caps.max_threads_per_block)
+    dense_power2 = (
+        fourstep and spec.dtype == "complex64" and cfg.io_mode == "packed_u64"
+        and caps.warp_size >= 64 and is_power_of_two(spec.length)
+        and len(factors) == 2 and min(factors) >= caps.warp_size // 4
+        and spec.batch_hint >= 8 * caps.multiprocessor_count
+        and 8 * smem_per_fft <= caps.max_shared_memory_bytes
+    )
+    # A populated grid can cover a full cache line of interleaved complex
+    # values per row even when the wider exchange admits one CTA per core.
+    target_threads = min(256 if wide_tile or dense_power2 else 128, caps.max_threads_per_block)
+    resident_ctas = 1 if dense_power2 else 2
     live_bytes = max(factors) * spec.complex_bytes
-    lane_capacity = max(1, caps.register_file_bytes_per_thread // live_bytes)
+    register_budget = cooperative_register_budget(caps, spec)
+    lane_capacity = max(1, register_budget // live_bytes)
     register_pack = target_threads * lane_capacity // lanes
     if wide_tile:
         # Different stages own the largest radix and the widest lane tile.
         # Bound each stage's live elements together for wide exchanges.
         tile_bytes = max(next_power_of_two(spec.length // r) * r for r in factors) * spec.complex_bytes
-        register_pack = 2 * target_threads * caps.register_file_bytes_per_thread // tile_bytes
+        register_pack = 2 * target_threads * register_budget // tile_bytes
     max_pack = min(
         8 if fourstep else 4,
-        max(1, caps.max_shared_memory_bytes // (2 * smem_per_fft)),
+        max(1, caps.max_shared_memory_bytes // (resident_ctas * smem_per_fft)),
         max(1, register_pack),
     )
     if fourstep:
@@ -611,16 +647,32 @@ def _select_fused_cooperative(
         cfg, algorithm="coop_smem", exchange="tle_smem", twiddle_mode="table_recurrence",
         batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
         block_size=work, smem_buffers=1, num_warps=_clamp_warps(caps, wanted_warps),
-        swizzle_smem=is_power_of_two(spec.length) and caps.supports_smem_swizzle,
+        swizzle_smem=caps.supports_smem_swizzle and (
+            is_power_of_two(spec.length)
+            or (spec.io_layout == "fourstep_row" and spec.dtype == "complex128"
+                and caps.warp_size <= 32 and len(factors) == 2)
+        ),
         wave_radix=0, reorder_output_in_wave=False,
     )
+
+
+def _is_odd_prime(radix: int) -> bool:
+    return radix > 2 and all(radix % d for d in range(2, math.isqrt(radix) + 1))
 
 
 def _select_fourstep_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
     other = spec.n1 if spec.io_layout == "fourstep_col" else spec.n2
-    if cfg.algorithm != "thread_local":
+    sparse_wave = (
+        cfg.algorithm == "wave_dif" and cfg.wave_radix <= 2
+        and spec.batch_hint <= other and other >= caps.multiprocessor_count
+    )
+    if sparse_wave:
+        # A grid with one transform per wave spans the device at low batch.
+        # This skips a CTA exchange when each lane holds at most two values.
+        cfg = replace(cfg, batch_pack=1, num_warps=1)
+    elif cfg.algorithm != "thread_local":
         cfg = _select_fused_cooperative(caps, spec, cfg)
         if cfg.algorithm == "wave_dif":
             # Adjacent lanes in the transform axis incur strided IO.
@@ -640,7 +692,37 @@ def _select_fourstep_config(
             twiddle = "table"
         else:
             twiddle = "recurrence"
-    return replace(cfg, fourstep_twiddle=twiddle)
+    if caps.warp_size >= 64:
+        reuse_table = (
+            spec.io_layout == "fourstep_row" and cfg.algorithm == "coop_smem"
+            and spec.dtype == "complex128" and spec.single_outer_batch
+            and (is_power_of_two(spec.length) or spec.cooperative_register_budget > 0)
+            and twiddle == "table"
+        )
+        return replace(cfg, fourstep_twiddle=twiddle, reuse_fourstep_table=reuse_table)
+
+    if (cfg.algorithm != "coop_smem" or spec.dtype != "complex128"
+            or is_power_of_two(spec.length)):
+        return replace(cfg, fourstep_twiddle=twiddle)
+
+    factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+    if len(factors) != 2:
+        return replace(cfg, fourstep_twiddle=twiddle)
+
+    # On a narrow wave the mixed radix exchanged by each lane determines
+    # which lane strides alias shared-memory banks. The row also reuses
+    # phases within each register butterfly when its CRT residues are independent.
+    a, b = factors
+    reverse_axis = "none"
+    reuse_table = cooperative_pfa_active(factors, cfg) and twiddle == "table"
+    if spec.single_outer_batch:
+        bank_elements = 256 // spec.complex_bytes
+        if spec.io_layout == "fourstep_row" and _is_odd_prime(a) and _is_odd_prime(b):
+            reverse_axis = "row"
+        elif spec.io_layout == "fourstep_col" and math.gcd(a, bank_elements) > math.gcd(b, bank_elements):
+            reverse_axis = "column"
+    return replace(cfg, fourstep_twiddle=twiddle, reuse_fourstep_table=reuse_table,
+                   reverse_fourstep_axis=reverse_axis)
 
 
 def _select_packed_real_config(
@@ -651,9 +733,16 @@ def _select_packed_real_config(
     if caps.is_simt and is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size:
         # Distribute the boundary loads and stores across a full register
         # tile. Large thread-local butterflies leave these edges serialized.
+        wide_wave = caps.warp_size >= 64
+        fit_one_wave = (
+            wide_wave and spec.length <= 8 * caps.warp_size
+            and spec.length * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
+        )
+        warps = 1 if fit_one_wave else max(cfg.num_warps, 128 // caps.warp_size)
         return replace(
-            cfg, algorithm="dif_register", exchange="register_permute", twiddle_mode="table",
-            block_size=spec.length, num_warps=_clamp_warps(caps, max(cfg.num_warps, 128 // caps.warp_size)),
+            cfg, algorithm="dif_register", exchange="register_permute",
+            twiddle_mode="table_recurrence" if wide_wave else "table",
+            block_size=spec.length, num_warps=_clamp_warps(caps, warps),
             swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
         )
     if cfg.algorithm == "coop_smem":
@@ -661,8 +750,16 @@ def _select_packed_real_config(
         if split is not None and math.gcd(*split) == 1:
             tile = math.prod(next_power_of_two(axis) for axis in split)
             if tile <= 4 * caps.warp_size:
-                return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
-                               twiddle_mode="table", block_size=tile)
+                sparse_wide_grid = (
+                    caps.warp_size >= 64 and spec.dtype == "complex128"
+                    and spec.batch_hint < 2 * caps.multiprocessor_count
+                )
+                return replace(
+                    cfg, algorithm="ct2d_register", exchange="register_permute",
+                    twiddle_mode="table", block_size=tile,
+                    batch_pack=1 if sparse_wide_grid else cfg.batch_pack,
+                    num_warps=1 if sparse_wide_grid else cfg.num_warps,
+                )
         cfg = _select_fused_cooperative(caps, spec, cfg)
     if cfg.algorithm == "wave_dif" and spec.real_boundary == "packed_r2c":
         cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)

@@ -83,6 +83,8 @@ class GeneratedKernelV2:
     tile_size: int
     requires_root_table: bool
     fourstep_twiddle_group_size: int
+    fourstep_twiddle_stride: int
+    fourstep_twiddle_crt_step: int
     source_digest: str
     config: OptimizationConfig
     pfa_active: bool
@@ -104,6 +106,8 @@ class GeneratedKernelV2:
             "tile_size": self.tile_size,
             "requires_root_table": self.requires_root_table,
             "fourstep_twiddle_group_size": self.fourstep_twiddle_group_size,
+            "fourstep_twiddle_stride": self.fourstep_twiddle_stride,
+            "fourstep_twiddle_crt_step": self.fourstep_twiddle_crt_step,
             "source_digest": self.source_digest,
             "profile_id": self.capabilities_fingerprint,
             "config": self.config.to_dict(),
@@ -189,6 +193,18 @@ def _root_index(spec: TransformSpec, cfg: OptimizationConfig, index: str) -> str
     return f"({index}) * 2" if cfg.uses_real_roots(spec) else index
 
 
+_FOURSTEP_RECURRENCE_INTERVAL = 8
+
+
+def _fourstep_recurrence_stride(
+    spec: TransformSpec, cfg: OptimizationConfig, factors: tuple[int, ...],
+) -> int:
+    if (cfg.algorithm == "coop_smem" and cfg.io_layout == "fourstep_row"
+            and cfg.fourstep_twiddle == "recurrence"):
+        return spec.length // factors[-1]
+    return 0
+
+
 class _LeafIO:
     """Index mapping and real packing at the edges of an existing CTA FFT."""
 
@@ -200,6 +216,15 @@ class _LeafIO:
     def bases(self, row: str = "row") -> list[str]:
         if self.cfg.io_layout == "contiguous":
             return [f"    in_base = {row} * in_dist", f"    out_base = {row} * out_dist"]
+        if self.spec.single_outer_batch:
+            # A plan whose chunk limit is one always sends adjusted pointers
+            # with grid_y equal to one, including on subsequent calls.
+            in_scale = f" * {self.spec.n2}" if self.cfg.io_layout == "fourstep_col" else ""
+            return [
+                f"    {row} = {row}.to(tl.int32)",
+                f"    in_base = {row}{in_scale}",
+                f"    out_base = {row}",
+            ]
         return [
             "    outer = tl.program_id(1).to(tl.int64)",
             f"    in_base = outer * in_dist + {row}" +
@@ -212,6 +237,12 @@ class _LeafIO:
         scale = f" * {spec.n2}" if cfg.io_layout == "fourstep_row" else ""
         idx = f"in_base + ({index}){scale}"
         kwargs = dict(io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask)
+        if cfg.real_boundary == "packed_r2c_direct":
+            lines.extend([
+                f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
+                f"    {i} = tl.zeros((), dtype={spec.real_dtype_str})",
+            ])
+            return
         if cfg.real_boundary == "packed_r2c":
             idx = f"in_base + ({index}) * 2"
             if cfg.io_mode == "packed_u64":
@@ -291,6 +322,7 @@ class _LeafIO:
     def store(
         self, index: str, mask: str, r: str, i: str, tmp: str,
         *, row: str = "row", peer: tuple[str, str] | None = None, may_store_dc: bool = True,
+        phase_prepared: bool = False,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         if cfg.real_boundary == "packed_c2r":
@@ -313,7 +345,8 @@ class _LeafIO:
             ))
 
         if cfg.io_layout == "fourstep_row":
-            self._fourstep_phase(index, row, mask)
+            if not phase_prepared:
+                self._fourstep_phase(index, row, mask)
             lines.append(f"    _fr, _fi = _cmul({r}, {i}, _wr, _wi)")
             r, i = "_fr", "_fi"
         if cfg.real_boundary == "packed_r2c":
@@ -337,6 +370,8 @@ class _LeafIO:
                 store_pair(f"out_base + ({index}) + {spec.length}",
                            f"({mask}) & (({index}) == 0)", "_nyquist", "_zero")
             r, i = "_xr", "_xi"
+        if cfg.real_boundary == "packed_r2c_direct":
+            mask = f"({mask}) & (({index}) < {spec.length // 2 + 1})"
         store_pair(idx, mask, r, i)
 
     def gather_pair(
@@ -537,7 +572,7 @@ def _emit_dif_register_leaf(
     pack = cfg.leaf_pack
     sign = _sign(spec.direction)
     factors = _power2_radix4_factors(n)
-    use_table = cfg.twiddle_mode == "table"
+    use_table = cfg.twiddle_mode in ("table", "table_recurrence")
 
     params = _leaf_parameters(spec, cfg, use_table)
 
@@ -608,18 +643,25 @@ def _emit_dif_register_leaf(
                 )
             if quarter > 1:
                 lines.append(f"    _q = tl.arange(0, {quarter})[None, :]")
-                if cfg.twiddle_mode == "recurrence":
-                    step = _fmt_float(sign * 2.0 * math.pi * groups / n)
-                    lines.extend(
-                        emit_trig(
-                            "    ",
-                            twiddle_mode="compute",
-                            dtype=spec.dtype,
-                            angle_expr=phase_angle("_q", step, spec.dtype),
-                            cos_var="_w1r",
-                            sin_var="_w1i",
+                if cfg.twiddle_mode in ("recurrence", "table_recurrence"):
+                    if use_table:
+                        lines.extend(emit_complex_load(
+                            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
+                            idx_expr=_root_index(spec, cfg, f"_q * {groups}"), mask_expr=None,
+                            r_var="_w1r", i_var="_w1i", pair_var=f"_tw_p_{stage_idx}",
+                        ))
+                    else:
+                        step = _fmt_float(sign * 2.0 * math.pi * groups / n)
+                        lines.extend(
+                            emit_trig(
+                                "    ",
+                                twiddle_mode="compute",
+                                dtype=spec.dtype,
+                                angle_expr=phase_angle("_q", step, spec.dtype),
+                                cos_var="_w1r",
+                                sin_var="_w1i",
+                            )
                         )
-                    )
                     lines.extend(
                         [
                             "    _w2r, _w2i = _cmul(_w1r, _w1i, _w1r, _w1i)",
@@ -1153,11 +1195,19 @@ def _emit_coop_smem_leaf(
         n, cooperative_radix_limit(caps, spec),
         fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
     )
+    if ((cfg.io_layout == "fourstep_row" and cfg.reverse_fourstep_axis in ("row", "both"))
+            or (cfg.io_layout == "fourstep_col" and cfg.reverse_fourstep_axis in ("column", "both"))):
+        factors = factors[::-1]
     pfa = cooperative_pfa_active(factors, cfg)
+    phase_stride = _fourstep_recurrence_stride(spec, cfg, factors)
+    reuse_table = (cfg.reuse_fourstep_table and cfg.io_layout == "fourstep_row"
+                   and cfg.fourstep_twiddle == "table")
     ftag = "x".join(str(r) for r in factors)
     layout = "_b1" if cfg.smem_buffers == 1 else ""
     if cfg.swizzle_smem:
         layout += "_swizzle"
+    if reuse_table:
+        layout += "_reuse"
     name = (
         f"v2_coop_smem_{spec.direction}_n{n}_f{ftag}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}{layout}_{spec.dtype_suffix}"
@@ -1171,6 +1221,7 @@ def _emit_coop_smem_leaf(
     pair_in_wave = cfg.real_pair_exchange == "wave"
     unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
+    transpose_row = cfg.swizzle_smem and not is_power_of_two(n)
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     io = _LeafIO(spec, cfg, lines)
     for buf in range(buffer_count):
@@ -1178,13 +1229,26 @@ def _emit_coop_smem_leaf(
             lines.append(emit_smem_alloc(f"smem_{buf}_{component}", allocation_size, spec.real_dtype_str))
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if cfg.swizzle_smem:
+        if cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if cfg.io_layout == "fourstep_row":
             return f"({index}) * {pack} + slot"
         return f"slot * {pitch} + {index}"
 
+    def transposed_index(column: str, lane: str) -> str:
+        width = n // factors[0]
+        # A cyclic shift preserves the tile extent while avoiding an even
+        # column stride across banks at the reader.
+        if width % 2 == 0:
+            lane = f"(({lane}) + ({column})) % {width}"
+        return f"(({column}) * {width} + ({lane})) * {pack} + slot"
+
+    if spec.single_outer_batch:
+        rows = spec.n2 if cfg.io_layout == "fourstep_row" else spec.n1
+        batch_bound = str(rows)
+    else:
+        batch_bound = "nbatch"
     span = 1
     # CRT coefficients reconstruct natural frequency order after the
     # two independent, coprime DFTs.
@@ -1205,12 +1269,16 @@ def _emit_coop_smem_leaf(
             f"    k = {k}",
             f"    j = k % {span}",
             f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
-            f"    mask = (batch < nbatch) & (k < {m})",
+            f"    mask = (batch < {batch_bound}) & (k < {m})",
         ])
         if first or last:
             lines.extend(io.bases("batch"))
         if pfa and last:
             lines.append(f"    frequency = (k * {stride_a}) % {n}")
+        # Keep only the base root and the current power in large FP64
+        # butterflies. Exact table entries bound the short dependency chains.
+        short_recurrence = (spec.dtype == "complex128" and caps.warp_size >= 64
+                            and cfg.io_layout != "contiguous" and radix >= 16)
         for d in range(radix):
             src = f"k + {d * m}"
             if pfa and first:
@@ -1220,20 +1288,21 @@ def _emit_coop_smem_leaf(
                 io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
             else:
                 prev_radix = factors[stage - 1]
-                src_index = shared_index(src, span // prev_radix, prev_radix)
+                src_index = (transposed_index("k", str(d)) if transpose_row else
+                             shared_index(src, span // prev_radix, prev_radix))
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
             if not pfa and d > 0 and span > 1:
                 if recurrence:
-                    if d == 1:
+                    if d == 1 or (short_recurrence and (d - 1) % 8 == 0):
                         lines.extend(emit_complex_load(
                             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
-                            idx_expr=_root_index(spec, cfg, f"j * {n // (radix * span)}"), mask_expr="mask",
-                            r_var="wr1", i_var="wi1", pair_var="_tw",
+                            idx_expr=_root_index(spec, cfg, f"j * {d * (n // (radix * span))}"),
+                            mask_expr="mask", r_var=f"wr{d}", i_var=f"wi{d}", pair_var="_tw",
                         ))
                     else:
-                        a, b = d // 2, d - d // 2
+                        a, b = (1, d - 1) if short_recurrence else (d // 2, d - d // 2)
                         lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
                     lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, wr{d}, wi{d})")
                 else:
@@ -1249,12 +1318,42 @@ def _emit_coop_smem_leaf(
             # For a nonzero residue j, -(j + d*span) has residue span-j
             # and quotient radix-1-d. At j=0 the partner stays in this lane.
             lines.append(f"    peer_lane = slot * {lanes} + ({span} - j) % {span}")
+        phase_prepared = last and (phase_stride != 0 or reuse_table)
+        if phase_prepared:
+            step_index = (stride_b if pfa else span) * spec.n2 if reuse_table else 0
+            io._load_phase("twiddle_ptr", f"{step_index} + batch", "mask", "_step_r", "_step_i")
+            if pfa:
+                wrap_index = (n - stride_b) * spec.n2 if reuse_table else spec.n2
+                io._load_phase("twiddle_ptr", f"{wrap_index} + batch", "mask", "_wrap_r", "_wrap_i")
+                if reuse_table:
+                    lines.append("    _wrap_i = -_wrap_i")
         for d in range(radix):
             index = f"dst + {d * span}"
             if pfa and last:
                 residue = f"frequency + {d * stride_b % n}"
                 index = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if last and not unpack:
+                if phase_prepared:
+                    interval = _FOURSTEP_RECURRENCE_INTERVAL
+                    if pfa:
+                        lines.append(f"    phase_index = {index}")
+                        index = "phase_index"
+                    if d % interval == 0:
+                        base = 1 + int(pfa) + (d // interval) * phase_stride
+                        anchor = index if reuse_table else f"{base} + j"
+                        io._load_phase("twiddle_ptr", f"({anchor}) * {spec.n2} + batch",
+                                       "mask", "_wr", "_wi")
+                    elif pfa:
+                        lines.extend([
+                            "    phase_wrapped = phase_index < phase_prev",
+                            "    _sr = tl.where(phase_wrapped, _wrap_r, _step_r)",
+                            "    _si = tl.where(phase_wrapped, _wrap_i, _step_i)",
+                            "    _wr, _wi = _cmul(_wr, _wi, _sr, _si)",
+                        ])
+                    else:
+                        lines.append("    _wr, _wi = _cmul(_wr, _wi, _step_r, _step_i)")
+                    if pfa and d + 1 < radix and (d + 1) % interval:
+                        lines.append("    phase_prev = phase_index")
                 peer = None
                 if pair_in_wave:
                     mirrored = radix - 1 - d
@@ -1266,9 +1365,9 @@ def _emit_coop_smem_leaf(
                         )
                     peer = ("peer_r", "peer_i")
                 io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch",
-                         peer=peer, may_store_dc=(d == 0))
+                         peer=peer, may_store_dc=(d == 0), phase_prepared=phase_prepared)
             else:
-                dst_index = shared_index(index, span, radix)
+                dst_index = transposed_index(str(d), "k") if transpose_row else shared_index(index, span, radix)
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                     lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
@@ -1894,7 +1993,8 @@ def generate_kernel(
         raise ValueError(f"unsupported V2 kernel kind: {spec.kind}")
 
     if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
-        fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}"
+        outer_tag = "_one_outer" if spec.single_outer_batch else ""
+        fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}"
         body = body.replace(f"def {kernel_name}(", f"def {fused_name}(", 1)
         kernel_name = fused_name
     header = emit_module_header(cfg, radices)
@@ -1909,6 +2009,11 @@ def generate_kernel(
         for p in params
     )
     requires_root_table = "roots_ptr" in params
+    recurrence_stride = _fourstep_recurrence_stride(spec, cfg, radices)
+    recurrence_crt_step = 0
+    if recurrence_stride and cooperative_pfa_active(radices, cfg):
+        a, b = radices
+        recurrence_crt_step = a * pow(a, -1, b)
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
 
     return GeneratedKernelV2(
@@ -1924,9 +2029,11 @@ def generate_kernel(
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,
         fourstep_twiddle_group_size=(
-            min(spec.n1, FOURSTEP_TWIDDLE_GROUP_SIZE)
+            (_FOURSTEP_RECURRENCE_INTERVAL if recurrence_stride else min(spec.n1, FOURSTEP_TWIDDLE_GROUP_SIZE))
             if "twiddle_ptr" in params and cfg.fourstep_twiddle == "recurrence" else 0
         ),
+        fourstep_twiddle_stride=recurrence_stride,
+        fourstep_twiddle_crt_step=recurrence_crt_step,
         source_digest=source_digest,
         config=cfg,
         pfa_active=cfg.pfa_active(spec, caps),

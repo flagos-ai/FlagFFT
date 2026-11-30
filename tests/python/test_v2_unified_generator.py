@@ -29,6 +29,7 @@ Includes:
 from __future__ import annotations
 
 import ast
+import dataclasses
 import itertools
 import json
 import math
@@ -1055,13 +1056,13 @@ class TestV2Slice1Numerical(unittest.TestCase):
                     self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=3, in_place=(pack == 1))
 
         # FP64 DIF 128 & 256 (same register-tiled radix-4/2 path as 1024/2048)
-        for n in (128, 256):
+        for n, twiddle_mode in itertools.product((128, 256), ("recurrence", "table_recurrence")):
             spec64 = TransformSpec(kind="leaf_c2c", length=n, direction="inverse", dtype="complex128")
             cfg64 = OptimizationConfig(
                 algorithm="dif_register",
                 exchange="register_permute",
                 io_mode="scalar",
-                twiddle_mode="recurrence",
+                twiddle_mode=twiddle_mode,
                 batch_pack=1,
                 block_size=n,
                 num_warps=4,
@@ -1448,6 +1449,34 @@ class TestV2UniversalFallbackPipelines(unittest.TestCase):
 
 
 class TestV2Slice2Numerical(unittest.TestCase):
+    def test_sparse_fourstep_wave_selection(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
+        options = dict(n1=128, n2=192, io_layout="fourstep_row", dtype="complex128")
+        sparse = select_config(caps, TransformSpec("leaf_c2c", 128, batch_hint=192, **options))
+        dense = select_config(caps, TransformSpec("leaf_c2c", 128, batch_hint=384, **options))
+        self.assertEqual((sparse.algorithm, sparse.inner_pack, sparse.num_warps), ("wave_dif", 1, 1))
+        self.assertEqual(dense.algorithm, "coop_smem")
+
+    def test_wide_wave_tiles_respect_shared_and_register_capacity(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True,
+                                    max_shared_memory_bytes=65536)
+        spec = TransformSpec("leaf_c2c", 1024, n1=512, n2=1024, io_layout="fourstep_col",
+                             batch_hint=8192)
+        dense = select_config(caps, spec)
+        constrained = select_config(dataclasses.replace(caps, max_shared_memory_bytes=32768), spec)
+        self.assertEqual((dense.inner_pack, dense.num_warps), (8, 4))
+        self.assertLess(constrained.inner_pack, dense.inner_pack)
+        row = TransformSpec("leaf_c2c", 512, dtype="complex128", n1=512, n2=1024,
+                            io_layout="fourstep_row", batch_hint=1024, single_outer_batch=True)
+        self.assertTrue(select_config(caps, row).reuse_fourstep_table)
+        self.assertFalse(select_config(caps, dataclasses.replace(row, single_outer_batch=False)).reuse_fourstep_table)
+        for length, warps in ((512, 1), (1024, 2)):
+            real = TransformSpec("leaf_c2c", length, dtype="complex128",
+                                 real_boundary="packed_r2c")
+            cfg = select_config(caps, real)
+            self.assertEqual((cfg.algorithm, cfg.twiddle_mode, cfg.num_warps),
+                             ("dif_register", "table_recurrence", warps))
+
     @staticmethod
     def _launch(artifact, spec, src, dst, grid, count, in_dist, out_dist):
         args = [_SimPointer(src), _SimPointer(dst)]
@@ -1457,8 +1486,22 @@ class TestV2Slice2Numerical(unittest.TestCase):
         if "twiddle_ptr" in artifact.arg_names:
             n1, n2 = spec.n1, spec.n2
             group = artifact.fourstep_twiddle_group_size
-            frequencies = (range(n1) if not group else
-                           itertools.chain(range(group), range(0, n1, group)))
+            stride = artifact.fourstep_twiddle_stride
+            crt_step = artifact.fourstep_twiddle_crt_step
+            if crt_step:
+                crt_other = n1 + 1 - crt_step
+                frequencies = itertools.chain(
+                    (crt_step, crt_step - n1),
+                    ((d * crt_step + k * crt_other) % n1
+                     for d in range(0, n1 // stride, group) for k in range(stride)),
+                )
+            elif stride:
+                frequencies = itertools.chain(
+                    (stride,), (start + k for start in range(0, n1, stride * group) for k in range(stride)),
+                )
+            else:
+                frequencies = (range(n1) if not group else
+                               itertools.chain(range(group), range(0, n1, group)))
             sign = -1 if spec.direction == "forward" else 1
             phases = [sign * math.tau * k * row / (n1 * n2)
                       for k in frequencies for row in range(n2)]
@@ -1470,7 +1513,9 @@ class TestV2Slice2Numerical(unittest.TestCase):
         batch = 3
         for (n1, n2, shared, phase), dtype, direction in itertools.product(
             ((16, 16, False, "table"), (15, 17, False, "table"),
-             (24, 13, True, "recurrence"), (8, 35, True, "table")),
+             (24, 13, True, "recurrence"), (8, 35, True, "table"), (143, 2, True, "recurrence"),
+             (96, 3, True, "table"), (143, 3, True, "recurrence"),
+             (143, 4, True, "table"), (96, 4, True, "table")),
             ("complex64", "complex128"), ("forward", "inverse")
         ):
             with self.subTest(n1=n1, n2=n2, dtype=dtype, direction=direction):
@@ -1491,6 +1536,8 @@ class TestV2Slice2Numerical(unittest.TestCase):
                 kernels = [
                     generate_kernel(spec, select_config(caps, spec, overrides={
                         "inner_pack": 4, "fourstep_twiddle": phase if spec.io_layout == "fourstep_row" else "compute",
+                        "use_pfa": n2 != 2, "reuse_fourstep_table": n2 == 4,
+                        "reverse_fourstep_axis": "both" if n2 == 4 else "none",
                     }), caps)
                     for spec in axes
                 ]
@@ -1513,6 +1560,78 @@ class TestV2Slice2Numerical(unittest.TestCase):
                         self._launch(kernel, axis, a, b, (blocks, batch, 1), count, n, n)
                     self.assertLess(_max_rel_error(_unpack_complex_flat(dst, batch, n, n), expected),
                                     2e-6 if dtype == "complex64" else 2e-12)
+
+    def test_fourstep_uses_the_plan_register_budget(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
+        for length, inner, layout, radices, pack in (
+            (378, 900, "fourstep_row", "9x7x6", 2),
+            (900, 378, "fourstep_col", "10x10x9", 1),
+        ):
+            spec = TransformSpec("leaf_c2c", length, dtype="complex128", n1=378, n2=900,
+                                 io_layout=layout, batch_hint=inner, single_outer_batch=True,
+                                 cooperative_register_budget=64)
+            cfg = select_config(caps, spec)
+            kernel = generate_kernel(spec, cfg, caps)
+            self.assertIn(f"_f{radices}_", kernel.kernel_name)
+            self.assertEqual((kernel.batch_per_block, kernel.num_warps), (pack, 2))
+
+    def test_wide_wave_coop_checkpoints_large_fp64_butterflies(self):
+        n1, n2 = 2, 675
+        n = n1 * n2
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
+        values = _random_complex_batch(1, n)
+        for direction in ("forward", "inverse"):
+            with self.subTest(direction=direction):
+                src = _pack_complex_flat(values, n)
+                scratch, dst = [0.0] * (2 * n), [0.0] * (2 * n)
+                for length, count, layout, inp, out in (
+                    (n1, n2, "fourstep_row", src, scratch),
+                    (n2, n1, "fourstep_col", scratch, dst),
+                ):
+                    spec = TransformSpec("leaf_c2c", length, direction, "complex128",
+                                         n1=n1, n2=n2, io_layout=layout)
+                    kernel = generate_kernel(spec, select_config(caps, spec), caps)
+                    if layout == "fourstep_col":
+                        self.assertIn("wr9 = tl.load", kernel.source)
+                    blocks = (count + kernel.batch_per_block - 1) // kernel.batch_per_block
+                    self._launch(kernel, spec, inp, out, (blocks, 1, 1), count, n, n)
+                want = [_naive_dft_1d(values[0], direction)]
+                self.assertLess(_max_rel_error(_unpack_complex_flat(dst, 1, n, n), want), 2e-12)
+
+    def test_single_outer_batch_uses_adjusted_base_pointers(self):
+        n1, n2 = 19, 24
+        n = n1 * n2
+        caps = HardwareCapabilities(supports_tle_smem=True)
+        values = _random_complex_batch(1, n)
+        src = _pack_complex_flat(values, n)
+        scratch, dst = [0.0] * (2 * n), [0.0] * (2 * n)
+        for length, count, layout, inp, out in (
+            (n1, n2, "fourstep_row", src, scratch),
+            (n2, n1, "fourstep_col", scratch, dst),
+        ):
+            spec = TransformSpec("leaf_c2c", length, "forward", "complex128",
+                                 n1=n1, n2=n2, io_layout=layout, single_outer_batch=True)
+            kernel = generate_kernel(spec, select_config(caps, spec), caps)
+            self.assertNotIn("tl.program_id(1)", kernel.source)
+            blocks = (count + kernel.batch_per_block - 1) // kernel.batch_per_block
+            self._launch(kernel, spec, inp, out, (blocks, 1, 1), count, n + 31, n + 53)
+        want = [_naive_dft_1d(values[0], "forward")]
+        self.assertLess(_max_rel_error(_unpack_complex_flat(dst, 1, n, n), want), 2e-12)
+
+    def test_real_forward_direct_stores_only_hermitian_half(self):
+        n, batch = 210, 2
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
+        spec = TransformSpec("leaf_c2c", n, "forward", "complex128",
+                             real_boundary="packed_r2c_direct", batch_hint=batch)
+        values = _random_complex_batch(batch, n)
+        values = [[complex(z.real) for z in row] for row in values]
+        expected = [_naive_dft_1d(row, "forward")[:n // 2 + 1] for row in values]
+        cfg = select_config(caps, spec, overrides={"batch_pack": 1})
+        kernel = generate_kernel(spec, cfg, caps)
+        data = [z.real for row in values for z in row + [0j, 0j]]
+        self._launch(kernel, spec, data, data, (batch, 1, 1), batch, n + 2, n // 2 + 1)
+        got = _unpack_complex_flat(data, batch, n // 2 + 1, n // 2 + 1)
+        self.assertLess(_max_rel_error(got, expected), 2e-12)
 
     def test_long_real_forward_reuses_cta_exchange(self):
         caps = HardwareCapabilities(supports_tle_smem=True, supports_smem_swizzle=True)

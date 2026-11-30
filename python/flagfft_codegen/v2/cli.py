@@ -46,6 +46,7 @@ def _parse_env_overrides() -> dict[str, Any]:
         "FLAGFFT_V2_OPT_IO_MODE": "io_mode",
         "FLAGFFT_V2_OPT_TWIDDLE_MODE": "twiddle_mode",
         "FLAGFFT_V2_OPT_FOURSTEP_TWIDDLE": "fourstep_twiddle",
+        "FLAGFFT_V2_OPT_REVERSE_FOURSTEP_AXIS": "reverse_fourstep_axis",
         "FLAGFFT_V2_OPT_REAL_PAIR_EXCHANGE": "real_pair_exchange",
     }
     int_map = {
@@ -69,6 +70,7 @@ def _parse_env_overrides() -> dict[str, Any]:
         ("REORDER_WAVE", "reorder_output_in_wave"),
         ("USE_PFA", "use_pfa"),
         ("SWIZZLE_SMEM", "swizzle_smem"),
+        ("REUSE_FOURSTEP_TABLE", "reuse_fourstep_table"),
     ):
         env_key = f"FLAGFFT_V2_OPT_{option}"
         value = os.environ.get(env_key)

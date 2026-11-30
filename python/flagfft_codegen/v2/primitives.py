@@ -27,7 +27,14 @@ from pathlib import Path
 import re
 from typing import Iterable
 
-from .config import COMPOSITE_CODELET_AXES, IoMode, OptimizationConfig, TransformSpec, TwiddleMode, is_power_of_two
+from .config import (
+    COMPOSITE_CODELET_AXES,
+    IoMode,
+    OptimizationConfig,
+    TransformSpec,
+    TwiddleMode,
+    is_power_of_two,
+)
 
 _CODELET_DIR = Path(__file__).resolve().parent.parent / "codelet"
 _CODELET_CALL_RE = re.compile(r"_fwd_rad(\d+)_b1\(")
