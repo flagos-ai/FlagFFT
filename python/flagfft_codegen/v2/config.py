@@ -707,21 +707,24 @@ def _select_fourstep_config(
         )
         return replace(cfg, fourstep_twiddle=twiddle, reuse_fourstep_table=reuse_table)
 
-    if (cfg.algorithm != "coop_smem" or spec.dtype != "complex128"
-            or is_power_of_two(spec.length)):
+    if cfg.algorithm != "coop_smem" or spec.dtype != "complex128":
         return replace(cfg, fourstep_twiddle=twiddle)
 
     factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
     if len(factors) != 2:
         return replace(cfg, fourstep_twiddle=twiddle)
 
-    # On a narrow wave the mixed radix exchanged by each lane determines
-    # which lane strides alias shared-memory banks. The row also reuses
-    # phases within each register butterfly when its CRT residues are independent.
+    # Coalesced phase anchors amortize loads over the final register butterfly.
+    # Leave room for its live outputs and the recurrence multipliers.
     a, b = factors
     reverse_axis = "none"
-    reuse_table = cooperative_pfa_active(factors, cfg) and twiddle == "table"
-    if spec.single_outer_batch:
+    coalesced_reuse = (
+        spec.single_outer_batch and cfg.inner_pack * spec.complex_bytes >= 64
+        and 2 * b * spec.complex_bytes <= 3 * cooperative_register_budget(caps, spec)
+    )
+    reuse_table = twiddle == "table" and (cooperative_pfa_active(factors, cfg) or coalesced_reuse)
+    if spec.single_outer_batch and not is_power_of_two(spec.length):
+        # Exchanging mixed radices changes which lane strides alias shared-memory banks.
         bank_elements = 256 // spec.complex_bytes
         if spec.io_layout == "fourstep_row" and _is_odd_prime(a) and _is_odd_prime(b):
             reverse_axis = "row"

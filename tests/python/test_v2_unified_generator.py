@@ -1602,6 +1602,16 @@ class TestV2Slice2Numerical(unittest.TestCase):
             self.assertIn(f"_f{radices}_", kernel.kernel_name)
             self.assertEqual((kernel.batch_per_block, kernel.num_warps), (pack, 2))
 
+    def test_coalesced_fourstep_reuses_anchors_within_register_budget(self):
+        caps = HardwareCapabilities(supports_tle_smem=True, multiprocessor_count=108,
+                                    max_shared_memory_bytes=160 * 1024, register_file_bytes_per_thread=256)
+        for length, inner, use_anchors in ((512, 768, True), (128, 128, False), (780, 768, False)):
+            spec = TransformSpec("leaf_c2c", length, dtype="complex128", n1=length, n2=inner,
+                                 io_layout="fourstep_row", batch_hint=inner, single_outer_batch=True)
+            cfg = select_config(caps, spec)
+            self.assertEqual(cfg.fourstep_twiddle, "table")
+            self.assertEqual(cfg.reuse_fourstep_table, use_anchors)
+
     def test_wide_wave_coop_checkpoints_large_fp64_butterflies(self):
         n1, n2 = 2, 675
         n = n1 * n2
