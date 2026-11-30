@@ -1611,6 +1611,10 @@ class TestV2Slice2Numerical(unittest.TestCase):
             cfg = select_config(caps, spec)
             self.assertEqual(cfg.fourstep_twiddle, "table")
             self.assertEqual(cfg.reuse_fourstep_table, use_anchors)
+        for length, use_anchors in ((504, True), (512, False)):
+            spec = TransformSpec("leaf_c2c", length, dtype="complex128", n1=length, n2=640,
+                                 io_layout="fourstep_row", batch_hint=64 * 640)
+            self.assertEqual(select_config(caps, spec).reuse_fourstep_table, use_anchors)
 
     def test_wide_wave_coop_checkpoints_large_fp64_butterflies(self):
         n1, n2 = 2, 675

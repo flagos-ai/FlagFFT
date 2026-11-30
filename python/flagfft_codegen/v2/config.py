@@ -717,13 +717,15 @@ def _select_fourstep_config(
     # Coalesced phase anchors amortize loads over the final register butterfly.
     # Leave room for its live outputs and the recurrence multipliers.
     a, b = factors
+    binary_axis = is_power_of_two(spec.length)
     reverse_axis = "none"
     coalesced_reuse = (
-        spec.single_outer_batch and cfg.inner_pack * spec.complex_bytes >= 64
+        (spec.single_outer_batch or not binary_axis)
+        and cfg.inner_pack * spec.complex_bytes >= 64
         and 2 * b * spec.complex_bytes <= 3 * cooperative_register_budget(caps, spec)
     )
     reuse_table = twiddle == "table" and (cooperative_pfa_active(factors, cfg) or coalesced_reuse)
-    if spec.single_outer_batch and not is_power_of_two(spec.length):
+    if spec.single_outer_batch and not binary_axis:
         # Exchanging mixed radices changes which lane strides alias shared-memory banks.
         bank_elements = 256 // spec.complex_bytes
         if spec.io_layout == "fourstep_row" and _is_odd_prime(a) and _is_odd_prime(b):
