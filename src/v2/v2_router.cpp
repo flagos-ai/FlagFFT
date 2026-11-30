@@ -1579,12 +1579,13 @@ class V2ThreeDimNode final : public CompiledRawNode {
 std::shared_ptr<CompiledRawNode> compile_fused_four_step(
     int64_t n1, int64_t n2, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, int64_t register_budget = 0) {
+  const bool single_outer_batch = batch == 1 && dtype == "complex128";
   auto compile_axis = [&](int64_t length, int64_t inner, const char *layout) {
     return compile_v2_kernel({{"kind", "leaf_c2c"}, {"length", length},
                               {"direction", direction}, {"dtype", dtype},
                               {"factors", factorize_v2(length)}, {"n1", n1}, {"n2", n2},
                               {"io_layout", layout}, {"batch_hint", batch * inner},
-                              {"single_outer_batch", batch == 1},
+                              {"single_outer_batch", single_outer_batch},
                               {"cooperative_register_budget", register_budget}},
                              device_arch, V2Mode::Slice2);
   };
