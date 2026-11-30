@@ -481,8 +481,9 @@ class StreamWorkspace {
   mutable std::unordered_map<adaptor::StreamHandle, Slot> slots_;
 };
 
-int64_t workspace_budget() {
-  constexpr int64_t default_budget = 128 * 1024 * 1024;
+constexpr int64_t kFusedFourStepWorkspaceBytes = 512 * 1024 * 1024;
+
+int64_t workspace_budget(int64_t default_budget = 128 * 1024 * 1024) {
   const char *raw = std::getenv("FLAGFFT_V2_WORKSPACE_BYTES");
   if (!raw) return default_budget;
   int64_t value = 0;
@@ -645,7 +646,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
     const int64_t grid_x = std::max(ceil_div(n2_, row_.kernel->batch_per_block),
                                     ceil_div(n1_, col_.kernel->batch_per_block));
     chunk_ = std::min({batch_, kV2MaxGridYZ, max_grid_blocks() / grid_x,
-                       workspace_budget() / (n1_ * n2_ * elem_bytes_)});
+                       workspace_budget(kFusedFourStepWorkspaceBytes) / (n1_ * n2_ * elem_bytes_)});
     if (chunk_ < 1) throw std::runtime_error("FourStep transform exceeds workspace or grid limit");
   }
 
@@ -1785,7 +1786,9 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
       (real_inv ? out.inverse : out.forward) = std::move(leaf);
     } else {
       const auto [n1, n2] = choose_balanced_four_step_split(n, true, complex_bytes_for(dtype));
-      if (n1 == 0 || n > workspace_budget() / complex_bytes_for(dtype)) return std::nullopt;
+      if (n1 == 0 || n > workspace_budget(kFusedFourStepWorkspaceBytes) / complex_bytes_for(dtype)) {
+        return std::nullopt;
+      }
       out.forward = compile_fused_four_step(n1, n2, "forward", dtype, desc.device_arch, desc.batch);
       out.inverse = compile_fused_four_step(n1, n2, "inverse", dtype, desc.device_arch, desc.batch);
     }
