@@ -1015,7 +1015,12 @@ def _select_packed_real_config(
             swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
         )
     if cfg.algorithm == "coop_smem":
-        split = choose_ct2d_split(spec.length) if spec.real_boundary == "packed_c2r" else None
+        # Keep the pitched forward boundary in registers through Hermitian
+        # separation when the two FFT axes use Good–Thomas indexing.
+        register_boundary = spec.real_boundary == "packed_c2r" or (
+            spec.real_boundary == "packed_r2c" and spec.output_axis is not None
+        )
+        split = choose_ct2d_split(spec.length) if register_boundary else None
         if split is not None and math.gcd(*split) == 1:
             tile = math.prod(next_power_of_two(axis) for axis in split)
             if tile <= 4 * caps.warp_size:
