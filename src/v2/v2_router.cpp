@@ -837,13 +837,13 @@ class V2PrimeNode final : public CompiledRawNode {
               int64_t elem_bytes, int64_t chunk, FourStepIO io,
               std::vector<V2CompiledKernel> stages, PrimeTables tables)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
-        chunk_(chunk), io_(io), stages_(std::move(stages)), tables_(std::move(tables)) {}
+        chunk_(chunk), io_(io), stages_(std::move(stages)), tables_(std::move(tables)),
+        retirement_(adaptor::retirement_stream()) {}
 
   ~V2PrimeNode() override {
     try {
-      const auto stream = retirement_.get();
-      workspace_.retire(stream);
-      tables_.release(stream);
+      workspace_.retire(retirement_);
+      tables_.release(retirement_);
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] Prime retirement failed: %s\n", e.what());
     }
@@ -942,7 +942,7 @@ class V2PrimeNode final : public CompiledRawNode {
   FourStepIO io_;
   std::vector<V2CompiledKernel> stages_;
   PrimeTables tables_;
-  adaptor::RetirementStream retirement_;
+  adaptor::StreamHandle retirement_;
   StreamWorkspace<1, true> workspace_;
 };
 

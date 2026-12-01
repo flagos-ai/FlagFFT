@@ -76,19 +76,7 @@ class Stream {
 // retirement out of unrelated streams.
 bool supports_ordered_memory();
 
-class RetirementStream {
- public:
-  RetirementStream();
-  ~RetirementStream();
-
-  RetirementStream(const RetirementStream &) = delete;
-  RetirementStream &operator=(const RetirementStream &) = delete;
-
-  StreamHandle get() const noexcept { return stream_; }
-
- private:
-  StreamHandle stream_ = nullptr;
-};
+StreamHandle retirement_stream();
 
 class CompletionEvent {
  public:

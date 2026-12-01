@@ -28,8 +28,7 @@ namespace {
 bool supports_ordered_memory() { return false; }
 void Memory::allocate_ordered(std::size_t, StreamHandle) { unavailable(); }
 void Memory::release_ordered(StreamHandle) { unavailable(); }
-RetirementStream::RetirementStream() { unavailable(); }
-RetirementStream::~RetirementStream() = default;
+StreamHandle retirement_stream() { unavailable(); }
 CompletionEvent::CompletionEvent() { unavailable(); }
 CompletionEvent::~CompletionEvent() = default;
 void CompletionEvent::record(StreamHandle) { unavailable(); }

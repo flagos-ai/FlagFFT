@@ -17,9 +17,11 @@
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
 namespace {
@@ -108,14 +110,23 @@ void Memory::release_ordered(StreamHandle stream) {
   bytes_ = 0;
 }
 
-RetirementStream::RetirementStream() {
+StreamHandle retirement_stream() {
+  ensure_current_device();
+  int device = 0;
+  check(hipGetDevice(&device), "hipGetDevice(retirement)");
+
+  // The device queue outlives any plan using it. Stream destruction may wait
+  // for submitted frees, so it is deliberately outside plan destruction.
+  static std::mutex mutex;
+  static std::unordered_map<int, hipStream_t> streams;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = streams.find(device); it != streams.end()) {
+    return reinterpret_cast<StreamHandle>(it->second);
+  }
   hipStream_t stream = nullptr;
   check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate(retirement)");
-  stream_ = reinterpret_cast<StreamHandle>(stream);
-}
-
-RetirementStream::~RetirementStream() {
-  if (stream_) hipStreamDestroy(as_stream(stream_));
+  streams.emplace(device, stream);
+  return reinterpret_cast<StreamHandle>(stream);
 }
 
 CompletionEvent::CompletionEvent() {

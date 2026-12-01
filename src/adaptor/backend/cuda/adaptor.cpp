@@ -21,6 +21,7 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
 namespace {
@@ -113,14 +114,24 @@ void Memory::release_ordered(StreamHandle stream) {
   bytes_ = 0;
 }
 
-RetirementStream::RetirementStream() {
+StreamHandle retirement_stream() {
+  ensure_cuda_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent(retirement)");
+  unsigned long long context_id = 0;
+  check(cuCtxGetId(context, &context_id), "cuCtxGetId(retirement)");
+
+  // Keep one queue per context so destroying a plan need only enqueue frees.
+  static std::mutex mutex;
+  static std::unordered_map<unsigned long long, CUstream> streams;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = streams.find(context_id); it != streams.end()) {
+    return reinterpret_cast<StreamHandle>(it->second);
+  }
   CUstream stream = nullptr;
   check(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate(retirement)");
-  stream_ = reinterpret_cast<StreamHandle>(stream);
-}
-
-RetirementStream::~RetirementStream() {
-  if (stream_) cuStreamDestroy(as_stream(stream_));
+  streams.emplace(context_id, stream);
+  return reinterpret_cast<StreamHandle>(stream);
 }
 
 CompletionEvent::CompletionEvent() {
