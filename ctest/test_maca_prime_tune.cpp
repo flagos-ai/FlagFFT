@@ -394,6 +394,8 @@ TEST(HcuConvolution, BalancesSupportedLeafMatricesWithoutChangingExtent) {
   request.input_layout = "contiguous";
   request.batch = 64;
   ScopedEnv cap("FLAGFFT_HCU_FP64_CONV_RADIX_CAP", "auto");
+  // Exercise the Rader convolution layout with algorithm costing held fixed.
+  ScopedEnv prime_cost("FLAGFFT_HCU_PRIME_COST_COMPARISON", "0");
   flagfft::PlanBuilder builder;
   for (int64_t n : {8191, 16381}) {
     request.n = request.requested_n = request.fft_length = n;
