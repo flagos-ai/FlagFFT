@@ -2916,8 +2916,17 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool outer_first = desc.real_output;
     const bool transposed = !coalesced_columns && !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
         (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)));
-    AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
-    AxisPitch outer_temp {width, transposed ? n0 : width, plane, !transposed};
+    const auto wave = caps.value("warp_size", int64_t{1});
+    const auto skew = wave / 4;
+    const auto padded_pitch = n0 + skew;
+    const bool pad_transpose = transposed && skew > 0 && is_pow2(n0) &&
+        std::getenv("FLAGFFT_R4_TEST_SKEW") &&
+        padded_pitch <= slot_budget / complex_bytes_for(dtype) / width / desc.batch;
+    const auto temp_pitch = transposed ? (pad_transpose ? padded_pitch : n0) : width;
+    const auto temp_plane = pad_transpose ? padded_pitch * width : plane;
+    const auto temp_bytes = temp_plane * complex_bytes_for(dtype);
+    AxisPitch inner_temp {n0, temp_pitch, temp_plane, transposed};
+    AxisPitch outer_temp {width, temp_pitch, temp_plane, !transposed};
     const auto &in = sides.input;
     const auto &out = sides.output;
     auto inner = compile_slice4_axis(
@@ -2933,8 +2942,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
     return outer_first
-        ? Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget)
-        : Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget);
+        ? Slice4Passes(sides, std::move(col), std::move(row), temp_bytes, desc.batch, slot_budget)
+        : Slice4Passes(sides, std::move(row), std::move(col), temp_bytes, desc.batch, slot_budget);
   };
   const auto build = [&](bool inverse) -> std::shared_ptr<CompiledRawNode> {
     std::optional<Slice4Passes> inplace;
