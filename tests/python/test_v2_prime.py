@@ -26,18 +26,22 @@ def roots(length):
     return fp64(np.exp(-2j * np.pi * np.arange(length) / length))
 
 
-@pytest.mark.parametrize(("n", "impl", "n1", "n2"), [
-    (17, "prime_direct", 0, 1),
-    (31, "prime_direct", 0, 1),
-    (31, "prime_leaf", 64, 1),
-    (61, "fourstep", 8, 16),
-    (53, "fourstep", 16, 8),
+@pytest.mark.parametrize(("n", "impl", "n1", "n2", "shared"), [
+    (17, "prime_direct", 0, 1, False),
+    (31, "prime_direct", 0, 1, False),
+    (31, "prime_leaf", 64, 1, False),
+    (31, "prime_leaf", 64, 1, True),
+    (61, "fourstep", 8, 16, False),
+    (61, "fourstep", 8, 16, True),
+    (53, "fourstep", 16, 8, False),
+    (53, "fourstep", 16, 8, True),
 ])
 @pytest.mark.parametrize(("io", "direction"), [
     ("complex", "forward"), ("complex", "inverse"),
     ("real_forward", "forward"), ("real_inverse", "inverse"),
 ])
-def test_emitted_prime_numerics(n, impl, n1, n2, io, direction):
+def test_emitted_prime_numerics(n, impl, n1, n2, shared, io, direction):
+    caps = HardwareCapabilities(supports_tle_smem=shared)
     batch, pack = 3, 2
     m = n1 * n2
     half = n // 2 + 1
@@ -68,7 +72,7 @@ def test_emitted_prime_numerics(n, impl, n1, n2, io, direction):
     counts = (batch, in_dist, out_dist)
     if impl == "prime_direct":
         dft = fp64(np.exp(sign * 2j * np.pi * (np.outer(np.arange(n), np.arange(half)) % n) / n))
-        kernel = artifact(base, batch_pack=pack, num_warps=16)
+        kernel = artifact(base, caps, batch_pack=pack, num_warps=16)
         _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory, dft, *counts)
     else:
         t = np.arange(n, dtype=np.int64)
@@ -78,7 +82,7 @@ def test_emitted_prime_numerics(n, impl, n1, n2, io, direction):
         conv[-(n - 1):] = chirp[:0:-1].conj()
         spectrum = np.fft.fft(conv) / m
         if impl == "prime_leaf":
-            kernel = artifact(base, batch_pack=pack, num_warps=2)
+            kernel = artifact(base, caps, batch_pack=pack, num_warps=2)
             _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory,
                                   roots(n1), fp64(chirp), fp64(spectrum), fp64([]), *counts)
         else:
@@ -88,7 +92,7 @@ def test_emitted_prime_numerics(n, impl, n1, n2, io, direction):
             for stage, axis, source, target in zip(
                 PRIME_AXES, (n1, n2, n1), (memory, work, work), (work, work, memory)
             ):
-                kernel = artifact(replace(base, kind=stage), batch_pack=1 if axis == n2 else pack)
+                kernel = artifact(replace(base, kind=stage), caps, batch_pack=1 if axis == n2 else pack)
                 grid = (n1 if axis == n2 else n2 // pack, batch, 1)
                 _run_simulated_kernel(kernel.source, kernel.kernel_name, grid, source, target,
                                       roots(axis), fp64(chirp), spectrum, twiddle, *counts)

@@ -16,8 +16,15 @@
 
 from dataclasses import replace
 
-from .config import OptimizationConfig, TransformSpec
-from .primitives import emit_complex_load, emit_complex_store
+from .config import OptimizationConfig, TransformSpec, prime_cooperative_radices
+from .primitives import (
+    emit_codelet_call,
+    emit_complex_load,
+    emit_complex_store,
+    emit_smem_alloc,
+    emit_smem_barrier,
+    smem_ptr,
+)
 
 
 def _frequency(factors, index):
@@ -61,10 +68,10 @@ def _load_input(lines, spec, cfg, index, mask):
         n = spec.length
         lines.extend([
             f"    reflect = {index} > {n // 2}",
-            f"    k = tl.where(reflect, {n} - {index}, {index})",
+            f"    compact_k = tl.where(reflect, {n} - {index}, {index})",
         ])
-        _load(lines, spec, cfg, "in_ptr", "batch * in_dist + k", mask, "real", "imag")
-        endpoints = "k == 0" if n % 2 else f"(k == 0) | (k == {n // 2})"
+        _load(lines, spec, cfg, "in_ptr", "batch * in_dist + compact_k", mask, "real", "imag")
+        endpoints = "compact_k == 0" if n % 2 else f"(compact_k == 0) | (compact_k == {n // 2})"
         lines.append(f"    imag = tl.where({endpoints}, 0.0, tl.where(reflect, -imag, imag))")
     else:
         _load(lines, spec, cfg, "in_ptr", f"batch * in_dist + {index}", mask, "real", "imag")
@@ -194,12 +201,14 @@ def _emit_paired_direct(spec, cfg, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, dif_stages, factors_for, split, join):
+def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join):
     """Fuse the prime boundary around whole CTA register FFTs."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
     if spec.kind == "prime_direct":
         return _emit_paired_direct(spec, cfg, name)
+    if cfg.algorithm == "coop_smem":
+        return _emit_cooperative(spec, cfg, caps, name)
 
     leaf = spec.kind == "prime_leaf"
     prepare = spec.kind == "bluestein_prepare_row"
@@ -263,3 +272,119 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, dif_stages, factors
             lines.append("    real, imag = _cmul(real, imag, hr, hi)")
             _store_output(lines, spec, cfg, "index", valid)
     return name, ("" if prepare else _INVERSE4) + "\n".join(lines) + "\n", params, ()
+
+
+def _emit_cooperative(spec, cfg, caps, name):
+    """Stockham codelets exchange natural-order axis stages in one CTA."""
+    leaf = spec.kind == "prime_leaf"
+    prepare = spec.kind == "bluestein_prepare_row"
+    pointwise = spec.kind == "bluestein_pointwise_col"
+    axis, pack = spec.prime_axis, cfg.batch_pack
+    radices = prime_cooperative_radices(caps, spec)
+    params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr",
+              "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        emit_smem_alloc("tile_r", axis * pack, spec.real_dtype_str),
+        emit_smem_alloc("tile_i", axis * pack, spec.real_dtype_str),
+    ]
+    if not leaf:
+        lines.extend([
+            "    batch = tl.program_id(1).to(tl.int64)",
+            f"    scratch = batch * {spec.conv_length}",
+        ])
+        if pointwise:
+            lines.append(f"    base = tl.program_id(0) * {spec.n2}")
+    directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
+
+    def shared(index, span, radix):
+        if cfg.swizzle_smem:
+            index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
+        return f"({index}) * {pack} + slot"
+
+    def natural(index):
+        if leaf:
+            return index
+        if pointwise:
+            return f"base + {index}"
+        return f"({index}) * {spec.n2} + j2"
+
+    previous = None
+    for sweep, direction in enumerate(directions):
+        span = 1
+        inverse = direction == "inverse"
+        for stage, radix in enumerate(radices):
+            rows = axis // radix
+            first = sweep == 0 and stage == 0
+            last = stage == len(radices) - 1
+            global_output = sweep == len(directions) - 1 and last
+            apply_spectrum = last and not global_output
+            lines.extend([
+                f"    lane = tl.arange(0, {rows * pack})",
+                f"    slot = lane % {pack}",
+                f"    k = lane // {pack}",
+                f"    j = k % {span}",
+            ])
+            if leaf:
+                lines.append(f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot")
+            elif not pointwise:
+                lines.append(f"    j2 = tl.program_id(0) * {pack} + slot")
+            lines.append("    valid = batch < nbatch")
+            real = [f"r{d}" for d in range(radix)]
+            imag = [f"i{d}" for d in range(radix)]
+            for d, (r, i) in enumerate(zip(real, imag)):
+                index = f"(k + {rows * d})"
+                if not first:
+                    offset = shared(index, *previous)
+                    lines.extend([
+                        f"    {r} = tl.load({smem_ptr('tile_r', offset)})",
+                        f"    {i} = tl.load({smem_ptr('tile_i', offset)})",
+                    ])
+                elif leaf or prepare:
+                    lines.append(f"    pos = {natural(index)}")
+                    mask = f"valid & (pos < {spec.length})"
+                    _load_input(lines, spec, cfg, "pos", mask)
+                    _load(lines, spec, cfg, "chirp_ptr", "pos", mask, "hr", "hi")
+                    lines.append(f"    {r}, {i} = _cmul(real, imag, hr, hi)")
+                else:
+                    _load(lines, spec, cfg, "in_ptr", f"scratch + {natural(index)}", "valid", r, i)
+
+                if d and span > 1:
+                    step = d * axis // (span * radix)
+                    _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, "wr", "wi")
+                    sign = "-" if inverse else ""
+                    lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, {sign}wi)")
+
+            if not first and not global_output:
+                lines.append(emit_smem_barrier())
+            lines.extend(emit_codelet_call("    ", radix, direction, real, imag))
+            lines.append(f"    start = {radix} * k - {radix - 1} * j")
+            for d, (r, i) in enumerate(zip(real, imag)):
+                index = f"(start + {span * d})"
+                if apply_spectrum:
+                    _load(lines, spec, cfg, "b_ptr", natural(index), None, "br", "bi")
+                    lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
+                if not global_output:
+                    offset = shared(index, span, radix)
+                    lines.extend([
+                        f"    tl.store({smem_ptr('tile_r', offset)}, {r})",
+                        f"    tl.store({smem_ptr('tile_i', offset)}, {i})",
+                    ])
+                elif prepare or pointwise:
+                    lines.append(f"    pos = {natural(index)}")
+                    _load(lines, spec, cfg, "tw_ptr", "pos", None, "wr", "wi")
+                    sign = "-" if inverse else ""
+                    lines.append(f"    real, imag = _cmul({r}, {i}, wr, {sign}wi)")
+                    _store(lines, spec, cfg, "out_ptr", "scratch + pos", "valid", "real", "imag")
+                else:
+                    lines.append(f"    pos = {natural(index)}")
+                    _load(lines, spec, cfg, "chirp_ptr", "pos", f"pos < {spec.length}", "hr", "hi")
+                    lines.append(f"    real, imag = _cmul({r}, {i}, hr, hi)")
+                    _store_output(lines, spec, cfg, "pos", "valid")
+
+            if not global_output:
+                lines.append(emit_smem_barrier())
+            previous = (span, radix)
+            span *= radix
+    return name, "\n".join(lines) + "\n", params, radices

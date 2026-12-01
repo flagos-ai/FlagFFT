@@ -2116,7 +2116,7 @@ def generate_kernel(
             raise ValueError(f"unsupported leaf_c2c algorithm: {cfg.algorithm}")
     elif spec.kind in PRIME_KERNELS:
         kernel_name, body, params, radices = emit_prime(
-            spec, cfg, _emit_dif_register_stages, _power2_radix4_factors,
+            spec, cfg, caps, _emit_dif_register_stages, _power2_radix4_factors,
             _radix_split_lines, _radix_join_expr,
         )
     elif spec.kind == "stockham_stage":

@@ -327,6 +327,8 @@ class OptimizationConfig:
         return self.batch_pack if self.io_layout == "contiguous" else self.inner_pack
 
     def pfa_active(self, spec: TransformSpec, caps: HardwareCapabilities | None = None) -> bool:
+        if spec.kind in PRIME_KERNELS:
+            return False
         if self.algorithm == "coop_smem" and caps is not None:
             fused = self.io_layout != "contiguous" or self.real_boundary != "none"
             factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=fused)
@@ -510,7 +512,9 @@ def validate_config(
         or not caps.supports_wave_gather or not is_power_of_two(spec.length)
     ):
         raise ValueError("wave pairing requires power-of-two cooperative real output and wave gather")
-    if cfg.exchange == "tle_smem" and (spec.kind != "leaf_c2c" or cfg.algorithm != "coop_smem"):
+    if cfg.exchange == "tle_smem" and (
+        spec.kind not in ("leaf_c2c", *PRIME_KERNELS) or cfg.algorithm != "coop_smem"
+    ):
         raise ValueError("tle_smem exchange requires a coop_smem leaf")
     if spec.kind == "leaf_c2c":
         if cfg.algorithm == "thread_local":
@@ -607,6 +611,11 @@ def validate_config(
             )
 
 
+def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
+    limit = max(2, min(16, caps.register_file_bytes_per_thread // spec.complex_bytes))
+    return cooperative_radices(spec.prime_axis, limit)
+
+
 def _validate_prime_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> None:
@@ -634,9 +643,11 @@ def _validate_prime_config(
         raise ValueError("the pointwise CTA must own exactly one complete column")
     if spec.kind in PRIME_AXES and spec.kind != "bluestein_pointwise_col" and cfg.batch_pack > spec.n2:
         raise ValueError("prime row packing exceeds the FourStep row grid")
-    expected = ("direct", "register_permute") if direct else ("dif_register", "register_permute")
-    if (cfg.algorithm, cfg.exchange) != expected or cfg.twiddle_mode != "table":
-        raise ValueError("prime kernels require the table-backed register engine")
+    choices = {("direct", "register_permute")} if direct else {
+        ("dif_register", "register_permute"), ("coop_smem", "tle_smem")
+    }
+    if (cfg.algorithm, cfg.exchange) not in choices or cfg.twiddle_mode != "table":
+        raise ValueError("prime kernels require table-backed butterfly phases")
     if cfg.reverse_fourstep_axis != "none" or cfg.reorder_output_in_wave or cfg.wave_radix:
         raise ValueError("prime kernels require the paired DIF/DIT layout")
     threads = caps.warp_size * cfg.num_warps
@@ -646,6 +657,12 @@ def _validate_prime_config(
         width = next_power_of_two(spec.length // 2 + 1)
         out_count = width if spec.prime_io == "real_forward" else axis
         register_bytes = cfg.batch_pack * out_count * width * spec.complex_bytes * 2
+        shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
+    elif cfg.algorithm == "coop_smem":
+        if not caps.supports_tle_smem or not caps.is_simt or cfg.smem_buffers != 1:
+            raise ValueError("prime cooperative FFTs require one CTA shared buffer")
+        radix = max(prime_cooperative_radices(caps, spec))
+        register_bytes = threads * radix * spec.complex_bytes
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
     else:
         # The two fused FFTs reuse their tile, with the pointwise boundary
@@ -668,15 +685,28 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
         direct and spec.batch_hint >= 4 * caps.multiprocessor_count
     )
+    prefer_cooperative = not direct and caps.supports_tle_smem and (
+        caps.warp_size <= 32 or spec.prime_axis * spec.complex_bytes >
+        2 * caps.warp_size * caps.register_file_bytes_per_thread
+    )
+    algorithm = "direct" if direct else "coop_smem" if prefer_cooperative else "dif_register"
+    exchange = "tle_smem" if prefer_cooperative else "register_permute"
     for pack in ((4, 2, 1) if packed else (1,)):
-        for warps in caps.legal_num_warps():
+        warps = caps.legal_num_warps()
+        if prefer_cooperative:
+            lanes = pack * spec.prime_axis // min(prime_cooperative_radices(caps, spec))
+            wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
+            warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
+        for count in warps:
             cfg = OptimizationConfig(
-                algorithm="direct" if direct else "dif_register",
-                exchange="register_permute",
+                algorithm=algorithm,
+                exchange=exchange,
                 io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar",
                 twiddle_mode="table",
-                num_warps=warps,
+                num_warps=count,
                 batch_pack=pack,
+                smem_buffers=1 if prefer_cooperative else 2,
+                swizzle_smem=prefer_cooperative,
             )
             try:
                 _validate_prime_config(caps, spec, cfg)
