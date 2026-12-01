@@ -2774,10 +2774,11 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       auto padded = layout;
       auto &real_side = inverse ? padded.output : padded.input;
       const auto &complex_side = inverse ? padded.input : padded.output;
-      if (real_side.row_pitch == n1 && real_side.batch_pitch == n0 * n1 &&
+      const auto padded_width = 2 * width;
+      const auto pitch = PlaneSide::checked_product(n0, padded_width);
+      if (real_side.row_pitch == n1 &&
+          (real_side.batch_pitch == n0 * n1 || real_side.batch_pitch == pitch) &&
           complex_side.row_pitch == width && complex_side.batch_pitch == plane) {
-        const auto padded_width = 2 * width;
-        const auto pitch = PlaneSide::checked_product(n0, padded_width);
         PlaneSide::checked_product(PlaneSide::checked_product(pitch, real_side.element_bytes), desc.batch);
         real_side = {padded_width, pitch, pitch, real_side.element_bytes};
         inplace.emplace(build_passes(padded, inverse));

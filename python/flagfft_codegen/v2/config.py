@@ -465,6 +465,12 @@ def validate_config(
         raise ValueError(f"invalid IO layout: {cfg.io_layout}")
     if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r", "packed_r2c_direct"):
         raise ValueError(f"invalid real boundary: {cfg.real_boundary}")
+    if spec.input_axis or spec.output_axis:
+        if spec.single_outer_batch:
+            raise ValueError("pitched axes need a plane-aware grid")
+        if ((spec.input_axis and cfg.io_layout in FOURSTEP_COL_LAYOUTS) or
+                (spec.output_axis and cfg.io_layout in FOURSTEP_ROW_LAYOUTS)):
+            raise ValueError("a FourStep pitch applies only to an external transform edge")
     if not is_power_of_two(cfg.inner_pack):
         raise ValueError(f"inner_pack must be a positive power of two, got {cfg.inner_pack}")
     if cfg.io_layout != "contiguous":
@@ -506,6 +512,9 @@ def validate_config(
             raise ValueError("packed_u64 IO is only legal for complex64")
         if not caps.supports_packed_u64_io:
             raise ValueError("packed_u64 IO requested on hardware without packed_u64 support")
+        real_axis = _packed_scalar_axis(spec)
+        if real_axis and (real_axis.transposed or real_axis.row_pitch % 2 or real_axis.plane_pitch % 2):
+            raise ValueError("packed real IO requires even contiguous scalar pairs")
     if cfg.twiddle_mode not in ("compute", "fast_trig", "recurrence", "table", "table_recurrence"):
         raise ValueError(f"invalid twiddle mode: {cfg.twiddle_mode}")
     if cfg.fourstep_twiddle not in ("compute", "fast_trig", "recurrence", "table"):
@@ -1031,17 +1040,22 @@ def _select_packed_real_config(
     return cfg
 
 
+def _packed_scalar_axis(spec: TransformSpec) -> AxisLayout | None:
+    if spec.real_boundary == "packed_r2c":
+        return spec.input_axis
+    if spec.real_boundary == "packed_c2r":
+        return spec.output_axis
+    return None
+
+
 def _select_plane_axis_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
     src, dst = spec.input_axis, spec.output_axis
     if spec.io_layout != "contiguous":
         return cfg
-    if (spec.real_boundary == "packed_r2c" and src and
-            (src.transposed or src.row_pitch % 2 or src.plane_pitch % 2)):
-        cfg = replace(cfg, io_mode="scalar")
-    if (spec.real_boundary == "packed_c2r" and dst and
-            (dst.transposed or dst.row_pitch % 2 or dst.plane_pitch % 2)):
+    real_axis = _packed_scalar_axis(spec)
+    if real_axis and (real_axis.transposed or real_axis.row_pitch % 2 or real_axis.plane_pitch % 2):
         cfg = replace(cfg, io_mode="scalar")
     both_strided = src and dst and src.transposed and dst.transposed
     if spec.length == 1 or (both_strided and spec.real_boundary == "none" and
@@ -1052,8 +1066,11 @@ def _select_plane_axis_config(
         return replace(cfg, algorithm="thread_local", exchange="thread_local",
                        twiddle_mode="compute", block_size=pack, batch_pack=pack,
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
+    if cfg.algorithm == "wave_dif" and cfg.twiddle_mode == "compute":
+        cfg = replace(cfg, twiddle_mode="table")
     strided = (src and src.transposed) or (dst and dst.transposed)
-    if caps.supports_tle_smem and is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size and strided:
+    cooperative_min = (4 if caps.supports_fast_trig else 1) * caps.warp_size
+    if caps.supports_tle_smem and is_power_of_two(spec.length) and spec.length >= cooperative_min and strided:
         candidate = _select_fused_cooperative(caps, spec, cfg)
         if candidate.algorithm != "coop_smem":
             return cfg
@@ -1063,7 +1080,8 @@ def _select_plane_axis_config(
             64 // spec.complex_bytes,
             max(1, caps.max_shared_memory_bytes // tile_bytes),
             next_power_of_two((src or dst).lines),
-            max(1, spec.batch_hint // (2 * caps.multiprocessor_count)),
+            max(2 if spec.length < 4 * caps.warp_size else 1,
+                spec.batch_hint // (2 * caps.multiprocessor_count)),
         )
         pack = max(candidate.batch_pack, 1 << (wanted.bit_length() - 1))
         work = next_power_of_two(spec.length // min(factors)) * pack

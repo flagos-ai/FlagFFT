@@ -178,3 +178,36 @@ int main() {
     subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(root / "src"),
                     str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
+
+
+@pytest.mark.parametrize("real", [False, True])
+def test_cooperative_leaf_exchanges_adjacent_lines_at_the_store(real):
+    n, lines, batches = 256, 5, 3
+    length = 2 * n if real else n
+    out_width = n + 1 if real else n
+    rows = _random_complex_batch(lines * batches, length)
+    if real:
+        rows = [[complex(z.real) for z in row] for row in rows]
+    src = [component for row in rows for z in row
+           for component in ((z.real,) if real else (z.real, z.imag))]
+    dst = [0.0] * (2 * lines * batches * out_width)
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=1, supports_tle_smem=True)
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", batch_hint=lines * batches,
+                         input_axis=AxisLayout(lines, length, lines * length),
+                         output_axis=AxisLayout(lines, lines, lines * out_width, True),
+                         real_boundary="packed_r2c" if real else "none")
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.algorithm == "coop_smem" and cfg.batch_pack > 1
+    art = generate_kernel(spec, cfg, caps)
+    args = [_SimPointer(src, "f64"), _SimPointer(dst, "f64")]
+    assert art.requires_root_table
+    args.append(_SimPointer(_build_roots_flat(length, "forward"), "f64"))
+    count = lines * batches
+    _run_simulated_kernel(art.source, art.kernel_name, (math.ceil(count / art.batch_per_block), 1, 1),
+                          *args, count, 0, 0)
+    for b, j in itertools.product(range(batches), range(lines)):
+        expected = _naive_dft_1d(rows[b * lines + j], "forward")[:out_width]
+        actual = [complex(*dst[2 * (b * lines * out_width + k * lines + j):
+                               2 * (b * lines * out_width + k * lines + j + 1)])
+                  for k in range(out_width)]
+        assert actual == pytest.approx(expected, abs=2e-11)
