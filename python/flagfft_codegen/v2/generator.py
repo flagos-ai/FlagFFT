@@ -286,9 +286,10 @@ class _LeafIO:
         idx = self.input_index(index)
         kwargs = dict(io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask)
         if cfg.io_layout == "fourstep_real_row" or cfg.real_boundary == "packed_r2c_direct":
+            shape = r if cfg.real_boundary == "packed_r2c_direct" and spec.input_axis else f"({mask})"
             lines.extend([
                 f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
-                f"    {i} = tl.zeros(({mask}).shape, dtype={spec.real_dtype_str})",
+                f"    {i} = tl.zeros({shape}.shape, dtype={spec.real_dtype_str})",
             ])
             return
         if cfg.real_boundary == "packed_r2c":

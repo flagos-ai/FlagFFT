@@ -113,6 +113,25 @@ def test_pitched_forward_real_uses_pfa_and_preserves_odd_pitches(warp_size):
     assert output == pytest.approx(expected, abs=2e-11)
 
 
+def test_pitched_full_real_register_leaf_broadcasts_imaginary_values():
+    n, rows = 64, 5
+    width = n // 2 + 1
+    signal = [[complex(z.real) for z in row] for row in _random_complex_batch(rows, n)]
+    source = [z.real for row in signal for z in row]
+    actual = [173.0] * (2 * rows * width)
+    caps = HardwareCapabilities(warp_size=n, supports_tle_smem=True, supports_fast_trig=False)
+    spec = TransformSpec(
+        "leaf_c2c", n, dtype="complex128", batch_hint=rows, real_boundary="packed_r2c_direct",
+        input_axis=AxisLayout(rows, n, rows * n), output_axis=AxisLayout(rows, rows, rows * width, True),
+    )
+    cfg = launch(spec, source, actual, rows, caps)
+    assert cfg.algorithm == "dif_register"
+    expected = [_naive_dft_1d(row, "forward")[:width] for row in signal]
+    for frequency, row in itertools.product(range(width), range(rows)):
+        offset = 2 * (frequency * rows + row)
+        assert complex(*actual[offset:offset + 2]) == pytest.approx(expected[row][frequency], abs=2e-11)
+
+
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("long_real_axis", [False, True])
 def test_fourstep_axis_compact_real_boundary_and_strided_complex_edge(inverse, long_real_axis):
