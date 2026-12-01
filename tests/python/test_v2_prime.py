@@ -83,6 +83,8 @@ def test_emitted_prime_numerics(n, impl, n1, n2, shared, io, direction):
         spectrum = np.fft.fft(conv) / m
         if impl == "prime_leaf":
             kernel = artifact(base, caps, batch_pack=pack, num_warps=2)
+            if shared:
+                assert "tile_r_alt" in kernel.source
             _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory,
                                   roots(n1), fp64(chirp), fp64(spectrum), fp64([]), *counts)
         else:

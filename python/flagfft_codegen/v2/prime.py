@@ -313,6 +313,11 @@ def _emit_cooperative(spec, cfg, caps, name):
         emit_smem_alloc("tile_r", axis * pack, spec.real_dtype_str),
         emit_smem_alloc("tile_i", axis * pack, spec.real_dtype_str),
     ]
+    if cfg.smem_buffers == 2:
+        lines.extend([
+            emit_smem_alloc("tile_r_alt", axis * pack, spec.real_dtype_str),
+            emit_smem_alloc("tile_i_alt", axis * pack, spec.real_dtype_str),
+        ])
     if not leaf:
         lines.extend([
             "    batch = tl.program_id(1).to(tl.int64)",
@@ -334,6 +339,10 @@ def _emit_cooperative(spec, cfg, caps, name):
             return f"base + {index}"
         return f"({index}) * {spec.n2} + j2"
 
+    def buffer(component, index):
+        return f"tile_{component}" if index == 0 else f"tile_{component}_alt"
+
+    write_buffer = 0
     previous = None
     for sweep, direction in enumerate(directions):
         span = 1
@@ -360,10 +369,11 @@ def _emit_cooperative(spec, cfg, caps, name):
             for d, (r, i) in enumerate(zip(real, imag)):
                 index = f"(k + {rows * d})"
                 if not first:
-                    offset = shared(index, *previous)
+                    previous_span, previous_radix, read_buffer = previous
+                    offset = shared(index, previous_span, previous_radix)
                     lines.extend([
-                        f"    {r} = tl.load({smem_ptr('tile_r', offset)})",
-                        f"    {i} = tl.load({smem_ptr('tile_i', offset)})",
+                        f"    {r} = tl.load({smem_ptr(buffer('r', read_buffer), offset)})",
+                        f"    {i} = tl.load({smem_ptr(buffer('i', read_buffer), offset)})",
                     ])
                 elif leaf or prepare:
                     lines.append(f"    pos = {natural(index)}")
@@ -380,7 +390,7 @@ def _emit_cooperative(spec, cfg, caps, name):
                     sign = "-" if inverse else ""
                     lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, {sign}wi)")
 
-            if not first and not global_output:
+            if not first and not global_output and cfg.smem_buffers == 1:
                 lines.append(emit_smem_barrier())
             lines.extend(emit_codelet_call("    ", radix, direction, real, imag))
             lines.append(f"    start = {radix} * k - {radix - 1} * j")
@@ -392,8 +402,8 @@ def _emit_cooperative(spec, cfg, caps, name):
                 if not global_output:
                     offset = shared(index, span, radix)
                     lines.extend([
-                        f"    tl.store({smem_ptr('tile_r', offset)}, {r})",
-                        f"    tl.store({smem_ptr('tile_i', offset)}, {i})",
+                        f"    tl.store({smem_ptr(buffer('r', write_buffer), offset)}, {r})",
+                        f"    tl.store({smem_ptr(buffer('i', write_buffer), offset)}, {i})",
                     ])
                 elif prepare or pointwise:
                     lines.append(f"    pos = {natural(index)}")
@@ -409,6 +419,7 @@ def _emit_cooperative(spec, cfg, caps, name):
 
             if not global_output:
                 lines.append(emit_smem_barrier())
-            previous = (span, radix)
+            previous = (span, radix, write_buffer)
+            write_buffer = (write_buffer + 1) % cfg.smem_buffers
             span *= radix
     return name, "\n".join(lines) + "\n", params, radices

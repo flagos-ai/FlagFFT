@@ -659,11 +659,11 @@ def _validate_prime_config(
         register_bytes = cfg.batch_pack * out_count * width * spec.complex_bytes * 2
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
     elif cfg.algorithm == "coop_smem":
-        if not caps.supports_tle_smem or not caps.is_simt or cfg.smem_buffers != 1:
-            raise ValueError("prime cooperative FFTs require one CTA shared buffer")
+        if not caps.supports_tle_smem or not caps.is_simt or cfg.smem_buffers not in (1, 2):
+            raise ValueError("prime cooperative FFTs require one or two CTA shared buffers")
         radix = max(prime_cooperative_radices(caps, spec))
         register_bytes = threads * radix * spec.complex_bytes
-        shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
+        shared_bytes = cfg.smem_buffers * cfg.batch_pack * axis * spec.complex_bytes
     else:
         # The two fused FFTs reuse their tile, with the pointwise boundary
         # retaining a second complex tile's worth of live intermediates.
@@ -697,6 +697,11 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             lanes = pack * spec.prime_axis // min(prime_cooperative_radices(caps, spec))
             wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
+        use_ping_pong = (
+            prefer_cooperative and spec.kind == "prime_leaf" and
+            spec.batch_hint <= caps.multiprocessor_count and
+            2 * pack * spec.prime_axis * spec.complex_bytes <= caps.max_shared_memory_bytes
+        )
         for count in warps:
             cfg = OptimizationConfig(
                 algorithm=algorithm,
@@ -705,7 +710,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
                 twiddle_mode="table",
                 num_warps=count,
                 batch_pack=pack,
-                smem_buffers=1 if prefer_cooperative else 2,
+                smem_buffers=2 if use_ping_pong or not prefer_cooperative else 1,
                 swizzle_smem=prefer_cooperative,
             )
             try:
