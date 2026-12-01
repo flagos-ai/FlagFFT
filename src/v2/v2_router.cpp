@@ -2554,10 +2554,64 @@ PlaneLayout plane_layout(const FlagFFTPlanDesc &desc, const std::string &dtype) 
           side(desc.onembed, desc.odist, desc.real_input ? length / 2 + 1 : length, desc.real_output)};
 }
 
+class Slice4Replay {
+ public:
+  using Key = std::tuple<const void *, adaptor::DevicePtr, adaptor::DevicePtr>;
+
+  template <typename Launch>
+  void submit(Key key, adaptor::StreamHandle stream, Launch &&launch) {
+    if (disabled_ || (key_ && *key_ != key)) {
+      launch();
+      return;
+    }
+    if (!key_) {
+      launch();
+      key_ = key;
+      return;
+    }
+    if (graph_) {
+      graph_->launch(stream);
+      return;
+    }
+
+    auto graph = std::make_unique<adaptor::CudaGraph>();
+    try {
+      graph->begin_capture(stream);
+    } catch (const std::exception &) {
+      disabled_ = true;
+      launch();
+      return;
+    }
+    try {
+      launch();
+    } catch (...) {
+      try {
+        graph->end_capture(stream);
+      } catch (const std::exception &) {
+      }
+      throw;
+    }
+    try {
+      graph->end_capture(stream);
+    } catch (const std::exception &) {
+      disabled_ = true;
+      launch();
+      return;
+    }
+    graph->launch(stream);
+    graph_ = std::move(graph);
+  }
+
+ private:
+  std::optional<Key> key_;
+  std::unique_ptr<adaptor::CudaGraph> graph_;
+  bool disabled_ = false;
+};
+
 struct Slice4Storage {
   static constexpr int64_t kSlots = 2;
 
-  Slice4Storage() : retirement(adaptor::retirement_stream()) {}
+  explicit Slice4Storage(bool replay) : retirement(adaptor::retirement_stream()), replay_enabled(replay) {}
   ~Slice4Storage() {
     try {
       workspace.retire(retirement);
@@ -2567,10 +2621,20 @@ struct Slice4Storage {
     }
   }
 
+  Slice4Replay &replay(adaptor::DevicePtr buffer) {
+    std::lock_guard lock(replay_mutex);
+    return replays.try_emplace(buffer).first->second;
+  }
+
   adaptor::StreamHandle retirement;
   StreamWorkspace<1, true> workspace{kSlots};
   std::vector<std::function<void(adaptor::StreamHandle)>> tables;
+  const bool replay_enabled;
   int64_t bytes = 0;
+
+ private:
+  std::mutex replay_mutex;
+  std::unordered_map<adaptor::DevicePtr, Slice4Replay> replays;
 };
 
 struct Slice4Axis {
@@ -2688,11 +2752,18 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       const auto scratch = intermediate + plan.intermediate_bytes * plan.chunk;
       const auto &[first_lines, first] = plan.passes[0];
       const auto &[second_lines, second] = plan.passes[1];
-      try {
+      const auto launch = [&] {
         for (int64_t offset = 0; offset < batch_; offset += plan.chunk) {
           const auto count = std::min(batch_ - offset, plan.chunk);
           first.launch(ctx.stream, input + offset * in_pitch, scratch, intermediate, first_lines * count);
           second.launch(ctx.stream, intermediate, scratch, output + offset * out_pitch, second_lines * count);
+        }
+      };
+      try {
+        if (storage_->replay_enabled && ctx.stream && batch_ == plan.chunk) {
+          storage_->replay(intermediate).submit({this, input, output}, ctx.stream, launch);
+        } else {
+          launch();
         }
       } catch (...) {
         lease.completion.record(ctx.stream);
@@ -2750,7 +2821,12 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   if (intermediate > slot_budget) {
     throw std::invalid_argument("2D intermediate plane exceeds the per-stream budget");
   }
-  auto storage = std::make_shared<Slice4Storage>();
+  const char *replay_setting = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
+  if (replay_setting && std::string_view(replay_setting) != "0" && std::string_view(replay_setting) != "1") {
+    throw std::invalid_argument("FLAGFFT_V2_OPT_GRAPH_REPLAY must be 0 or 1");
+  }
+  const bool replay = replay_setting && std::string_view(replay_setting) == "1";
+  auto storage = std::make_shared<Slice4Storage>(replay);
   adaptor::Stream init;
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
     const std::string direction = inverse ? "inverse" : "forward";
