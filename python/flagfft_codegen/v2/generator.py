@@ -220,31 +220,57 @@ class _LeafIO:
 
     def bases(self, row: str = "row") -> list[str]:
         self.row = row
-        if self.cfg.io_layout == "contiguous":
-            return [f"    in_base = {row} * in_dist", f"    out_base = {row} * out_dist"]
-        input_pitch = self.spec.n2 // 2 + 1 if self.spec.fold_hermitian_rows else self.spec.n2
-        if self.spec.single_outer_batch:
-            # A plan whose chunk limit is one always sends adjusted pointers
-            # with grid_y equal to one, including on subsequent calls.
-            in_scale = f" * {input_pitch}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""
+        spec, cfg = self.spec, self.cfg
+        if cfg.io_layout == "contiguous":
+            in_base = spec.input_axis.base(row) if spec.input_axis else f"{row} * in_dist"
+            out_base = spec.output_axis.base(row) if spec.output_axis else f"{row} * out_dist"
+            return [f"    in_base = {in_base}", f"    out_base = {out_base}"]
+        input_pitch = spec.n2 // 2 + 1 if spec.fold_hermitian_rows else spec.n2
+        if spec.single_outer_batch:
+            # The caller offsets the pointers before launching this tile.
+            in_scale = f" * {input_pitch}" if cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""
             return [
                 f"    {row} = {row}.to(tl.int32)",
                 f"    in_base = {row}{in_scale}",
                 f"    out_base = {row}",
             ]
+        in_base = f"outer * in_dist + {row}"
+        if cfg.io_layout in FOURSTEP_COL_LAYOUTS:
+            in_base += f" * {input_pitch}"
+        if spec.input_axis:
+            in_base = spec.input_axis.base("outer")
+        out_base = spec.output_axis.base("outer") if spec.output_axis else f"outer * out_dist + {row}"
         return [
             "    outer = tl.program_id(1).to(tl.int64)",
             *(["    hermitian_ptr = in_ptr + outer * in_dist * 2"]
-              if self.cfg.io_layout == "fourstep_hermitian_row" else []),
-            f"    in_base = outer * in_dist + {row}" +
-            (f" * {input_pitch}" if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""),
-            f"    out_base = outer * out_dist + {row}",
+              if cfg.io_layout == "fourstep_hermitian_row" and not spec.input_axis else []),
+            f"    in_base = {in_base}",
+            f"    out_base = {out_base}",
         ]
+
+    def input_index(self, index: str) -> str:
+        if self.spec.input_axis:
+            if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
+                index = f"{self.row} + ({index}) * {self.spec.n2}"
+            return f"in_base + {self.spec.input_axis.offset(index)}"
+        scale = f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS else ""
+        return f"in_base + ({index}){scale}"
+
+    def output_index(self, index: str) -> str:
+        if self.spec.output_axis:
+            if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS:
+                index = f"{self.row} + ({index}) * {self.spec.n1}"
+            return f"out_base + {self.spec.output_axis.offset(index)}"
+        scale = self.spec.n2 if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS else (
+            self.spec.n1 if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else 1
+        )
+        if self.spec.fold_hermitian_rows and self.cfg.io_layout == "fourstep_hermitian_row":
+            scale = self.spec.n2 // 2 + 1
+        return f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
 
     def load(self, index: str, mask: str, r: str, i: str, tmp: str) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
-        scale = f" * {spec.n2}" if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else ""
-        idx = f"in_base + ({index}){scale}"
+        idx = self.input_index(index)
         kwargs = dict(io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask)
         if cfg.io_layout == "fourstep_real_row" or cfg.real_boundary == "packed_r2c_direct":
             lines.extend([
@@ -253,7 +279,8 @@ class _LeafIO:
             ])
             return
         if cfg.real_boundary == "packed_r2c":
-            idx = f"in_base + ({index}) * 2"
+            idx = f"in_base + ({index}) * 2" if not spec.input_axis else self.input_index(f"({index}) * 2")
+            second = f"{idx} + 1" if not spec.input_axis else self.input_index(f"({index}) * 2 + 1")
             if cfg.io_mode == "packed_u64":
                 # The padded real distance is in scalars and is always even in-place.
                 lines.extend(emit_complex_load(
@@ -263,7 +290,7 @@ class _LeafIO:
             else:
                 lines.extend([
                     f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
-                    f"    {i} = tl.load(in_ptr + {idx} + 1, mask={mask}, other=0.0)",
+                    f"    {i} = tl.load(in_ptr + {second}, mask={mask}, other=0.0)",
                 ])
             return
         if cfg.io_layout == "fourstep_hermitian_row":
@@ -275,6 +302,9 @@ class _LeafIO:
                 f"    {tmp}_reflect = {tmp}_k > {n // 2}",
             ])
             idx = f"tl.where({tmp}_reflect, {n} - {tmp}_k, {tmp}_k)"
+            if spec.input_axis:
+                pointer = "in_ptr"
+                idx = f"in_base + {spec.input_axis.offset(idx)}"
             if spec.aligned_complex_edge:
                 offset = f"({idx}) * 2"
                 lines.append(
@@ -300,7 +330,7 @@ class _LeafIO:
             return
         n = spec.length
         lines.extend(emit_complex_load(
-            "    ", idx_expr=f"in_base + ({n} - ({index}))", r_var="_peer_r",
+            "    ", idx_expr=self.input_index(f"{n} - ({index})"), r_var="_peer_r",
             i_var="_peer_i", pair_var="_peer", **kwargs,
         ))
         self._real_phase(index)
@@ -365,20 +395,16 @@ class _LeafIO:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         if cfg.real_boundary == "packed_c2r":
             if cfg.io_mode != "packed_u64":
-                idx = f"out_base + ({index}) * 2"
+                idx = f"out_base + ({index}) * 2" if not spec.output_axis else self.output_index(f"({index}) * 2")
+                second = f"{idx} + 1" if not spec.output_axis else self.output_index(f"({index}) * 2 + 1")
                 lines.extend([
                     f"    tl.store(out_ptr + {idx}, {r}, mask={mask})",
-                    f"    tl.store(out_ptr + {idx} + 1, {i}, mask={mask})",
+                    f"    tl.store(out_ptr + {second}, {i}, mask={mask})",
                 ])
                 return
             idx = f"out_base // 2 + ({index})"
         else:
-            scale = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else (
-                spec.n1 if cfg.io_layout in FOURSTEP_COL_LAYOUTS else 1
-            )
-            if spec.fold_hermitian_rows and cfg.io_layout == "fourstep_hermitian_row":
-                scale = spec.n2 // 2 + 1
-            idx = f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
+            idx = self.output_index(index)
 
         if cfg.io_layout == "fourstep_c2r_col":
             lines.append(f"    tl.store(out_ptr + {idx}, {r}, mask={mask})")
@@ -426,7 +452,10 @@ class _LeafIO:
                 ])
                 # Including the (masked) frequency broadcasts the pointer to
                 # the same shape as the values and their per-frequency mask.
-                store_pair(f"out_base + ({index}) + {spec.length}",
+                nyquist = f"out_base + ({index}) + {spec.length}"
+                if spec.output_axis:
+                    nyquist = self.output_index(f"({index}) + {spec.length}")
+                store_pair(nyquist,
                            f"({mask}) & (({index}) == 0)", "_nyquist", "_zero")
             r, i = "_xr", "_xi"
         if cfg.real_boundary == "packed_r2c_direct":
@@ -1331,7 +1360,11 @@ def _emit_coop_smem_leaf(
         first, last = stage == 0, stage == len(factors) - 1
         m = n // radix
         lanes = next_power_of_two(m)
-        inner_first = cfg.io_layout in FOURSTEP_ROW_LAYOUTS or (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS)
+        inner_first = (
+            cfg.io_layout in FOURSTEP_ROW_LAYOUTS or (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS)
+            or (first and spec.input_axis and spec.input_axis.transposed)
+            or (last and spec.output_axis and spec.output_axis.transposed)
+        )
         slot = f"lane % {pack}" if inner_first else f"lane // {lanes}"
         k = f"lane // {pack}" if inner_first else f"lane % {lanes}"
         lines.extend([
@@ -1564,13 +1597,16 @@ def _emit_direct_dft(
         f"    k_mask = k < {n}",
         f"    acc_r = tl.zeros(({block},), dtype={acc_dtype})",
         f"    acc_i = tl.zeros(({block},), dtype={acc_dtype})",
-        "    in_base = row * in_dist",
-        "    out_base = row * out_dist",
-        f"    for j in range(0, {n}):",
-        "        xr = tl.load(in_ptr + (in_base + j) * 2)",
-        "        xi = tl.load(in_ptr + (in_base + j) * 2 + 1)",
-        f"        angle = {phase}",
     ]
+    io = _LeafIO(spec, cfg, lines)
+    lines.extend(io.bases())
+    input_index = io.input_index("j") if spec.input_axis else "in_base + j"
+    lines.extend([
+        f"    for j in range(0, {n}):",
+        f"        xr = tl.load(in_ptr + ({input_index}) * 2)",
+        f"        xi = tl.load(in_ptr + ({input_index}) * 2 + 1)",
+        f"        angle = {phase}",
+    ])
     lines.extend(
         emit_trig(
             "        ",
@@ -1593,7 +1629,7 @@ def _emit_direct_dft(
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
             ptr_expr="out_ptr",
-            idx_expr="out_base + k",
+            idx_expr=io.output_index("k") if spec.output_axis else "out_base + k",
             mask_expr="k_mask",
             r_expr="acc_r",
             i_expr="acc_i",
@@ -2150,11 +2186,20 @@ def generate_kernel(
             fused_name += "_folded"
         body = body.replace(f"def {kernel_name}(", f"def {fused_name}(", 1)
         kernel_name = fused_name
+    if spec.input_axis or spec.output_axis:
+        # Keep distinct entry names for different physical mappings.
+        tag = hashlib.sha256(repr((spec.input_axis, spec.output_axis)).encode()).hexdigest()[:12]
+        axis_name = f"{kernel_name}_plane_{tag}"
+        entry = f"def {kernel_name}({', '.join(params)}):\n"
+        body = body.replace(entry, f"def {axis_name}({', '.join(params)}):\n"
+                            "    if nbatch == 0:\n        return\n", 1)
+        kernel_name = axis_name
     header = emit_module_header(cfg, radices)
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
-        spec.packed_fourstep_axis
+        spec.input_axis or spec.output_axis
+        or spec.packed_fourstep_axis
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES
         or cfg.io_layout in (
             "fourstep_real_row", "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",

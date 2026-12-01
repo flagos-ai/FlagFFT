@@ -223,6 +223,29 @@ RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct"]
 
 
 @dataclass(frozen=True)
+class AxisLayout:
+    """Logical FFT lines mapped onto a physical plane in endpoint elements."""
+
+    lines: int
+    row_pitch: int
+    plane_pitch: int
+    transposed: bool = False
+
+    def __post_init__(self) -> None:
+        if min(self.lines, self.row_pitch, self.plane_pitch) < 1:
+            raise ValueError("axis pitches and line count must be positive")
+
+    def base(self, line: str) -> str:
+        if not self.transposed and self.lines * self.row_pitch == self.plane_pitch:
+            return f"({line}) * {self.row_pitch}"
+        stride = 1 if self.transposed else self.row_pitch
+        return f"(({line}) // {self.lines}) * {self.plane_pitch} + (({line}) % {self.lines}) * {stride}"
+
+    def offset(self, sample: str) -> str:
+        return f"({sample}) * {self.row_pitch}" if self.transposed else f"({sample})"
+
+
+@dataclass(frozen=True)
 class TransformSpec:
     """Mathematical and layout specification of a single V2 kernel."""
 
@@ -248,6 +271,8 @@ class TransformSpec:
     cooperative_register_budget: int = 0
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
+    input_axis: AxisLayout | None = None
+    output_axis: AxisLayout | None = None
 
     def __post_init__(self) -> None:
         if self.direction not in ("forward", "inverse"):
@@ -521,7 +546,12 @@ def validate_config(
         if cfg.algorithm == "thread_local":
             if cfg.exchange != "thread_local" or cfg.twiddle_mode != "compute":
                 raise ValueError("thread_local requires thread_local exchange and compute twiddles")
-            if spec.length > 16 or spec.length >= caps.warp_size:
+            strided = (spec.input_axis and spec.output_axis and
+                       spec.input_axis.transposed and spec.output_axis.transposed)
+            if (spec.length > 16 or spec.length >= caps.warp_size) and not (
+                strided and spec.length <= caps.warp_size and
+                2 * spec.length * spec.complex_bytes <= 8 * caps.register_file_bytes_per_thread
+            ):
                 raise ValueError("thread_local requires length <= 16 and shorter than a wave")
             if spec.length > 1 and not factorize_radices(spec.length):
                 raise ValueError(f"thread_local cannot factorize length={spec.length}")
@@ -1001,11 +1031,39 @@ def _select_packed_real_config(
     return cfg
 
 
+def _select_plane_axis_config(
+    caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
+) -> OptimizationConfig:
+    src, dst = spec.input_axis, spec.output_axis
+    if spec.io_layout != "contiguous":
+        return cfg
+    if (spec.real_boundary == "packed_r2c" and src and
+            (src.transposed or src.row_pitch % 2 or src.plane_pitch % 2)):
+        cfg = replace(cfg, io_mode="scalar")
+    if (spec.real_boundary == "packed_c2r" and dst and
+            (dst.transposed or dst.row_pitch % 2 or dst.plane_pitch % 2)):
+        cfg = replace(cfg, io_mode="scalar")
+    both_strided = src and dst and src.transposed and dst.transposed
+    if spec.length == 1 or (both_strided and spec.real_boundary == "none" and
+            spec.length <= caps.warp_size and 2 * spec.length * spec.complex_bytes <=
+            8 * caps.register_file_bytes_per_thread):
+        axis = src or dst
+        pack = min(caps.warp_size, next_power_of_two(axis.lines))
+        return replace(cfg, algorithm="thread_local", exchange="thread_local",
+                       twiddle_mode="compute", block_size=pack, batch_pack=pack,
+                       num_warps=1, wave_radix=0, reorder_output_in_wave=False)
+    if (caps.supports_tle_smem and spec.length >= 4 * caps.warp_size and
+            spec.real_boundary == "none" and
+            ((src and src.transposed) or (dst and dst.transposed))):
+        return _select_fused_cooperative(caps, spec, cfg)
+    return cfg
+
+
 def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
     *,
-    mode: Literal["fallback", "slice1", "slice2", "slice3", "auto"] = "auto",
+    mode: Literal["fallback", "slice1", "slice2", "slice3", "slice4", "auto"] = "auto",
     overrides: Mapping[str, Any] | None = None,
 ) -> OptimizationConfig:
     """Capability- and problem-feature-driven optimization selector.
@@ -1026,6 +1084,8 @@ def select_config(
         cfg = _select_fourstep_config(caps, spec, cfg)
     if mode != "fallback" and spec.real_boundary != "none":
         cfg = _select_packed_real_config(caps, spec, cfg)
+    if spec.kind == "leaf_c2c" and (spec.input_axis or spec.output_axis):
+        cfg = _select_plane_axis_config(caps, spec, cfg)
     if mode != "fallback" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}

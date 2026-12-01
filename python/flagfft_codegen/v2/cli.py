@@ -33,7 +33,7 @@ from typing import Any
 
 from ..artifacts import write_text_atomic
 from .capabilities import HardwareCapabilities, capabilities_from_device
-from .config import PrimeCapacityError, TransformSpec, select_config
+from .config import AxisLayout, PrimeCapacityError, TransformSpec, select_config
 from .generator import GeneratedKernelV2, generate_kernel
 
 
@@ -159,7 +159,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--spec-json", required=True, help="JSON TransformSpec payload")
     parser.add_argument("--device-json", required=True, help="JSON device capabilities payload")
     parser.add_argument("--out-dir", required=True, help="Output cache directory")
-    parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "slice3", "fallback"), default="auto")
+    parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "slice3", "slice4", "fallback"), default="auto")
     parser.add_argument("--overrides-json", default="", help="Optional JSON OptimizationConfig overrides")
     parser.add_argument("--compile-script", default="", help="Optional standalone compile script")
     args = parser.parse_args(argv)
@@ -167,6 +167,9 @@ def main(argv: list[str] | None = None) -> None:
     raw_spec = json.loads(args.spec_json)
     if "factors" in raw_spec and isinstance(raw_spec["factors"], list):
         raw_spec["factors"] = tuple(int(x) for x in raw_spec["factors"])
+    for side in ("input_axis", "output_axis"):
+        if side in raw_spec:
+            raw_spec[side] = AxisLayout(**raw_spec[side])
     spec = TransformSpec(**raw_spec)
     device = json.loads(args.device_json)
     caps = capabilities_from_device(device)

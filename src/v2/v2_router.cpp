@@ -27,6 +27,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
+#include <functional>
 #include <iomanip>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -336,7 +337,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    const std::string &device_arch,
                                    V2Mode mode) {
   const std::string mode_str =
-      mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3
+      mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3 ||
+      mode == V2Mode::Slice4
           ? v2_mode_name(mode) : "auto";
   const std::string device_json = build_device_json(device_arch);
   const std::string spec_str = spec_json.dump();
@@ -416,7 +418,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   result.tile_size = meta.at("tile_size").get<int64_t>();
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
-  if (mode == V2Mode::Slice3) {
+  if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4) {
     // The JIT compiles the binary at plan time but may defer native module
     // loading until launch. Resolve that load on a private stream with a
     // zero-batch entry, before either execution stream can use the kernel.
@@ -453,8 +455,26 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   return inserted ? result : it->second;
 }
 
+template <typename Scalar>
+DeviceAllocation upload_table(const std::vector<Scalar> &host, adaptor::Stream *init) {
+  if (init) {
+    DeviceAllocation table;
+    const auto bytes = host.size() * sizeof(Scalar);
+    table.allocate_ordered(bytes, init->get());
+    init->sync();
+    table.copy_from_host(host.data(), bytes);
+    return table;
+  }
+  if constexpr (std::is_same_v<Scalar, double>) {
+    return DeviceAllocation::from_doubles(host);
+  } else {
+    return DeviceAllocation::from_floats(host);
+  }
+}
+
 DeviceAllocation build_root_table(int64_t length, const std::string &direction,
-                                  const std::string &dtype, int64_t count = 0) {
+                                  const std::string &dtype, int64_t count = 0,
+                                  adaptor::Stream *init = nullptr) {
   if (count == 0) count = length;
   const double sign = direction == "inverse" ? 1.0 : -1.0;
   if (dtype == "complex128") {
@@ -464,7 +484,7 @@ DeviceAllocation build_root_table(int64_t length, const std::string &direction,
       host[static_cast<std::size_t>(2 * k)] = std::cos(angle);
       host[static_cast<std::size_t>(2 * k + 1)] = std::sin(angle);
     }
-    return DeviceAllocation::from_doubles(host);
+    return upload_table(host, init);
   }
   std::vector<float> host(static_cast<std::size_t>(2 * count));
   for (int64_t k = 0; k < count; ++k) {
@@ -472,13 +492,13 @@ DeviceAllocation build_root_table(int64_t length, const std::string &direction,
     host[static_cast<std::size_t>(2 * k)] = static_cast<float>(std::cos(angle));
     host[static_cast<std::size_t>(2 * k + 1)] = static_cast<float>(std::sin(angle));
   }
-  return DeviceAllocation::from_floats(host);
+  return upload_table(host, init);
 }
 
 template <typename Scalar>
 DeviceAllocation build_fourstep_twiddles(int64_t n1, int64_t n2, int64_t group,
                                         int64_t stride, int64_t crt_step,
-                                        const std::string &direction) {
+                                        const std::string &direction, adaptor::Stream *init = nullptr) {
   const int64_t prefix = 1 + (crt_step != 0);
   const int64_t count = stride != 0 ? prefix + ceil_div(n1 / stride, group) * stride
                                     : group == 0 ? n1 : group + ceil_div(n1, group);
@@ -513,11 +533,7 @@ DeviceAllocation build_fourstep_twiddles(int64_t n1, int64_t n2, int64_t group,
       host[index + 1] = static_cast<Scalar>(std::sin(angle));
     }
   }
-  if constexpr (std::is_same_v<Scalar, double>) {
-    return DeviceAllocation::from_doubles(host);
-  } else {
-    return DeviceAllocation::from_floats(host);
-  }
+  return upload_table(host, init);
 }
 
 int64_t complex_bytes_for(const std::string &dtype) {
@@ -545,6 +561,7 @@ class StreamWorkspace {
     std::mutex mutex;
     std::array<DeviceAllocation, Count> buffers;
     [[no_unique_address]] Completion completion;
+    adaptor::StreamHandle last_stream = nullptr;
   };
 
  public:
@@ -554,14 +571,24 @@ class StreamWorkspace {
     Completion &completion;
   };
 
+  explicit StreamWorkspace(std::size_t max_slots = 0) : max_slots_(max_slots) {}
+
   Lease acquire(adaptor::StreamHandle stream, const std::array<std::size_t, Count> &sizes) const {
     Slot *slot;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      slot = &slots_.try_emplace(stream).first->second;
+      auto it = slots_.find(stream);
+      if (it == slots_.end()) {
+        it = max_slots_ && slots_.size() == max_slots_
+                 ? slots_.begin() : slots_.try_emplace(stream).first;
+      }
+      slot = &it->second;
     }
     Lease lease {std::unique_lock(slot->mutex), slot->buffers, slot->completion};
-    if constexpr (!Ordered) {
+    if constexpr (Ordered) {
+      if (slot->last_stream != stream) slot->completion.wait_on(stream);
+      slot->last_stream = stream;
+    } else {
       bool growing = false;
       for (std::size_t i = 0; i < Count; ++i) {
         growing |= slot->buffers[i].size() != 0 && slot->buffers[i].size() < sizes[i];
@@ -587,6 +614,7 @@ class StreamWorkspace {
   }
 
  private:
+  std::size_t max_slots_;
   mutable std::mutex mutex_;
   mutable std::unordered_map<adaptor::StreamHandle, Slot> slots_;
 };
@@ -761,12 +789,7 @@ DeviceAllocation upload_prime_table(adaptor::Stream &init, int64_t count, Value 
     host[2 * i] = static_cast<Scalar>(z.real());
     host[2 * i + 1] = static_cast<Scalar>(z.imag());
   }
-  DeviceAllocation table;
-  const auto bytes = host.size() * sizeof(Scalar);
-  table.allocate_ordered(bytes, init.get());
-  init.sync();
-  table.copy_from_host(host.data(), bytes);
-  return table;
+  return upload_table(host, &init);
 }
 
 struct PrimeTables {
@@ -921,18 +944,45 @@ class V2PrimeNode final : public CompiledRawNode {
  public:
   V2PrimeNode(int64_t n, int64_t m, int64_t n1, int64_t n2, int64_t batch,
               int64_t elem_bytes, int64_t chunk, FourStepIO io, bool rader,
-              std::vector<V2CompiledKernel> stages, PrimeTables tables)
+              std::vector<V2CompiledKernel> stages, PrimeTables tables, bool external_scratch = false)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), rader_(rader), stages_(std::move(stages)), tables_(std::move(tables)),
-        retirement_(m == 0 ? nullptr : adaptor::retirement_stream()) {}
+        retirement_(m == 0 || external_scratch ? nullptr : adaptor::retirement_stream()) {}
 
   ~V2PrimeNode() override {
-    if (m_ == 0) return;
+    if (!retirement_) return;
     try {
       workspace_.retire(retirement_);
       tables_.release(retirement_);
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] Prime retirement failed: %s\n", e.what());
+    }
+  }
+
+  std::string axis_description() const {
+    const auto name = m_ == 0 ? "PrimeDirect" : rader_ ? "RaderLeaf" :
+                      n2_ == 1 ? "BluesteinLeaf" : "BluesteinFourStep";
+    return std::string(name) + "(n=" + std::to_string(n_) + ")";
+  }
+
+  int64_t line_limit() const {
+    return stages_.size() == 1
+        ? std::min<int64_t>(std::numeric_limits<int32_t>::max(), max_grid_blocks() * pack(0))
+        : std::min(kV2MaxGridYZ, max_grid_blocks() / std::max(n1_, n2_));
+  }
+
+  int64_t scratch_per_line() const { return stages_.size() == 1 ? 0 : m_ * elem_bytes_; }
+  int64_t launches() const { return static_cast<int64_t>(stages_.size()); }
+  void release_tables(adaptor::StreamHandle stream) { tables_.release(stream); }
+
+  void launch_lines(adaptor::StreamHandle stream, adaptor::DevicePtr src, adaptor::DevicePtr scratch,
+                    adaptor::DevicePtr dst, int64_t lines, int64_t in_dist, int64_t out_dist) const {
+    if (stages_.size() == 1) {
+      launch(0, stream, src, dst, ceil_div(lines, pack(0)), 1, lines, in_dist, out_dist);
+    } else {
+      launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), lines, lines, in_dist, out_dist);
+      launch(1, stream, scratch, scratch, n1_, lines, lines, in_dist, out_dist);
+      launch(2, stream, scratch, dst, ceil_div(n2_, pack(2)), lines, lines, in_dist, out_dist);
     }
   }
 
@@ -971,16 +1021,7 @@ class V2PrimeNode final : public CompiledRawNode {
       try {
         result = execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
                                 [&](auto src, auto dst, const auto &sub) {
-          if (fused) {
-            launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
-                   sub.batch, in_dist, out_dist);
-          } else {
-            launch(0, sub.stream, src, scratch, ceil_div(n2_, pack(0)), sub.batch,
-                   sub.batch, in_dist, out_dist);
-            launch(1, sub.stream, scratch, scratch, n1_, sub.batch, sub.batch, in_dist, out_dist);
-            launch(2, sub.stream, scratch, dst, ceil_div(n2_, pack(2)), sub.batch,
-                   sub.batch, in_dist, out_dist);
-          }
+          launch_lines(sub.stream, src, scratch, dst, sub.batch, in_dist, out_dist);
           return FLAGFFT_SUCCESS;
         });
       } catch (...) {
@@ -1045,9 +1086,26 @@ class V2PrimeNode final : public CompiledRawNode {
   StreamWorkspace<1, true> workspace_;
 };
 
-std::shared_ptr<CompiledRawNode> compile_prime(
+struct AxisPitch {
+  int64_t lines;
+  int64_t row_pitch;
+  int64_t plane_pitch;
+  bool transposed;
+
+  json spec() const {
+    return {{"lines", lines}, {"row_pitch", row_pitch}, {"plane_pitch", plane_pitch},
+            {"transposed", transposed}};
+  }
+};
+
+struct AxisEndpoints {
+  AxisPitch input;
+  AxisPitch output;
+};
+
+std::shared_ptr<V2PrimeNode> compile_prime(
     const FlagFFTPlanDesc &desc, FourStepIO io, const std::string &direction,
-    const std::string &dtype, int64_t budget) {
+    const std::string &dtype, int64_t budget, const AxisEndpoints *endpoints = nullptr) {
   const int64_t n = desc.n[0];
   const auto elem_bytes = complex_bytes_for(dtype);
   const char *boundary = io == FourStepIO::RealForward ? "real_forward" :
@@ -1060,7 +1118,14 @@ std::shared_ptr<CompiledRawNode> compile_prime(
                    {"batch_hint", desc.batch}, {"prime_io", boundary}};
   const auto compile = [&](const char *kind) {
     spec["kind"] = kind;
-    return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice3);
+    auto stage = spec;
+    if (endpoints) {
+      if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_finish_row")
+        stage["input_axis"] = endpoints->input.spec();
+      if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_prepare_row")
+        stage["output_axis"] = endpoints->output.spec();
+    }
+    return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3);
   };
   std::vector<V2CompiledKernel> stages;
   bool rader = false;
@@ -1103,7 +1168,7 @@ std::shared_ptr<CompiledRawNode> compile_prime(
       throw std::invalid_argument("prime convolution exceeds FourStep axis bounds");
     }
     chunk = std::min({chunk, kV2MaxGridYZ, max_grid_blocks() / std::max(n1, n2),
-                      budget / (m * elem_bytes)});
+                      endpoints ? desc.batch : budget / (m * elem_bytes)});
     if (chunk < 1) throw std::invalid_argument("prime convolution exceeds workspace or grid budget");
     spec["n1"] = n1;
     spec["n2"] = n2;
@@ -1120,7 +1185,7 @@ std::shared_ptr<CompiledRawNode> compile_prime(
                                     build_prime_tables<float>(n, m, n1, n2, direction);
   }
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
-                                      io, rader, std::move(stages), std::move(tables));
+                                      io, rader, std::move(stages), std::move(tables), endpoints != nullptr);
 }
 
 class V2FusedFourStepNode final : public CompiledRawNode {
@@ -1135,21 +1200,49 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                       DeviceAllocation row_roots, DeviceAllocation col_roots,
                       DeviceAllocation row_twiddles, FourStepIO io,
                       std::optional<PackedBoundary> boundary, std::optional<V2CompiledKernel> aligned_edge,
-                      bool fold_hermitian_rows)
+                      bool fold_hermitian_rows, bool external_scratch = false)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
         row_twiddles_(std::move(row_twiddles)), io_(io),
         boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)),
         row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_) {
+    if (external_scratch) return;
+    chunk_ = std::min({batch_, line_limit(),
+                       workspace_budget(kFusedFourStepWorkspaceBytes) / bytes_per_batch()});
+    if (chunk_ < 1) throw std::runtime_error("FourStep transform exceeds workspace or grid limit");
+  }
+
+  void launch_axes(adaptor::StreamHandle stream, adaptor::DevicePtr input,
+                   adaptor::DevicePtr scratch, adaptor::DevicePtr output,
+                   int64_t in_dist, int64_t out_dist, int64_t count) const {
+    const auto scratch_dist = scratch_length();
+    const auto &row = aligned_edge_ && io_ == FourStepIO::RealInverse && input % 16 == 0
+                          ? *aligned_edge_ : row_;
+    const auto &col = aligned_edge_ && io_ == FourStepIO::RealForward && output % 16 == 0
+                          ? *aligned_edge_ : col_;
+    launch_leaf(row, row_roots_, stream, input, scratch, row_count_, in_dist, scratch_dist, count, row_twiddles_.get());
+    launch_leaf(col, col_roots_, stream, scratch, output, n1_, scratch_dist, out_dist, count);
+  }
+
+  std::string axis_description() const {
+    return "factors=" + std::to_string(n1_) + "x" + std::to_string(n2_) +
+           ", row=[" + row_.describe() + "], col=[" + col_.describe() + "]";
+  }
+
+  int64_t line_limit() const {
     int64_t grid_x = std::max(ceil_div(row_count_, row_.kernel->batch_per_block),
                               ceil_div(n1_, col_.kernel->batch_per_block));
     if (boundary_) {
       grid_x = std::max(grid_x, ceil_div(pair_count(), boundary_->kernel.kernel->batch_per_block));
     }
-    chunk_ = std::min({batch_, kV2MaxGridYZ, max_grid_blocks() / grid_x,
-                       workspace_budget(kFusedFourStepWorkspaceBytes) / bytes_per_batch()});
-    if (chunk_ < 1) throw std::runtime_error("FourStep transform exceeds workspace or grid limit");
+    return std::min(kV2MaxGridYZ, max_grid_blocks() / grid_x);
+  }
+
+  int64_t scratch_per_line() const { return bytes_per_batch(); }
+
+  void release_tables(adaptor::StreamHandle stream) {
+    for (auto *table : {&row_roots_, &col_roots_, &row_twiddles_}) table->release_ordered(stream);
   }
 
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
@@ -1226,18 +1319,6 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 
   int64_t bytes_per_batch() const { return (boundary_ ? 2 : 1) * scratch_length() * elem_bytes_; }
 
-  void launch_axes(adaptor::StreamHandle stream, adaptor::DevicePtr input,
-                   adaptor::DevicePtr scratch, adaptor::DevicePtr output,
-                   int64_t in_dist, int64_t out_dist, int64_t count) const {
-    const auto scratch_dist = scratch_length();
-    const auto &row = aligned_edge_ && io_ == FourStepIO::RealInverse && input % 16 == 0
-                          ? *aligned_edge_ : row_;
-    const auto &col = aligned_edge_ && io_ == FourStepIO::RealForward && output % 16 == 0
-                          ? *aligned_edge_ : col_;
-    launch_leaf(row, row_roots_, stream, input, scratch, row_count_, in_dist, scratch_dist, count, row_twiddles_.get());
-    launch_leaf(col, col_roots_, stream, scratch, output, n1_, scratch_dist, out_dist, count);
-  }
-
   int64_t n1_;
   int64_t n2_;
   int64_t batch_;
@@ -1251,7 +1332,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   std::optional<PackedBoundary> boundary_;
   std::optional<V2CompiledKernel> aligned_edge_;
   int64_t row_count_;
-  int64_t chunk_;
+  int64_t chunk_ = 0;
   StreamWorkspace<2> workspace_;
 };
 
@@ -2079,12 +2160,12 @@ struct FourStepSplit {
   int64_t col_register_budget;
 };
 
-std::shared_ptr<CompiledRawNode> compile_fused_four_step(
+std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io = FourStepIO::Complex,
-    bool packed = false) {
+    bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr) {
   const auto [n1, n2, row_budget, col_budget] = split;
-  const bool single_outer_batch = batch == 1 && dtype == "complex128";
+  const bool single_outer_batch = !endpoints && batch == 1 && dtype == "complex128";
   const bool direct = io != FourStepIO::Complex && !packed;
   const bool inverse = io == FourStepIO::RealInverse;
   const auto row_count = n2 / 2 + 1;
@@ -2092,15 +2173,22 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
       batch >= ceil_div(4 * json::parse(adaptor::device_capabilities_json())
                                 .value("multiprocessor_count", int64_t{1}), row_count);
   auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget, bool aligned = false) {
-    return compile_v2_kernel({{"kind", "leaf_c2c"}, {"length", length},
+    json spec {{"kind", "leaf_c2c"}, {"length", length},
                               {"direction", direction}, {"dtype", dtype},
                               {"factors", factorize_v2(length)}, {"n1", n1}, {"n2", n2},
                               {"io_layout", layout}, {"batch_hint", batch * inner},
                               {"single_outer_batch", single_outer_batch},
                               {"packed_fourstep_axis", packed}, {"aligned_complex_edge", aligned},
                               {"fold_hermitian_rows", fold_hermitian_rows},
-                              {"cooperative_register_budget", budget}},
-                             device_arch, V2Mode::Slice2);
+                              {"cooperative_register_budget", budget}};
+    if (endpoints) {
+      if (length == n1 && std::string_view(layout).ends_with("_row")) {
+        spec["input_axis"] = endpoints->input.spec();
+      } else {
+        spec["output_axis"] = endpoints->output.spec();
+      }
+    }
+    return compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2);
   };
   const char *row_layout = direct ? (inverse ? "fourstep_hermitian_row" : "fourstep_real_row") : "fourstep_row";
   const char *col_layout = direct ? (inverse ? "fourstep_c2r_col" : "fourstep_r2c_col") : "fourstep_col";
@@ -2113,15 +2201,15 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
                            : compile_axis(n2, n1, col_layout, col_budget, true);
   }
   DeviceAllocation row_roots, col_roots, row_twiddles;
-  if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype);
-  if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype);
+  if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype, 0, init);
+  if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype, 0, init);
   if (row.requires_fourstep_twiddles) {
     const auto group = row.fourstep_twiddle_group_size;
     const auto stride = row.fourstep_twiddle_stride;
     const auto crt_step = row.fourstep_twiddle_crt_step;
     row_twiddles = dtype == "complex128"
-                       ? build_fourstep_twiddles<double>(n1, n2, group, stride, crt_step, direction)
-                       : build_fourstep_twiddles<float>(n1, n2, group, stride, crt_step, direction);
+                       ? build_fourstep_twiddles<double>(n1, n2, group, stride, crt_step, direction, init)
+                       : build_fourstep_twiddles<float>(n1, n2, group, stride, crt_step, direction, init);
   }
   std::optional<V2FusedFourStepNode::PackedBoundary> boundary;
   if (packed) {
@@ -2137,7 +2225,7 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   return std::make_shared<V2FusedFourStepNode>(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
       std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary),
-      std::move(aligned_edge), fold_hermitian_rows);
+      std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr);
 }
 
 FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
@@ -2432,6 +2520,312 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
                                         std::move(complex_fft), std::move(post));
 }
 
+struct PlaneSide {
+  int64_t row_pitch;
+  int64_t plane_pitch;
+  int64_t batch_pitch;
+  int64_t element_bytes;
+
+  AxisPitch axis(int64_t lines, bool transposed) const {
+    return {lines, row_pitch, batch_pitch, transposed};
+  }
+
+  int64_t row_bytes() const { return checked_product(row_pitch, element_bytes); }
+  int64_t batch_bytes() const { return checked_product(batch_pitch, element_bytes); }
+
+  static int64_t checked_product(int64_t a, int64_t b) {
+    if (a <= 0 || b < 0 || b > std::numeric_limits<int64_t>::max() / a) {
+      throw std::invalid_argument("2D extent exceeds signed 64-bit addressing");
+    }
+    return a * b;
+  }
+};
+
+struct PlaneLayout {
+  PlaneSide input;
+  PlaneSide output;
+
+  bool aliases_safely() const {
+    return input.row_bytes() == output.row_bytes() && input.batch_bytes() == output.batch_bytes();
+  }
+};
+
+PlaneLayout plane_layout(const FlagFFTPlanDesc &desc, const std::string &dtype) {
+  const auto rows = desc.n[0];
+  const auto length = desc.n[1];
+  const auto side = [&](const std::vector<int64_t> &embed, int64_t distance,
+                        int64_t width, bool real) -> PlaneSide {
+    if (embed.size() != 2 || embed[0] < rows || embed[1] < width) {
+      throw std::invalid_argument("2D embed does not cover the logical extent");
+    }
+    const auto plane_pitch = PlaneSide::checked_product(embed[0], embed[1]);
+    if (distance < plane_pitch) throw std::invalid_argument("2D batch pitch overlaps planes");
+    PlaneSide layout {embed[1], plane_pitch, distance,
+                      real ? real_bytes_for(dtype) : complex_bytes_for(dtype)};
+    PlaneSide::checked_product(layout.batch_bytes(), desc.batch);
+    return layout;
+  };
+  return {side(desc.inembed, desc.idist, desc.real_output ? length / 2 + 1 : length, desc.real_input),
+          side(desc.onembed, desc.odist, desc.real_input ? length / 2 + 1 : length, desc.real_output)};
+}
+
+struct Slice4Storage {
+  static constexpr int64_t kSlots = 2;
+
+  Slice4Storage() : retirement(adaptor::retirement_stream()) {}
+  ~Slice4Storage() {
+    try {
+      workspace.retire(retirement);
+      for (auto &release : tables) release(retirement);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] 2D retirement failed: %s\n", e.what());
+    }
+  }
+
+  adaptor::StreamHandle retirement;
+  StreamWorkspace<1, true> workspace{kSlots};
+  std::vector<std::function<void(adaptor::StreamHandle)>> tables;
+  int64_t bytes = 0;
+};
+
+struct Slice4Axis {
+  using Launch = std::function<void(adaptor::StreamHandle, adaptor::DevicePtr, adaptor::DevicePtr,
+                                    adaptor::DevicePtr, int64_t)>;
+  Launch launch;
+  int64_t line_limit;
+  int64_t scratch_per_line;
+  int64_t launches;
+  std::string description;
+};
+
+Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
+                              const std::string &direction, const std::string &dtype,
+                              const FlagFFTPlanDesc &desc, Slice4Storage &storage,
+                              adaptor::Stream &init) {
+  const auto lines = PlaneSide::checked_product(endpoints.input.lines, desc.batch);
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const auto dir = io == FourStepIO::RealInverse;
+  const char *boundary = "none";
+  int64_t leaf_length = length;
+  if (io != FourStepIO::Complex && length % 2 == 0 && has_single_cta_leaf(length / 2)) {
+    const bool direct = !dir && use_full_real_forward(length, dtype);
+    leaf_length = direct ? length : length / 2;
+    boundary = dir ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
+  }
+  if ((io == FourStepIO::Complex && (length == 1 || has_single_cta_leaf(length))) ||
+      std::string_view(boundary) != "none") {
+    auto kernel = compile_v2_kernel(
+        {{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction}, {"dtype", dtype},
+         {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines}, {"real_boundary", boundary},
+         {"input_axis", endpoints.input.spec()}, {"output_axis", endpoints.output.spec()}},
+        desc.device_arch, V2Mode::Slice4);
+    auto roots = std::make_shared<DeviceAllocation>();
+    if (kernel.requires_root_table) {
+      *roots = build_root_table(length, direction, dtype, 0, &init);
+      storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+    }
+    const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
+                                         max_grid_blocks() * kernel.kernel->batch_per_block);
+    const auto name = "Leaf(n=" + std::to_string(length) + ", " + kernel.describe() + ")";
+    return {[kernel = std::move(kernel), roots](auto stream, auto src, auto, auto dst, auto count) {
+              launch_leaf(kernel, *roots, stream, src, dst, count, 0, 0);
+            }, limit, 0, 1, name};
+  }
+  const auto split = fused_fourstep_split(length, elem_bytes, lines);
+  if (split.row != 0) {
+    auto node = compile_fused_four_step(split, direction, dtype, desc.device_arch, lines, io,
+                                       false, &endpoints, &init);
+    storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
+    const auto name = std::string(io == FourStepIO::Complex ? "FourStep" : "RealFourStep") +
+                      "(n=" + std::to_string(length) + ", " + node->axis_description() + ")";
+    return {[node](auto stream, auto src, auto scratch, auto dst, auto count) {
+              node->launch_axes(stream, src, scratch, dst, 0, 0, count);
+            }, node->line_limit(), node->scratch_per_line(), 2, name};
+  }
+  FlagFFTPlanDesc axis = desc;
+  axis.n = {length};
+  axis.batch = lines;
+  auto node = compile_prime(axis, io, direction, dtype, 0, &endpoints);
+  storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
+  return {[node](auto stream, auto src, auto scratch, auto dst, auto count) {
+            node->launch_lines(stream, src, scratch, dst, count, 0, 0);
+          }, node->line_limit(), node->scratch_per_line(), node->launches(), node->axis_description()};
+}
+
+struct Slice4Passes {
+  using Pass = std::pair<int64_t, Slice4Axis>;
+  PlaneLayout layout;
+  std::array<Pass, 2> passes;
+  int64_t intermediate_bytes;
+  int64_t bytes_per_batch;
+  int64_t chunk;
+
+  Slice4Passes(PlaneLayout layout, Pass first, Pass second, int64_t intermediate, int64_t batch,
+               int64_t budget)
+      : layout(layout), passes{std::move(first), std::move(second)}, intermediate_bytes(intermediate),
+        bytes_per_batch(intermediate), chunk(std::min(batch, kV2MaxGridYZ)) {
+    int64_t scratch = 0;
+    for (const auto &[lines, axis] : passes) {
+      scratch = std::max(scratch, PlaneSide::checked_product(lines, axis.scratch_per_line));
+      chunk = std::min(chunk, axis.line_limit / lines);
+    }
+    if (scratch > budget - intermediate) {
+      throw std::invalid_argument("2D plane and axis scratch exceed the per-stream budget");
+    }
+    bytes_per_batch += scratch;
+    chunk = std::min(chunk, budget / bytes_per_batch);
+    if (chunk < 1) throw std::invalid_argument("2D plane exceeds the workspace or grid budget");
+  }
+};
+
+class Slice4TwoDimNode final : public CompiledRawNode {
+ public:
+  Slice4TwoDimNode(Slice4Passes passes, std::optional<Slice4Passes> inplace, int64_t batch,
+                   std::shared_ptr<Slice4Storage> storage)
+      : storage_(std::move(storage)), passes_(std::move(passes)), inplace_(std::move(inplace)),
+        batch_(batch) {
+    for (const auto *plan : {&passes_, inplace_ ? &*inplace_ : &passes_}) {
+      storage_->bytes = std::max(storage_->bytes, plan->bytes_per_batch * plan->chunk);
+    }
+  }
+
+  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      const auto &plan = input == output && inplace_ ? *inplace_ : passes_;
+      const auto &layout = plan.layout;
+      const auto in_pitch = layout.input.batch_bytes();
+      const auto out_pitch = layout.output.batch_bytes();
+      const auto in_bytes = static_cast<uint64_t>(in_pitch * batch_);
+      const auto out_bytes = static_cast<uint64_t>(out_pitch * batch_);
+      if (in_bytes > std::numeric_limits<adaptor::DevicePtr>::max() - input ||
+          out_bytes > std::numeric_limits<adaptor::DevicePtr>::max() - output) {
+        return FLAGFFT_NOT_SUPPORTED;
+      }
+      if (input == output ? !layout.aliases_safely() :
+          input < output ? output - input < in_bytes : input - output < out_bytes) {
+        return FLAGFFT_NOT_SUPPORTED;
+      }
+
+      auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)});
+      const auto intermediate = lease.buffers[0].get();
+      const auto scratch = intermediate + plan.intermediate_bytes * plan.chunk;
+      const auto &[first_lines, first] = plan.passes[0];
+      const auto &[second_lines, second] = plan.passes[1];
+      try {
+        for (int64_t offset = 0; offset < batch_; offset += plan.chunk) {
+          const auto count = std::min(batch_ - offset, plan.chunk);
+          first.launch(ctx.stream, input + offset * in_pitch, scratch, intermediate, first_lines * count);
+          second.launch(ctx.stream, intermediate, scratch, output + offset * out_pitch, second_lines * count);
+        }
+      } catch (...) {
+        lease.completion.record(ctx.stream);
+        throw;
+      }
+      lease.completion.record(ctx.stream);
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] 2D execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  std::string describe() const override {
+    std::ostringstream out;
+    const auto &[first_lines, first] = passes_.passes[0];
+    const auto &[second_lines, second] = passes_.passes[1];
+    const auto launches = first.launches + second.launches;
+    out << "V2TwoDim(first=" << first.description << ", first_lines=" << first_lines
+        << ", second=" << second.description << ", second_lines=" << second_lines
+        << ", batch_chunk=" << passes_.chunk << ", workspace_bytes=" << storage_->bytes
+        << ", workspace_slots=" << Slice4Storage::kSlots
+        << ", launches_per_chunk=" << launches << ", launches=" << launches * ceil_div(batch_, passes_.chunk)
+        << ", input_row_pitch=" << passes_.layout.input.row_pitch
+        << ", output_row_pitch=" << passes_.layout.output.row_pitch
+        << ", input_batch_pitch=" << passes_.layout.input.batch_pitch
+        << ", output_batch_pitch=" << passes_.layout.output.batch_pitch;
+    if (inplace_) {
+      out << ", inplace_input_row_pitch=" << inplace_->layout.input.row_pitch
+          << ", inplace_output_row_pitch=" << inplace_->layout.output.row_pitch;
+    }
+    out << ")";
+    return out.str();
+  }
+
+ private:
+  std::shared_ptr<Slice4Storage> storage_;
+  Slice4Passes passes_;
+  std::optional<Slice4Passes> inplace_;
+  int64_t batch_;
+};
+
+V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string &dtype,
+                                 int64_t budget) {
+  if (!adaptor::supports_ordered_memory()) {
+    throw std::invalid_argument("2D execution requires stream-ordered memory");
+  }
+  const auto layout = plane_layout(desc, dtype);
+  const auto n0 = desc.n[0], n1 = desc.n[1];
+  const bool real = desc.real_input || desc.real_output;
+  const auto width = real ? n1 / 2 + 1 : n1;
+  const auto plane = PlaneSide::checked_product(n0, width);
+  const auto intermediate = PlaneSide::checked_product(plane, complex_bytes_for(dtype));
+  const auto slot_budget = budget / Slice4Storage::kSlots;
+  if (intermediate > slot_budget) {
+    throw std::invalid_argument("2D intermediate plane exceeds the per-stream budget");
+  }
+  auto storage = std::make_shared<Slice4Storage>();
+  adaptor::Stream init;
+  const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
+    const std::string direction = inverse ? "inverse" : "forward";
+    const bool outer_first = desc.real_output;
+    const bool transposed = !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
+        (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)));
+    AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
+    AxisPitch outer_temp {width, transposed ? n0 : width, plane, !transposed};
+    const auto &in = sides.input;
+    const auto &out = sides.output;
+    auto inner = compile_slice4_axis(
+        n1, outer_first ? AxisEndpoints{inner_temp, out.axis(n0, false)}
+                        : AxisEndpoints{in.axis(n0, false), inner_temp},
+        desc.real_input ? FourStepIO::RealForward : desc.real_output ? FourStepIO::RealInverse
+                                                                     : FourStepIO::Complex,
+        direction, dtype, desc, *storage, init);
+    auto outer = compile_slice4_axis(
+        n0, outer_first ? AxisEndpoints{in.axis(width, true), outer_temp}
+                        : AxisEndpoints{outer_temp, out.axis(width, true)},
+        FourStepIO::Complex, direction, dtype, desc, *storage, init);
+    Slice4Passes::Pass row {n0, std::move(inner)};
+    Slice4Passes::Pass col {width, std::move(outer)};
+    return outer_first
+        ? Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget)
+        : Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget);
+  };
+  const auto build = [&](bool inverse) -> std::shared_ptr<CompiledRawNode> {
+    std::optional<Slice4Passes> inplace;
+    if (real && !layout.aliases_safely()) {
+      auto padded = layout;
+      auto &real_side = inverse ? padded.output : padded.input;
+      const auto &complex_side = inverse ? padded.input : padded.output;
+      if (real_side.row_pitch == n1 && real_side.batch_pitch == n0 * n1 &&
+          complex_side.row_pitch == width && complex_side.batch_pitch == plane) {
+        const auto padded_width = 2 * width;
+        const auto pitch = PlaneSide::checked_product(n0, padded_width);
+        PlaneSide::checked_product(PlaneSide::checked_product(pitch, real_side.element_bytes), desc.batch);
+        real_side = {padded_width, pitch, pitch, real_side.element_bytes};
+        inplace.emplace(build_passes(padded, inverse));
+      }
+    }
+    return std::make_shared<Slice4TwoDimNode>(build_passes(layout, inverse), std::move(inplace),
+                                            desc.batch, storage);
+  };
+  V2CompiledPlan result;
+  if (!desc.real_output) result.forward = build(false);
+  if (!desc.real_input) result.inverse = build(true);
+  result.summary = "V2Router(mode=slice4)";
+  return result;
+}
+
 }  // namespace
 
 V2Mode current_v2_mode() {
@@ -2445,8 +2839,9 @@ V2Mode current_v2_mode() {
   if (value == "slice1") return V2Mode::Slice1;
   if (value == "slice2") return V2Mode::Slice2;
   if (value == "slice3") return V2Mode::Slice3;
+  if (value == "slice4") return V2Mode::Slice4;
   if (value == "fallback") return V2Mode::Fallback;
-  throw std::runtime_error("FLAGFFT_V2_MODE must be off, auto, slice1, slice2, slice3, or fallback");
+  throw std::runtime_error("FLAGFFT_V2_MODE must be off, auto, slice1, slice2, slice3, slice4, or fallback");
 }
 
 std::string v2_mode_name(V2Mode mode) {
@@ -2461,6 +2856,8 @@ std::string v2_mode_name(V2Mode mode) {
       return "slice2";
     case V2Mode::Slice3:
       return "slice3";
+    case V2Mode::Slice4:
+      return "slice4";
     case V2Mode::Fallback:
       return "fallback";
   }
@@ -2521,6 +2918,14 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
 
   V2CompiledPlan out;
   out.summary = "V2Router(mode=" + v2_mode_name(mode) + ")";
+  if (mode == V2Mode::Slice4) {
+    const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
+    if (desc.rank == 2) return compile_slice4_2d(desc, dtype, budget);
+    if (desc.rank != 1) return std::nullopt;
+    auto inherited = try_compile_v2_plan(desc, V2Mode::Slice3);
+    if (inherited) inherited->summary = out.summary;
+    return inherited;
+  }
   if (mode == V2Mode::Slice3) {
     const int64_t budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (is_slice3_prime_eligible(desc)) {

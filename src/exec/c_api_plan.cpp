@@ -13,6 +13,7 @@
 // limitations under the License.
 #include <cstdio>
 #include <cstdlib>
+#include <limits>
 #include <string_view>
 
 #include "adaptor/adaptor.h"
@@ -77,20 +78,23 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     }
   }
 
-  // Check if this is a supported 2D descriptor
-  const bool is_2d = is_supported_2d_desc(desc);
-  const bool is_3d = is_supported_3d_desc(desc);
-  const bool legacy_supported = is_supported_minimal_desc(desc) || is_2d || is_3d;
-  if (!legacy_supported && !v2::is_slice2_large_real_eligible(desc) &&
-      !v2::is_slice3_prime_eligible(desc)) {
-    return FLAGFFT_NOT_SUPPORTED;
-  }
-
   try {
     const auto v2_mode = v2::current_v2_mode();
+    const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
+    const bool require_v2 = require != nullptr && std::string_view(require) == "1";
+    const bool slice4 = v2_mode == v2::V2Mode::Slice4;
+    if (slice4 && require_v2 && desc.rank > 2) return FLAGFFT_NOT_SUPPORTED;
+    const bool is_2d = is_supported_2d_desc(desc);
+    const bool is_3d = is_supported_3d_desc(desc);
+    const bool legacy_supported = is_supported_minimal_desc(desc) || is_2d || is_3d;
     if (!legacy_supported &&
         !(v2_mode == v2::V2Mode::Slice2 && v2::is_slice2_large_real_eligible(desc)) &&
-        v2_mode != v2::V2Mode::Slice3) return FLAGFFT_NOT_SUPPORTED;
+        !(v2_mode == v2::V2Mode::Slice3 && (v2::is_slice2_large_real_eligible(desc) ||
+                                            v2::is_slice3_prime_eligible(desc))) &&
+        !(slice4 && (desc.rank == 2 || v2::is_slice2_large_real_eligible(desc) ||
+                                      v2::is_slice3_prime_eligible(desc)))) {
+      return FLAGFFT_NOT_SUPPORTED;
+    }
 
     flagfftResult device_result = adaptor::ensure_device(desc.device_index, desc.device_arch);
     if (device_result != FLAGFFT_SUCCESS) {
@@ -106,8 +110,6 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     auto plan = std::make_unique<FlagFFTPlan>();
     plan->desc = std::move(desc);
     if (v2_mode != v2::V2Mode::Off) {
-      const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
-      const bool require_v2 = require != nullptr && std::string_view(require) == "1";
       std::optional<v2::V2CompiledPlan> v2_plan;
       try {
         v2_plan = v2::try_compile_v2_plan(plan->desc, v2_mode);
@@ -549,8 +551,14 @@ extern "C" flagfftResult flagfftPlan2d(flagfftHandle *plan, int nx, int ny, flag
   const bool real_forward = type == FLAGFFT_R2C || type == FLAGFFT_D2Z;
   const bool real_inverse = type == FLAGFFT_C2R || type == FLAGFFT_Z2D;
   const int half_ny = ny / 2 + 1;
-  const int idist = real_inverse ? nx * half_ny : nx * ny;
-  const int odist = real_forward ? nx * half_ny : nx * ny;
+  if (nx > 0 && ny > 0 &&
+      static_cast<int64_t>(nx) * ny > std::numeric_limits<int>::max()) {
+    if (plan == nullptr) return FLAGFFT_INVALID_VALUE;
+    *plan = nullptr;
+    return FLAGFFT_NOT_SUPPORTED;
+  }
+  const int idist = nx > 0 && ny > 0 ? nx * (real_inverse ? half_ny : ny) : 0;
+  const int odist = nx > 0 && ny > 0 ? nx * (real_forward ? half_ny : ny) : 0;
   return flagfftPlanMany(plan, 2, n, nullptr, 1, idist, nullptr, 1, odist, type, 1);
 }
 

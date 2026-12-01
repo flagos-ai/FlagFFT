@@ -28,6 +28,7 @@ enum class V2Mode {
   Slice1,    // Explicit Slice 1 (1D C2C/Z2Z Leaf) -> V2; rest -> dev
   Slice2,    // Slice 1 plus fused 1D FourStep and real boundary transforms
   Slice3,    // Slice 2 plus fused 1D Prime transforms
+  Slice4,    // Slice 3 plus 2D complex and real transforms
   Fallback,  // Route ALL supported 1D/2D/3D plans through V2 universal fallback
 };
 

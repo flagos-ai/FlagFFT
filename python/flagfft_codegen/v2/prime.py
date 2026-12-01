@@ -59,10 +59,16 @@ def _store(lines, spec, cfg, ptr, idx, mask, real, imag):
     )
 
 
+def _axis_address(layout, index, distance):
+    if layout:
+        return f"{layout.base('batch')} + {layout.offset(index)}"
+    return f"batch * {distance} + {index}"
+
+
 def _load_input(lines, spec, cfg, index, mask):
     if spec.prime_io == "real_forward":
         lines.extend([
-            f"    real = tl.load(in_ptr + batch * in_dist + {index}, {mask}, other=0)",
+            f"    real = tl.load(in_ptr + {_axis_address(spec.input_axis, index, 'in_dist')}, {mask}, other=0)",
             f"    imag = tl.full(real.shape, 0, {spec.real_dtype_str})",
         ])
     elif spec.prime_io == "real_inverse":
@@ -71,17 +77,17 @@ def _load_input(lines, spec, cfg, index, mask):
             f"    reflect = {index} > {n // 2}",
             f"    compact_k = tl.where(reflect, {n} - {index}, {index})",
         ])
-        _load(lines, spec, cfg, "in_ptr", "batch * in_dist + compact_k", mask, "real", "imag")
+        _load(lines, spec, cfg, "in_ptr", _axis_address(spec.input_axis, "compact_k", "in_dist"), mask, "real", "imag")
         endpoints = "compact_k == 0" if n % 2 else f"(compact_k == 0) | (compact_k == {n // 2})"
         lines.append(f"    imag = tl.where({endpoints}, 0.0, tl.where(reflect, -imag, imag))")
     else:
-        _load(lines, spec, cfg, "in_ptr", f"batch * in_dist + {index}", mask, "real", "imag")
+        _load(lines, spec, cfg, "in_ptr", _axis_address(spec.input_axis, index, "in_dist"), mask, "real", "imag")
 
 
 def _store_output(lines, spec, cfg, index, valid):
     extent = spec.length // 2 + 1 if spec.prime_io == "real_forward" else spec.length
     mask = f"({valid}) & ({index} < {extent})"
-    dest = f"batch * out_dist + {index}"
+    dest = _axis_address(spec.output_axis, index, "out_dist")
     if spec.prime_io == "real_inverse":
         lines.append(f"    tl.store(out_ptr + {dest}, real, {mask})")
     else:
@@ -169,23 +175,28 @@ def _emit_paired_direct(spec, cfg, name):
         "    valid = batch < nbatch",
         f"    input_mask = valid & (j < {half})",
         f"    paired = (j > 0) & (j < {n} - j)",
-        "    base = batch * in_dist",
     ]
+    if spec.input_axis:
+        address = _axis_address(spec.input_axis, "j", "in_dist")
+        peer = _axis_address(spec.input_axis, f"{n} - j", "in_dist")
+    else:
+        lines.append("    base = batch * in_dist")
+        address, peer = "base + j", f"base + {n} - j"
     if real_in:
         lines.extend([
-            "    ar = tl.load(in_ptr + base + j, input_mask, other=0)",
-            f"    br = tl.load(in_ptr + (base + {n} - j), input_mask & paired, other=0)",
+            f"    ar = tl.load(in_ptr + {address}, input_mask, other=0)",
+            f"    br = tl.load(in_ptr + ({peer}), input_mask & paired, other=0)",
             "    cr, dr = ar + br, ar - br",
         ])
     else:
-        _load(lines, spec, cfg, "in_ptr", "base + j", "input_mask", "ar", "ai")
+        _load(lines, spec, cfg, "in_ptr", address, "input_mask", "ar", "ai")
         if real_out:
             lines.extend([
                 "    cr = tl.where(paired, 2.0 * ar, ar)",
                 "    di = tl.where(paired, 2.0 * ai, 0.0)",
             ])
         else:
-            _load(lines, spec, cfg, "in_ptr", f"base + {n} - j", "input_mask & paired", "br", "bi")
+            _load(lines, spec, cfg, "in_ptr", peer, "input_mask & paired", "br", "bi")
             lines.extend(["    cr, dr = ar + br, ar - br", "    ci, di = ai + bi, ai - bi"])
 
     out_count = width
