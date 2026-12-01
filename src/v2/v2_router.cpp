@@ -2749,6 +2749,21 @@ struct Slice4Passes {
   }
 };
 
+void launch_slice4(const Slice4Passes &plan, int64_t batch, adaptor::StreamHandle stream,
+                   adaptor::DevicePtr input, adaptor::DevicePtr intermediate,
+                   adaptor::DevicePtr output) {
+  const auto scratch = intermediate + plan.intermediate_bytes * plan.chunk;
+  const auto in_pitch = plan.layout.input.batch_bytes();
+  const auto out_pitch = plan.layout.output.batch_bytes();
+  const auto &[first_lines, first] = plan.passes[0];
+  const auto &[second_lines, second] = plan.passes[1];
+  for (int64_t offset = 0; offset < batch; offset += plan.chunk) {
+    const auto count = std::min(batch - offset, plan.chunk);
+    first.launch(stream, input + offset * in_pitch, scratch, intermediate, first_lines * count);
+    second.launch(stream, intermediate, scratch, output + offset * out_pitch, second_lines * count);
+  }
+}
+
 class Slice4TwoDimNode final : public CompiledRawNode {
  public:
   Slice4TwoDimNode(Slice4Passes passes, std::optional<Slice4Passes> inplace, int64_t batch,
@@ -2764,20 +2779,9 @@ class Slice4TwoDimNode final : public CompiledRawNode {
                         const RawExecutionContext &ctx) const override {
     try {
       const auto &plan = input == output && inplace_ ? *inplace_ : passes_;
-      const auto &layout = plan.layout;
-      const auto in_pitch = layout.input.batch_bytes();
-      const auto out_pitch = layout.output.batch_bytes();
-      if (!layout.accepts(input, output, batch_)) return FLAGFFT_NOT_SUPPORTED;
-
-      const auto &[first_lines, first] = plan.passes[0];
-      const auto &[second_lines, second] = plan.passes[1];
+      if (!plan.layout.accepts(input, output, batch_)) return FLAGFFT_NOT_SUPPORTED;
       const auto launch = [&](adaptor::DevicePtr intermediate) {
-        const auto scratch = intermediate + plan.intermediate_bytes * plan.chunk;
-        for (int64_t offset = 0; offset < batch_; offset += plan.chunk) {
-          const auto count = std::min(batch_ - offset, plan.chunk);
-          first.launch(ctx.stream, input + offset * in_pitch, scratch, intermediate, first_lines * count);
-          second.launch(ctx.stream, intermediate, scratch, output + offset * out_pitch, second_lines * count);
-        }
+        launch_slice4(plan, batch_, ctx.stream, input, intermediate, output);
       };
       const auto replayable = ctx.stream && input != output && batch_ == plan.chunk;
       const Slice4Replay::Key key{this, input, output};
@@ -2814,6 +2818,8 @@ class Slice4TwoDimNode final : public CompiledRawNode {
     }
   }
 
+  const Slice4Passes &passes() const { return passes_; }
+
   std::string describe() const override {
     std::ostringstream out;
     const auto &[first_lines, first] = passes_.passes[0];
@@ -2846,28 +2852,24 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   int64_t batch_;
 };
 
-Slice4Submission select_slice4_submission(const std::string &device_arch, adaptor::Stream &init) {
-  static std::mutex mutex;
-  static std::unordered_map<std::string, Slice4Submission> decisions;
-  const auto device = build_device_json(device_arch);
-  std::lock_guard lock(mutex);
-  const auto [entry, inserted] = decisions.try_emplace(device, Slice4Submission::Direct);
-  if (!inserted) return entry->second;
+Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batch,
+                                          int64_t budget, adaptor::Stream &init) {
+  const auto input_bytes = plan.layout.input.span_bytes(batch);
+  const auto output_bytes = plan.layout.output.span_bytes(batch);
+  const auto workspace_bytes = plan.bytes_per_batch * plan.chunk;
+  if (batch != plan.chunk || workspace_bytes > budget || input_bytes > budget - workspace_bytes ||
+      output_bytes > budget - workspace_bytes - input_bytes) {
+    return Slice4Submission::Direct;
+  }
 
+  Slice4Submission selection = Slice4Submission::Direct;
+  DeviceAllocation input, output, intermediate;
   try {
-    // Compare dispatch before taking a caller stream. The zero-batch kernel
-    // has the same launch ABI and touches no device buffers.
-    const auto axis = AxisPitch{1, 1, 1, false}.spec();
-    const auto code = compile_v2_kernel(
-        {{"kind", "leaf_c2c"}, {"length", 1}, {"input_axis", axis}, {"output_axis", axis}},
-        device_arch, V2Mode::Slice4);
-    const DeviceAllocation empty;
+    input.allocate_ordered(input_bytes, init.get());
+    output.allocate_ordered(output_bytes, init.get());
+    intermediate.allocate_ordered(workspace_bytes, init.get());
     const auto launch_pair = [&] {
-      for (int i = 0; i < 2; ++i) {
-        code.kernel->launch(init.get(),
-            {JitKernelArg::device(empty.get()), JitKernelArg::device(empty.get()),
-             JitKernelArg::i32(0), JitKernelArg::i64(0), JitKernelArg::i64(0)}, 1, 1, 1);
-      }
+      launch_slice4(plan, batch, init.get(), input.get(), intermediate.get(), output.get());
     };
     adaptor::CompletionEvent completion;
     const auto direct = [&] {
@@ -2914,7 +2916,7 @@ Slice4Submission select_slice4_submission(const std::string &device_arch, adapto
         const auto elapsed = graph_time(mode);
         if (elapsed < threshold) {
           threshold = elapsed;
-          entry->second = mode;
+          selection = mode;
         }
       } catch (const std::exception &) {
         // Either graph capability can be unavailable independently.
@@ -2923,7 +2925,8 @@ Slice4Submission select_slice4_submission(const std::string &device_arch, adapto
   } catch (const std::exception &) {
     // Keep direct submission if the probe cannot launch.
   }
-  return entry->second;
+  for (auto *buffer : {&input, &output, &intermediate}) buffer->release_ordered(init.get());
+  return selection;
 }
 
 V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string &dtype,
@@ -2952,12 +2955,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const bool probe_graph = replay_setting ? std::string_view(replay_setting) == "1" :
       desc.batch <= dispatch_bound / plane;
   auto storage = std::make_shared<Slice4Storage>();
-  if (probe_graph) {
-    storage->submission = select_slice4_submission(desc.device_arch, init);
-    if (replay_setting && storage->submission == Slice4Submission::Direct) {
-      storage->submission = Slice4Submission::EventGraph;
-    }
-  }
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
     const std::string direction = inverse ? "inverse" : "forward";
     const bool outer_first = desc.real_output;
@@ -2983,7 +2980,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         ? Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget)
         : Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget);
   };
-  const auto build = [&](bool inverse) -> std::shared_ptr<CompiledRawNode> {
+  const auto build = [&](bool inverse) {
     std::optional<Slice4Passes> inplace;
     if (real && !layout.aliases_safely()) {
       auto padded = layout;
@@ -3003,8 +3000,17 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                                             desc.batch, storage);
   };
   V2CompiledPlan result;
-  if (!desc.real_output) result.forward = build(false);
-  if (!desc.real_input) result.inverse = build(true);
+  auto forward = desc.real_output ? nullptr : build(false);
+  auto inverse = desc.real_input ? nullptr : build(true);
+  if (probe_graph) {
+    const auto &plan = (forward ? forward : inverse)->passes();
+    storage->submission = select_slice4_submission(plan, desc.batch, slot_budget, init);
+    if (replay_setting && storage->submission == Slice4Submission::Direct) {
+      storage->submission = Slice4Submission::EventGraph;
+    }
+  }
+  result.forward = std::move(forward);
+  result.inverse = std::move(inverse);
   if (storage->submission == Slice4Submission::RetainedGraph) {
     if (storage->bytes > slot_budget / 2) {
       storage->submission = Slice4Submission::Direct;
