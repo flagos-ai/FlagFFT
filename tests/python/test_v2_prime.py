@@ -186,3 +186,18 @@ def test_rader_admission_accounts_for_binary_register_tile():
     with pytest.raises(PrimeCapacityError, match="register FFT"):
         artifact(complex_leaf, caps)
     assert artifact(replace(complex_leaf, dtype="complex128"), caps).batch_per_block == 1
+
+
+def test_direct_fp32_computed_phase_is_balanced():
+    n = 23
+    real = np.arange(n, dtype=np.float32) / n
+    signal = (real + 1j * real[::-1]).astype(np.complex64)
+    memory = _SimPointer(signal.view(np.float32).tolist())
+    spec = TransformSpec(kind="prime_direct", length=n, dtype="complex64")
+    caps = HardwareCapabilities(supports_packed_u64_io=False)
+    kernel = artifact(spec, caps, twiddle_mode="compute")
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), memory, memory, 1, n, n)
+    np.testing.assert_allclose(np.asarray(memory.buf, dtype=np.float32).view(np.complex64),
+                               np.fft.fft(signal), atol=2e-6, rtol=2e-6)
+    with pytest.raises(ValueError, match="phase representation"):
+        artifact(replace(spec, dtype="complex128"), caps, twiddle_mode="compute")

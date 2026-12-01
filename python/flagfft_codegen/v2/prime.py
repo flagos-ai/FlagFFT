@@ -193,20 +193,28 @@ def _emit_paired_direct(spec, cfg, name):
         f"    out = tl.arange(0, {out_count})[None, :]",
         f"    phase = (tl.trans(out) * j) % {n}",
         f"    reflect = phase > {n // 2}",
-        f"    phase = tl.where(reflect, {n} - phase, phase)",
     ])
     sign = 1 if spec.direction == "inverse" else -1
-    angles = [sign * math.tau * k / n for k in range(width)]
-    for root, fn in (("root_r", math.cos), ("root_i", math.sin)):
-        values = [fn(angle) for angle in angles]
-        literal = _constant_tile(values, spec.real_dtype_str)
-        lines.append(f"    {root} = tl.reshape({literal}, ({width},))")
-    lines.extend([
-        f"    wr = tl.gather(tl.broadcast_to(root_r[None, :], ({out_count}, {width})), phase, axis=1)",
-        f"    wi = tl.gather(tl.broadcast_to(root_i[None, :], ({out_count}, {width})), phase, axis=1)",
-        "    wr = wr[None, :, :]",
-        "    wi = tl.where(reflect, -wi, wi)[None, :, :]",
-    ])
+    if cfg.twiddle_mode == "compute":
+        lines.extend([
+            f"    signed_phase = tl.where(reflect, phase - {n}, phase)",
+            f"    angle = signed_phase.to(tl.float32) * {sign * math.tau / n!r}",
+            "    wr = tl.cos(angle)[None, :, :]",
+            "    wi = tl.sin(angle)[None, :, :]",
+        ])
+    else:
+        lines.append(f"    phase = tl.where(reflect, {n} - phase, phase)")
+        angles = [sign * math.tau * k / n for k in range(width)]
+        for root, fn in (("root_r", math.cos), ("root_i", math.sin)):
+            values = [fn(angle) for angle in angles]
+            literal = _constant_tile(values, spec.real_dtype_str)
+            lines.append(f"    {root} = tl.reshape({literal}, ({width},))")
+        lines.extend([
+            f"    wr = tl.gather(tl.broadcast_to(root_r[None, :], ({out_count}, {width})), phase, axis=1)",
+            f"    wi = tl.gather(tl.broadcast_to(root_i[None, :], ({out_count}, {width})), phase, axis=1)",
+            "    wr = wr[None, :, :]",
+            "    wi = tl.where(reflect, -wi, wi)[None, :, :]",
+        ])
     primary = f"valid & (out < {half})"
     if real_in:
         lines.extend([

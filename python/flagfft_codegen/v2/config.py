@@ -652,8 +652,9 @@ def _validate_prime_config(
     choices = {("direct", "register_permute")} if direct else {
         ("dif_register", "register_permute"), ("coop_smem", "tle_smem")
     }
-    if (cfg.algorithm, cfg.exchange) not in choices or cfg.twiddle_mode != "table":
-        raise ValueError("prime kernels require table-backed butterfly phases")
+    phase_modes = ("table", "compute") if direct and spec.dtype == "complex64" else ("table",)
+    if (cfg.algorithm, cfg.exchange) not in choices or cfg.twiddle_mode not in phase_modes:
+        raise ValueError("invalid Prime FFT engine or phase representation")
     if cfg.reverse_fourstep_axis != "none" or cfg.reorder_output_in_wave or cfg.wave_radix:
         raise ValueError("prime kernels require the paired DIF/DIT layout")
     threads = caps.warp_size * cfg.num_warps
