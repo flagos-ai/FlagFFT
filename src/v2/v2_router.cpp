@@ -2685,14 +2685,14 @@ struct Slice4Axis {
 Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
                               const std::string &direction, const std::string &dtype,
                               const FlagFFTPlanDesc &desc, Slice4Storage &storage,
-                              adaptor::Stream &init, bool signal) {
+                              adaptor::Stream &init, bool signal, bool unpack_real = false) {
   const auto lines = PlaneSide::checked_product(endpoints.input.lines, desc.batch);
   const auto elem_bytes = complex_bytes_for(dtype);
   const auto dir = io == FourStepIO::RealInverse;
   const char *boundary = "none";
   int64_t leaf_length = length;
   if (io != FourStepIO::Complex && length % 2 == 0 && has_single_cta_leaf(length / 2)) {
-    const bool direct = !dir && use_full_real_forward(length, dtype);
+    const bool direct = !dir && (unpack_real || use_full_real_forward(length, dtype));
     leaf_length = direct ? length : length / 2;
     boundary = dir ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
   }
@@ -2991,6 +2991,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
     const std::string direction = inverse ? "inverse" : "forward";
     const bool outer_first = desc.real_output;
+    const auto wave = caps.value("warp_size", int64_t{1});
+    const bool unpack_real = desc.real_input && wave >= 2 * std::numeric_limits<uint32_t>::digits &&
+        is_pow2(n1) && n1 <= 2 * wave && n0 <= 2 * wave;
     const bool transposed = !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
         (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)));
     AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
@@ -3002,7 +3005,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                         : AxisEndpoints{plane_axis(in, n0, false), inner_temp},
         desc.real_input ? FourStepIO::RealForward : desc.real_output ? FourStepIO::RealInverse
                                                                      : FourStepIO::Complex,
-        direction, dtype, desc, *storage, init, signal && outer_first);
+        direction, dtype, desc, *storage, init, signal && outer_first, unpack_real);
     auto outer = compile_slice4_axis(
         n0, outer_first ? AxisEndpoints{plane_axis(in, width, true), outer_temp}
                         : AxisEndpoints{outer_temp, plane_axis(out, width, true)},

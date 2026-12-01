@@ -1078,6 +1078,14 @@ def _select_plane_axis_config(
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
     if cfg.algorithm == "wave_dif" and cfg.twiddle_mode == "compute":
         cfg = replace(cfg, twiddle_mode="table")
+    if (spec.real_boundary == "packed_c2r" and not caps.supports_fast_trig
+            and 2 <= spec.length <= caps.warp_size and is_power_of_two(spec.length)
+            and choose_ct2d_split(spec.length) is not None):
+        pack = _choose_batch_pack(caps, spec, max_elements_per_block=2 * caps.warp_size)
+        return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
+                       twiddle_mode="table", batch_pack=pack, block_size=spec.length,
+                       num_warps=1, wave_radix=0, reorder_output_in_wave=False)
+
     strided = (src and src.transposed) or (dst and dst.transposed)
     if spec.real_boundary != "none" and spec.length >= 4 * caps.warp_size:
         return cfg
