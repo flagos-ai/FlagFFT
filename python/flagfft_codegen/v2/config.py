@@ -135,7 +135,7 @@ def cooperative_radix_limit(caps: HardwareCapabilities, spec: TransformSpec) -> 
     # The capability reports an occupancy budget. A single butterfly may
     # use a larger live tile because composite groups are consumed in phases.
     if (spec.io_layout == "contiguous" and spec.input_axis and spec.output_axis
-            and spec.dtype == "complex64" and spec.direction == "forward"
+            and spec.dtype == "complex64"
             and not caps.supports_fast_trig and caps.warp_size > 32
             and is_power_of_two(spec.length) and spec.length <= 2 * caps.warp_size
             and spec.batch_hint > 2 * caps.multiprocessor_count):
@@ -1096,6 +1096,14 @@ def _select_plane_axis_config(
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
 
     strided = (src and src.transposed) or (dst and dst.transposed)
+    if (src and dst and caps.supports_wave_gather and spec.real_boundary == "none"
+            and spec.dtype == "complex128" and spec.direction == "inverse"
+            and caps.warp_size > 32 and is_power_of_two(spec.length)
+            and spec.length == caps.warp_size and spec.batch_hint <= caps.multiprocessor_count):
+        return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
+                       twiddle_mode="table", batch_pack=1, block_size=spec.length,
+                       num_warps=1, num_stages=1, smem_buffers=1, wave_radix=0,
+                       swizzle_smem=False, reorder_output_in_wave=True)
     if spec.real_boundary != "none" and spec.length >= 4 * caps.warp_size:
         return cfg
     fast_scalar_phase = spec.dtype == "complex64" and caps.supports_fast_trig
