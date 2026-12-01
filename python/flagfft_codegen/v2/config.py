@@ -1099,8 +1099,9 @@ def _select_plane_axis_config(
     if (strided and not fast_scalar_phase and is_power_of_two(spec.length) and spec.length >= 2
             and 4 * spec.length * spec.complex_bytes <= warp_register_bytes
             and (compact_register_tile or spec.batch_hint <= 2 * caps.multiprocessor_count)):
+        pack = 2 if compact_register_tile and spec.batch_hint >= 4 * caps.multiprocessor_count else 1
         return replace(cfg, algorithm="dif_register", exchange="register_permute",
-                       twiddle_mode="table_recurrence", batch_pack=1, block_size=spec.length,
+                       twiddle_mode="table_recurrence", batch_pack=pack, block_size=spec.length,
                        num_warps=1, smem_buffers=1, swizzle_smem=False, num_stages=1,
                        wave_radix=0, reorder_output_in_wave=False)
     cooperative_min = (4 if fast_scalar_phase else 1) * caps.warp_size
