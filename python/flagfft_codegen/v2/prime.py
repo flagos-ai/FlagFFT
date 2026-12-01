@@ -212,6 +212,9 @@ def _emit_paired_direct(spec, cfg, name):
             "    real = tl.sum(cr[:, None, :] * wr - di[:, None, :] * wi, 2)",
             "    imag = tl.sum(ci[:, None, :] * wr + dr[:, None, :] * wi, 2)",
         ])
+    if cfg.num_warps > 1:
+        # Other waves may still read the same input when the edges alias.
+        lines.append(emit_smem_barrier())
     _store_output(lines, spec, cfg, "out", "valid")
     return name, "\n".join(lines) + "\n", params, ()
 

@@ -72,6 +72,7 @@ def test_emitted_prime_numerics(n, impl, n1, n2, shared, io, direction):
     counts = (batch, in_dist, out_dist)
     if impl == "prime_direct":
         kernel = artifact(base, caps, batch_pack=pack, num_warps=16)
+        assert "tl.debug_barrier()" in kernel.source
         _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory, *counts)
     else:
         t = np.arange(n, dtype=np.int64)
