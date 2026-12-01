@@ -747,17 +747,16 @@ struct PrimeTables {
   DeviceAllocation chirp;
   DeviceAllocation spectrum;
   DeviceAllocation twiddle;
-  DeviceAllocation dft;
 
   void release(adaptor::StreamHandle stream) {
-    for (auto *table : {&roots_row, &roots_col, &chirp, &spectrum, &twiddle, &dft}) {
+    for (auto *table : {&roots_row, &roots_col, &chirp, &spectrum, &twiddle}) {
       table->release_ordered(stream);
     }
   }
 
   std::size_t bytes() const {
     return roots_row.size() + roots_col.size() + chirp.size() +
-           spectrum.size() + twiddle.size() + dft.size();
+           spectrum.size() + twiddle.size();
   }
 };
 
@@ -794,14 +793,6 @@ PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
   adaptor::Stream init;
   const int64_t sign = direction == "inverse" ? 1 : -1;
   PrimeTables tables;
-  if (m == 0) {
-    const auto half = n / 2 + 1;
-    tables.dft = upload_prime_table<Scalar>(init, n * half, [&](int64_t i) {
-      return prime_phase(2 * ((i / half * (i % half)) % n), n, sign);
-    });
-    return tables;
-  }
-
   std::vector<std::complex<double>> chirp(static_cast<std::size_t>(n));
   std::vector<std::complex<double>> spectrum(static_cast<std::size_t>(m));
   chirp[0] = spectrum[0] = {1.0, 0.0};
@@ -838,9 +829,10 @@ class V2PrimeNode final : public CompiledRawNode {
               std::vector<V2CompiledKernel> stages, PrimeTables tables)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), stages_(std::move(stages)), tables_(std::move(tables)),
-        retirement_(adaptor::retirement_stream()) {}
+        retirement_(m == 0 ? nullptr : adaptor::retirement_stream()) {}
 
   ~V2PrimeNode() override {
+    if (m_ == 0) return;
     try {
       workspace_.retire(retirement_);
       tables_.release(retirement_);
@@ -865,6 +857,15 @@ class V2PrimeNode final : public CompiledRawNode {
       const auto out_bytes = real_out ? elem_bytes_ / 2 : elem_bytes_;
       if (input == output && ctx.batch > 1 && in_dist * in_bytes != out_dist * out_bytes) {
         return FLAGFFT_NOT_SUPPORTED;
+      }
+
+      if (m_ == 0) {
+        return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
+                              [&](auto src, auto dst, const auto &sub) {
+          launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
+                 sub.batch, in_dist, out_dist);
+          return FLAGFFT_SUCCESS;
+        });
       }
 
       const bool fused = stages_.size() == 1;
@@ -922,9 +923,7 @@ class V2PrimeNode final : public CompiledRawNode {
               adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
               int64_t in_dist, int64_t out_dist) const {
     std::vector<JitKernelArg> args{JitKernelArg::device(input), JitKernelArg::device(output)};
-    if (m_ == 0) {
-      args.push_back(JitKernelArg::device(tables_.dft.get()));
-    } else {
+    if (m_ != 0) {
       const auto roots = stage == 1 && tables_.roots_col.size() > 0 ?
                          tables_.roots_col.get() : tables_.roots_row.get();
       args.push_back(JitKernelArg::device(roots));
@@ -972,6 +971,9 @@ std::shared_ptr<CompiledRawNode> compile_prime(
       // Try the Bluestein leaf if the DirectDFT reduction does not fit.
     }
   }
+  if (m != 0 && !adaptor::supports_ordered_memory()) {
+    throw PrimeCapacityError("Prime convolution requires stream-ordered device memory");
+  }
   if (stages.empty()) {
     spec["conv_length"] = m;
     if (m <= kMaxPower2LeafLength) {
@@ -997,8 +999,11 @@ std::shared_ptr<CompiledRawNode> compile_prime(
     stages.push_back(compile("bluestein_pointwise_col"));
     stages.push_back(compile("bluestein_finish_row"));
   }
-  auto tables = dtype == "complex128" ? build_prime_tables<double>(n, m, n1, n2, direction) :
-                                       build_prime_tables<float>(n, m, n1, n2, direction);
+  PrimeTables tables;
+  if (m != 0) {
+    tables = dtype == "complex128" ? build_prime_tables<double>(n, m, n1, n2, direction) :
+                                    build_prime_tables<float>(n, m, n1, n2, direction);
+  }
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
                                       io, std::move(stages), std::move(tables));
 }
@@ -2409,7 +2414,6 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
   if (mode == V2Mode::Slice3) {
     const int64_t budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (is_slice3_prime_eligible(desc)) {
-      if (!adaptor::supports_ordered_memory()) return std::nullopt;
       const FourStepIO io = real_fwd ? FourStepIO::RealForward :
                             real_inv ? FourStepIO::RealInverse : FourStepIO::Complex;
       if (!real_inv) out.forward = compile_prime(desc, io, "forward", dtype, budget);

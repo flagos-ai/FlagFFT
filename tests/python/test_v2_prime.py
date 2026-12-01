@@ -71,9 +71,8 @@ def test_emitted_prime_numerics(n, impl, n1, n2, shared, io, direction):
                          dtype="complex128", prime_io=io, batch_hint=batch)
     counts = (batch, in_dist, out_dist)
     if impl == "prime_direct":
-        dft = fp64(np.exp(sign * 2j * np.pi * (np.outer(np.arange(n), np.arange(half)) % n) / n))
         kernel = artifact(base, caps, batch_pack=pack, num_warps=16)
-        _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory, dft, *counts)
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory, *counts)
     else:
         t = np.arange(n, dtype=np.int64)
         chirp = np.exp(sign * 1j * np.pi * ((t * t) % (2 * n)) / n)

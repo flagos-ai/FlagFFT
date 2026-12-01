@@ -15,6 +15,7 @@
 """Fused DirectDFT and Bluestein FFT kernels for the Slice 3 route."""
 
 from dataclasses import replace
+import math
 
 from .config import OptimizationConfig, TransformSpec, prime_cooperative_radices
 from .primitives import (
@@ -149,7 +150,7 @@ def _emit_paired_direct(spec, cfg, name):
     width = 1 << (half - 1).bit_length()
     real_in = spec.prime_io == "real_forward"
     real_out = spec.prime_io == "real_inverse"
-    params = ["in_ptr", "out_ptr", "dft_ptr", "nbatch", "in_dist", "out_dist"]
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
@@ -180,11 +181,25 @@ def _emit_paired_direct(spec, cfg, name):
     out_count = width if real_in else axis
     lines.extend([
         f"    out = tl.arange(0, {out_count})[None, :]",
-        "    k = out[:, :, None]",
+        f"    phase = (tl.trans(out) * j) % {n}",
+        f"    reflect = phase > {n // 2}",
+        f"    phase = tl.where(reflect, {n} - phase, phase)",
+        f"    root_index = tl.arange(0, {width})",
+        f"    root_r = tl.full(({width},), 1.0, {spec.real_dtype_str})",
+        f"    root_i = tl.full(({width},), 0.0, {spec.real_dtype_str})",
     ])
-    extent = half if real_in else n
-    _load(lines, spec, cfg, "dft_ptr", f"k * {half} + j[:, None, :]",
-          f"(k < {extent}) & (j[:, None, :] < {half})", "wr", "wi")
+    sign = 1 if spec.direction == "inverse" else -1
+    for k in range(1, half):
+        angle = sign * math.tau * k / n
+        for root, val in (("root_r", math.cos(angle)), ("root_i", math.sin(angle))):
+            literal = f"tl.full(({width},), {val!r}, {spec.real_dtype_str})"
+            lines.append(f"    {root} = tl.where(root_index == {k}, {literal}, {root})")
+    lines.extend([
+        f"    wr = tl.gather(tl.broadcast_to(root_r[None, :], ({out_count}, {width})), phase, axis=1)",
+        f"    wi = tl.gather(tl.broadcast_to(root_i[None, :], ({out_count}, {width})), phase, axis=1)",
+        "    wr = wr[None, :, :]",
+        "    wi = tl.where(reflect, -wi, wi)[None, :, :]",
+    ])
     if real_in:
         lines.extend([
             "    real = tl.sum(cr[:, None, :] * wr, 2)",
