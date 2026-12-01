@@ -196,6 +196,8 @@ def test_direct_fp32_computed_phase_is_balanced():
     spec = TransformSpec(kind="prime_direct", length=n, dtype="complex64")
     caps = HardwareCapabilities(supports_packed_u64_io=False)
     kernel = artifact(spec, caps, twiddle_mode="compute")
+    wide = artifact(spec, replace(caps, warp_size=64))
+    assert (wide.config.twiddle_mode, wide.num_warps) == ("compute", 4)
     _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), memory, memory, 1, n, n)
     np.testing.assert_allclose(np.asarray(memory.buf, dtype=np.float32).view(np.complex64),
                                np.fft.fft(signal), atol=2e-6, rtol=2e-6)

@@ -698,6 +698,10 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
         direct and spec.batch_hint >= 4 * caps.multiprocessor_count
     )
+    computed_direct = (
+        direct and spec.dtype == "complex64" and spec.prime_io == "complex" and
+        caps.is_simt and caps.warp_size >= 2 * spec.prime_axis
+    )
     rader = spec.kind == "prime_rader"
     if rader:
         bluestein_axis = next_power_of_two(2 * spec.length - 1)
@@ -718,6 +722,12 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             lanes = pack * next_power_of_two(spec.prime_axis // min(prime_cooperative_radices(caps, spec)))
             wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
+        elif computed_direct:
+            # Spread the coefficient reductions across waves when the layout
+            # fits both halves of the output within one wide wave.
+            width = next_power_of_two(spec.length // 2 + 1)
+            wanted = min(4, next_power_of_two(max(1, pack * width * width // caps.warp_size)))
+            warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
         use_ping_pong = (
             rader and
             spec.batch_hint <= caps.multiprocessor_count and
@@ -728,7 +738,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
                 algorithm=algorithm,
                 exchange=exchange,
                 io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar",
-                twiddle_mode="table",
+                twiddle_mode="compute" if computed_direct else "table",
                 num_warps=count,
                 batch_pack=pack,
                 smem_buffers=2 if use_ping_pong or not prefer_cooperative else 1,
