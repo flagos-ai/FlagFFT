@@ -557,7 +557,9 @@ inline constexpr int64_t kV2MaxGridYZ = 65535;
 
 // Scratch may be reused after enqueue on the same stream. An enqueue sequence
 // keeps the slot locked so its own kernels cannot be interleaved by another caller.
-template <std::size_t Count, bool Ordered = false>
+struct EmptyWorkspaceState {};
+
+template <std::size_t Count, bool Ordered = false, typename State = EmptyWorkspaceState>
 class StreamWorkspace {
   struct NoCompletion {};
   using Completion = std::conditional_t<Ordered, adaptor::CompletionEvent, NoCompletion>;
@@ -566,6 +568,7 @@ class StreamWorkspace {
     std::mutex mutex;
     std::array<DeviceAllocation, Count> buffers;
     [[no_unique_address]] Completion completion;
+    [[no_unique_address]] State state;
     adaptor::StreamHandle last_stream = nullptr;
   };
 
@@ -574,6 +577,7 @@ class StreamWorkspace {
     std::unique_lock<std::mutex> lock;
     std::array<DeviceAllocation, Count> &buffers;
     Completion &completion;
+    State &state;
   };
 
   explicit StreamWorkspace(std::size_t max_slots = 0) : max_slots_(max_slots) {}
@@ -589,7 +593,7 @@ class StreamWorkspace {
       }
       slot = &it->second;
     }
-    Lease lease {std::unique_lock(slot->mutex), slot->buffers, slot->completion};
+    Lease lease {std::unique_lock(slot->mutex), slot->buffers, slot->completion, slot->state};
     if constexpr (Ordered) {
       if (slot->last_stream != stream) slot->completion.wait_on(stream);
       slot->last_stream = stream;
@@ -2559,22 +2563,16 @@ class Slice4Replay {
   using Key = std::tuple<const void *, adaptor::DevicePtr, adaptor::DevicePtr>;
 
   template <typename Launch>
-  void submit(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent &completion,
-              Launch &&launch) {
-    if (disabled_ || (key_ && *key_ != key)) {
-      launch();
-      completion.record(stream);
-      return;
-    }
+  bool try_replay(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent &completion,
+                  Launch &&launch) {
+    if (disabled_ || (key_ && *key_ != key)) return false;
     if (!key_) {
-      launch();
-      completion.record(stream);
       key_ = key;
-      return;
+      return false;
     }
     if (graph_) {
       graph_->launch(stream);
-      return;
+      return true;
     }
 
     auto graph = std::make_unique<adaptor::CudaGraph>();
@@ -2582,9 +2580,7 @@ class Slice4Replay {
       graph->begin_capture(stream);
     } catch (const std::exception &) {
       disabled_ = true;
-      launch();
-      completion.record(stream);
-      return;
+      return false;
     }
     try {
       launch();
@@ -2599,12 +2595,11 @@ class Slice4Replay {
       graph->end_capture(stream, completion);
     } catch (const std::exception &) {
       disabled_ = true;
-      launch();
-      completion.record(stream);
-      return;
+      return false;
     }
     graph->launch(stream);
     graph_ = std::move(graph);
+    return true;
   }
 
  private:
@@ -2626,20 +2621,12 @@ struct Slice4Storage {
     }
   }
 
-  Slice4Replay &replay(adaptor::DevicePtr buffer) {
-    std::lock_guard lock(replay_mutex);
-    return replays.try_emplace(buffer).first->second;
-  }
-
   adaptor::StreamHandle retirement;
-  StreamWorkspace<1, true> workspace{kSlots};
+  StreamWorkspace<1, true, Slice4Replay> workspace{kSlots};
   std::vector<std::function<void(adaptor::StreamHandle)>> tables;
   const bool replay_enabled;
   int64_t bytes = 0;
 
- private:
-  std::mutex replay_mutex;
-  std::unordered_map<adaptor::DevicePtr, Slice4Replay> replays;
 };
 
 struct Slice4Axis {
@@ -2765,16 +2752,16 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         }
       };
       try {
-        if (storage_->replay_enabled && ctx.stream && input != output && batch_ == plan.chunk) {
-          storage_->replay(intermediate).submit({this, input, output}, ctx.stream, lease.completion, launch);
-        } else {
-          launch();
-          lease.completion.record(ctx.stream);
+        if (storage_->replay_enabled && ctx.stream && input != output && batch_ == plan.chunk &&
+            lease.state.try_replay({this, input, output}, ctx.stream, lease.completion, launch)) {
+          return FLAGFFT_SUCCESS;
         }
+        launch();
       } catch (...) {
         lease.completion.record(ctx.stream);
         throw;
       }
+      lease.completion.record(ctx.stream);
       return FLAGFFT_SUCCESS;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] 2D execute failed: %s\n", e.what());
