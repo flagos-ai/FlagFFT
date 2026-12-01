@@ -2995,8 +2995,12 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto wave = caps.value("warp_size", int64_t{1});
     const bool unpack_real = desc.real_input && wave >= 2 * std::numeric_limits<uint32_t>::digits &&
         is_pow2(n1) && n1 <= 2 * wave && n0 <= 2 * wave;
-    const bool transposed = !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
-        (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)));
+    const auto cores = caps.value("multiprocessor_count", int64_t{1});
+    const bool transpose_inverse = outer_first && dtype == "complex64" &&
+        wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave &&
+        desc.batch > 2 * cores / n0;
+    const bool transposed = transpose_inverse || (!outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
+        (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2))));
     AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
     AxisPitch outer_temp {width, transposed ? n0 : width, plane, !transposed};
     const auto &in = sides.input;
