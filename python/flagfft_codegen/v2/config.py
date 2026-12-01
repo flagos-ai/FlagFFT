@@ -605,16 +605,17 @@ def validate_config(
                 raise ValueError("wave_dif requires SIMT hardware with supports_wave_gather=True")
             if cfg.exchange != "wave_gather":
                 raise ValueError("wave_dif requires exchange='wave_gather'")
-            if not is_power_of_two(spec.length) or spec.length < caps.warp_size:
-                raise ValueError(
-                    f"wave_dif requires power-of-two length >= warp_size ({caps.warp_size}), got {spec.length}"
-                )
             radix = cfg.wave_radix or (spec.length // caps.warp_size)
-            if radix not in WAVE_LOCAL_RADICES or radix * caps.warp_size != spec.length:
-                raise ValueError(
-                    f"wave_dif requires length = warp_size * radix with radix in {WAVE_LOCAL_RADICES}, "
-                    f"got length={spec.length}, warp_size={caps.warp_size}, radix={radix}"
-                )
+            if not is_power_of_two(spec.length) or radix not in WAVE_LOCAL_RADICES or radix > spec.length:
+                raise ValueError("wave_dif requires a power-of-two length and a legal wave radix")
+            lanes = spec.length // radix
+            pitched_subwave = (
+                spec.input_axis and spec.output_axis
+                and caps.warp_size // 4 <= lanes < caps.warp_size
+                and lanes * cfg.leaf_pack == caps.warp_size * cfg.num_warps
+            )
+            if lanes != caps.warp_size and not pitched_subwave:
+                raise ValueError("wave_dif requires a full wave or a wave-filling pitched subwave tile")
         elif cfg.algorithm == "dif_register":
             if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > MAX_POWER2_LEAF_LENGTH:
                 raise ValueError(

@@ -477,12 +477,12 @@ class _LeafIO:
         store_pair(idx, mask, r, i)
 
     def gather_pair(
-        self, r: str, i: str, index: str, shape: tuple[int, int],
+        self, r: str, i: str, index: str, shape: tuple[int, int], axis: int = 1,
     ) -> tuple[str, str]:
         self.lines.extend([
             f"    _peer_idx = tl.broadcast_to({index}, {shape})",
-            f"    _pr = tl.gather({r}, _peer_idx, axis=1)",
-            f"    _pi = tl.gather({i}, _peer_idx, axis=1)",
+            f"    _pr = tl.gather({r}, _peer_idx, axis={axis})",
+            f"    _pi = tl.gather({i}, _peer_idx, axis={axis})",
         ])
         return "_pr", "_pi"
 
@@ -494,10 +494,17 @@ def _emit_wave_dif_leaf(
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Warp/wavefront-local register DIF FFT parameterized over ``caps.warp_size``."""
     n = spec.length
-    w = caps.warp_size
-    radix = cfg.wave_radix or (n // w)
+    radix = cfg.wave_radix or (n // caps.warp_size)
+    w = n // radix
     w_bits = w.bit_length() - 1
     pack = cfg.leaf_pack
+    # Place adjacent strided lines beside each other in the wave.
+    adjacent_lines = w < caps.warp_size and pack > 1 and any(
+        endpoint and endpoint.transposed for endpoint in (spec.input_axis, spec.output_axis)
+    )
+    axis = 0 if adjacent_lines else 1
+    shape = (w, pack) if adjacent_lines else (pack, w)
+    row_dims, lane_dims = ("None, :", ":, None") if adjacent_lines else (":, None", "None, :")
     sign = _sign(spec.direction)
     use_table = cfg.twiddle_mode == "table"
 
@@ -512,8 +519,8 @@ def _emit_wave_dif_leaf(
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
-        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
-        f"    lane = tl.arange(0, {w})[None, :]",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[{row_dims}]",
+        f"    lane = tl.arange(0, {w})[{lane_dims}]",
         "    valid = row < nbatch",
     ]
     io = _LeafIO(spec, cfg, lines)
@@ -589,7 +596,7 @@ def _emit_wave_dif_leaf(
     # Step 4: Length-W DIF FFT across wave lanes via tl.gather
     for stage in reversed(range(w_bits)):
         half = 1 << stage
-        lines.append(f"    _peer = tl.broadcast_to(lane ^ {half}, ({pack}, {w}))")
+        lines.append(f"    _peer = tl.broadcast_to(lane ^ {half}, {shape})")
         lines.append(f"    _high = (lane & {half}) != 0")
         if half > 2 and use_table:
             root = f"tl.where(_high, (lane & {half - 1}) * {n // (2 * half)}, 0)"
@@ -617,8 +624,8 @@ def _emit_wave_dif_leaf(
         for q in range(radix):
             lines.extend(
                 [
-                    f"    _pr = tl.gather(r{q}, _peer, axis=1)",
-                    f"    _pi = tl.gather(i{q}, _peer, axis=1)",
+                    f"    _pr = tl.gather(r{q}, _peer, axis={axis})",
+                    f"    _pi = tl.gather(i{q}, _peer, axis={axis})",
                     f"    _sr = _pr + tl.where(_high, -r{q}, r{q})",
                     f"    _si = _pi + tl.where(_high, -i{q}, i{q})",
                 ]
@@ -641,10 +648,10 @@ def _emit_wave_dif_leaf(
     # Step 5: Reorder in wave registers (optional) and store frequency outputs
     rev_expr = _bit_reverse_expr("lane", w_bits)
     if cfg.reorder_output_in_wave:
-        lines.append(f"    _rev_lane = tl.broadcast_to({rev_expr}, ({pack}, {w}))")
+        lines.append(f"    _rev_lane = tl.broadcast_to({rev_expr}, {shape})")
         for q in range(radix):
-            lines.append(f"    r{q} = tl.gather(r{q}, _rev_lane, axis=1)")
-            lines.append(f"    i{q} = tl.gather(i{q}, _rev_lane, axis=1)")
+            lines.append(f"    r{q} = tl.gather(r{q}, _rev_lane, axis={axis})")
+            lines.append(f"    i{q} = tl.gather(i{q}, _rev_lane, axis={axis})")
         k1_expr = "lane"
     else:
         lines.append(f"    _k1 = {rev_expr}")
@@ -658,7 +665,7 @@ def _emit_wave_dif_leaf(
             if not cfg.reorder_output_in_wave:
                 peer_lane = _bit_reverse_expr(f"({peer_lane})", w_bits)
             peer_q = (-q) % radix
-            peer = io.gather_pair(f"r{peer_q}", f"i{peer_q}", peer_lane, (pack, w))
+            peer = io.gather_pair(f"r{peer_q}", f"i{peer_q}", peer_lane, shape, axis)
         io.store(f"{k1_expr} * {radix} + {q}", "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
     used_radices = (radix,) if radix > 1 else ()
