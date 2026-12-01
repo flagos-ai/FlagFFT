@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "adaptor/adaptor.h"
+#include "adaptor/graph_retirement.h"
 
 #include <cuda.h>
 
@@ -302,7 +303,18 @@ void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
   finish_capture(stream, &completion);
 }
 
-void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
+void CudaGraph::end_capture(StreamHandle stream, std::shared_ptr<void> resources) {
+  finish_capture(stream, nullptr, std::move(resources));
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(cuStreamGetId(as_stream(stream), &id), "cuStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion,
+                               std::shared_ptr<void> resources) {
   ensure_cuda_context();
   CUgraph graph = nullptr;
   check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
@@ -315,6 +327,23 @@ void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion)
     CUgraphNode marker = nullptr;
     check(cuGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
                                     as_event(completion->event_)), "cuGraphAddEventRecordNode");
+  }
+  if (resources) {
+    CUcontext context = nullptr;
+    check(cuCtxGetCurrent(&context), "cuCtxGetCurrent(graph retirement)");
+    auto job = std::make_unique<GraphRetirement::Job>([context, resources = std::move(resources)]() mutable {
+      check(cuCtxPushCurrent(context), "cuCtxPushCurrent(graph retirement)");
+      resources.reset();
+      CUcontext previous = nullptr;
+      check(cuCtxPopCurrent(&previous), "cuCtxPopCurrent(graph retirement)");
+    });
+    CUuserObject owner = nullptr;
+    check(cuUserObjectCreate(&owner, job.get(), GraphRetirement::Job::enqueue, 1,
+                             CU_USER_OBJECT_NO_DESTRUCTOR_SYNC), "cuUserObjectCreate");
+    job.release();
+    const auto status = cuGraphRetainUserObject(graph, owner, 1, CU_GRAPH_USER_OBJECT_MOVE);
+    if (status != CUDA_SUCCESS) cuUserObjectRelease(owner, 1);
+    check(status, "cuGraphRetainUserObject");
   }
   CUgraphExec exec = nullptr;
   check(cuGraphInstantiate(&exec, graph, 0), "cuGraphInstantiate");

@@ -16,6 +16,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <memory>
 #include <string>
 #include <vector>
 
@@ -128,6 +129,8 @@ class CudaGraph {
   // Append a record node that follows the captured work. The event must
   // outlive this executable and may be used by other streams after launch.
   void end_capture(StreamHandle stream, CompletionEvent &completion);
+  void end_capture(StreamHandle stream, std::shared_ptr<void> resources);
+  static std::uint64_t stream_id(StreamHandle stream);
 
   void launch(StreamHandle stream);
   // Use the same completion event that was attached during end_capture.
@@ -135,7 +138,8 @@ class CudaGraph {
   bool valid() const noexcept;
 
  private:
-  void finish_capture(StreamHandle stream, CompletionEvent *completion);
+  void finish_capture(StreamHandle stream, CompletionEvent *completion,
+                      std::shared_ptr<void> resources = {});
   void *graph_ = nullptr;
   void *exec_ = nullptr;
 };

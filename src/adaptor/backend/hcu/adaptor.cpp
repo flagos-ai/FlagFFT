@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "adaptor/adaptor.h"
+#include "adaptor/graph_retirement.h"
 
 #include <hip/hip_runtime_api.h>
 
@@ -306,7 +307,18 @@ void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
   finish_capture(stream, &completion);
 }
 
-void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
+void CudaGraph::end_capture(StreamHandle stream, std::shared_ptr<void> resources) {
+  finish_capture(stream, nullptr, std::move(resources));
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(hipStreamGetId(as_stream(stream), &id), "hipStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion,
+                               std::shared_ptr<void> resources) {
   ensure_current_device();
   hipGraph_t graph = nullptr;
   check(hipStreamEndCapture(as_stream(stream), &graph), "hipStreamEndCapture");
@@ -319,6 +331,20 @@ void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion)
     hipGraphNode_t marker = nullptr;
     check(hipGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
                                     as_event(completion->event_)), "hipGraphAddEventRecordNode");
+  }
+  if (resources) {
+    const auto device = ensure_current_device();
+    auto job = std::make_unique<GraphRetirement::Job>([device, resources = std::move(resources)]() mutable {
+      check(hipSetDevice(device), "hipSetDevice(graph retirement)");
+      resources.reset();
+    });
+    hipUserObject_t owner = nullptr;
+    check(hipUserObjectCreate(&owner, job.get(), GraphRetirement::Job::enqueue, 1,
+                              hipUserObjectNoDestructorSync), "hipUserObjectCreate");
+    job.release();
+    const auto status = hipGraphRetainUserObject(graph, owner, 1, hipGraphUserObjectMove);
+    if (status != hipSuccess) hipUserObjectRelease(owner, 1);
+    check(status, "hipGraphRetainUserObject");
   }
   hipGraphExec_t exec = nullptr;
   check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hipGraphInstantiate");

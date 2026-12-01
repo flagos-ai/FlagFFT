@@ -2563,15 +2563,19 @@ class Slice4Replay {
   using Key = std::tuple<const void *, adaptor::DevicePtr, adaptor::DevicePtr>;
 
   template <typename Launch>
-  bool try_replay(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent &completion,
-                  Launch &&launch) {
+  bool try_replay(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent *completion,
+                  const std::shared_ptr<void> &resources, Launch &&launch) {
+    const auto submit_graph = [&](auto &graph) {
+      if (completion) graph.launch(stream, *completion);
+      else graph.launch(stream);
+    };
     if (disabled_ || (key_ && *key_ != key)) return false;
     if (!key_) {
       key_ = key;
       return false;
     }
     if (graph_) {
-      graph_->launch(stream, completion);
+      submit_graph(*graph_);
       return true;
     }
 
@@ -2592,12 +2596,13 @@ class Slice4Replay {
       throw;
     }
     try {
-      graph->end_capture(stream, completion);
+      if (completion) graph->end_capture(stream, *completion);
+      else graph->end_capture(stream, resources);
     } catch (const std::exception &) {
       disabled_ = true;
       return false;
     }
-    graph->launch(stream, completion);
+    submit_graph(*graph);
     graph_ = std::move(graph);
     return true;
   }
@@ -2608,23 +2613,49 @@ class Slice4Replay {
   bool disabled_ = false;
 };
 
-struct Slice4Storage {
+enum class Slice4Submission { Direct, EventGraph, RetainedGraph };
+
+struct Slice4Resources {
   static constexpr int64_t kSlots = 2;
 
-  explicit Slice4Storage(bool replay) : retirement(adaptor::retirement_stream()), replay_enabled(replay) {}
-  ~Slice4Storage() {
+  Slice4Resources() : retirement(adaptor::retirement_stream()) {}
+  ~Slice4Resources() {
     try {
       workspace.retire(retirement);
+      for (auto &buffer : graph_buffers) buffer.release_ordered(retirement);
       for (auto &release : tables) release(retirement);
-    } catch (const std::exception &e) {
-      std::fprintf(stderr, "[flagfft-v2] 2D retirement failed: %s\n", e.what());
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "[flagfft-v2] 2D retirement failed: %s\n", error.what());
     }
   }
 
   adaptor::StreamHandle retirement;
   StreamWorkspace<1, true, Slice4Replay> workspace{kSlots};
   std::vector<std::function<void(adaptor::StreamHandle)>> tables;
-  const bool replay_enabled;
+  std::array<DeviceAllocation, kSlots> graph_buffers;
+};
+
+struct Slice4Storage {
+  struct GraphSlot {
+    std::optional<std::uint64_t> stream;
+    std::mutex mutex;
+    Slice4Replay replay;
+  };
+
+  std::optional<std::size_t> graph_slot(std::uint64_t stream) {
+    std::lock_guard lock(graph_mutex);
+    for (std::size_t index = 0; index < graphs.size(); ++index) {
+      auto &slot = graphs[index];
+      if (!slot.stream) slot.stream = stream;
+      if (*slot.stream == stream) return index;
+    }
+    return std::nullopt;
+  }
+
+  std::shared_ptr<Slice4Resources> resources = std::make_shared<Slice4Resources>();
+  std::mutex graph_mutex;
+  std::array<GraphSlot, Slice4Resources::kSlots> graphs;
+  Slice4Submission submission = Slice4Submission::Direct;
   int64_t bytes = 0;
 };
 
@@ -2640,7 +2671,7 @@ struct Slice4Axis {
 
 Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
                               const std::string &direction, const std::string &dtype,
-                              const FlagFFTPlanDesc &desc, Slice4Storage &storage,
+                              const FlagFFTPlanDesc &desc, Slice4Resources &storage,
                               adaptor::Stream &init) {
   const auto lines = PlaneSide::checked_product(endpoints.input.lines, desc.batch);
   const auto elem_bytes = complex_bytes_for(dtype);
@@ -2738,24 +2769,39 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       const auto out_pitch = layout.output.batch_bytes();
       if (!layout.accepts(input, output, batch_)) return FLAGFFT_NOT_SUPPORTED;
 
-      auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)});
-      const auto intermediate = lease.buffers[0].get();
-      const auto scratch = intermediate + plan.intermediate_bytes * plan.chunk;
       const auto &[first_lines, first] = plan.passes[0];
       const auto &[second_lines, second] = plan.passes[1];
-      const auto launch = [&] {
+      const auto launch = [&](adaptor::DevicePtr intermediate) {
+        const auto scratch = intermediate + plan.intermediate_bytes * plan.chunk;
         for (int64_t offset = 0; offset < batch_; offset += plan.chunk) {
           const auto count = std::min(batch_ - offset, plan.chunk);
           first.launch(ctx.stream, input + offset * in_pitch, scratch, intermediate, first_lines * count);
           second.launch(ctx.stream, intermediate, scratch, output + offset * out_pitch, second_lines * count);
         }
       };
+      const auto replayable = ctx.stream && input != output && batch_ == plan.chunk;
+      const Slice4Replay::Key key{this, input, output};
+      auto &resources = storage_->resources;
+      if (replayable && storage_->submission == Slice4Submission::RetainedGraph) {
+        const auto index = storage_->graph_slot(adaptor::CudaGraph::stream_id(ctx.stream));
+        if (index) {
+          auto &slot = storage_->graphs[*index];
+          std::lock_guard lock(slot.mutex);
+          const auto graph_buffer = resources->graph_buffers[*index].get();
+          if (slot.replay.try_replay(key, ctx.stream, nullptr, resources, [&] { launch(graph_buffer); })) {
+            return FLAGFFT_SUCCESS;
+          }
+        }
+      }
+      auto lease = resources->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)});
+      const auto intermediate = lease.buffers[0].get();
+      const auto launch_direct = [&] { launch(intermediate); };
       try {
-        if (storage_->replay_enabled && ctx.stream && input != output && batch_ == plan.chunk &&
-            lease.state.try_replay({this, input, output}, ctx.stream, lease.completion, launch)) {
+        if (replayable && storage_->submission == Slice4Submission::EventGraph &&
+            lease.state.try_replay(key, ctx.stream, &lease.completion, {}, launch_direct)) {
           return FLAGFFT_SUCCESS;
         }
-        launch();
+        launch_direct();
       } catch (...) {
         lease.completion.record(ctx.stream);
         throw;
@@ -2776,13 +2822,15 @@ class Slice4TwoDimNode final : public CompiledRawNode {
     out << "V2TwoDim(first=" << first.description << ", first_lines=" << first_lines
         << ", second=" << second.description << ", second_lines=" << second_lines
         << ", batch_chunk=" << passes_.chunk << ", workspace_bytes=" << storage_->bytes
-        << ", workspace_slots=" << Slice4Storage::kSlots
+        << ", workspace_slots=" << Slice4Resources::kSlots
         << ", launches_per_chunk=" << launches << ", launches=" << launches * ceil_div(batch_, passes_.chunk)
         << ", input_row_pitch=" << passes_.layout.input.row_pitch
         << ", output_row_pitch=" << passes_.layout.output.row_pitch
         << ", input_batch_pitch=" << passes_.layout.input.batch_pitch
         << ", output_batch_pitch=" << passes_.layout.output.batch_pitch
-        << ", replay_available=" << storage_->replay_enabled;
+        << ", replay_available=" << (storage_->submission != Slice4Submission::Direct)
+        << ", graph_workspace_bytes="
+        << (storage_->submission == Slice4Submission::RetainedGraph ? 2 * storage_->bytes : 0);
     if (inplace_) {
       out << ", inplace_input_row_pitch=" << inplace_->layout.input.row_pitch
           << ", inplace_output_row_pitch=" << inplace_->layout.output.row_pitch;
@@ -2798,12 +2846,12 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   int64_t batch_;
 };
 
-bool replay_is_faster(const std::string &device_arch, adaptor::Stream &init) {
+Slice4Submission select_slice4_submission(const std::string &device_arch, adaptor::Stream &init) {
   static std::mutex mutex;
-  static std::unordered_map<std::string, bool> decisions;
+  static std::unordered_map<std::string, Slice4Submission> decisions;
   const auto device = build_device_json(device_arch);
   std::lock_guard lock(mutex);
-  const auto [entry, inserted] = decisions.try_emplace(device, false);
+  const auto [entry, inserted] = decisions.try_emplace(device, Slice4Submission::Direct);
   if (!inserted) return entry->second;
 
   try {
@@ -2822,47 +2870,48 @@ bool replay_is_faster(const std::string &device_arch, adaptor::Stream &init) {
       }
     };
     adaptor::CompletionEvent completion;
-    adaptor::CudaGraph graph;
-    graph.begin_capture(init.get());
-    try {
-      launch_pair();
-    } catch (...) {
-      try {
-        graph.end_capture(init.get());
-      } catch (const std::exception &) {
-      }
-      throw;
-    }
-    graph.end_capture(init.get(), completion);
     const auto direct = [&] {
       launch_pair();
       completion.record(init.get());
     };
-    const auto replay = [&] { graph.launch(init.get(), completion); };
-    launch_pair();
-    replay();
-    init.sync();
-    adaptor::EventTimer timer;
-    const auto time = [&](const auto &submit) {
-      timer.start(init.get());
+    const auto median = [&](const auto &submit) {
       submit();
-      timer.stop(init.get());
-      return timer.elapsed_ms();
-    };
-    std::array<float, 11> direct_times, replay_times;
-    for (std::size_t i = 0; i < direct_times.size(); ++i) {
-      if (i % 2 == 0) {
-        direct_times[i] = time(direct);
-        replay_times[i] = time(replay);
-      } else {
-        replay_times[i] = time(replay);
-        direct_times[i] = time(direct);
+      init.sync();
+      adaptor::EventTimer timer;
+      std::array<float, 11> times;
+      for (auto &sample : times) {
+        timer.start(init.get());
+        submit();
+        timer.stop(init.get());
+        sample = timer.elapsed_ms();
       }
-    }
-    std::sort(direct_times.begin(), direct_times.end());
-    std::sort(replay_times.begin(), replay_times.end());
-    const auto center = direct_times.size() / 2;
-    entry->second = replay_times[center] < 0.95f * direct_times[center];
+      std::sort(times.begin(), times.end());
+      return times[times.size() / 2];
+    };
+    const auto run_graph = [&](bool retained, float baseline) {
+      adaptor::CudaGraph graph;
+      graph.begin_capture(init.get());
+      try {
+        launch_pair();
+      } catch (...) {
+        try {
+          graph.end_capture(init.get());
+        } catch (const std::exception &) {
+        }
+        throw;
+      }
+      if (!retained) {
+        graph.end_capture(init.get(), completion);
+        return median([&] { graph.launch(init.get(), completion); }) < 0.95f * baseline;
+      }
+      (void)adaptor::CudaGraph::stream_id(init.get());
+      auto owner = std::make_shared<int>(0);
+      graph.end_capture(init.get(), owner);
+      return median([&] { graph.launch(init.get()); }) < 0.95f * baseline;
+    };
+    const auto direct_time = median(direct);
+    if (run_graph(false, direct_time)) entry->second = Slice4Submission::EventGraph;
+    else if (run_graph(true, direct_time)) entry->second = Slice4Submission::RetainedGraph;
   } catch (const std::exception &) {
     // Keep direct submission if capture or timing is unavailable.
   }
@@ -2880,7 +2929,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const auto width = real ? n1 / 2 + 1 : n1;
   const auto plane = PlaneSide::checked_product(n0, width);
   const auto intermediate = PlaneSide::checked_product(plane, complex_bytes_for(dtype));
-  const auto slot_budget = budget / Slice4Storage::kSlots;
+  const auto slot_budget = budget / Slice4Resources::kSlots;
   if (intermediate > slot_budget) {
     throw std::invalid_argument("2D intermediate plane exceeds the per-stream budget");
   }
@@ -2892,9 +2941,15 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
                               caps.value("multiprocessor_count", int64_t{1});
-  const bool replay = replay_setting ? std::string_view(replay_setting) == "1" :
-      desc.batch <= dispatch_bound / plane && replay_is_faster(desc.device_arch, init);
-  auto storage = std::make_shared<Slice4Storage>(replay);
+  const bool probe_graph = replay_setting ? std::string_view(replay_setting) == "1" :
+      desc.batch <= dispatch_bound / plane;
+  auto storage = std::make_shared<Slice4Storage>();
+  if (probe_graph) {
+    storage->submission = select_slice4_submission(desc.device_arch, init);
+    if (replay_setting && storage->submission == Slice4Submission::Direct) {
+      storage->submission = Slice4Submission::EventGraph;
+    }
+  }
   const char *column_layout = std::getenv("FLAGFFT_R4_TEST_COLUMN_LAYOUT");
   const bool coalesced_columns = column_layout && std::string_view(column_layout) == "rc";
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
@@ -2920,11 +2975,11 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                         : AxisEndpoints{plane_axis(in, n0, false), inner_temp},
         desc.real_input ? FourStepIO::RealForward : desc.real_output ? FourStepIO::RealInverse
                                                                      : FourStepIO::Complex,
-        direction, dtype, desc, *storage, init);
+        direction, dtype, desc, *storage->resources, init);
     auto outer = compile_slice4_axis(
         n0, outer_first ? AxisEndpoints{plane_axis(in, width, true), outer_temp}
                         : AxisEndpoints{outer_temp, plane_axis(out, width, true)},
-        FourStepIO::Complex, direction, dtype, desc, *storage, init);
+        FourStepIO::Complex, direction, dtype, desc, *storage->resources, init);
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
     return outer_first
@@ -2953,6 +3008,24 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   V2CompiledPlan result;
   if (!desc.real_output) result.forward = build(false);
   if (!desc.real_input) result.inverse = build(true);
+  if (storage->submission == Slice4Submission::RetainedGraph) {
+    if (storage->bytes > slot_budget / 2) {
+      storage->submission = Slice4Submission::Direct;
+    } else {
+      // Allocate graph-private scratch before capturing any caller stream.
+      // The ordinary workspace stays available for in-place, changed pointers
+      // and streams beyond the two graph bindings. Both pools fit the budget.
+      try {
+        for (auto &buffer : storage->resources->graph_buffers) {
+          buffer.allocate_ordered(storage->bytes, init.get());
+        }
+      } catch (...) {
+        init.sync();
+        throw;
+      }
+      init.sync();
+    }
+  }
   result.summary = "V2Router(mode=slice4)";
   return result;
 }
