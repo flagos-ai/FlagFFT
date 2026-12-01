@@ -318,10 +318,9 @@ void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion)
   }
   CUgraphExec exec = nullptr;
   check(cuGraphInstantiate(&exec, graph, 0), "cuGraphInstantiate");
+  exec_ = reinterpret_cast<void *>(exec);
   check(cuGraphDestroy(graph), "cuGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
-  completion_ = completion;
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -330,7 +329,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(cuGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "cuGraphLaunch");
-  if (completion_) completion_->recorded_ = true;
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {

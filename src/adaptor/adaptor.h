@@ -130,11 +130,12 @@ class CudaGraph {
   void end_capture(StreamHandle stream, CompletionEvent &completion);
 
   void launch(StreamHandle stream);
+  // Use the same completion event that was attached during end_capture.
+  void launch(StreamHandle stream, CompletionEvent &completion);
   bool valid() const noexcept;
 
  private:
   void finish_capture(StreamHandle stream, CompletionEvent *completion);
-  CompletionEvent *completion_ = nullptr;
   void *graph_ = nullptr;
   void *exec_ = nullptr;
 };

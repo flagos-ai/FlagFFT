@@ -2571,7 +2571,7 @@ class Slice4Replay {
       return false;
     }
     if (graph_) {
-      graph_->launch(stream);
+      graph_->launch(stream, completion);
       return true;
     }
 
@@ -2597,7 +2597,7 @@ class Slice4Replay {
       disabled_ = true;
       return false;
     }
-    graph->launch(stream);
+    graph->launch(stream, completion);
     graph_ = std::move(graph);
     return true;
   }
@@ -2626,7 +2626,6 @@ struct Slice4Storage {
   std::vector<std::function<void(adaptor::StreamHandle)>> tables;
   const bool replay_enabled;
   int64_t bytes = 0;
-
 };
 
 struct Slice4Axis {
@@ -2839,7 +2838,7 @@ bool replay_is_faster(const std::string &device_arch, adaptor::Stream &init) {
       launch_pair();
       completion.record(init.get());
     };
-    const auto replay = [&] { graph.launch(init.get()); };
+    const auto replay = [&] { graph.launch(init.get(), completion); };
     launch_pair();
     replay();
     init.sync();
