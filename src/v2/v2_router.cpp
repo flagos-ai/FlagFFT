@@ -1017,19 +1017,23 @@ class V2PrimeNode final : public CompiledRawNode {
   void launch(std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
               adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
               int64_t in_dist, int64_t out_dist) const {
-    std::vector<JitKernelArg> args{JitKernelArg::device(input), JitKernelArg::device(output)};
-    if (m_ != 0) {
-      const auto roots = stage == 1 && tables_.roots_col.size() > 0 ?
-                         tables_.roots_col.get() : tables_.roots_row.get();
-      args.push_back(JitKernelArg::device(roots));
-      args.push_back(JitKernelArg::device(tables_.boundary.get()));
-      args.push_back(JitKernelArg::device(tables_.spectrum.get()));
-      args.push_back(JitKernelArg::device(tables_.twiddle.get()));
+    auto &kernel = *stages_[stage].kernel;
+    const auto src = JitKernelArg::device(input);
+    const auto dst = JitKernelArg::device(output);
+    const auto batch = JitKernelArg::i32(static_cast<int32_t>(count));
+    const auto idist = JitKernelArg::i64(in_dist);
+    const auto odist = JitKernelArg::i64(out_dist);
+    if (m_ == 0) {
+      kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
+      return;
     }
-    args.push_back(JitKernelArg::i32(static_cast<int32_t>(count)));
-    args.push_back(JitKernelArg::i64(in_dist));
-    args.push_back(JitKernelArg::i64(out_dist));
-    stages_[stage].kernel->launch(stream, args, gx, gy, 1);
+    const auto roots = stage == 1 && tables_.roots_col.size() > 0 ?
+                       tables_.roots_col.get() : tables_.roots_row.get();
+    kernel.launch(stream, {src, dst, JitKernelArg::device(roots),
+                           JitKernelArg::device(tables_.boundary.get()),
+                           JitKernelArg::device(tables_.spectrum.get()),
+                           JitKernelArg::device(tables_.twiddle.get()),
+                           batch, idist, odist}, gx, gy, 1);
   }
 
   int64_t n_, m_, n1_, n2_, batch_, elem_bytes_, chunk_;
