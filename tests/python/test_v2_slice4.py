@@ -293,14 +293,14 @@ def test_cooperative_leaf_exchanges_adjacent_lines_at_the_store(real):
         assert actual == pytest.approx(expected, abs=2e-11)
 
 
-def test_short_grid_can_keep_two_pitched_leaf_ctas_resident():
+def test_pitched_leaf_keeps_two_ctas_resident_when_tiles_fill_shared_memory():
     caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
                                 multiprocessor_count=80)
     n = 2048
-    for batch, expected_pack in ((1, 2), (4, 4)):
+    for batch in (1, 4):
         spec = TransformSpec("leaf_c2c", n, batch_hint=n * batch,
                              input_axis=AxisLayout(n, n, n * n),
                              output_axis=AxisLayout(n, n, n * n, True))
         cfg = select_config(caps, spec, mode="slice4")
-        assert cfg.algorithm == "coop_smem" and cfg.batch_pack == expected_pack
+        assert cfg.algorithm == "coop_smem" and cfg.batch_pack == 2
         assert cfg.num_warps >= 4

@@ -35,10 +35,8 @@ class GraphRetirement {
     }
 
     ~Job() {
-      {
-        std::lock_guard lock(queue_.mutex_);
-        --queue_.active_;
-      }
+      std::lock_guard lock(queue_.mutex_);
+      --queue_.active_;
       queue_.ready_.notify_one();
     }
 
@@ -47,11 +45,9 @@ class GraphRetirement {
     static void enqueue(void *data) {
       auto *job = static_cast<Job *>(data);
       auto &queue = job->queue_;
-      {
-        std::lock_guard lock(queue.mutex_);
-        job->next_ = queue.head_;
-        queue.head_ = job;
-      }
+      std::lock_guard lock(queue.mutex_);
+      job->next_ = queue.head_;
+      queue.head_ = job;
       queue.ready_.notify_one();
     }
 

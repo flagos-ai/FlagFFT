@@ -1112,12 +1112,11 @@ def _select_plane_axis_config(
         pack = max(candidate.batch_pack, 1 << (wanted.bit_length() - 1))
         resident_pack_limited = (
             spec.dtype == "complex64" and pack > 2 and
-            caps.max_shared_memory_bytes <= pack * tile_bytes and
-            spec.batch_hint < 8 * pack * caps.multiprocessor_count
+            caps.max_shared_memory_bytes <= pack * tile_bytes
         )
         if resident_pack_limited:
-            # A short grid benefits from two resident CTAs when its packed
-            # tile would occupy all the shared memory on a compute unit.
+            # Reserve room for a second resident CTA when the packed tile
+            # would occupy the compute unit's entire shared memory.
             pack //= 2
         work = next_power_of_two(spec.length // min(factors)) * pack
         register_work = math.ceil(pack * tile_bytes / (2 * caps.register_file_bytes_per_thread))

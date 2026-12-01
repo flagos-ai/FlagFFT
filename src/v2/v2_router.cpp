@@ -2888,7 +2888,7 @@ Slice4Submission select_slice4_submission(const std::string &device_arch, adapto
       std::sort(times.begin(), times.end());
       return times[times.size() / 2];
     };
-    const auto run_graph = [&](bool retained, float baseline) {
+    const auto graph_time = [&](Slice4Submission mode) {
       adaptor::CudaGraph graph;
       graph.begin_capture(init.get());
       try {
@@ -2900,24 +2900,28 @@ Slice4Submission select_slice4_submission(const std::string &device_arch, adapto
         }
         throw;
       }
-      if (!retained) {
+      if (mode == Slice4Submission::EventGraph) {
         graph.end_capture(init.get(), completion);
-        const auto graph_time = median([&] { graph.launch(init.get(), completion); });
-        std::fprintf(stderr, "[flagfft-v2] dispatch probe direct=%g event_graph=%g ms\n", baseline, graph_time);
-        return graph_time < 0.95f * baseline;
+        return median([&] { graph.launch(init.get(), completion); });
       }
+      graph.end_capture(init.get(), std::make_shared<int>(0));
       (void)adaptor::CudaGraph::stream_id(init.get());
-      auto owner = std::make_shared<int>(0);
-      graph.end_capture(init.get(), owner);
-      const auto graph_time = median([&] { graph.launch(init.get()); });
-      std::fprintf(stderr, "[flagfft-v2] dispatch probe direct=%g retained_graph=%g ms\n", baseline, graph_time);
-      return graph_time < 0.95f * baseline;
+      return median([&] { graph.launch(init.get()); });
     };
-    const auto direct_time = median(direct);
-    if (run_graph(false, direct_time)) entry->second = Slice4Submission::EventGraph;
-    else if (run_graph(true, direct_time)) entry->second = Slice4Submission::RetainedGraph;
-  } catch (const std::exception &error) {
-    std::fprintf(stderr, "[flagfft-v2] dispatch probe: %s\n", error.what());
+    auto threshold = 0.95f * median(direct);
+    for (auto mode : {Slice4Submission::EventGraph, Slice4Submission::RetainedGraph}) {
+      try {
+        const auto elapsed = graph_time(mode);
+        if (elapsed < threshold) {
+          threshold = elapsed;
+          entry->second = mode;
+        }
+      } catch (const std::exception &) {
+        // Either graph capability can be unavailable independently.
+      }
+    }
+  } catch (const std::exception &) {
+    // Keep direct submission if the probe cannot launch.
   }
   return entry->second;
 }
@@ -2950,31 +2954,17 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   auto storage = std::make_shared<Slice4Storage>();
   if (probe_graph) {
     storage->submission = select_slice4_submission(desc.device_arch, init);
-    if (std::getenv("FLAGFFT_R4_TEST_RETAINED_GRAPH")) {
-      storage->submission = Slice4Submission::RetainedGraph;
-    }
     if (replay_setting && storage->submission == Slice4Submission::Direct) {
       storage->submission = Slice4Submission::EventGraph;
     }
   }
-  const char *column_layout = std::getenv("FLAGFFT_R4_TEST_COLUMN_LAYOUT");
-  const bool coalesced_columns = column_layout && std::string_view(column_layout) == "rc";
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
     const std::string direction = inverse ? "inverse" : "forward";
     const bool outer_first = desc.real_output;
-    const bool transposed = !coalesced_columns && !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
+    const bool transposed = !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
         (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)));
-    const auto wave = caps.value("warp_size", int64_t{1});
-    const auto skew = wave / 4;
-    const auto padded_pitch = n0 + skew;
-    const bool pad_transpose = transposed && skew > 0 && is_pow2(n0) &&
-        std::getenv("FLAGFFT_R4_TEST_SKEW") &&
-        padded_pitch <= slot_budget / complex_bytes_for(dtype) / width / desc.batch;
-    const auto temp_pitch = transposed ? (pad_transpose ? padded_pitch : n0) : width;
-    const auto temp_plane = pad_transpose ? padded_pitch * width : plane;
-    const auto temp_bytes = temp_plane * complex_bytes_for(dtype);
-    AxisPitch inner_temp {n0, temp_pitch, temp_plane, transposed};
-    AxisPitch outer_temp {width, temp_pitch, temp_plane, !transposed};
+    AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
+    AxisPitch outer_temp {width, transposed ? n0 : width, plane, !transposed};
     const auto &in = sides.input;
     const auto &out = sides.output;
     auto inner = compile_slice4_axis(
@@ -2990,8 +2980,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
     return outer_first
-        ? Slice4Passes(sides, std::move(col), std::move(row), temp_bytes, desc.batch, slot_budget)
-        : Slice4Passes(sides, std::move(row), std::move(col), temp_bytes, desc.batch, slot_budget);
+        ? Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget)
+        : Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget);
   };
   const auto build = [&](bool inverse) -> std::shared_ptr<CompiledRawNode> {
     std::optional<Slice4Passes> inplace;
