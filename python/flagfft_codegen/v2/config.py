@@ -1092,8 +1092,7 @@ def _select_plane_axis_config(
             and spec.real_boundary == "packed_r2c" and spec.dtype == "complex64"
             and not src.transposed and not dst.transposed and is_power_of_two(spec.length)
             and caps.warp_size // 2 <= spec.length <= caps.warp_size
-            and choose_ct2d_split(spec.length) is not None):
-        split = choose_ct2d_split(spec.length)
+            and (split := choose_ct2d_split(spec.length)) is not None):
         lanes = max(map(next_power_of_two, split))
         pack = _choose_batch_pack(caps, spec, max_elements_per_block=spec.length * caps.warp_size // lanes)
         return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
@@ -1120,10 +1119,17 @@ def _select_plane_axis_config(
     if (src and dst and caps.supports_wave_gather
             and caps.warp_size > 32 and spec.length >= caps.warp_size and is_power_of_two(spec.length)
             and (short_complex or short_full_real)):
+        # Dense narrow spectra have enough independent columns to fill one
+        # wave with adjacent lines while keeping the lane exchange in registers.
+        compact_columns = (both_strided and spec.dtype == "complex64"
+                           and 2 * src.lines <= spec.length + 2
+                           and spec.batch_hint >= caps.multiprocessor_count)
+        pack = 2 if compact_columns else 1
         return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
-                       twiddle_mode="table", batch_pack=1, block_size=caps.warp_size,
-                       num_warps=1, num_stages=1, smem_buffers=1, wave_radix=0,
-                       swizzle_smem=False, reorder_output_in_wave=True)
+                       twiddle_mode="table", batch_pack=pack, block_size=caps.warp_size,
+                       num_warps=1, num_stages=1, smem_buffers=1,
+                       wave_radix=pack * spec.length // caps.warp_size,
+                       swizzle_smem=False, reorder_output_in_wave=not compact_columns)
     if spec.real_boundary != "none" and spec.length >= 4 * caps.warp_size:
         return cfg
     fast_scalar_phase = spec.dtype == "complex64" and caps.supports_fast_trig

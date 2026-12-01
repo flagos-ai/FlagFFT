@@ -21,9 +21,9 @@ from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_ker
 from flagfft_codegen.v2.config import AxisLayout
 
 
-def launch(spec, data, out, count, caps=None):
+def launch(spec, data, out, count, caps=None, overrides=None):
     caps = caps or HardwareCapabilities(supports_tle_smem=True)
-    cfg = select_config(caps, spec, mode="slice4")
+    cfg = select_config(caps, spec, mode="slice4", overrides=overrides)
     artifact = generate_kernel(spec, cfg, caps)
     args = [_SimPointer(data, "f64"), _SimPointer(out, "f64")]
     if artifact.requires_root_table:
@@ -83,6 +83,30 @@ def test_leaf_axes_transpose_and_preserve_padded_rows(batch, kind):
             start = row * row_pitch
             assert aliased[start:start + n1] == pytest.approx([z.real * n0 * n1 for z in expected_row])
             assert aliased[start + n1:start + row_pitch] == padding[row]
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_wave_dif_packs_pitched_columns_across_plane_boundaries(direction):
+    length, width, pitch, batches = 32, 3, 5, 2
+    plane_pitch = length * pitch + 1
+    axis = AxisLayout(width, pitch, plane_pitch, transposed=True)
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
+    spec = TransformSpec("leaf_c2c", length, direction, "complex128",
+                         input_axis=axis, output_axis=axis, batch_hint=width * batches)
+    columns = _random_complex_batch(width * batches, length)
+    src = [431.0] * (2 * batches * plane_pitch)
+    dst = src.copy()
+    expected = dst.copy()
+    for (batch, column), values in zip(itertools.product(range(batches), range(width)), columns):
+        for row, (value, frequency) in enumerate(zip(values, _naive_dft_1d(values, direction))):
+            index = 2 * (batch * plane_pitch + row * pitch + column)
+            src[index:index + 2] = value.real, value.imag
+            expected[index:index + 2] = frequency.real, frequency.imag
+    launch(spec, src, dst, width * batches, caps, dict(
+        algorithm="wave_dif", exchange="wave_gather", wave_radix=2, batch_pack=4,
+        num_warps=1, twiddle_mode="table", reorder_output_in_wave=True,
+    ))
+    assert dst == pytest.approx(expected)
 
 
 @pytest.mark.parametrize("warp_size", [32, 64])
