@@ -1069,6 +1069,7 @@ def _select_plane_axis_config(
         cfg = replace(cfg, io_mode="scalar")
     both_strided = src and dst and src.transposed and dst.transposed
     if spec.length == 1 or (both_strided and spec.real_boundary == "none" and
+            spec.batch_hint >= caps.warp_size * caps.multiprocessor_count and
             spec.length <= caps.warp_size and 2 * spec.length * spec.complex_bytes <=
             8 * caps.register_file_bytes_per_thread):
         axis = src or dst
