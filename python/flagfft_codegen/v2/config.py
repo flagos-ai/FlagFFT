@@ -1092,7 +1092,8 @@ def _select_plane_axis_config(
     fast_scalar_phase = spec.dtype == "complex64" and caps.supports_fast_trig
     warp_register_bytes = caps.warp_size * caps.register_file_bytes_per_thread
     compact_register_tile = (
-        not caps.supports_fast_trig and caps.warp_size > 32 and spec.length <= 2 * caps.warp_size
+        spec.dtype == "complex128" and not caps.supports_fast_trig
+        and caps.warp_size > 32 and spec.length <= 2 * caps.warp_size
         and spec.batch_hint <= 8 * caps.multiprocessor_count
     )
     if (strided and not fast_scalar_phase and is_power_of_two(spec.length) and spec.length >= 2
