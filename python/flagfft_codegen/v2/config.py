@@ -239,7 +239,10 @@ class AxisLayout:
         if not self.transposed and self.lines * self.row_pitch == self.plane_pitch:
             return f"({line}) * {self.row_pitch}"
         stride = 1 if self.transposed else self.row_pitch
-        return f"(({line}) // {self.lines}) * {self.plane_pitch} + (({line}) % {self.lines}) * {stride}"
+        # The launch bounds the line index to signed 32 bits. Widen the
+        # quotient before multiplying by the physical batch pitch.
+        index = f"({line}).to(tl.int32)"
+        return f"({index} // {self.lines}).to(tl.int64) * {self.plane_pitch} + ({index} % {self.lines}) * {stride}"
 
     def offset(self, sample: str) -> str:
         return f"({sample}) * {self.row_pitch}" if self.transposed else f"({sample})"
@@ -1071,7 +1074,8 @@ def _select_plane_axis_config(
     strided = (src and src.transposed) or (dst and dst.transposed)
     if spec.real_boundary != "none" and spec.length >= 4 * caps.warp_size:
         return cfg
-    cooperative_min = (4 if caps.supports_fast_trig else 1) * caps.warp_size
+    fast_scalar_phase = spec.dtype == "complex64" and caps.supports_fast_trig
+    cooperative_min = (4 if fast_scalar_phase else 1) * caps.warp_size
     if caps.supports_tle_smem and is_power_of_two(spec.length) and spec.length >= cooperative_min and strided:
         candidate = _select_fused_cooperative(caps, spec, cfg)
         if candidate.algorithm != "coop_smem":

@@ -355,7 +355,7 @@ class _LeafIO:
             f"    {r}, {i} = tl.where(({index}) == 0, {r} + _peer_r, _zr), tl.where(({index}) == 0, _dr, _zi)",
         ])
 
-    def _load_phase(self, ptr: str, index: str, mask: str, real: str, imag: str) -> None:
+    def _load_phase(self, ptr: str, index: str, mask: str | None, real: str, imag: str) -> None:
         self.lines.extend(emit_complex_load(
             "    ", io_mode=self.cfg.io_mode, dtype=self.spec.dtype, ptr_expr=ptr,
             idx_expr=index, mask_expr=mask, r_var=real, i_var=imag, pair_var="_phase_pair",
@@ -1459,10 +1459,13 @@ def _emit_coop_smem_leaf(
         phase_prepared = last and (phase_stride != 0 or reuse_table)
         if phase_prepared:
             step_index = (stride_b if pfa else span) * spec.n2 if reuse_table else 0
-            io._load_phase("twiddle_ptr", f"{step_index} + batch", "mask", "_step_r", "_step_i")
+            # The grouped grid assigns a valid inner line to the whole CTA.
+            # Its shared phase anchors are scalar even when some outer lanes are masked.
+            phase_mask = None if group_outer else "mask"
+            io._load_phase("twiddle_ptr", f"{step_index} + batch", phase_mask, "_step_r", "_step_i")
             if pfa:
                 wrap_index = (n - stride_b) * spec.n2 if reuse_table else spec.n2
-                io._load_phase("twiddle_ptr", f"{wrap_index} + batch", "mask", "_wrap_r", "_wrap_i")
+                io._load_phase("twiddle_ptr", f"{wrap_index} + batch", phase_mask, "_wrap_r", "_wrap_i")
                 if reuse_table:
                     lines.append("    _wrap_i = -_wrap_i")
         for d in range(radix):

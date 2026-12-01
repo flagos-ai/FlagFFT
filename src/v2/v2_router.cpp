@@ -677,7 +677,10 @@ void launch_leaf(const V2CompiledKernel &compiled,
                  int64_t out_dist,
                  int64_t outer_count = 1,
                  adaptor::DevicePtr twiddles = 0) {
-  std::vector<JitKernelArg> args {JitKernelArg::device(input), JitKernelArg::device(output)};
+  std::vector<JitKernelArg> args;
+  args.reserve(5 + compiled.requires_root_table + compiled.requires_fourstep_twiddles);
+  args.push_back(JitKernelArg::device(input));
+  args.push_back(JitKernelArg::device(output));
   if (compiled.requires_root_table) args.push_back(JitKernelArg::device(roots.get()));
   if (compiled.requires_fourstep_twiddles) args.push_back(JitKernelArg::device(twiddles));
   const bool group_outer = compiled.outer_pack > 1;

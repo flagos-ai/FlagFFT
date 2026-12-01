@@ -173,6 +173,21 @@ def test_mirrored_real_planes_place_the_fourstep_boundary_on_the_real_axis(shape
         assert "tl.program_id(1).to(tl.int64)" in body
 
 
+def test_grouped_fourstep_loads_uniform_phase_anchors_without_a_lane_mask():
+    caps = HardwareCapabilities(supports_tle_smem=True)
+    rows, cols = 209, 221
+    spec = TransformSpec("leaf_c2c", rows, "inverse", "complex128", n1=rows, n2=cols,
+                         io_layout="fourstep_row", batch_hint=cols * 25,
+                         input_axis=AxisLayout(25, 25, 25 * rows * cols, True))
+    cfg = select_config(caps, spec, mode="slice4", overrides={
+        "inner_pack": 4, "fourstep_twiddle": "table", "reuse_fourstep_table": True,
+    })
+    art = generate_kernel(spec, cfg, caps)
+    assert art.outer_pack == 4
+    phases = [line for line in art.source.splitlines() if "_step_r = tl.load(twiddle_ptr" in line]
+    assert phases and all("mask=" not in line for line in phases)
+
+
 def test_pitched_fourstep_fp64_phase_uses_double():
     caps = HardwareCapabilities(supports_tle_smem=True)
     spec = TransformSpec("leaf_c2c", 15, dtype="complex128", n1=15, n2=17,
