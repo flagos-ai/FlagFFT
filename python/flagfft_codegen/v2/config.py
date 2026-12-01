@@ -1089,10 +1089,21 @@ def _select_plane_axis_config(
     if cfg.algorithm == "wave_dif" and cfg.twiddle_mode == "compute":
         cfg = replace(cfg, twiddle_mode="table")
     if (src and dst and caps.supports_wave_gather and caps.warp_size > 32
-            and spec.real_boundary == "packed_r2c" and spec.dtype == "complex64"
+            and spec.real_boundary == "packed_r2c"
             and not src.transposed and not dst.transposed and is_power_of_two(spec.length)
             and caps.warp_size // 2 <= spec.length <= caps.warp_size
             and (split := choose_ct2d_split(spec.length)) is not None):
+        if spec.dtype == "complex128":
+            # Keep the FFT and its Hermitian exchange in one wave. On a dense
+            # grid, distribute the rows over smaller tiles to expose more CTAs.
+            sparse = spec.batch_hint < 4 * caps.multiprocessor_count
+            tile = (2 if sparse else 1) * caps.warp_size
+            if 2 * tile * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread:
+                return replace(cfg, algorithm="dit_register", exchange="register_permute",
+                               twiddle_mode="table", batch_pack=tile // spec.length,
+                               block_size=spec.length, num_warps=1, wave_radix=0,
+                               reorder_output_in_wave=False)
+            return cfg
         lanes = max(map(next_power_of_two, split))
         # Keep enough row tiles to cover the compute units before filling
         # the rest of each wave with independent transforms.
@@ -1120,6 +1131,21 @@ def _select_plane_axis_config(
         spec.real_boundary == "packed_r2c_direct" and spec.dtype == "complex64"
         and spec.length <= 2 * caps.warp_size
     )
+    # Use one wave per register tile to retain enough independent tiles
+    # and keep exchanges within the wave on both FFT axes.
+    if (src and dst and caps.supports_wave_gather and caps.warp_size > 32
+            and spec.real_boundary == "none" and is_power_of_two(spec.length)
+            and caps.warp_size < spec.length <= 2 * caps.warp_size
+            and 2 * src.lines > spec.length + 2
+            and spec.batch_hint >= 4 * caps.multiprocessor_count
+            and 8 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+        register_dit = spec.dtype == "complex128" and not both_strided
+        return replace(cfg, algorithm="dit_register" if register_dit else "wave_dif",
+                       exchange="register_permute" if register_dit else "wave_gather",
+                       twiddle_mode="table", batch_pack=4 * caps.warp_size // spec.length,
+                       block_size=caps.warp_size, num_warps=1, num_stages=1,
+                       smem_buffers=1, wave_radix=0 if register_dit else 4, swizzle_smem=False,
+                       reorder_output_in_wave=False)
     if (src and dst and caps.supports_wave_gather
             and caps.warp_size > 32 and spec.length >= caps.warp_size and is_power_of_two(spec.length)
             and (short_complex or short_full_real)):

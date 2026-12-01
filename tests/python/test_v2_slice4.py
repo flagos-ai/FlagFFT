@@ -85,9 +85,10 @@ def test_leaf_axes_transpose_and_preserve_padded_rows(batch, kind):
             assert aliased[start + n1:start + row_pitch] == padding[row]
 
 
+@pytest.mark.parametrize("length,radix", [(32, 2), (128, 4)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-def test_wave_dif_packs_pitched_columns_across_plane_boundaries(direction):
-    length, width, pitch, batches = 32, 3, 5, 2
+def test_wave_dif_packs_pitched_columns_across_plane_boundaries(direction, length, radix):
+    width, pitch, batches = 3, 5, 2
     plane_pitch = length * pitch + 1
     axis = AxisLayout(width, pitch, plane_pitch, transposed=True)
     caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
@@ -103,10 +104,30 @@ def test_wave_dif_packs_pitched_columns_across_plane_boundaries(direction):
             src[index:index + 2] = value.real, value.imag
             expected[index:index + 2] = frequency.real, frequency.imag
     launch(spec, src, dst, width * batches, caps, dict(
-        algorithm="wave_dif", exchange="wave_gather", wave_radix=2, batch_pack=4,
+        algorithm="wave_dif", exchange="wave_gather", wave_radix=radix, batch_pack=64 * radix // length,
         num_warps=1, twiddle_mode="table", reorder_output_in_wave=True,
     ))
     assert dst == pytest.approx(expected)
+
+
+def test_short_fp64_real_rows_pack_half_length_register_ffts():
+    n, rows = 64, 5
+    width = n // 2 + 1
+    # Odd pitches and a partial final tile exercise scalar packing and masks.
+    row_pitch = n + 1
+    signal = [[complex(z.real) for z in row] for row in _random_complex_batch(rows, n)]
+    source = [x for row in signal for x in [*(z.real for z in row), 173.0]]
+    actual = [173.0] * (2 * rows * width)
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True, supports_fast_trig=False)
+    spec = TransformSpec(
+        "leaf_c2c", n // 2, dtype="complex128", batch_hint=rows, real_boundary="packed_r2c",
+        input_axis=AxisLayout(rows, row_pitch, rows * row_pitch),
+        output_axis=AxisLayout(rows, width, rows * width),
+    )
+    cfg = launch(spec, source, actual, rows, caps)
+    assert (cfg.algorithm, cfg.batch_pack, cfg.num_warps) == ("dit_register", 4, 1)
+    expected = [z for row in signal for z in _naive_dft_1d(row, "forward")[:width]]
+    assert [complex(r, i) for r, i in zip(actual[::2], actual[1::2])] == pytest.approx(expected, abs=2e-11)
 
 
 @pytest.mark.parametrize("warp_size", [32, 64])
