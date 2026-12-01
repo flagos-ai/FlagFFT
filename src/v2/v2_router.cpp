@@ -570,6 +570,7 @@ class StreamWorkspace {
     [[no_unique_address]] Completion completion;
     [[no_unique_address]] State state;
     adaptor::StreamHandle last_stream = nullptr;
+    std::optional<std::uint64_t> last_stream_id;
   };
 
  public:
@@ -582,7 +583,8 @@ class StreamWorkspace {
 
   explicit StreamWorkspace(std::size_t max_slots = 0) : max_slots_(max_slots) {}
 
-  Lease acquire(adaptor::StreamHandle stream, const std::array<std::size_t, Count> &sizes) const {
+  Lease acquire(adaptor::StreamHandle stream, const std::array<std::size_t, Count> &sizes,
+                const std::optional<std::uint64_t> *stream_id = nullptr) const {
     Slot *slot;
     {
       std::lock_guard<std::mutex> lock(mutex_);
@@ -595,8 +597,11 @@ class StreamWorkspace {
     }
     Lease lease {std::unique_lock(slot->mutex), slot->buffers, slot->completion, slot->state};
     if constexpr (Ordered) {
-      if (slot->last_stream != stream) slot->completion.wait_on(stream);
+      // A recyclable handle without a native ID still needs the event dependency.
+      const bool changed_id = stream && stream_id && (!*stream_id || *stream_id != slot->last_stream_id);
+      if (slot->last_stream != stream || changed_id) slot->completion.wait_on(stream);
       slot->last_stream = stream;
+      if (stream_id) slot->last_stream_id = *stream_id;
     } else {
       bool growing = false;
       for (std::size_t i = 0; i < Count; ++i) {
@@ -2804,8 +2809,16 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       const auto replayable = ctx.stream && input != output && batch_ == plan.chunk;
       const Slice4Replay::Key key{this, input, output};
       const auto blocks = plan.passes[1].second.completion_blocks;
-      if (replayable && blocks != 0 && storage_->submission == Slice4Submission::CounterGraph) {
-        if (auto *slot = storage_->graph_slot(adaptor::CudaGraph::stream_id(ctx.stream))) {
+      std::optional<std::uint64_t> stream_id;
+      if (ctx.stream) {
+        try {
+          stream_id = adaptor::CudaGraph::stream_id(ctx.stream);
+        } catch (const std::exception &) {
+          // A replay lease without a native ID must wait on its previous work.
+        }
+      }
+      if (replayable && stream_id && blocks != 0 && storage_->submission == Slice4Submission::CounterGraph) {
+        if (auto *slot = storage_->graph_slot(*stream_id)) {
           std::lock_guard lock(slot->mutex);
           const auto graph_buffer = slot->buffer.get();
           const auto capture = [&] {
@@ -2819,7 +2832,8 @@ class Slice4TwoDimNode final : public CompiledRawNode {
           }
         }
       }
-      auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)});
+      auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)},
+                                               &stream_id);
       const auto intermediate = lease.buffers[0].get();
       const auto launch_direct = [&] { launch(intermediate); };
       try {
