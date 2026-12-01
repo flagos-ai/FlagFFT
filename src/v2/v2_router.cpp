@@ -2902,18 +2902,22 @@ Slice4Submission select_slice4_submission(const std::string &device_arch, adapto
       }
       if (!retained) {
         graph.end_capture(init.get(), completion);
-        return median([&] { graph.launch(init.get(), completion); }) < 0.95f * baseline;
+        const auto graph_time = median([&] { graph.launch(init.get(), completion); });
+        std::fprintf(stderr, "[flagfft-v2] dispatch probe direct=%g event_graph=%g ms\n", baseline, graph_time);
+        return graph_time < 0.95f * baseline;
       }
       (void)adaptor::CudaGraph::stream_id(init.get());
       auto owner = std::make_shared<int>(0);
       graph.end_capture(init.get(), owner);
-      return median([&] { graph.launch(init.get()); }) < 0.95f * baseline;
+      const auto graph_time = median([&] { graph.launch(init.get()); });
+      std::fprintf(stderr, "[flagfft-v2] dispatch probe direct=%g retained_graph=%g ms\n", baseline, graph_time);
+      return graph_time < 0.95f * baseline;
     };
     const auto direct_time = median(direct);
     if (run_graph(false, direct_time)) entry->second = Slice4Submission::EventGraph;
     else if (run_graph(true, direct_time)) entry->second = Slice4Submission::RetainedGraph;
-  } catch (const std::exception &) {
-    // Keep direct submission if capture or timing is unavailable.
+  } catch (const std::exception &error) {
+    std::fprintf(stderr, "[flagfft-v2] dispatch probe: %s\n", error.what());
   }
   return entry->second;
 }
@@ -2946,6 +2950,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   auto storage = std::make_shared<Slice4Storage>();
   if (probe_graph) {
     storage->submission = select_slice4_submission(desc.device_arch, init);
+    if (std::getenv("FLAGFFT_R4_TEST_RETAINED_GRAPH")) {
+      storage->submission = Slice4Submission::RetainedGraph;
+    }
     if (replay_setting && storage->submission == Slice4Submission::Direct) {
       storage->submission = Slice4Submission::EventGraph;
     }
