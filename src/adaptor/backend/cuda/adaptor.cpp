@@ -114,6 +114,10 @@ void Memory::release_ordered(StreamHandle stream) {
   bytes_ = 0;
 }
 
+void Memory::zero_ordered(StreamHandle stream) {
+  check(cuMemsetD8Async(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "cuMemsetD8Async");
+}
+
 StreamHandle retirement_stream() {
   ensure_cuda_context();
   CUcontext context = nullptr;

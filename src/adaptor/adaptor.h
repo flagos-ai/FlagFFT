@@ -41,6 +41,7 @@ class Memory {
   void reset();
   void allocate_ordered(std::size_t bytes, StreamHandle stream);
   void release_ordered(StreamHandle stream);
+  void zero_ordered(StreamHandle stream);
   DevicePtr get() const noexcept;
   void *data() const noexcept;
   std::size_t size() const noexcept;

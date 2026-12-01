@@ -2893,6 +2893,7 @@ Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batc
   DeviceAllocation input, output, intermediate, counter;
   try {
     input.allocate_ordered(input_bytes, init.get());
+    input.zero_ordered(init.get());
     output.allocate_ordered(output_bytes, init.get());
     intermediate.allocate_ordered(workspace_bytes, init.get());
     const auto launch_pair = [&](adaptor::DevicePtr completion = 0) {

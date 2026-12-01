@@ -110,6 +110,10 @@ void Memory::release_ordered(StreamHandle stream) {
   bytes_ = 0;
 }
 
+void Memory::zero_ordered(StreamHandle stream) {
+  check(hipMemsetAsync(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "hipMemsetAsync");
+}
+
 StreamHandle retirement_stream() {
   ensure_current_device();
   int device = 0;
