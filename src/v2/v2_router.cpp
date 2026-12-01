@@ -793,8 +793,9 @@ PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
   const int64_t sign = direction == "inverse" ? 1 : -1;
   PrimeTables tables;
   if (m == 0) {
-    tables.dft = upload_prime_table<Scalar>(n * n, [&](int64_t i) {
-      return prime_phase(2 * ((i / n * (i % n)) % n), n, sign);
+    const auto half = n / 2 + 1;
+    tables.dft = upload_prime_table<Scalar>(n * half, [&](int64_t i) {
+      return prime_phase(2 * ((i / half * (i % half)) % n), n, sign);
     });
     return tables;
   }
@@ -2370,12 +2371,12 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
   if (!valid_side(desc.inembed, desc.idist, desc.real_output ? half : n) ||
       !valid_side(desc.onembed, desc.odist, desc.real_input ? half : n)) return false;
   if (factorize_v2(n).empty()) return true;
-  if (n <= kPrimeDirectLimit && (n & 1)) {
-    bool prime = true;
-    for (int64_t d = 3; d <= n / d; d += 2) prime &= n % d != 0;
-    if (prime) return true;
+  if (n == 2) return true;
+  if (n > kPrimeDirectLimit || n % 2 == 0) return false;
+  for (int64_t d = 3; d <= n / d; d += 2) {
+    if (n % d == 0) return false;
   }
-  return n % 2 && (desc.real_input || desc.real_output) && n <= kMaxPower2LeafLength;
+  return true;
 }
 
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {

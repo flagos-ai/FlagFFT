@@ -643,7 +643,9 @@ def _validate_prime_config(
     axis = spec.prime_axis
     if direct:
         # Products are reduced across the input axis before any output is written.
-        register_bytes = cfg.batch_pack * axis * axis * spec.complex_bytes * 2
+        width = next_power_of_two(spec.length // 2 + 1)
+        out_count = width if spec.prime_io == "real_forward" else axis
+        register_bytes = cfg.batch_pack * out_count * width * spec.complex_bytes * 2
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
     else:
         # The two fused FFTs reuse their tile, with the pointwise boundary
@@ -652,9 +654,9 @@ def _validate_prime_config(
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
         register_bytes = (live_tiles + 1) * shared_bytes
     if register_bytes > threads * caps.register_file_bytes_per_thread:
-        raise ValueError("prime kernel exceeds the CTA register budget")
+        raise PrimeCapacityError("prime kernel exceeds the CTA register budget")
     if shared_bytes > caps.max_shared_memory_bytes:
-        raise ValueError("prime kernel exceeds the CTA shared-memory budget")
+        raise PrimeCapacityError("prime kernel exceeds the CTA shared-memory budget")
 
 
 class PrimeCapacityError(ValueError):
@@ -679,7 +681,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             try:
                 _validate_prime_config(caps, spec, cfg)
                 return cfg
-            except ValueError:
+            except PrimeCapacityError:
                 continue
     raise PrimeCapacityError("no legal single-CTA configuration for the prime kernel")
 

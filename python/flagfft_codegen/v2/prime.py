@@ -135,29 +135,71 @@ def _prime_inverse4(ar, br, cr, dr, ai, bi, ci, di):
 """
 
 
+def _emit_paired_direct(spec, cfg, name):
+    """Reduce symmetric input pairs using one exact DFT root per pair."""
+    n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
+    half = n // 2 + 1
+    width = 1 << (half - 1).bit_length()
+    real_in = spec.prime_io == "real_forward"
+    real_out = spec.prime_io == "real_inverse"
+    params = ["in_ptr", "out_ptr", "dft_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    j = tl.arange(0, {width})[None, :]",
+        "    valid = batch < nbatch",
+        f"    input_mask = valid & (j < {half})",
+        f"    paired = (j > 0) & (j < {n} - j)",
+        "    base = batch * in_dist",
+    ]
+    if real_in:
+        lines.extend([
+            "    ar = tl.load(in_ptr + base + j, input_mask, other=0)",
+            f"    br = tl.load(in_ptr + (base + {n} - j), input_mask & paired, other=0)",
+            "    cr, dr = ar + br, ar - br",
+        ])
+    else:
+        _load(lines, spec, cfg, "in_ptr", "base + j", "input_mask", "ar", "ai")
+        if real_out:
+            lines.extend([
+                "    cr = tl.where(paired, 2.0 * ar, ar)",
+                "    di = tl.where(paired, 2.0 * ai, 0.0)",
+            ])
+        else:
+            _load(lines, spec, cfg, "in_ptr", f"base + {n} - j", "input_mask & paired", "br", "bi")
+            lines.extend(["    cr, dr = ar + br, ar - br", "    ci, di = ai + bi, ai - bi"])
+
+    out_count = width if real_in else axis
+    lines.extend([
+        f"    out = tl.arange(0, {out_count})[None, :]",
+        "    k = out[:, :, None]",
+    ])
+    extent = half if real_in else n
+    _load(lines, spec, cfg, "dft_ptr", f"k * {half} + j[:, None, :]",
+          f"(k < {extent}) & (j[:, None, :] < {half})", "wr", "wi")
+    if real_in:
+        lines.extend([
+            "    real = tl.sum(cr[:, None, :] * wr, 2)",
+            "    imag = tl.sum(dr[:, None, :] * wi, 2)",
+        ])
+    elif real_out:
+        lines.append("    real = tl.sum(cr[:, None, :] * wr - di[:, None, :] * wi, 2)")
+    else:
+        lines.extend([
+            "    real = tl.sum(cr[:, None, :] * wr - di[:, None, :] * wi, 2)",
+            "    imag = tl.sum(ci[:, None, :] * wr + dr[:, None, :] * wi, 2)",
+        ])
+    _store_output(lines, spec, cfg, "out", "valid")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, dif_stages, factors_for, split, join):
     """Fuse the prime boundary around whole CTA register FFTs."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
     if spec.kind == "prime_direct":
-        params = ["in_ptr", "out_ptr", "dft_ptr", "nbatch", "in_dist", "out_dist"]
-        lines = [
-            "@triton.jit",
-            f"def {name}({', '.join(params)}):",
-            f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
-            f"    j = tl.arange(0, {axis})[None, :]",
-        ]
-        _load_input(lines, spec, cfg, "j", f"(batch < nbatch) & (j < {n})")
-        lines.append(f"    out = tl.arange(0, {axis})[None, :]")
-        _load(lines, spec, cfg, "dft_ptr", f"out[:, :, None] * {n} + j[:, None, :]",
-              f"(out[:, :, None] < {n}) & (j[:, None, :] < {n})", "rr", "ri")
-        lines.extend([
-            "    real, imag = _cmul(real[:, None, :], imag[:, None, :], rr, ri)",
-            "    real = tl.sum(real, 2)",
-            "    imag = tl.sum(imag, 2)",
-        ])
-        _store_output(lines, spec, cfg, "out", "batch < nbatch")
-        return name, "\n".join(lines) + "\n", params, ()
+        return _emit_paired_direct(spec, cfg, name)
 
     leaf = spec.kind == "prime_leaf"
     prepare = spec.kind == "bluestein_prepare_row"

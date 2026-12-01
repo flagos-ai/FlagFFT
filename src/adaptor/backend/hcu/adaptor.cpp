@@ -120,7 +120,8 @@ RetirementStream::~RetirementStream() {
 
 CompletionEvent::CompletionEvent() {
   hipEvent_t event = nullptr;
-  check(hipEventCreateWithFlags(&event, hipEventDisableTiming), "hipEventCreate(completion)");
+  check(hipEventCreateWithFlags(&event, hipEventDisableTiming | hipEventReleaseToDevice),
+        "hipEventCreate(completion)");
   event_ = reinterpret_cast<void *>(event);
 }
 
