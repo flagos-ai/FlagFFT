@@ -21,15 +21,17 @@ from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_ker
 from flagfft_codegen.v2.config import AxisLayout
 
 
-def launch(spec, data, out, count):
-    caps = HardwareCapabilities(supports_tle_smem=True)
-    artifact = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+def launch(spec, data, out, count, caps=None):
+    caps = caps or HardwareCapabilities(supports_tle_smem=True)
+    cfg = select_config(caps, spec, mode="slice4")
+    artifact = generate_kernel(spec, cfg, caps)
     args = [_SimPointer(data, "f64"), _SimPointer(out, "f64")]
     if artifact.requires_root_table:
         length = spec.length * (2 if spec.real_boundary in ("packed_r2c", "packed_c2r") else 1)
         args.append(_SimPointer(_build_roots_flat(length, spec.direction), "f64"))
     blocks = math.ceil(count / artifact.batch_per_block)
     _run_simulated_kernel(artifact.source, artifact.kernel_name, (blocks, 1, 1), *args, count, 0, 0)
+    return cfg
 
 
 @pytest.mark.parametrize("batch", [3, 5])
@@ -81,6 +83,34 @@ def test_leaf_axes_transpose_and_preserve_padded_rows(batch, kind):
             start = row * row_pitch
             assert aliased[start:start + n1] == pytest.approx([z.real * n0 * n1 for z in expected_row])
             assert aliased[start + n1:start + row_pitch] == padding[row]
+
+
+@pytest.mark.parametrize("warp_size", [32, 64])
+def test_pitched_forward_real_uses_pfa_and_preserves_odd_pitches(warp_size):
+    n, lines, batches = 40, 5, 3
+    pitch = n + 3
+    width = n // 2 + 1
+    output_pitch = lines + 2
+    plane_pitch = width * output_pitch + 3
+    rows = [[complex(z.real) for z in row] for row in _random_complex_batch(batches * lines, n)]
+    source = [value for row in rows for value in [*(z.real for z in row), *[173.0] * (pitch - n)]]
+    output = [173.0] * (2 * plane_pitch * batches)
+    expected = output.copy()
+    for b, j in itertools.product(range(batches), range(lines)):
+        spectrum = _naive_dft_1d(rows[b * lines + j], "forward")[:width]
+        for k, value in enumerate(spectrum):
+            offset = 2 * (b * plane_pitch + k * output_pitch + j)
+            expected[offset:offset + 2] = [value.real, value.imag]
+
+    caps = HardwareCapabilities(warp_size=warp_size, supports_tle_smem=True)
+    spec = TransformSpec(
+        "leaf_c2c", n // 2, dtype="complex128", batch_hint=batches * lines,
+        real_boundary="packed_r2c", input_axis=AxisLayout(lines, pitch, lines * pitch),
+        output_axis=AxisLayout(lines, output_pitch, plane_pitch, True),
+    )
+    cfg = launch(spec, source, output, batches * lines, caps)
+    assert cfg.algorithm == "ct2d_register" and cfg.pfa_active(spec)
+    assert output == pytest.approx(expected, abs=2e-11)
 
 
 @pytest.mark.parametrize("inverse", [False, True])
