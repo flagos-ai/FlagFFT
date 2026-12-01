@@ -109,6 +109,7 @@ def test_prime_resource_and_layout_validation():
     caps = HardwareCapabilities(register_file_bytes_per_thread=256)
     leaf = artifact(spec, caps)
     assert leaf.batch_per_block == 1
+    assert "if nbatch == 0:\n        return" in leaf.source
     assert not re.search(r"tl\.(sin|cos)\(", leaf.source)
     with pytest.raises(PrimeCapacityError):
         artifact(spec, replace(caps, max_shared_memory_bytes=4096))

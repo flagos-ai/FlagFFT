@@ -407,6 +407,25 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   result.tile_size = meta.at("tile_size").get<int64_t>();
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
+  if (mode == V2Mode::Slice3) {
+    // The JIT compiles the binary at plan time but may defer native module
+    // loading until launch. Resolve that load on a private stream with a
+    // zero-batch entry, before either execution stream can use the kernel.
+    std::vector<JitKernelArg> warmup_args;
+    warmup_args.reserve(args.size());
+    for (const auto &arg : args) {
+      if (arg == "nbatch") {
+        warmup_args.push_back(JitKernelArg::i32(0));
+      } else if (arg == "in_dist" || arg == "out_dist") {
+        warmup_args.push_back(JitKernelArg::i64(0));
+      } else {
+        warmup_args.push_back(JitKernelArg::device(0));
+      }
+    }
+    adaptor::Stream init;
+    result.kernel->launch(init.get(), warmup_args, 1, 1, 1);
+    init.sync();
+  }
   result.requires_fourstep_twiddles = std::find(args.begin(), args.end(), "twiddle_ptr") != args.end();
   result.fourstep_twiddle_group_size = meta.at("fourstep_twiddle_group_size").get<int64_t>();
   result.fourstep_twiddle_stride = meta.at("fourstep_twiddle_stride").get<int64_t>();

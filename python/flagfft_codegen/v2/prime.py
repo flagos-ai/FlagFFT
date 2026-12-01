@@ -154,6 +154,8 @@ def _emit_paired_direct(spec, cfg, name):
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
         f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
         f"    j = tl.arange(0, {width})[None, :]",
         "    valid = batch < nbatch",
@@ -236,6 +238,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
         f"    j = tl.arange(0, {axis})[None, :]",
     ]
     factors = factors_for(axis)
@@ -304,6 +308,8 @@ def _emit_cooperative(spec, cfg, caps, name):
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
         emit_smem_alloc("tile_r", axis * pack, spec.real_dtype_str),
         emit_smem_alloc("tile_i", axis * pack, spec.real_dtype_str),
     ]
