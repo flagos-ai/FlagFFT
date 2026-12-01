@@ -153,7 +153,7 @@ def _constant_tile(values: list[float], dtype: str) -> str:
 
 def _emit_paired_direct(spec, cfg, name):
     """Reduce symmetric input pairs using one exact DFT root per pair."""
-    n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
+    n, pack = spec.length, cfg.batch_pack
     half = n // 2 + 1
     width = 1 << (half - 1).bit_length()
     real_in = spec.prime_io == "real_forward"
@@ -188,7 +188,7 @@ def _emit_paired_direct(spec, cfg, name):
             _load(lines, spec, cfg, "in_ptr", f"base + {n} - j", "input_mask & paired", "br", "bi")
             lines.extend(["    cr, dr = ar + br, ar - br", "    ci, di = ai + bi, ai - bi"])
 
-    out_count = width if real_in else axis
+    out_count = width
     lines.extend([
         f"    out = tl.arange(0, {out_count})[None, :]",
         f"    phase = (tl.trans(out) * j) % {n}",
@@ -207,22 +207,37 @@ def _emit_paired_direct(spec, cfg, name):
         "    wr = wr[None, :, :]",
         "    wi = tl.where(reflect, -wi, wi)[None, :, :]",
     ])
+    primary = f"valid & (out < {half})"
     if real_in:
         lines.extend([
             "    real = tl.sum(cr[:, None, :] * wr, 2)",
             "    imag = tl.sum(dr[:, None, :] * wi, 2)",
         ])
-    elif real_out:
-        lines.append("    real = tl.sum(cr[:, None, :] * wr - di[:, None, :] * wi, 2)")
+        if cfg.num_warps > 1:
+            lines.append(emit_smem_barrier())
+        _store_output(lines, spec, cfg, "out", primary)
     else:
         lines.extend([
-            "    real = tl.sum(cr[:, None, :] * wr - di[:, None, :] * wi, 2)",
-            "    imag = tl.sum(ci[:, None, :] * wr + dr[:, None, :] * wi, 2)",
+            "    even_r = tl.sum(cr[:, None, :] * wr, 2)",
+            "    odd_i = tl.sum(di[:, None, :] * wi, 2)",
         ])
-    if cfg.num_warps > 1:
-        # Other waves may still read the same input when the edges alias.
-        lines.append(emit_smem_barrier())
-    _store_output(lines, spec, cfg, "out", "valid")
+        if not real_out:
+            lines.extend([
+                "    even_i = tl.sum(ci[:, None, :] * wr, 2)",
+                "    odd_r = tl.sum(dr[:, None, :] * wi, 2)",
+            ])
+        if cfg.num_warps > 1:
+            # Other waves may still read the same input when the edges alias.
+            lines.append(emit_smem_barrier())
+        lines.append("    real = even_r - odd_i")
+        if not real_out:
+            lines.append("    imag = even_i + odd_r")
+        _store_output(lines, spec, cfg, "out", primary)
+        lines.append(f"    mirror = {n} - out")
+        lines.append("    real = even_r + odd_i")
+        if not real_out:
+            lines.append("    imag = even_i - odd_r")
+        _store_output(lines, spec, cfg, "mirror", "valid & (out > 0) & (out < mirror)")
     return name, "\n".join(lines) + "\n", params, ()
 
 

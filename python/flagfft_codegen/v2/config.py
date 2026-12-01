@@ -661,8 +661,7 @@ def _validate_prime_config(
     if direct:
         # Products are reduced across the input axis before any output is written.
         width = next_power_of_two(spec.length // 2 + 1)
-        out_count = width if spec.prime_io == "real_forward" else axis
-        register_bytes = cfg.batch_pack * out_count * width * spec.complex_bytes * 2
+        register_bytes = cfg.batch_pack * width * width * spec.complex_bytes * 2
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
     elif cfg.algorithm == "coop_smem":
         if not caps.supports_tle_smem or not caps.is_simt or cfg.smem_buffers not in (1, 2):
@@ -686,18 +685,29 @@ class PrimeCapacityError(ValueError):
     """No single-CTA configuration fits this device."""
 
 
+def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_bytes: int) -> bool:
+    return caps.supports_tle_smem and (
+        caps.warp_size <= 32 or length * complex_bytes >
+        2 * caps.warp_size * caps.register_file_bytes_per_thread
+    )
+
+
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
     direct = spec.kind == "prime_direct"
     packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
         direct and spec.batch_hint >= 4 * caps.multiprocessor_count
     )
     rader = spec.kind == "prime_rader"
-    if rader and (not caps.supports_tle_smem or not caps.is_simt
-                  or not prime_cooperative_radices(caps, spec)):
-        raise PrimeCapacityError("Rader factors do not fit the cooperative register engine")
-    prefer_cooperative = not direct and caps.supports_tle_smem and (
-        rader or caps.warp_size <= 32 or spec.prime_axis * spec.complex_bytes >
-        2 * caps.warp_size * caps.register_file_bytes_per_thread
+    if rader:
+        bluestein_axis = next_power_of_two(2 * spec.length - 1)
+        # Rader changes the boundary to indexed IO and exchanges mixed radices
+        # in shared memory. Keep the binary leaf when its register tile fits.
+        if not _prime_prefers_cooperative(caps, bluestein_axis, spec.complex_bytes):
+            raise PrimeCapacityError("the binary convolution fits the register FFT")
+        if not caps.is_simt or not prime_cooperative_radices(caps, spec):
+            raise PrimeCapacityError("Rader factors do not fit the cooperative register engine")
+    prefer_cooperative = rader or (
+        not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     algorithm = "direct" if direct else "coop_smem" if prefer_cooperative else "dif_register"
     exchange = "tle_smem" if prefer_cooperative else "register_permute"

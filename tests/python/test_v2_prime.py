@@ -178,3 +178,11 @@ def test_rader_cooperative_compact_boundaries(io, direction):
     output = (output.reshape(batch, out_dist)[:, :n] if io == "real_inverse" else
               output.view(np.complex128).reshape(expected.shape))
     np.testing.assert_allclose(output, expected, rtol=3e-14, atol=3e-14)
+
+
+def test_rader_admission_accounts_for_binary_register_tile():
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
+    complex_leaf = TransformSpec(kind="prime_rader", length=1009, conv_length=1008)
+    with pytest.raises(PrimeCapacityError, match="register FFT"):
+        artifact(complex_leaf, caps)
+    assert artifact(replace(complex_leaf, dtype="complex128"), caps).batch_per_block == 1
