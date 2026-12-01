@@ -2157,6 +2157,29 @@ def _emit_real_boundary(
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_completion_wait(cfg: OptimizationConfig) -> tuple[str, str, list[str], tuple[int, ...]]:
+    block = cfg.block_size
+    name = f"v2_completion_wait_{block}"
+    params = ["completion_ptr", "nbatch", "expected"]
+    body = f"""@triton.jit
+def {name}({', '.join(params)}):
+    if nbatch == 0:
+        return
+    lanes = tl.arange(0, {block})
+    for start in range(0, nbatch, {block}):
+        slot = start + lanes
+        valid = slot < nbatch
+        if expected == 0:
+            tl.store(completion_ptr + slot, 0, valid)
+        else:
+            pending = True
+            while pending:
+                count = tl.atomic_add(completion_ptr + slot, 0, valid, sem="acquire", scope="gpu")
+                pending = tl.sum((valid & (count < expected.to(tl.uint64))).to(tl.int32), axis=0) != 0
+"""
+    return name, body, params, ()
+
+
 # ---------------------------------------------------------------------------
 # Unified Public Entry Point
 # ---------------------------------------------------------------------------
@@ -2203,6 +2226,8 @@ def generate_kernel(
         kernel_name, body, params, radices = _emit_four_step_twiddle_transpose(spec, cfg)
     elif spec.kind == "transpose3d":
         kernel_name, body, params, radices = _emit_transpose3d(spec, cfg)
+    elif spec.kind == "completion_wait":
+        kernel_name, body, params, radices = _emit_completion_wait(cfg)
     elif spec.kind == "bluestein_prepare":
         kernel_name, body, params, radices = _emit_bluestein_prepare(spec, cfg)
     elif spec.kind == "bluestein_pointwise":
@@ -2234,6 +2259,20 @@ def generate_kernel(
         body = body.replace(entry, f"def {axis_name}({', '.join(params)}):\n"
                             "    if nbatch == 0:\n        return\n", 1)
         kernel_name = axis_name
+    if spec.completion_signal:
+        if spec.kind != "leaf_c2c" or not (spec.input_axis and spec.output_axis):
+            raise ValueError("completion signaling requires a pitched FFT leaf")
+        args = ', '.join(params)
+        entry = f"def {kernel_name}({args}):"
+        kernel_name += "_completion"
+        params.append("completion_ptr")
+        body = body.replace(entry, f"def {kernel_name}({', '.join(params)}):", 1)
+        # This release publishes both the scratch reads and all output stores.
+        body += (
+            "    if completion_ptr.to(tl.uint64) != 0:\n"
+            "        tl.debug_barrier()\n"
+            "        tl.atomic_add(completion_ptr + tl.program_id(0), 1, sem='release', scope='gpu')\n"
+        )
     header = emit_module_header(cfg, radices)
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]

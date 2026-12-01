@@ -36,7 +36,6 @@ void CompletionEvent::wait_on(StreamHandle) const { unavailable(); }
 
 void CudaGraph::end_capture(StreamHandle, CompletionEvent &) { unavailable(); }
 void CudaGraph::launch(StreamHandle, CompletionEvent &) { unavailable(); }
-void CudaGraph::end_capture(StreamHandle, std::shared_ptr<void>) { unavailable(); }
 std::uint64_t CudaGraph::stream_id(StreamHandle) { unavailable(); }
 
 }  // namespace flagfft::adaptor

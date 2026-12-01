@@ -365,8 +365,10 @@ def pointer_signature(dtype: str) -> str:
 
 
 def arg_signature(arg_name: str, spec: TransformSpec) -> str:
+    if arg_name == "completion_ptr":
+        return "*u64"
     if arg_name in ("nbatch",):
         return "i32"
-    if arg_name in ("in_dist", "out_dist", "span", "n0", "n1", "n2"):
+    if arg_name in ("in_dist", "out_dist", "span", "n0", "n1", "n2", "expected"):
         return "i64"
     return pointer_signature(spec.dtype)

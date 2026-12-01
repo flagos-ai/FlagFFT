@@ -71,6 +71,7 @@ KernelKindV2 = Literal[
     "c2r_hermitian_expand",
     "transpose2d",
     "transpose3d",
+    "completion_wait",
     "prime_direct",
     "prime_leaf",
     "prime_rader",
@@ -276,6 +277,7 @@ class TransformSpec:
     real_boundary: RealBoundary = "none"
     input_axis: AxisLayout | None = None
     output_axis: AxisLayout | None = None
+    completion_signal: bool = False
 
     def __post_init__(self) -> None:
         if self.direction not in ("forward", "inverse"):
@@ -1133,7 +1135,9 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if spec.kind in PRIME_KERNELS:
+    if spec.kind == "completion_wait":
+        cfg = replace(fallback_config(caps, spec), num_warps=1, block_size=caps.warp_size)
+    elif spec.kind in PRIME_KERNELS:
         cfg = _select_prime_config(caps, spec)
     elif mode == "fallback":
         cfg = fallback_config(caps, spec)
@@ -1147,7 +1151,7 @@ def select_config(
         cfg = _select_packed_real_config(caps, spec, cfg)
     if spec.kind == "leaf_c2c" and (spec.input_axis or spec.output_axis):
         cfg = _select_plane_axis_config(caps, spec, cfg)
-    if mode != "fallback" and overrides:
+    if mode != "fallback" and spec.kind != "completion_wait" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
         cfg = replace(cfg, **filtered)
