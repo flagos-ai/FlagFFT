@@ -1069,6 +1069,8 @@ def _select_plane_axis_config(
     if cfg.algorithm == "wave_dif" and cfg.twiddle_mode == "compute":
         cfg = replace(cfg, twiddle_mode="table")
     strided = (src and src.transposed) or (dst and dst.transposed)
+    if spec.real_boundary != "none" and spec.length >= 4 * caps.warp_size:
+        return cfg
     cooperative_min = (4 if caps.supports_fast_trig else 1) * caps.warp_size
     if caps.supports_tle_smem and is_power_of_two(spec.length) and spec.length >= cooperative_min and strided:
         candidate = _select_fused_cooperative(caps, spec, cfg)

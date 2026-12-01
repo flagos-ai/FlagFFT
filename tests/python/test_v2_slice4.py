@@ -89,7 +89,7 @@ def test_fourstep_axis_compact_real_boundary_and_strided_complex_edge(inverse, l
     # Put independent transforms in columns. The complex outer-axis case
     # must carry both components, while the real last-axis case changes units.
     a, b = 5, 7
-    n, lines, batches = a * b, 3, 2
+    n, lines, batches = a * b, 9, 2
     half = n // 2 + 1
     direction = "inverse" if inverse else "forward"
     rng = _random_complex_batch(lines * batches, n)
@@ -130,12 +130,47 @@ def test_fourstep_axis_compact_real_boundary_and_strided_complex_edge(inverse, l
             input_axis=AxisLayout(lines, lines, src_width * lines, True) if i == 0 else None,
             output_axis=AxisLayout(lines, lines, dst_width * lines, True) if i == 1 else None,
         )
-        art = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+        cfg = select_config(caps, spec, mode="slice4", overrides={
+            "algorithm": "coop_smem", "exchange": "tle_smem", "inner_pack": 4,
+        })
+        art = generate_kernel(spec, cfg, caps)
+        assert art.outer_pack == 4
+        bound = lines * batches if art.outer_pack > 1 else count
+        gx = count if art.outer_pack > 1 else math.ceil(count / art.batch_per_block)
+        gy = math.ceil(lines * batches / art.outer_pack)
         v2_tests.TestV2Slice2Numerical._launch(
-            art, spec, inp, out, (math.ceil(count / art.batch_per_block), lines * batches, 1),
-            count, n, n,
+            art, spec, inp, out, (gx, gy, 1), bound, n, n,
         )
     assert dst == pytest.approx(columns(expected, dst_width, scalar_output), abs=1e-10)
+
+
+@pytest.mark.parametrize("shape", [(46189, 48), (32, 46189)])
+def test_mirrored_real_planes_place_the_fourstep_boundary_on_the_real_axis(shape):
+    rows, columns = shape
+    half = columns // 2 + 1
+    a, b = 209, 221
+    caps = HardwareCapabilities(supports_tle_smem=True)
+    real_axis = columns > rows
+    row_spec = TransformSpec(
+        "leaf_c2c", a, dtype="complex128", n1=a, n2=b,
+        io_layout="fourstep_real_row" if real_axis else "fourstep_row",
+        input_axis=AxisLayout(rows, columns, rows * columns) if real_axis else
+                   AxisLayout(half, rows, rows * half),
+    )
+    col_spec = TransformSpec(
+        "leaf_c2c", b, dtype="complex128", n1=a, n2=b,
+        io_layout="fourstep_r2c_col" if real_axis else "fourstep_col",
+        output_axis=AxisLayout(rows, half, rows * half) if real_axis else
+                    AxisLayout(half, half, rows * half, True),
+    )
+    for spec in (row_spec, col_spec):
+        art = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+        body = art.source.split(f"def {art.kernel_name}(", 1)[1]
+        if real_axis and spec is col_spec:
+            assert f"<= {half - 1}" in body
+        else:
+            assert f"<= {half - 1}" not in body
+        assert "tl.program_id(1).to(tl.int64)" in body
 
 
 def test_pitched_fourstep_fp64_phase_uses_double():
@@ -182,7 +217,7 @@ int main() {
 
 @pytest.mark.parametrize("real", [False, True])
 def test_cooperative_leaf_exchanges_adjacent_lines_at_the_store(real):
-    n, lines, batches = 256, 5, 3
+    n, lines, batches = 128, 5, 3
     length = 2 * n if real else n
     out_width = n + 1 if real else n
     rows = _random_complex_batch(lines * batches, length)

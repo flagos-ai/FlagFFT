@@ -564,6 +564,13 @@ extern "C" flagfftResult flagfftPlan2d(flagfftHandle *plan, int nx, int ny, flag
 
 extern "C" flagfftResult flagfftPlan3d(flagfftHandle *plan, int nx, int ny, int nz, flagfftType type) {
   int n[3] = {nx, ny, nz};
+  const char *mode = std::getenv("FLAGFFT_V2_MODE");
+  const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
+  if (mode && std::string_view(mode) == "slice4" && require && std::string_view(require) == "1") {
+    if (!plan) return FLAGFFT_INVALID_VALUE;
+    *plan = nullptr;
+    return FLAGFFT_NOT_SUPPORTED;
+  }
   const bool real_forward = type == FLAGFFT_R2C || type == FLAGFFT_D2Z;
   const bool real_inverse = type == FLAGFFT_C2R || type == FLAGFFT_Z2D;
   const int half_nz = nz / 2 + 1;

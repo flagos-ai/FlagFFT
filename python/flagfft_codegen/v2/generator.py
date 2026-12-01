@@ -94,6 +94,7 @@ class GeneratedKernelV2:
     config: OptimizationConfig
     pfa_active: bool
     capabilities_fingerprint: str
+    outer_pack: int = 1
 
     def metadata(self, module_path: str) -> dict[str, Any]:
         return {
@@ -117,6 +118,7 @@ class GeneratedKernelV2:
             "profile_id": self.capabilities_fingerprint,
             "config": self.config.to_dict(),
             "pfa_active": self.pfa_active,
+            "outer_pack": self.outer_pack,
         }
 
 
@@ -210,6 +212,16 @@ def _fourstep_recurrence_stride(
     return 0
 
 
+def _fourstep_outer_pack(spec: TransformSpec, cfg: OptimizationConfig) -> int:
+    """Pack adjacent plane lines for a strided FourStep load or store."""
+    if cfg.algorithm != "coop_smem" or cfg.io_layout == "contiguous":
+        return 1
+    edge = spec.input_axis if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.output_axis
+    if edge and edge.transposed and edge.row_pitch * spec.complex_bytes >= 128 and edge.lines >= cfg.inner_pack:
+        return cfg.inner_pack
+    return 1
+
+
 class _LeafIO:
     """Index mapping and real packing at the edges of an existing CTA FFT."""
 
@@ -241,7 +253,8 @@ class _LeafIO:
             in_base = spec.input_axis.base("outer")
         out_base = spec.output_axis.base("outer") if spec.output_axis else f"outer * out_dist + {row}"
         return [
-            "    outer = tl.program_id(1).to(tl.int64)",
+            *(["    outer = tl.program_id(1).to(tl.int64)"]
+              if _fourstep_outer_pack(spec, cfg) == 1 else []),
             *(["    hermitian_ptr = in_ptr + outer * in_dist * 2"]
               if cfg.io_layout == "fourstep_hermitian_row" and not spec.input_axis else []),
             f"    in_base = {in_base}",
@@ -1342,7 +1355,7 @@ def _emit_coop_smem_leaf(
         if strided_plane and pack > 1 and is_power_of_two(n):
             # Neighboring rows cross different shared-memory banks when the
             # final butterfly exchanges the contiguous axis with the line axis.
-            bank_skew = min(pitch // pack, max(1, 128 // spec.complex_bytes // pack))
+            bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))
             index = f"(({index}) ^ (slot * {bank_skew}))"
         return f"slot * {pitch} + {index}"
 
@@ -1359,6 +1372,7 @@ def _emit_coop_smem_leaf(
         batch_bound = str(rows // 2 + 1 if spec.fold_hermitian_rows and cfg.io_layout == "fourstep_hermitian_row" else rows)
     else:
         batch_bound = "nbatch"
+    group_outer = _fourstep_outer_pack(spec, cfg) > 1
     span = 1
     # CRT coefficients reconstruct natural frequency order after the
     # two independent, coprime DFTs.
@@ -1370,10 +1384,11 @@ def _emit_coop_smem_leaf(
         first, last = stage == 0, stage == len(factors) - 1
         m = n // radix
         lanes = next_power_of_two(m)
-        inner_first = (
-            cfg.io_layout in FOURSTEP_ROW_LAYOUTS or (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS)
-            or (first and spec.input_axis and spec.input_axis.transposed)
-            or (last and spec.output_axis and spec.output_axis.transposed)
+        strided_edge = ((first and spec.input_axis and spec.input_axis.transposed) or
+                        (last and spec.output_axis and spec.output_axis.transposed))
+        inner_first = strided_edge or (
+            not group_outer and (cfg.io_layout in FOURSTEP_ROW_LAYOUTS or
+                                 (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS))
         )
         slot = f"lane % {pack}" if inner_first else f"lane // {lanes}"
         k = f"lane // {pack}" if inner_first else f"lane % {lanes}"
@@ -1382,9 +1397,18 @@ def _emit_coop_smem_leaf(
             f"    slot = {slot}",
             f"    k = {k}",
             f"    j = k % {span}",
-            f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
-            f"    mask = (batch < {batch_bound}) & (k < {m})",
         ])
+        if group_outer:
+            lines.extend([
+                "    batch = tl.program_id(0).to(tl.int64)",
+                f"    outer = tl.program_id(1).to(tl.int64) * {pack} + slot",
+                f"    mask = (outer < nbatch) & (k < {m})",
+            ])
+        else:
+            lines.extend([
+                f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
+                f"    mask = (batch < {batch_bound}) & (k < {m})",
+            ])
         if first or last:
             lines.extend(io.bases("batch"))
         if pfa and last:
@@ -2268,4 +2292,5 @@ def generate_kernel(
         config=cfg,
         pfa_active=cfg.pfa_active(spec, caps),
         capabilities_fingerprint=caps.fingerprint,
+        outer_pack=_fourstep_outer_pack(spec, cfg),
     )

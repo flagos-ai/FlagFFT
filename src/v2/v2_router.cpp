@@ -265,6 +265,7 @@ class FileLock {
 
 struct V2CompiledKernel {
   std::shared_ptr<JitKernel> kernel;
+  int64_t outer_pack = 1;
   int64_t block_size = 128;
   int64_t tile_size = 16;
   bool requires_root_table = false;
@@ -416,6 +417,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
 
   V2CompiledKernel result;
   result.kernel = std::move(kernel);
+  result.outer_pack = meta.value("outer_pack", int64_t{1});
   result.block_size = meta.at("block_size").get<int64_t>();
   result.tile_size = meta.at("tile_size").get<int64_t>();
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
@@ -450,6 +452,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   if (cfg.at("real_boundary") == "packed_r2c" && cfg.at("algorithm") == "coop_smem") {
     summary << ",real_pair_exchange=" << cfg.at("real_pair_exchange").get<std::string>();
   }
+  if (result.outer_pack > 1) summary << ",outer_pack=" << result.outer_pack;
   result.config_summary = summary.str();
 
   std::lock_guard<std::mutex> lock(cache.mutex);
@@ -677,11 +680,13 @@ void launch_leaf(const V2CompiledKernel &compiled,
   std::vector<JitKernelArg> args {JitKernelArg::device(input), JitKernelArg::device(output)};
   if (compiled.requires_root_table) args.push_back(JitKernelArg::device(roots.get()));
   if (compiled.requires_fourstep_twiddles) args.push_back(JitKernelArg::device(twiddles));
-  args.push_back(JitKernelArg::i32(static_cast<int32_t>(count)));
+  const bool group_outer = compiled.outer_pack > 1;
+  const auto bound = group_outer ? outer_count : count;
+  const auto grid_x = group_outer ? count : ceil_div(count, compiled.kernel->batch_per_block);
+  args.push_back(JitKernelArg::i32(static_cast<int32_t>(bound)));
   args.push_back(JitKernelArg::i64(in_dist));
   args.push_back(JitKernelArg::i64(out_dist));
-  compiled.kernel->launch(stream, args, ceil_div(count, compiled.kernel->batch_per_block),
-                          outer_count, 1);
+  compiled.kernel->launch(stream, args, grid_x, ceil_div(outer_count, compiled.outer_pack), 1);
 }
 
 class V2IdentityNode final : public CompiledRawNode {
@@ -1233,12 +1238,13 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   }
 
   int64_t line_limit() const {
-    int64_t grid_x = std::max(ceil_div(row_count_, row_.kernel->batch_per_block),
-                              ceil_div(n1_, col_.kernel->batch_per_block));
-    if (boundary_) {
-      grid_x = std::max(grid_x, ceil_div(pair_count(), boundary_->kernel.kernel->batch_per_block));
-    }
-    return std::min(kV2MaxGridYZ, max_grid_blocks() / grid_x);
+    const auto limit = [](int64_t count, const V2CompiledKernel &compiled) {
+      const int64_t grid_x = compiled.outer_pack > 1 ? count : ceil_div(count, compiled.kernel->batch_per_block);
+      return std::min(kV2MaxGridYZ, max_grid_blocks() / grid_x) * compiled.outer_pack;
+    };
+    int64_t lines = std::min(limit(row_count_, row_), limit(n1_, col_));
+    if (boundary_) lines = std::min(lines, limit(pair_count(), boundary_->kernel));
+    return lines;
   }
 
   int64_t scratch_per_line() const { return bytes_per_batch(); }
