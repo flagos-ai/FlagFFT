@@ -90,6 +90,7 @@ class CompletionEvent {
   void wait_on(StreamHandle stream) const;
 
  private:
+  friend class CudaGraph;
   void *event_ = nullptr;
   bool recorded_ = false;
 };
@@ -124,11 +125,16 @@ class CudaGraph {
   // begin_capture and end_capture.
   void begin_capture(StreamHandle stream);
   void end_capture(StreamHandle stream);
+  // Append a record node that follows the captured work. The event must
+  // outlive this executable and may be used by other streams after launch.
+  void end_capture(StreamHandle stream, CompletionEvent &completion);
 
   void launch(StreamHandle stream);
   bool valid() const noexcept;
 
  private:
+  void finish_capture(StreamHandle stream, CompletionEvent *completion);
+  CompletionEvent *completion_ = nullptr;
   void *graph_ = nullptr;
   void *exec_ = nullptr;
 };

@@ -295,14 +295,33 @@ void CudaGraph::begin_capture(StreamHandle stream) {
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_cuda_context();
   CUgraph graph = nullptr;
   check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
+  graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(cuGraphGetNodes(graph, nullptr, &count), "cuGraphGetNodes");
+    std::vector<CUgraphNode> dependencies(count);
+    check(cuGraphGetNodes(graph, dependencies.data(), &count), "cuGraphGetNodes");
+    CUgraphNode marker = nullptr;
+    check(cuGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "cuGraphAddEventRecordNode");
+  }
   CUgraphExec exec = nullptr;
   check(cuGraphInstantiate(&exec, graph, 0), "cuGraphInstantiate");
   check(cuGraphDestroy(graph), "cuGraphDestroy");
   graph_ = nullptr;
   exec_ = reinterpret_cast<void *>(exec);
+  completion_ = completion;
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -311,6 +330,7 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(cuGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "cuGraphLaunch");
+  if (completion_) completion_->recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {

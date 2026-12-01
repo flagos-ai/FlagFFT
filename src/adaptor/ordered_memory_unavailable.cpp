@@ -34,4 +34,6 @@ CompletionEvent::~CompletionEvent() = default;
 void CompletionEvent::record(StreamHandle) { unavailable(); }
 void CompletionEvent::wait_on(StreamHandle) const { unavailable(); }
 
+void CudaGraph::end_capture(StreamHandle, CompletionEvent &) { unavailable(); }
+
 }  // namespace flagfft::adaptor

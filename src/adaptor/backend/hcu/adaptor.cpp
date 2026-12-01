@@ -299,15 +299,33 @@ void CudaGraph::begin_capture(StreamHandle stream) {
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_device();
   hipGraph_t graph = nullptr;
   check(hipStreamEndCapture(as_stream(stream), &graph), "hipStreamEndCapture");
   graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(hipGraphGetNodes(graph, nullptr, &count), "hipGraphGetNodes");
+    std::vector<hipGraphNode_t> dependencies(count);
+    check(hipGraphGetNodes(graph, dependencies.data(), &count), "hipGraphGetNodes");
+    hipGraphNode_t marker = nullptr;
+    check(hipGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "hipGraphAddEventRecordNode");
+  }
   hipGraphExec_t exec = nullptr;
   check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hipGraphInstantiate");
   check(hipGraphDestroy(graph), "hipGraphDestroy");
   graph_ = nullptr;
   exec_ = reinterpret_cast<void *>(exec);
+  completion_ = completion;
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -316,6 +334,7 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(hipGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "hipGraphLaunch");
+  if (completion_) completion_->recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {

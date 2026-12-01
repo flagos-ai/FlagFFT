@@ -2559,13 +2559,16 @@ class Slice4Replay {
   using Key = std::tuple<const void *, adaptor::DevicePtr, adaptor::DevicePtr>;
 
   template <typename Launch>
-  void submit(Key key, adaptor::StreamHandle stream, Launch &&launch) {
+  void submit(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent &completion,
+              Launch &&launch) {
     if (disabled_ || (key_ && *key_ != key)) {
       launch();
+      completion.record(stream);
       return;
     }
     if (!key_) {
       launch();
+      completion.record(stream);
       key_ = key;
       return;
     }
@@ -2580,6 +2583,7 @@ class Slice4Replay {
     } catch (const std::exception &) {
       disabled_ = true;
       launch();
+      completion.record(stream);
       return;
     }
     try {
@@ -2592,10 +2596,11 @@ class Slice4Replay {
       throw;
     }
     try {
-      graph->end_capture(stream);
+      graph->end_capture(stream, completion);
     } catch (const std::exception &) {
       disabled_ = true;
       launch();
+      completion.record(stream);
       return;
     }
     graph->launch(stream);
@@ -2761,15 +2766,15 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       };
       try {
         if (storage_->replay_enabled && ctx.stream && input != output && batch_ == plan.chunk) {
-          storage_->replay(intermediate).submit({this, input, output}, ctx.stream, launch);
+          storage_->replay(intermediate).submit({this, input, output}, ctx.stream, lease.completion, launch);
         } else {
           launch();
+          lease.completion.record(ctx.stream);
         }
       } catch (...) {
         lease.completion.record(ctx.stream);
         throw;
       }
-      lease.completion.record(ctx.stream);
       return FLAGFFT_SUCCESS;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] 2D execute failed: %s\n", e.what());
@@ -2830,6 +2835,7 @@ bool replay_is_faster(const std::string &device_arch, adaptor::Stream &init) {
              JitKernelArg::i32(0), JitKernelArg::i64(0), JitKernelArg::i64(0)}, 1, 1, 1);
       }
     };
+    adaptor::CompletionEvent completion;
     adaptor::CudaGraph graph;
     graph.begin_capture(init.get());
     try {
@@ -2841,7 +2847,11 @@ bool replay_is_faster(const std::string &device_arch, adaptor::Stream &init) {
       }
       throw;
     }
-    graph.end_capture(init.get());
+    graph.end_capture(init.get(), completion);
+    const auto direct = [&] {
+      launch_pair();
+      completion.record(init.get());
+    };
     const auto replay = [&] { graph.launch(init.get()); };
     launch_pair();
     replay();
@@ -2856,11 +2866,11 @@ bool replay_is_faster(const std::string &device_arch, adaptor::Stream &init) {
     std::array<float, 11> direct_times, replay_times;
     for (std::size_t i = 0; i < direct_times.size(); ++i) {
       if (i % 2 == 0) {
-        direct_times[i] = time(launch_pair);
+        direct_times[i] = time(direct);
         replay_times[i] = time(replay);
       } else {
         replay_times[i] = time(replay);
-        direct_times[i] = time(launch_pair);
+        direct_times[i] = time(direct);
       }
     }
     std::sort(direct_times.begin(), direct_times.end());
