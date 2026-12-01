@@ -203,3 +203,17 @@ def test_direct_fp32_computed_phase_is_balanced():
                                np.fft.fft(signal), atol=2e-6, rtol=2e-6)
     with pytest.raises(ValueError, match="phase representation"):
         artifact(replace(spec, dtype="complex128"), caps, twiddle_mode="compute")
+
+
+def test_direct_fp64_reductions_use_more_waves_on_an_underfilled_grid():
+    caps = HardwareCapabilities(
+        warp_size=32, multiprocessor_count=16, register_file_bytes_per_thread=256,
+    )
+    spec = TransformSpec(kind="prime_direct", length=17, dtype="complex128")
+    narrow = artifact(spec, caps)
+    wide = artifact(spec, replace(caps, warp_size=64))
+    filled = artifact(replace(spec, batch_hint=2 * caps.multiprocessor_count), caps)
+    assert narrow.config.twiddle_mode == "table"
+    assert narrow.num_warps == 4
+    assert wide.num_warps == filled.num_warps == 1
+    assert "tl.debug_barrier()" in narrow.source

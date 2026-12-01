@@ -702,6 +702,11 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         direct and spec.dtype == "complex64" and spec.prime_io == "complex" and
         caps.is_simt and caps.warp_size >= 2 * spec.prime_axis
     )
+    parallel_table_direct = (
+        direct and spec.dtype == "complex128" and spec.prime_io == "complex" and
+        caps.is_simt and caps.warp_size < 2 * spec.prime_axis and
+        spec.batch_hint <= caps.multiprocessor_count
+    )
     rader = spec.kind == "prime_rader"
     if rader:
         bluestein_axis = next_power_of_two(2 * spec.length - 1)
@@ -722,9 +727,10 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             lanes = pack * next_power_of_two(spec.prime_axis // min(prime_cooperative_radices(caps, spec)))
             wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
-        elif computed_direct:
-            # Spread the coefficient reductions across waves when the layout
-            # fits both halves of the output within one wide wave.
+        elif computed_direct or parallel_table_direct:
+            # Share the paired reductions across waves. For an exact complex
+            # table, this also reduces that table's live registers per lane
+            # when there are too few transforms to fill the device.
             width = next_power_of_two(spec.length // 2 + 1)
             wanted = min(4, next_power_of_two(max(1, pack * width * width // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
