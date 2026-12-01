@@ -1087,6 +1087,15 @@ def _select_plane_axis_config(
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
     if cfg.algorithm == "wave_dif" and cfg.twiddle_mode == "compute":
         cfg = replace(cfg, twiddle_mode="table")
+    if (src and dst and caps.supports_wave_gather and caps.warp_size > 32
+            and spec.real_boundary == "packed_r2c" and spec.dtype == "complex64"
+            and not src.transposed and not dst.transposed and is_power_of_two(spec.length)
+            and caps.warp_size // 2 <= spec.length <= caps.warp_size
+            and choose_ct2d_split(spec.length) is not None):
+        return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
+                       twiddle_mode="table", batch_pack=caps.warp_size // spec.length,
+                       block_size=spec.length, num_warps=1, wave_radix=0,
+                       reorder_output_in_wave=False)
     if (spec.real_boundary == "packed_c2r" and not caps.supports_fast_trig
             and 2 <= spec.length <= caps.warp_size and is_power_of_two(spec.length)
             and choose_ct2d_split(spec.length) is not None):
@@ -1096,12 +1105,20 @@ def _select_plane_axis_config(
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
 
     strided = (src and src.transposed) or (dst and dst.transposed)
+    short_fp64_inverse = (
+        spec.dtype == "complex128" and spec.direction == "inverse"
+        and spec.length == caps.warp_size and spec.batch_hint <= 4 * caps.multiprocessor_count
+    )
+    short_fp32_columns = (
+        src and dst and src.transposed and dst.transposed
+        and spec.dtype == "complex64" and spec.direction == "forward"
+        and 2 * src.lines <= spec.length + 2 and spec.length <= 2 * caps.warp_size
+    )
     if (src and dst and caps.supports_wave_gather and spec.real_boundary == "none"
-            and spec.dtype == "complex128" and spec.direction == "inverse"
-            and caps.warp_size > 32 and is_power_of_two(spec.length)
-            and spec.length == caps.warp_size and spec.batch_hint <= caps.multiprocessor_count):
+            and caps.warp_size > 32 and spec.length >= caps.warp_size and is_power_of_two(spec.length)
+            and (short_fp64_inverse or short_fp32_columns)):
         return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
-                       twiddle_mode="table", batch_pack=1, block_size=spec.length,
+                       twiddle_mode="table", batch_pack=1, block_size=caps.warp_size,
                        num_warps=1, num_stages=1, smem_buffers=1, wave_radix=0,
                        swizzle_smem=False, reorder_output_in_wave=True)
     if spec.real_boundary != "none" and spec.length >= 4 * caps.warp_size:
