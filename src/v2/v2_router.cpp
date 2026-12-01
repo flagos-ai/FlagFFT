@@ -2760,7 +2760,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         }
       };
       try {
-        if (storage_->replay_enabled && ctx.stream && batch_ == plan.chunk) {
+        if (storage_->replay_enabled && ctx.stream && input != output && batch_ == plan.chunk) {
           storage_->replay(intermediate).submit({this, input, output}, ctx.stream, launch);
         } else {
           launch();
@@ -2790,7 +2790,8 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         << ", input_row_pitch=" << passes_.layout.input.row_pitch
         << ", output_row_pitch=" << passes_.layout.output.row_pitch
         << ", input_batch_pitch=" << passes_.layout.input.batch_pitch
-        << ", output_batch_pitch=" << passes_.layout.output.batch_pitch;
+        << ", output_batch_pitch=" << passes_.layout.output.batch_pitch
+        << ", replay_available=" << storage_->replay_enabled;
     if (inplace_) {
       out << ", inplace_input_row_pitch=" << inplace_->layout.input.row_pitch
           << ", inplace_output_row_pitch=" << inplace_->layout.output.row_pitch;
@@ -2805,6 +2806,72 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   std::optional<Slice4Passes> inplace_;
   int64_t batch_;
 };
+
+bool replay_is_faster(const std::string &device_arch, adaptor::Stream &init) {
+  static std::mutex mutex;
+  static std::unordered_map<std::string, bool> decisions;
+  const auto device = build_device_json(device_arch);
+  std::lock_guard lock(mutex);
+  const auto [entry, inserted] = decisions.try_emplace(device, false);
+  if (!inserted) return entry->second;
+
+  try {
+    // Compare dispatch before taking a caller stream. The zero-batch kernel
+    // has the same launch ABI and touches no device buffers.
+    const auto axis = AxisPitch{1, 1, 1, false}.spec();
+    const auto code = compile_v2_kernel(
+        {{"kind", "leaf_c2c"}, {"length", 1}, {"input_axis", axis}, {"output_axis", axis}},
+        device_arch, V2Mode::Slice4);
+    const DeviceAllocation empty;
+    const auto launch_pair = [&] {
+      for (int i = 0; i < 2; ++i) {
+        code.kernel->launch(init.get(),
+            {JitKernelArg::device(empty.get()), JitKernelArg::device(empty.get()),
+             JitKernelArg::i32(0), JitKernelArg::i64(0), JitKernelArg::i64(0)}, 1, 1, 1);
+      }
+    };
+    adaptor::CudaGraph graph;
+    graph.begin_capture(init.get());
+    try {
+      launch_pair();
+    } catch (...) {
+      try {
+        graph.end_capture(init.get());
+      } catch (const std::exception &) {
+      }
+      throw;
+    }
+    graph.end_capture(init.get());
+    const auto replay = [&] { graph.launch(init.get()); };
+    launch_pair();
+    replay();
+    init.sync();
+    adaptor::EventTimer timer;
+    const auto time = [&](const auto &submit) {
+      timer.start(init.get());
+      submit();
+      timer.stop(init.get());
+      return timer.elapsed_ms();
+    };
+    std::array<float, 11> direct_times, replay_times;
+    for (std::size_t i = 0; i < direct_times.size(); ++i) {
+      if (i % 2 == 0) {
+        direct_times[i] = time(launch_pair);
+        replay_times[i] = time(replay);
+      } else {
+        replay_times[i] = time(replay);
+        direct_times[i] = time(launch_pair);
+      }
+    }
+    std::sort(direct_times.begin(), direct_times.end());
+    std::sort(replay_times.begin(), replay_times.end());
+    const auto center = direct_times.size() / 2;
+    entry->second = replay_times[center] < 0.95f * direct_times[center];
+  } catch (const std::exception &) {
+    // Keep direct submission if capture or timing is unavailable.
+  }
+  return entry->second;
+}
 
 V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                  int64_t budget) {
@@ -2825,9 +2892,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   if (replay_setting && std::string_view(replay_setting) != "0" && std::string_view(replay_setting) != "1") {
     throw std::invalid_argument("FLAGFFT_V2_OPT_GRAPH_REPLAY must be 0 or 1");
   }
-  const bool replay = replay_setting && std::string_view(replay_setting) == "1";
-  auto storage = std::make_shared<Slice4Storage>(replay);
   adaptor::Stream init;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
+                              caps.value("multiprocessor_count", int64_t{1});
+  const bool replay = replay_setting ? std::string_view(replay_setting) == "1" :
+      desc.batch <= dispatch_bound / plane && replay_is_faster(desc.device_arch, init);
+  auto storage = std::make_shared<Slice4Storage>(replay);
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
     const std::string direction = inverse ? "inverse" : "forward";
     const bool outer_first = desc.real_output;

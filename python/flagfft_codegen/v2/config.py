@@ -1075,6 +1075,14 @@ def _select_plane_axis_config(
     if spec.real_boundary != "none" and spec.length >= 4 * caps.warp_size:
         return cfg
     fast_scalar_phase = spec.dtype == "complex64" and caps.supports_fast_trig
+    warp_register_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+    if (strided and not fast_scalar_phase and is_power_of_two(spec.length) and spec.length >= 2
+            and 4 * spec.length * spec.complex_bytes <= warp_register_bytes
+            and spec.batch_hint <= 2 * caps.multiprocessor_count):
+        return replace(cfg, algorithm="dif_register", exchange="register_permute",
+                       twiddle_mode="table_recurrence", batch_pack=1, block_size=spec.length,
+                       num_warps=1, smem_buffers=1, swizzle_smem=False, num_stages=1,
+                       wave_radix=0, reorder_output_in_wave=False)
     cooperative_min = (4 if fast_scalar_phase else 1) * caps.warp_size
     if caps.supports_tle_smem and is_power_of_two(spec.length) and spec.length >= cooperative_min and strided:
         candidate = _select_fused_cooperative(caps, spec, cfg)
