@@ -1052,10 +1052,24 @@ def _select_plane_axis_config(
         return replace(cfg, algorithm="thread_local", exchange="thread_local",
                        twiddle_mode="compute", block_size=pack, batch_pack=pack,
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
-    if (caps.supports_tle_smem and spec.length >= 4 * caps.warp_size and
-            spec.real_boundary == "none" and
-            ((src and src.transposed) or (dst and dst.transposed))):
-        return _select_fused_cooperative(caps, spec, cfg)
+    strided = (src and src.transposed) or (dst and dst.transposed)
+    if caps.supports_tle_smem and is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size and strided:
+        candidate = _select_fused_cooperative(caps, spec, cfg)
+        if candidate.algorithm != "coop_smem":
+            return cfg
+        factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+        tile_bytes = spec.length * spec.complex_bytes
+        wanted = min(
+            64 // spec.complex_bytes,
+            max(1, caps.max_shared_memory_bytes // tile_bytes),
+            next_power_of_two((src or dst).lines),
+            max(1, spec.batch_hint // (2 * caps.multiprocessor_count)),
+        )
+        pack = max(candidate.batch_pack, 1 << (wanted.bit_length() - 1))
+        work = next_power_of_two(spec.length // min(factors)) * pack
+        register_work = math.ceil(pack * tile_bytes / (2 * caps.register_file_bytes_per_thread))
+        warps = _clamp_warps(caps, math.ceil(min(work, register_work) / caps.warp_size))
+        return replace(candidate, batch_pack=pack, block_size=work, num_warps=max(candidate.num_warps, warps))
     return cfg
 
 

@@ -1328,12 +1328,22 @@ def _emit_coop_smem_leaf(
         for component in ("r", "i"):
             lines.append(emit_smem_alloc(f"smem_{buf}_{component}", allocation_size, spec.real_dtype_str))
 
+    strided_plane = (
+        (spec.input_axis and spec.input_axis.transposed) or
+        (spec.output_axis and spec.output_axis.transposed)
+    ) and cfg.io_layout == "contiguous"
+
     def shared_index(index: str, span: int, radix: int) -> str:
         if cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             return f"({index}) * {pack} + slot"
+        if strided_plane and pack > 1 and is_power_of_two(n):
+            # Neighboring rows cross different shared-memory banks when the
+            # final butterfly exchanges the contiguous axis with the line axis.
+            bank_skew = min(pitch // pack, max(1, 128 // spec.complex_bytes // pack))
+            index = f"(({index}) ^ (slot * {bank_skew}))"
         return f"slot * {pitch} + {index}"
 
     def transposed_index(column: str, lane: str) -> str:
@@ -1479,10 +1489,13 @@ def _emit_coop_smem_leaf(
             lines.append(emit_smem_barrier())
         span *= radix
     if unpack:
+        strided_output = spec.output_axis and spec.output_axis.transposed
+        slot = f"lane % {pack}" if strided_output else f"lane // {pitch}"
+        idx = f"lane // {pack}" if strided_output else f"lane % {pitch}"
         lines.extend([
             f"    lane = tl.arange(0, {pack * pitch})",
-            f"    slot = lane // {pitch}",
-            f"    idx = lane % {pitch}",
+            f"    slot = {slot}",
+            f"    idx = {idx}",
             f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
             f"    mask = (batch < nbatch) & (idx < {n})",
         ])
