@@ -1110,13 +1110,18 @@ def _select_plane_axis_config(
         and spec.length == caps.warp_size and spec.batch_hint <= 4 * caps.multiprocessor_count
     )
     short_fp32_columns = (
-        src and dst and src.transposed and dst.transposed
+        src and dst and strided and spec.real_boundary == "none"
         and spec.dtype == "complex64" and spec.direction == "forward"
         and 2 * src.lines <= spec.length + 2 and spec.length <= 2 * caps.warp_size
     )
-    if (src and dst and caps.supports_wave_gather and spec.real_boundary == "none"
+    short_full_real = (
+        spec.real_boundary == "packed_r2c_direct" and spec.dtype == "complex64"
+        and spec.length <= 2 * caps.warp_size
+    )
+    if (src and dst and caps.supports_wave_gather
             and caps.warp_size > 32 and spec.length >= caps.warp_size and is_power_of_two(spec.length)
-            and (short_fp64_inverse or short_fp32_columns)):
+            and (short_fp32_columns or short_full_real
+                 or (short_fp64_inverse and spec.real_boundary == "none"))):
         return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
                        twiddle_mode="table", batch_pack=1, block_size=caps.warp_size,
                        num_warps=1, num_stages=1, smem_buffers=1, wave_radix=0,

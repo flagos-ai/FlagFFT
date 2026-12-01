@@ -3007,15 +3007,17 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const std::string direction = inverse ? "inverse" : "forward";
     const bool outer_first = desc.real_output;
     const auto wave = caps.value("warp_size", int64_t{1});
+    const auto cores = caps.value("multiprocessor_count", int64_t{1});
     const bool compact_real_forward = desc.real_input && wave >= 2 * std::numeric_limits<uint32_t>::digits &&
         is_pow2(n1) && n1 <= 2 * wave && n0 <= 2 * wave;
-    const bool full_real_forward = compact_real_forward && dtype == "complex128";
-    const auto cores = caps.value("multiprocessor_count", int64_t{1});
+    const bool packed_short_row = compact_real_forward && dtype == "complex64" &&
+        n1 <= wave && desc.batch > cores / n0;
+    const bool full_real_forward = compact_real_forward && !packed_short_row;
     const bool transpose_inverse = outer_first && dtype == "complex64" &&
         wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave &&
         desc.batch > 2 * cores / n0;
     // Keep the compact spectrum in row order for the coalesced row stores.
-    const bool row_major_spectrum = compact_real_forward && (dtype == "complex64" || n1 <= wave);
+    const bool row_major_spectrum = compact_real_forward && n1 <= wave;
     const bool row_major_inverse = inverse && !real &&
         wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave;
     const bool transposed = transpose_inverse || (!row_major_spectrum && !row_major_inverse && !outer_first &&
