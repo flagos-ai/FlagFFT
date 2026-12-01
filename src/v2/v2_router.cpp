@@ -2909,10 +2909,12 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const bool replay = replay_setting ? std::string_view(replay_setting) == "1" :
       desc.batch <= dispatch_bound / plane && replay_is_faster(desc.device_arch, init);
   auto storage = std::make_shared<Slice4Storage>(replay);
+  const char *column_layout = std::getenv("FLAGFFT_R4_TEST_COLUMN_LAYOUT");
+  const bool coalesced_columns = column_layout && std::string_view(column_layout) == "rc";
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
     const std::string direction = inverse ? "inverse" : "forward";
     const bool outer_first = desc.real_output;
-    const bool transposed = !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
+    const bool transposed = !coalesced_columns && !outer_first && (n1 == 1 || has_single_cta_leaf(n1) ||
         (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)));
     AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
     AxisPitch outer_temp {width, transposed ? n0 : width, plane, !transposed};
