@@ -1,0 +1,180 @@
+"""Exercise composed 2D axis kernels and byte-level placement rules on the host."""
+
+import itertools
+import math
+from pathlib import Path
+import shutil
+import subprocess
+
+import pytest
+
+import test_v2_unified_generator as v2_tests
+from test_v2_unified_generator import (
+    _build_roots_flat,
+    _naive_dft_1d,
+    _random_complex_batch,
+    _run_simulated_kernel,
+    _SimPointer,
+)
+
+from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
+from flagfft_codegen.v2.config import AxisLayout
+
+
+def launch(spec, data, out, count):
+    caps = HardwareCapabilities(supports_tle_smem=True)
+    artifact = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+    args = [_SimPointer(data, "f64"), _SimPointer(out, "f64")]
+    if artifact.requires_root_table:
+        length = spec.length * (2 if spec.real_boundary in ("packed_r2c", "packed_c2r") else 1)
+        args.append(_SimPointer(_build_roots_flat(length, spec.direction), "f64"))
+    blocks = math.ceil(count / artifact.batch_per_block)
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (blocks, 1, 1), *args, count, 0, 0)
+
+
+@pytest.mark.parametrize("batch", [3, 5])
+@pytest.mark.parametrize("kind", ["complex", "real"])
+def test_leaf_axes_transpose_and_preserve_padded_rows(batch, kind):
+    n0, n1 = 7, 8
+    real = kind == "real"
+    width = n1 // 2 + 1 if real else n1
+    row_pitch = 2 * width if real else n1
+    plane = n0 * width
+    rows = _random_complex_batch(batch * n0, n1)
+    if real:
+        rows = [[complex(z.real) for z in row] for row in rows]
+        aliased = [value for row in rows for value in [*(z.real for z in row), 431.0, 431.0]]
+    else:
+        aliased = [scalar for row in rows for z in row for scalar in (z.real, z.imag)]
+    scratch = [0.0] * (2 * batch * plane)
+    inner_freq = [_naive_dft_1d(row, "forward") for row in rows]
+    expected = [
+        _naive_dft_1d([inner_freq[b * n0 + j][k] for j in range(n0)], "forward")
+        for b, k in itertools.product(range(batch), range(width))
+    ]
+    common = dict(kind="leaf_c2c", dtype="complex128")
+    launch(TransformSpec(**common, length=n1 // 2 if real else n1,
+                         real_boundary="packed_r2c" if real else "none",
+                         input_axis=AxisLayout(n0, row_pitch, n0 * row_pitch),
+                         output_axis=AxisLayout(n0, n0, plane, True)),
+           aliased, scratch, batch * n0)
+    launch(TransformSpec(**common, length=n0, input_axis=AxisLayout(width, n0, plane),
+                         output_axis=AxisLayout(width, width, plane, True)),
+           scratch, aliased, batch * width)
+    for b, j, k in itertools.product(range(batch), range(n0), range(width)):
+        offset = 2 * (b * plane + j * width + k)
+        assert complex(*aliased[offset:offset + 2]) == pytest.approx(expected[b * width + k][j])
+
+    # Inverse traverses the compact spectrum's outer axis before reconstructing
+    # the real axis. Only the logical samples overwrite the padded destination.
+    if real:
+        launch(TransformSpec(**common, length=n0, direction="inverse",
+                             input_axis=AxisLayout(width, width, plane, True),
+                             output_axis=AxisLayout(width, width, plane, True)),
+               aliased, scratch, batch * width)
+        padding = [aliased[row * row_pitch + n1:(row + 1) * row_pitch] for row in range(batch * n0)]
+        launch(TransformSpec(**common, length=n1 // 2, direction="inverse", real_boundary="packed_c2r",
+                             input_axis=AxisLayout(n0, width, plane),
+                             output_axis=AxisLayout(n0, row_pitch, n0 * row_pitch)),
+               scratch, aliased, batch * n0)
+        for row, expected_row in enumerate(rows):
+            start = row * row_pitch
+            assert aliased[start:start + n1] == pytest.approx([z.real * n0 * n1 for z in expected_row])
+            assert aliased[start + n1:start + row_pitch] == padding[row]
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize("long_real_axis", [False, True])
+def test_fourstep_axis_compact_real_boundary_and_strided_complex_edge(inverse, long_real_axis):
+    # Put independent transforms in columns. The complex outer-axis case
+    # must carry both components, while the real last-axis case changes units.
+    a, b = 5, 7
+    n, lines, batches = a * b, 3, 2
+    half = n // 2 + 1
+    direction = "inverse" if inverse else "forward"
+    rng = _random_complex_batch(lines * batches, n)
+    layouts = ("fourstep_row", "fourstep_col")
+    src_width = dst_width = n
+    values = rng
+    if long_real_axis:
+        real = [[complex(z.real) for z in row] for row in rng]
+        values = [_naive_dft_1d(row, "forward")[:half] for row in real] if inverse else real
+        if inverse:
+            src_width = half
+            layouts = ("fourstep_hermitian_row", "fourstep_c2r_col")
+        else:
+            dst_width = half
+            layouts = ("fourstep_real_row", "fourstep_r2c_col")
+    expected = [row[:dst_width] for row in (
+        [[z * n for z in row] for row in real] if long_real_axis and inverse else
+        [_naive_dft_1d(row, direction) for row in values]
+    )]
+    scalar_input = long_real_axis and not inverse
+    scalar_output = long_real_axis and inverse
+
+    def columns(data, width, scalar):
+        return [item for offset in range(batches) for k in range(width)
+                for row in data[offset * lines:(offset + 1) * lines]
+                for item in ((row[k].real,) if scalar else (row[k].real, row[k].imag))]
+
+    src = columns(values, src_width, scalar_input)
+    scratch = [0.0] * (2 * n * lines * batches)
+    dst = [0.0] * (dst_width * lines * batches * (1 if scalar_output else 2))
+    caps = HardwareCapabilities(supports_tle_smem=True)
+    for i, (layout, length, count, inp, out) in enumerate(zip(
+        layouts, (a, b), (b, a), (src, scratch), (scratch, dst)
+    )):
+        spec = TransformSpec(
+            "leaf_c2c", length, direction, "complex128", n1=a, n2=b,
+            io_layout=layout, batch_hint=batches * lines * count,
+            input_axis=AxisLayout(lines, lines, src_width * lines, True) if i == 0 else None,
+            output_axis=AxisLayout(lines, lines, dst_width * lines, True) if i == 1 else None,
+        )
+        art = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+        v2_tests.TestV2Slice2Numerical._launch(
+            art, spec, inp, out, (math.ceil(count / art.batch_per_block), lines * batches, 1),
+            count, n, n,
+        )
+    assert dst == pytest.approx(columns(expected, dst_width, scalar_output), abs=1e-10)
+
+
+def test_pitched_fourstep_fp64_phase_uses_double():
+    caps = HardwareCapabilities(supports_tle_smem=True)
+    spec = TransformSpec("leaf_c2c", 15, dtype="complex128", n1=15, n2=17,
+                         io_layout="fourstep_row", input_axis=AxisLayout(3, 3, 15 * 17 * 3, True))
+    cfg = select_config(caps, spec, mode="slice4", overrides={"fourstep_twiddle": "compute"})
+    v2_tests.TestV2ArchitectureGates()._check_phase_products(generate_kernel(spec, cfg, caps))
+
+
+def test_plane_layout_checks_byte_ranges_and_overflow(tmp_path):
+    source = tmp_path / "placement.cpp"
+    binary = tmp_path / "placement"
+    source.write_text("""
+#include "v2/plane_layout.hpp"
+#include <cassert>
+
+int main() {
+  using namespace flagfft::v2;
+  // A 7-sample real row and its 4 complex bins both take 32 bytes.
+  const PlaneLayout padded {{8, 56, 64, 4}, {4, 28, 32, 8}};
+  assert(padded.accepts(4096, 4096, 3));
+  assert(padded.accepts(4096, 4096 + 736, 3));
+  assert(!padded.accepts(4096, 4096 + 735, 3));
+  assert(!padded.accepts(4096 + 16, 4096, 3));
+  const PlaneLayout unpadded {{7, 49, 49, 4}, {4, 28, 28, 8}};
+  assert(!unpadded.accepts(4096, 4096, 1));
+  assert(!padded.accepts(std::numeric_limits<std::uintptr_t>::max() - 8, 4096, 3));
+  try {
+    const PlaneSide large {16, 256, 2147483647, 16};
+    large.span_bytes(2147483647);
+    return 1;
+  } catch (const std::invalid_argument &) {
+  }
+}
+""")
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    assert compiler is not None
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(root / "src"),
+                    str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)

@@ -14,6 +14,8 @@
 
 #include "v2/v2_router.hpp"
 
+#include "v2/plane_layout.hpp"
+
 #include <algorithm>
 #include <array>
 #include <bit>
@@ -2520,35 +2522,9 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
                                         std::move(complex_fft), std::move(post));
 }
 
-struct PlaneSide {
-  int64_t row_pitch;
-  int64_t plane_pitch;
-  int64_t batch_pitch;
-  int64_t element_bytes;
-
-  AxisPitch axis(int64_t lines, bool transposed) const {
-    return {lines, row_pitch, batch_pitch, transposed};
-  }
-
-  int64_t row_bytes() const { return checked_product(row_pitch, element_bytes); }
-  int64_t batch_bytes() const { return checked_product(batch_pitch, element_bytes); }
-
-  static int64_t checked_product(int64_t a, int64_t b) {
-    if (a <= 0 || b < 0 || b > std::numeric_limits<int64_t>::max() / a) {
-      throw std::invalid_argument("2D extent exceeds signed 64-bit addressing");
-    }
-    return a * b;
-  }
-};
-
-struct PlaneLayout {
-  PlaneSide input;
-  PlaneSide output;
-
-  bool aliases_safely() const {
-    return input.row_bytes() == output.row_bytes() && input.batch_bytes() == output.batch_bytes();
-  }
-};
+AxisPitch plane_axis(const PlaneSide &side, int64_t lines, bool transposed) {
+  return {lines, side.row_pitch, side.batch_pitch, transposed};
+}
 
 PlaneLayout plane_layout(const FlagFFTPlanDesc &desc, const std::string &dtype) {
   const auto rows = desc.n[0];
@@ -2562,7 +2538,7 @@ PlaneLayout plane_layout(const FlagFFTPlanDesc &desc, const std::string &dtype) 
     if (distance < plane_pitch) throw std::invalid_argument("2D batch pitch overlaps planes");
     PlaneSide layout {embed[1], plane_pitch, distance,
                       real ? real_bytes_for(dtype) : complex_bytes_for(dtype)};
-    PlaneSide::checked_product(layout.batch_bytes(), desc.batch);
+    layout.span_bytes(desc.batch);
     return layout;
   };
   return {side(desc.inembed, desc.idist, desc.real_output ? length / 2 + 1 : length, desc.real_input),
@@ -2696,16 +2672,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       const auto &layout = plan.layout;
       const auto in_pitch = layout.input.batch_bytes();
       const auto out_pitch = layout.output.batch_bytes();
-      const auto in_bytes = static_cast<uint64_t>(in_pitch * batch_);
-      const auto out_bytes = static_cast<uint64_t>(out_pitch * batch_);
-      if (in_bytes > std::numeric_limits<adaptor::DevicePtr>::max() - input ||
-          out_bytes > std::numeric_limits<adaptor::DevicePtr>::max() - output) {
-        return FLAGFFT_NOT_SUPPORTED;
-      }
-      if (input == output ? !layout.aliases_safely() :
-          input < output ? output - input < in_bytes : input - output < out_bytes) {
-        return FLAGFFT_NOT_SUPPORTED;
-      }
+      if (!layout.accepts(input, output, batch_)) return FLAGFFT_NOT_SUPPORTED;
 
       auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)});
       const auto intermediate = lease.buffers[0].get();
@@ -2786,14 +2753,14 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto &in = sides.input;
     const auto &out = sides.output;
     auto inner = compile_slice4_axis(
-        n1, outer_first ? AxisEndpoints{inner_temp, out.axis(n0, false)}
-                        : AxisEndpoints{in.axis(n0, false), inner_temp},
+        n1, outer_first ? AxisEndpoints{inner_temp, plane_axis(out, n0, false)}
+                        : AxisEndpoints{plane_axis(in, n0, false), inner_temp},
         desc.real_input ? FourStepIO::RealForward : desc.real_output ? FourStepIO::RealInverse
                                                                      : FourStepIO::Complex,
         direction, dtype, desc, *storage, init);
     auto outer = compile_slice4_axis(
-        n0, outer_first ? AxisEndpoints{in.axis(width, true), outer_temp}
-                        : AxisEndpoints{outer_temp, out.axis(width, true)},
+        n0, outer_first ? AxisEndpoints{plane_axis(in, width, true), outer_temp}
+                        : AxisEndpoints{outer_temp, plane_axis(out, width, true)},
         FourStepIO::Complex, direction, dtype, desc, *storage, init);
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
