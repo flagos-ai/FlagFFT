@@ -3001,7 +3001,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         desc.batch > 2 * cores / n0;
     // A single-wave real row can write its compact spectrum in row order.
     const bool row_major_spectrum = full_real_forward && n1 <= wave;
-    const bool transposed = transpose_inverse || (!row_major_spectrum && !outer_first &&
+    const bool row_major_inverse = inverse && !real &&
+        wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave;
+    const bool transposed = transpose_inverse || (!row_major_spectrum && !row_major_inverse && !outer_first &&
         (n1 == 1 || has_single_cta_leaf(n1) ||
         (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2))));
     AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
