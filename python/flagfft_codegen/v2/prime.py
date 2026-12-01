@@ -17,7 +17,7 @@
 from dataclasses import replace
 import math
 
-from .config import OptimizationConfig, TransformSpec, prime_cooperative_radices
+from .config import OptimizationConfig, TransformSpec, next_power_of_two, prime_cooperative_radices
 from .primitives import (
     emit_codelet_call,
     emit_complex_load,
@@ -303,25 +303,28 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
 
 def _emit_cooperative(spec, cfg, caps, name):
     """Stockham codelets exchange natural-order axis stages in one CTA."""
-    leaf = spec.kind == "prime_leaf"
+    rader = spec.kind == "prime_rader"
+    leaf = spec.kind in ("prime_leaf", "prime_rader")
     prepare = spec.kind == "bluestein_prepare_row"
     pointwise = spec.kind == "bluestein_pointwise_col"
     axis, pack = spec.prime_axis, cfg.batch_pack
     radices = prime_cooperative_radices(caps, spec)
-    params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr",
+    shared_size = next_power_of_two(axis) * pack
+    boundary_ptr = "permutation_ptr" if rader else "chirp_ptr"
+    params = ["in_ptr", "out_ptr", "roots_ptr", boundary_ptr, "b_ptr", "tw_ptr",
               "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
         "        return",
-        emit_smem_alloc("tile_r", axis * pack, spec.real_dtype_str),
-        emit_smem_alloc("tile_i", axis * pack, spec.real_dtype_str),
+        emit_smem_alloc("tile_r", shared_size, spec.real_dtype_str),
+        emit_smem_alloc("tile_i", shared_size, spec.real_dtype_str),
     ]
     if cfg.smem_buffers == 2:
         lines.extend([
-            emit_smem_alloc("tile_r_alt", axis * pack, spec.real_dtype_str),
-            emit_smem_alloc("tile_i_alt", axis * pack, spec.real_dtype_str),
+            emit_smem_alloc("tile_r_alt", shared_size, spec.real_dtype_str),
+            emit_smem_alloc("tile_i_alt", shared_size, spec.real_dtype_str),
         ])
     if not leaf:
         lines.extend([
@@ -330,10 +333,15 @@ def _emit_cooperative(spec, cfg, caps, name):
         ])
         if pointwise:
             lines.append(f"    base = tl.program_id(0) * {spec.n2}")
+    if rader:
+        lines.extend(["    batch = tl.program_id(0).to(tl.int64)", "    valid = batch < nbatch"])
+        _load_input(lines, spec, cfg, "0", "valid")
+        lines.append("    original_r, original_i = real, imag")
+
     directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
 
     def shared(index, span, radix):
-        if cfg.swizzle_smem:
+        if cfg.swizzle_smem and not rader:
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         return f"({index}) * {pack} + slot"
 
@@ -354,12 +362,13 @@ def _emit_cooperative(spec, cfg, caps, name):
         inverse = direction == "inverse"
         for stage, radix in enumerate(radices):
             rows = axis // radix
+            lanes = next_power_of_two(rows)
             first = sweep == 0 and stage == 0
             last = stage == len(radices) - 1
             global_output = sweep == len(directions) - 1 and last
             apply_spectrum = last and not global_output
             lines.extend([
-                f"    lane = tl.arange(0, {rows * pack})",
+                f"    lane = tl.arange(0, {lanes * pack})",
                 f"    slot = lane % {pack}",
                 f"    k = lane // {pack}",
                 f"    j = k % {span}",
@@ -368,7 +377,9 @@ def _emit_cooperative(spec, cfg, caps, name):
                 lines.append(f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot")
             elif not pointwise:
                 lines.append(f"    j2 = tl.program_id(0) * {pack} + slot")
-            lines.append("    valid = batch < nbatch")
+            mask = f"(batch < nbatch) & (k < {rows})" if rader else "batch < nbatch"
+            lines.append(f"    valid = {mask}")
+            stage_mask = ", mask=valid" if rader else ""
             real = [f"r{d}" for d in range(radix)]
             imag = [f"i{d}" for d in range(radix)]
             for d, (r, i) in enumerate(zip(real, imag)):
@@ -377,9 +388,15 @@ def _emit_cooperative(spec, cfg, caps, name):
                     previous_span, previous_radix, read_buffer = previous
                     offset = shared(index, previous_span, previous_radix)
                     lines.extend([
-                        f"    {r} = tl.load({smem_ptr(buffer('r', read_buffer), offset)})",
-                        f"    {i} = tl.load({smem_ptr(buffer('i', read_buffer), offset)})",
+                        f"    {r} = tl.load({smem_ptr(buffer('r', read_buffer), offset)}{stage_mask})",
+                        f"    {i} = tl.load({smem_ptr(buffer('i', read_buffer), offset)}{stage_mask})",
                     ])
+                elif rader:
+                    lines.append(
+                        f"    pos = tl.load(permutation_ptr + {index} * 2, valid, other=0).to(tl.int32)"
+                    )
+                    _load_input(lines, spec, cfg, "pos", "valid")
+                    lines.append(f"    {r}, {i} = real, imag")
                 elif leaf or prepare:
                     lines.append(f"    pos = {natural(index)}")
                     mask = f"valid & (pos < {spec.length})"
@@ -391,7 +408,8 @@ def _emit_cooperative(spec, cfg, caps, name):
 
                 if d and span > 1:
                     step = d * axis // (span * radix)
-                    _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, "wr", "wi")
+                    _load(lines, spec, cfg, "roots_ptr", f"j * {step}",
+                          "valid" if rader else None, "wr", "wi")
                     sign = "-" if inverse else ""
                     lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, {sign}wi)")
 
@@ -402,13 +420,17 @@ def _emit_cooperative(spec, cfg, caps, name):
             for d, (r, i) in enumerate(zip(real, imag)):
                 index = f"(start + {span * d})"
                 if apply_spectrum:
-                    _load(lines, spec, cfg, "b_ptr", natural(index), None, "br", "bi")
+                    if rader and d == 0:
+                        lines.append(f"    real, imag = {r} + original_r, {i} + original_i")
+                        _store_output(lines, spec, cfg, "0", f"valid & ({index} == 0)")
+                    _load(lines, spec, cfg, "b_ptr", natural(index),
+                          "valid" if rader else None, "br", "bi")
                     lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
                 if not global_output:
                     offset = shared(index, span, radix)
                     lines.extend([
-                        f"    tl.store({smem_ptr(buffer('r', write_buffer), offset)}, {r})",
-                        f"    tl.store({smem_ptr(buffer('i', write_buffer), offset)}, {i})",
+                        f"    tl.store({smem_ptr(buffer('r', write_buffer), offset)}, {r}{stage_mask})",
+                        f"    tl.store({smem_ptr(buffer('i', write_buffer), offset)}, {i}{stage_mask})",
                     ])
                 elif prepare or pointwise:
                     lines.append(f"    pos = {natural(index)}")
@@ -416,6 +438,12 @@ def _emit_cooperative(spec, cfg, caps, name):
                     sign = "-" if inverse else ""
                     lines.append(f"    real, imag = _cmul({r}, {i}, wr, {sign}wi)")
                     _store(lines, spec, cfg, "out_ptr", "scratch + pos", "valid", "real", "imag")
+                elif rader:
+                    lines.extend([
+                        f"    pos = tl.load(permutation_ptr + {index} * 2 + 1, valid, other=0).to(tl.int32)",
+                        f"    real, imag = {r} + original_r, {i} + original_i",
+                    ])
+                    _store_output(lines, spec, cfg, "pos", "valid")
                 else:
                     lines.append(f"    pos = {natural(index)}")
                     _load(lines, spec, cfg, "chirp_ptr", "pos", f"pos < {spec.length}", "hr", "hi")

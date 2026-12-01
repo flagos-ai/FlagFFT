@@ -73,13 +73,14 @@ KernelKindV2 = Literal[
     "transpose3d",
     "prime_direct",
     "prime_leaf",
+    "prime_rader",
     "bluestein_prepare_row",
     "bluestein_pointwise_col",
     "bluestein_finish_row",
 ]
 
 PRIME_AXES = ("bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row")
-PRIME_KERNELS = ("prime_direct", "prime_leaf", *PRIME_AXES)
+PRIME_KERNELS = ("prime_direct", "prime_leaf", "prime_rader", *PRIME_AXES)
 PRIME_DIRECT_LIMIT = 64
 
 
@@ -274,7 +275,7 @@ class TransformSpec:
     def prime_axis(self) -> int:
         if self.kind == "prime_direct":
             return next_power_of_two(self.length)
-        if self.kind == "prime_leaf":
+        if self.kind in ("prime_leaf", "prime_rader"):
             return self.conv_length
         return self.n2 if self.kind == "bluestein_pointwise_col" else self.n1
 
@@ -613,7 +614,7 @@ def validate_config(
 
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
     limit = max(2, min(16, caps.register_file_bytes_per_thread // spec.complex_bytes))
-    return cooperative_radices(spec.prime_axis, limit)
+    return cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
 
 
 def _validate_prime_config(
@@ -629,6 +630,11 @@ def _validate_prime_config(
     if direct:
         if spec.length > PRIME_DIRECT_LIMIT:
             raise ValueError("prime DirectDFT exceeds the single-CTA bound")
+    elif spec.kind == "prime_rader":
+        if spec.conv_length != spec.length - 1 or spec.conv_length < 2:
+            raise ValueError("Rader requires a convolution of length N - 1")
+        if cfg.batch_pack != 1 or cfg.algorithm != "coop_smem":
+            raise ValueError("Rader requires one cooperative CTA per transform")
     else:
         if not is_power_of_two(spec.conv_length) or spec.conv_length < 2 * spec.length - 1:
             raise ValueError("invalid prime convolution length")
@@ -663,7 +669,7 @@ def _validate_prime_config(
             raise ValueError("prime cooperative FFTs require one or two CTA shared buffers")
         radix = max(prime_cooperative_radices(caps, spec))
         register_bytes = threads * radix * spec.complex_bytes
-        shared_bytes = cfg.smem_buffers * cfg.batch_pack * axis * spec.complex_bytes
+        shared_bytes = cfg.smem_buffers * cfg.batch_pack * next_power_of_two(axis) * spec.complex_bytes
     else:
         # The two fused FFTs reuse their tile, with the pointwise boundary
         # retaining a second complex tile's worth of live intermediates.
@@ -685,8 +691,12 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
         direct and spec.batch_hint >= 4 * caps.multiprocessor_count
     )
+    rader = spec.kind == "prime_rader"
+    if rader and (not caps.supports_tle_smem or not caps.is_simt
+                  or not prime_cooperative_radices(caps, spec)):
+        raise PrimeCapacityError("Rader factors do not fit the cooperative register engine")
     prefer_cooperative = not direct and caps.supports_tle_smem and (
-        caps.warp_size <= 32 or spec.prime_axis * spec.complex_bytes >
+        rader or caps.warp_size <= 32 or spec.prime_axis * spec.complex_bytes >
         2 * caps.warp_size * caps.register_file_bytes_per_thread
     )
     algorithm = "direct" if direct else "coop_smem" if prefer_cooperative else "dif_register"
@@ -694,13 +704,13 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     for pack in ((4, 2, 1) if packed else (1,)):
         warps = caps.legal_num_warps()
         if prefer_cooperative:
-            lanes = pack * spec.prime_axis // min(prime_cooperative_radices(caps, spec))
+            lanes = pack * next_power_of_two(spec.prime_axis // min(prime_cooperative_radices(caps, spec)))
             wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
         use_ping_pong = (
-            prefer_cooperative and spec.kind == "prime_leaf" and
+            rader and
             spec.batch_hint <= caps.multiprocessor_count and
-            2 * pack * spec.prime_axis * spec.complex_bytes <= caps.max_shared_memory_bytes
+            2 * pack * next_power_of_two(spec.prime_axis) * spec.complex_bytes <= caps.max_shared_memory_bytes
         )
         for count in warps:
             cfg = OptimizationConfig(

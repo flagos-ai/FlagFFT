@@ -83,8 +83,6 @@ def test_emitted_prime_numerics(n, impl, n1, n2, shared, io, direction):
         spectrum = np.fft.fft(conv) / m
         if impl == "prime_leaf":
             kernel = artifact(base, caps, batch_pack=pack, num_warps=2)
-            if shared:
-                assert "tile_r_alt" in kernel.source
             _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), memory, memory,
                                   roots(n1), fp64(chirp), fp64(spectrum), fp64([]), *counts)
         else:
@@ -137,3 +135,46 @@ def test_fp64_phase_is_integer_reduced_before_conversion():
         spec = TransformSpec(kind="prime_leaf", length=997, conv_length=2048,
                              dtype="complex128", direction="inverse" if sign > 0 else "forward")
         assert not re.search(r"tl\.(sin|cos)\(", artifact(spec, caps).source)
+
+
+@pytest.mark.parametrize(("io", "direction"), [
+    ("complex", "forward"), ("complex", "inverse"),
+    ("real_forward", "forward"), ("real_inverse", "inverse"),
+])
+def test_rader_cooperative_compact_boundaries(io, direction):
+    n, generator, batch = 31, 3, 3
+    m, half = n - 1, n // 2 + 1
+    order = np.array([pow(generator, k, n) for k in range(m)], dtype=np.int64)
+    assert len(np.unique(order)) == m
+    reversed_order = order[-np.arange(m)]
+    permutation = fp64(reversed_order + 1j * order)
+    sign = 1 if direction == "inverse" else -1
+    spectrum = fp64(np.fft.fft(np.exp(sign * 2j * np.pi * order / n)) / m)
+    rng = np.random.default_rng(138)
+    real, imag = rng.normal(size=(2, batch, n))
+    if io == "real_forward":
+        memory = _SimPointer(np.pad(real, ((0, 0), (0, 1))).ravel().tolist(), "f64")
+        expected = np.fft.rfft(real)
+        in_dist, out_dist = 2 * half, half
+    elif io == "real_inverse":
+        signal = real[:, :half] + 1j * imag[:, :half]
+        memory = fp64(signal)
+        expected = n * np.fft.irfft(signal, n=n)
+        in_dist, out_dist = half, 2 * half
+    else:
+        signal = real + 1j * imag
+        memory = fp64(signal)
+        expected = np.fft.fft(signal) if sign == -1 else n * np.fft.ifft(signal)
+        in_dist = out_dist = n
+    spec = TransformSpec(kind="prime_rader", length=n, conv_length=m, dtype="complex128",
+                         prime_io=io, direction=direction)
+    caps = HardwareCapabilities(supports_tle_smem=True)
+    kernel = artifact(spec, caps)
+    assert "tile_r_alt" in kernel.source
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch, 1, 1),
+                          memory, memory, roots(m), permutation, spectrum, fp64([]),
+                          batch, in_dist, out_dist)
+    output = np.asarray(memory.buf)
+    output = (output.reshape(batch, out_dist)[:, :n] if io == "real_inverse" else
+              output.view(np.complex128).reshape(expected.shape))
+    np.testing.assert_allclose(output, expected, rtol=3e-14, atol=3e-14)

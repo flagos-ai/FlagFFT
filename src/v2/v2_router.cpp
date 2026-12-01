@@ -48,6 +48,15 @@ bool is_pow2(int64_t n) {
   return n > 0 && (n & (n - 1)) == 0;
 }
 
+bool is_prime_length(int64_t n) {
+  if (n == 2) return true;
+  if (n < 2 || n % 2 == 0) return false;
+  for (int64_t d = 3; d <= n / d; d += 2) {
+    if (n % d == 0) return false;
+  }
+  return true;
+}
+
 std::vector<int64_t> factorize_v2(int64_t n) {
   if (n <= 1) return {};
   static constexpr int64_t kRadices[] = {16, 8, 4, 2, 19, 17, 15, 13, 12, 11, 10, 9, 7, 6, 5, 3};
@@ -763,18 +772,18 @@ DeviceAllocation upload_prime_table(adaptor::Stream &init, int64_t count, Value 
 struct PrimeTables {
   DeviceAllocation roots_row;
   DeviceAllocation roots_col;
-  DeviceAllocation chirp;
+  DeviceAllocation boundary;  // Chirp or Rader index pairs.
   DeviceAllocation spectrum;
   DeviceAllocation twiddle;
 
   void release(adaptor::StreamHandle stream) {
-    for (auto *table : {&roots_row, &roots_col, &chirp, &spectrum, &twiddle}) {
+    for (auto *table : {&roots_row, &roots_col, &boundary, &spectrum, &twiddle}) {
       table->release_ordered(stream);
     }
   }
 
   std::size_t bytes() const {
-    return roots_row.size() + roots_col.size() + chirp.size() +
+    return roots_row.size() + roots_col.size() + boundary.size() +
            spectrum.size() + twiddle.size();
   }
 };
@@ -820,7 +829,7 @@ PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
     spectrum[t] = spectrum[m - t] = std::conj(chirp[t]);
   }
   prime_host_fft(spectrum);
-  tables.chirp = upload_prime_table<Scalar>(init, n, [&](int64_t t) { return chirp[t]; });
+  tables.boundary = upload_prime_table<Scalar>(init, n, [&](int64_t t) { return chirp[t]; });
   const double scale = 1.0 / static_cast<double>(m);
   tables.spectrum = upload_prime_table<Scalar>(init, m, [&](int64_t i) {
     const auto natural = n2 == 1 ? i : (i % n2) * n1 + i / n2;
@@ -841,13 +850,80 @@ PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
   return tables;
 }
 
+// The caller limits n to the single-CTA range, so products fit int64_t.
+int64_t prime_mod_power(int64_t base, int64_t exponent, int64_t mod) {
+  int64_t out = 1;
+  for (; exponent > 0; exponent /= 2) {
+    if (exponent % 2) out = out * base % mod;
+    base = base * base % mod;
+  }
+  return out;
+}
+
+std::vector<int64_t> rader_permutation(int64_t n) {
+  const auto m = n - 1;
+  auto remaining = m;
+  std::vector<int64_t> divisors;
+  for (int64_t d = 2; d <= remaining / d; ++d) {
+    if (remaining % d != 0) continue;
+    divisors.push_back(d);
+    do {
+      remaining /= d;
+    } while (remaining % d == 0);
+  }
+  if (remaining > 1) divisors.push_back(remaining);
+  int64_t generator = 2;
+  const auto fails = [&](int64_t d) { return prime_mod_power(generator, m / d, n) == 1; };
+  while (generator < n && std::any_of(divisors.begin(), divisors.end(), fails)) ++generator;
+  if (generator == n) throw std::invalid_argument("Rader requires a prime transform length");
+  std::vector<int64_t> order(static_cast<std::size_t>(m));
+  int64_t power = 1;
+  for (auto &index : order) {
+    index = power;
+    power = power * generator % n;
+  }
+  return order;
+}
+
+template <typename Scalar>
+PrimeTables build_rader_tables(int64_t n, const std::string &direction) {
+  adaptor::Stream init;
+  PrimeTables tables;
+  const int64_t sign = direction == "inverse" ? 1 : -1;
+  const auto m = n - 1;
+  const auto order = rader_permutation(n);
+  tables.boundary = upload_prime_table<Scalar>(init, m, [&](int64_t j) {
+    // Read x[g^-j] and write the convolution at output g^j.
+    return std::complex<double>(static_cast<double>(order[(m - j) % m]),
+                                static_cast<double>(order[j]));
+  });
+  std::vector<std::complex<double>> phases(static_cast<std::size_t>(m));
+  std::vector<std::complex<double>> b(static_cast<std::size_t>(m));
+  for (int64_t j = 0; j < m; ++j) {
+    phases[j] = prime_phase(2 * j, m, -1);
+    b[j] = prime_phase(2 * order[j], n, sign);
+  }
+  tables.roots_row = upload_prime_table<Scalar>(init, m, [&](int64_t k) { return phases[k]; });
+  tables.spectrum = upload_prime_table<Scalar>(init, m, [&](int64_t k) {
+    std::complex<long double> sum {};
+    int64_t phase = 0;
+    for (const auto &value : b) {
+      sum += std::complex<long double>(value) * std::complex<long double>(phases[phase]);
+      phase += k;
+      if (phase >= m) phase -= m;
+    }
+    return sum / static_cast<long double>(m);
+  });
+  return tables;
+}
+
 class V2PrimeNode final : public CompiledRawNode {
  public:
   V2PrimeNode(int64_t n, int64_t m, int64_t n1, int64_t n2, int64_t batch,
-              int64_t elem_bytes, int64_t chunk, FourStepIO io,
+              int64_t elem_bytes, int64_t chunk, FourStepIO io, bool rader,
               std::vector<V2CompiledKernel> stages, PrimeTables tables)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
-        chunk_(chunk), io_(io), stages_(std::move(stages)), tables_(std::move(tables)),
+        chunk_(chunk), io_(io), rader_(rader), stages_(std::move(stages)), tables_(std::move(tables)),
         retirement_(m == 0 ? nullptr : adaptor::retirement_stream()) {}
 
   ~V2PrimeNode() override {
@@ -921,7 +997,7 @@ class V2PrimeNode final : public CompiledRawNode {
   }
 
   std::string describe() const override {
-    const auto kind = m_ == 0 ? "V2PrimeDirect" :
+    const auto kind = m_ == 0 ? "V2PrimeDirect" : rader_ ? "V2RaderLeaf" :
                       n2_ == 1 ? "V2BluesteinLeaf" : "V2BluesteinFourStep";
     std::ostringstream out;
     out << kind << "(n=" << n_ << ", m=" << m_ << ", factors=" << n1_ << "x" << n2_
@@ -946,7 +1022,7 @@ class V2PrimeNode final : public CompiledRawNode {
       const auto roots = stage == 1 && tables_.roots_col.size() > 0 ?
                          tables_.roots_col.get() : tables_.roots_row.get();
       args.push_back(JitKernelArg::device(roots));
-      args.push_back(JitKernelArg::device(tables_.chirp.get()));
+      args.push_back(JitKernelArg::device(tables_.boundary.get()));
       args.push_back(JitKernelArg::device(tables_.spectrum.get()));
       args.push_back(JitKernelArg::device(tables_.twiddle.get()));
     }
@@ -958,6 +1034,7 @@ class V2PrimeNode final : public CompiledRawNode {
 
   int64_t n_, m_, n1_, n2_, batch_, elem_bytes_, chunk_;
   FourStepIO io_;
+  bool rader_;
   std::vector<V2CompiledKernel> stages_;
   PrimeTables tables_;
   adaptor::StreamHandle retirement_;
@@ -982,6 +1059,7 @@ std::shared_ptr<CompiledRawNode> compile_prime(
     return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice3);
   };
   std::vector<V2CompiledKernel> stages;
+  bool rader = false;
   if (n <= kPrimeDirectLimit) {
     try {
       stages.push_back(compile("prime_direct"));
@@ -992,6 +1070,17 @@ std::shared_ptr<CompiledRawNode> compile_prime(
   }
   if (m != 0 && !adaptor::supports_ordered_memory()) {
     throw PrimeCapacityError("Prime convolution requires stream-ordered device memory");
+  }
+  if (stages.empty() && m <= kMaxPower2LeafLength && is_prime_length(n)) {
+    // Rader halves the convolution extent when N-1 fits the cooperative
+    // codelets. Bluestein remains the general leaf for the other lengths.
+    spec["conv_length"] = n - 1;
+    try {
+      stages.push_back(compile("prime_rader"));
+      m = n1 = n - 1;
+      rader = true;
+    } catch (const PrimeCapacityError &) {
+    }
   }
   if (stages.empty()) {
     spec["conv_length"] = m;
@@ -1019,12 +1108,15 @@ std::shared_ptr<CompiledRawNode> compile_prime(
     stages.push_back(compile("bluestein_finish_row"));
   }
   PrimeTables tables;
-  if (m != 0) {
+  if (rader) {
+    tables = dtype == "complex128" ? build_rader_tables<double>(n, direction) :
+                                    build_rader_tables<float>(n, direction);
+  } else if (m != 0) {
     tables = dtype == "complex128" ? build_prime_tables<double>(n, m, n1, n2, direction) :
                                     build_prime_tables<float>(n, m, n1, n2, direction);
   }
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
-                                      io, std::move(stages), std::move(tables));
+                                      io, rader, std::move(stages), std::move(tables));
 }
 
 class V2FusedFourStepNode final : public CompiledRawNode {
@@ -2402,12 +2494,7 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
   if (!valid_side(desc.inembed, desc.idist, desc.real_output ? half : n) ||
       !valid_side(desc.onembed, desc.odist, desc.real_input ? half : n)) return false;
   if (factorize_v2(n).empty()) return true;
-  if (n == 2) return true;
-  if (n > kPrimeDirectLimit || n % 2 == 0) return false;
-  for (int64_t d = 3; d <= n / d; d += 2) {
-    if (n % d == 0) return false;
-  }
-  return true;
+  return n <= kPrimeDirectLimit && is_prime_length(n);
 }
 
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
