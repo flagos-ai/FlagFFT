@@ -21,7 +21,8 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'packaging/**'
+      - 'packaging/rpm/**'
+      - 'packaging/common/**'
       - '.github/workflows/build-rpm.yml'
   workflow_dispatch:
 
