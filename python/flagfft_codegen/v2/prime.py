@@ -143,6 +143,14 @@ def _prime_inverse4(ar, br, cr, dr, ai, bi, ci, di):
 """
 
 
+def _constant_tile(values: list[float], dtype: str) -> str:
+    if len(values) == 1:
+        return f"tl.full((), {values[0]!r}, {dtype})"
+    left = _constant_tile(values[::2], dtype)
+    right = _constant_tile(values[1::2], dtype)
+    return f"tl.join({left}, {right})"
+
+
 def _emit_paired_direct(spec, cfg, name):
     """Reduce symmetric input pairs using one exact DFT root per pair."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
@@ -186,16 +194,13 @@ def _emit_paired_direct(spec, cfg, name):
         f"    phase = (tl.trans(out) * j) % {n}",
         f"    reflect = phase > {n // 2}",
         f"    phase = tl.where(reflect, {n} - phase, phase)",
-        f"    root_index = tl.arange(0, {width})",
-        f"    root_r = tl.full(({width},), 1.0, {spec.real_dtype_str})",
-        f"    root_i = tl.full(({width},), 0.0, {spec.real_dtype_str})",
     ])
     sign = 1 if spec.direction == "inverse" else -1
-    for k in range(1, half):
-        angle = sign * math.tau * k / n
-        for root, val in (("root_r", math.cos(angle)), ("root_i", math.sin(angle))):
-            literal = f"tl.full(({width},), {val!r}, {spec.real_dtype_str})"
-            lines.append(f"    {root} = tl.where(root_index == {k}, {literal}, {root})")
+    angles = [sign * math.tau * k / n for k in range(width)]
+    for root, fn in (("root_r", math.cos), ("root_i", math.sin)):
+        values = [fn(angle) for angle in angles]
+        literal = _constant_tile(values, spec.real_dtype_str)
+        lines.append(f"    {root} = tl.reshape({literal}, ({width},))")
     lines.extend([
         f"    wr = tl.gather(tl.broadcast_to(root_r[None, :], ({out_count}, {width})), phase, axis=1)",
         f"    wi = tl.gather(tl.broadcast_to(root_i[None, :], ({out_count}, {width})), phase, axis=1)",
