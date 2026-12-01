@@ -726,18 +726,19 @@ std::complex<double> prime_phase(int64_t index, int64_t length, int64_t sign) {
 }
 
 template <typename Scalar, typename Value>
-DeviceAllocation upload_prime_table(int64_t count, Value value) {
+DeviceAllocation upload_prime_table(adaptor::Stream &init, int64_t count, Value value) {
   std::vector<Scalar> host(static_cast<std::size_t>(2 * count));
   for (int64_t i = 0; i < count; ++i) {
     const auto z = value(i);
     host[2 * i] = static_cast<Scalar>(z.real());
     host[2 * i + 1] = static_cast<Scalar>(z.imag());
   }
-  if constexpr (std::is_same_v<Scalar, float>) {
-    return DeviceAllocation::from_floats(host);
-  } else {
-    return DeviceAllocation::from_doubles(host);
-  }
+  DeviceAllocation table;
+  const auto bytes = host.size() * sizeof(Scalar);
+  table.allocate_ordered(bytes, init.get());
+  init.sync();
+  table.copy_from_host(host.data(), bytes);
+  return table;
 }
 
 struct PrimeTables {
@@ -789,12 +790,13 @@ void prime_host_fft(std::vector<std::complex<double>> &data) {
 
 template <typename Scalar>
 PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
-                               const std::string &direction, const std::string &dtype) {
+                               const std::string &direction) {
+  adaptor::Stream init;
   const int64_t sign = direction == "inverse" ? 1 : -1;
   PrimeTables tables;
   if (m == 0) {
     const auto half = n / 2 + 1;
-    tables.dft = upload_prime_table<Scalar>(n * half, [&](int64_t i) {
+    tables.dft = upload_prime_table<Scalar>(init, n * half, [&](int64_t i) {
       return prime_phase(2 * ((i / half * (i % half)) % n), n, sign);
     });
     return tables;
@@ -808,16 +810,21 @@ PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
     spectrum[t] = spectrum[m - t] = std::conj(chirp[t]);
   }
   prime_host_fft(spectrum);
-  tables.chirp = upload_prime_table<Scalar>(n, [&](int64_t t) { return chirp[t]; });
+  tables.chirp = upload_prime_table<Scalar>(init, n, [&](int64_t t) { return chirp[t]; });
   const double scale = 1.0 / static_cast<double>(m);
-  tables.spectrum = upload_prime_table<Scalar>(m, [&](int64_t i) {
+  tables.spectrum = upload_prime_table<Scalar>(init, m, [&](int64_t i) {
     const auto natural = n2 == 1 ? i : (i % n2) * n1 + i / n2;
     return spectrum[natural] * scale;
   });
-  tables.roots_row = build_root_table(n1, "forward", dtype);
+  const auto roots = [&init](int64_t axis) {
+    return upload_prime_table<Scalar>(init, axis, [axis](int64_t k) {
+      return prime_phase(2 * k, axis, -1);
+    });
+  };
+  tables.roots_row = roots(n1);
   if (n2 > 1) {
-    if (n2 != n1) tables.roots_col = build_root_table(n2, "forward", dtype);
-    tables.twiddle = upload_prime_table<Scalar>(m, [&](int64_t i) {
+    if (n2 != n1) tables.roots_col = roots(n2);
+    tables.twiddle = upload_prime_table<Scalar>(init, m, [&](int64_t i) {
       return prime_phase(2 * (i / n2) * (i % n2), m, -1);
     });
   }
@@ -990,8 +997,8 @@ std::shared_ptr<CompiledRawNode> compile_prime(
     stages.push_back(compile("bluestein_pointwise_col"));
     stages.push_back(compile("bluestein_finish_row"));
   }
-  auto tables = dtype == "complex128" ? build_prime_tables<double>(n, m, n1, n2, direction, dtype) :
-                                       build_prime_tables<float>(n, m, n1, n2, direction, dtype);
+  auto tables = dtype == "complex128" ? build_prime_tables<double>(n, m, n1, n2, direction) :
+                                       build_prime_tables<float>(n, m, n1, n2, direction);
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
                                       io, std::move(stages), std::move(tables));
 }
