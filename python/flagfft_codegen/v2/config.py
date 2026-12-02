@@ -792,8 +792,18 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     for pack in ((4, 2, 1) if packed else (1,)):
         warps = caps.legal_num_warps()
         if prefer_cooperative:
-            lanes = pack * next_power_of_two(spec.prime_axis // min(prime_cooperative_radices(caps, spec)))
-            wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
+            radices = prime_cooperative_radices(caps, spec)
+            lanes = pack * next_power_of_two(spec.prime_axis // min(radices))
+            if (spec.kind in ("prime_leaf", "prime_rader")
+                    and spec.batch_hint >= 4 * caps.multiprocessor_count):
+                # On a populated grid, size warps to the live tile's register
+                # footprint so more independent prime transforms stay resident.
+                min_threads = math.ceil(
+                    pack * spec.prime_axis * spec.complex_bytes / caps.register_file_bytes_per_thread
+                )
+                wanted = max(2, min(4, next_power_of_two(max(1, math.ceil(min_threads / caps.warp_size)))))
+            else:
+                wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
         elif computed_direct or parallel_table_direct:
             # Share the paired reductions across waves. For an exact complex

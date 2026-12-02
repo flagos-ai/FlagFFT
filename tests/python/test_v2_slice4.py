@@ -508,3 +508,28 @@ def test_3d_cyclic_rotation_r2c_and_c2r_simulated_roundtrip():
     scale = n0 * n1 * n2
     recovered = [v / scale for v in real_out]
     assert recovered == pytest.approx(real_in, abs=1e-11)
+
+
+def test_prime_leaf_sizes_warps_for_populated_3d_grids_without_changing_1d():
+    a100 = HardwareCapabilities(
+        warp_size=32, multiprocessor_count=108,
+        register_file_bytes_per_thread=256, max_shared_memory_bytes=98304,
+        supports_tle_smem=True,
+    )
+    bw1000 = HardwareCapabilities(
+        warp_size=64, multiprocessor_count=60,
+        register_file_bytes_per_thread=128, max_shared_memory_bytes=65536,
+        supports_tle_smem=True,
+    )
+    spec_3d_fp32 = TransformSpec("prime_leaf", 997, conv_length=2048, dtype="complex64", batch_hint=16 * 64)
+    spec_3d_fp64 = TransformSpec("prime_leaf", 997, conv_length=2048, dtype="complex128", batch_hint=16 * 64)
+    spec_1d_fp32 = TransformSpec("prime_leaf", 997, conv_length=2048, dtype="complex64", batch_hint=64)
+    assert select_config(a100, spec_3d_fp32, mode="slice4").num_warps == 2
+    assert select_config(a100, spec_3d_fp64, mode="slice4").num_warps == 4
+    # Low-batch 1D grids stay on the latency-oriented warp count.
+    assert select_config(a100, spec_1d_fp32, mode="slice4").num_warps == 8
+    # 64-lane devices keep dif_register when the FP32 tile fits, and size coop_smem FP64 to 4 warps.
+    assert select_config(bw1000, spec_3d_fp32, mode="slice4").algorithm == "dif_register"
+    bw_fp64 = select_config(bw1000, spec_3d_fp64, mode="slice4")
+    assert bw_fp64.algorithm == "coop_smem" and bw_fp64.num_warps == 4
+
