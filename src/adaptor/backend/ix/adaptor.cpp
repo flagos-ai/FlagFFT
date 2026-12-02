@@ -17,9 +17,11 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
 namespace {
@@ -79,6 +81,70 @@ namespace {
   }
 
 }  // namespace
+
+bool supports_ordered_memory() {
+  const auto device = ensure_current_context();
+  // CoreX exposes and implements these APIs even though CUDA_VERSION is 10020.
+  int supported = 0;
+  return cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, device) ==
+             CUDA_SUCCESS && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  if (bytes == 0) return;
+  CUdeviceptr ptr = 0;
+  check(cuMemAllocAsync(&ptr, bytes, as_stream(stream)), "cuMemAllocAsync");
+  ptr_ = static_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(cuMemFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "cuMemFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  if (ptr_ != 0) check(cuMemsetD8Async(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "cuMemsetD8Async");
+}
+
+StreamHandle retirement_stream() {
+  ensure_current_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent(retirement)");
+  static std::mutex mutex;
+  static std::unordered_map<CUcontext, CUstream> streams;
+  std::lock_guard lock(mutex);
+  auto [it, inserted] = streams.try_emplace(context, nullptr);
+  if (inserted || it->second == nullptr) {
+    check(cuStreamCreate(&it->second, CU_STREAM_NON_BLOCKING), "cuStreamCreate(retirement)");
+  }
+  return reinterpret_cast<StreamHandle>(it->second);
+}
+
+CompletionEvent::CompletionEvent() {
+  ensure_current_context();
+  CUevent event = nullptr;
+  check(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) cuEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(cuEventRecord(as_event(event_), as_stream(stream)), "cuEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(cuStreamWaitEvent(as_stream(stream), as_event(event_), 0), "cuStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -220,20 +286,43 @@ void CudaGraph::begin_capture(StreamHandle stream) {
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle) {
+  // CoreX 4.4 has no lifetime-stable stream ID. The ordered workspace
+  // must take the event dependency even when a recycled handle compares equal.
+  throw std::logic_error("native stream identity is unavailable");
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_context();
   CUgraph graph = nullptr;
   check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
+  graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(cuGraphGetNodes(graph, nullptr, &count), "cuGraphGetNodes");
+    std::vector<CUgraphNode> dependencies(count);
+    check(cuGraphGetNodes(graph, dependencies.data(), &count), "cuGraphGetNodes");
+    CUgraphNode marker = nullptr;
+    check(cuGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "cuGraphAddEventRecordNode");
+  }
   CUgraphExec exec = nullptr;
 #if CUDA_VERSION >= 11000
   check(cuGraphInstantiate(&exec, graph, 0), "cuGraphInstantiate");
 #else
-  // CoreX 4.4 advertises CUDA 10.2 and retains the legacy five-argument
-  // driver entry point. CUDA 11+ uses the three-argument form.
   check(cuGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "cuGraphInstantiate");
 #endif
+  if (exec_ != nullptr) cuGraphExecDestroy(as_graph_exec(exec_));
+  exec_ = reinterpret_cast<void *>(exec);
   check(cuGraphDestroy(graph), "cuGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -242,6 +331,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(cuGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "cuGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {

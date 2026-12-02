@@ -77,6 +77,6 @@ else()
     message(FATAL_ERROR "FlagFFT adaptor currently supports only BACKEND=CUDA, BACKEND=MUSA, BACKEND=PPU, BACKEND=IX, BACKEND=MACA, BACKEND=NPU, or BACKEND=HCU")
 endif()
 
-if(NOT (BACKEND STREQUAL "CUDA" OR BACKEND STREQUAL "HCU"))
+if(NOT BACKEND MATCHES "^(CUDA|HCU|MACA|IX)$")
     target_sources(flagfft PRIVATE ${CMAKE_CURRENT_LIST_DIR}/ordered_memory_unavailable.cpp)
 endif()

@@ -17,9 +17,11 @@
 #include <mcr/mc_runtime.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
 namespace {
@@ -82,6 +84,69 @@ constexpr int64_t kMacaMaxDynamicSharedMemoryBytes = 64 * 1024;
   }
 
 }  // namespace
+
+bool supports_ordered_memory() {
+  const auto device = ensure_current_context();
+  int supported = 0;
+  return mcDeviceGetAttribute(&supported, mcDeviceAttributeMemoryPoolsSupported, device) ==
+             mcSuccess && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  if (bytes == 0) return;
+  void *ptr = nullptr;
+  check(mcMallocAsync(&ptr, bytes, as_stream(stream)), "mcMallocAsync");
+  ptr_ = reinterpret_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(mcFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "mcFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  if (ptr_ != 0) check(mcMemsetAsync(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "mcMemsetAsync");
+}
+
+StreamHandle retirement_stream() {
+  ensure_current_context();
+  mcCtx_t context = nullptr;
+  check(mcCtxGetCurrent(&context), "mcCtxGetCurrent(retirement)");
+  static std::mutex mutex;
+  static std::unordered_map<mcCtx_t, mcStream_t> streams;
+  std::lock_guard lock(mutex);
+  auto [it, inserted] = streams.try_emplace(context, nullptr);
+  if (inserted || it->second == nullptr) {
+    check(mcStreamCreateWithFlags(&it->second, mcStreamNonBlocking), "mcStreamCreateWithFlags(retirement)");
+  }
+  return reinterpret_cast<StreamHandle>(it->second);
+}
+
+CompletionEvent::CompletionEvent() {
+  ensure_current_context();
+  mcEvent_t event = nullptr;
+  check(mcEventCreateWithFlags(&event, mcEventDisableTiming), "mcEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) mcEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(mcEventRecord(as_event(event_), as_stream(stream)), "mcEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(mcStreamWaitEvent(as_stream(stream), as_event(event_), 0), "mcStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -228,15 +293,36 @@ void CudaGraph::begin_capture(StreamHandle stream) {
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(mcStreamGetId(as_stream(stream), &id), "mcStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_context();
   mcGraph_t graph = nullptr;
   check(mcStreamEndCapture(as_stream(stream), &graph), "mcStreamEndCapture");
   graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(mcGraphGetNodes(graph, nullptr, &count), "mcGraphGetNodes");
+    std::vector<mcGraphNode_t> dependencies(count);
+    check(mcGraphGetNodes(graph, dependencies.data(), &count), "mcGraphGetNodes");
+    mcGraphNode_t marker = nullptr;
+    check(mcGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "mcGraphAddEventRecordNode");
+  }
   mcGraphExec_t exec = nullptr;
   check(mcGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "mcGraphInstantiate");
-  if (exec_ != nullptr) {
-    mcGraphExecDestroy(as_graph_exec(exec_));
-  }
+  if (exec_ != nullptr) mcGraphExecDestroy(as_graph_exec(exec_));
   exec_ = reinterpret_cast<void *>(exec);
   check(mcGraphDestroy(graph), "mcGraphDestroy");
   graph_ = nullptr;
@@ -248,6 +334,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(mcGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "mcGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {
@@ -333,6 +424,8 @@ std::string device_capabilities_json() {
   int index = 0;
   std::string arch;
   if (ensure_device(index, arch) != FLAGFFT_SUCCESS) throw std::runtime_error("cannot query current device");
+  mcDeviceProp_t props{};
+  check(mcGetDeviceProperties(&props, index), "device capabilities");
   // The MACA compiler target pins the warp size (64) and the runtime accepts
   // at most 1024 threads per block; the shared-memory limit is clamped to the
   // amount that mcModuleLaunchKernel actually accepts.
@@ -347,7 +440,7 @@ std::string device_capabilities_json() {
       {    "max_threads_per_block",                                                1024},
       {  "shared_memory_per_block", static_cast<int64_t>(max_dynamic_smem_bytes(index))},
       {"max_dynamic_shared_memory", static_cast<int64_t>(max_dynamic_smem_bytes(index))},
-      {     "multiprocessor_count",                                             nullptr}
+      {     "multiprocessor_count",                       props.multiProcessorCount}
   };
   return result.dump();
 }
