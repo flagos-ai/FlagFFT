@@ -573,6 +573,11 @@ std::string device_capabilities_json() {
   // 1..8 warps the planner emits; the shared-memory figures reuse the value
   // the planner already gates NPU leaf selection on.
   constexpr int64_t kMaxThreadsPerBlock = 65535;
+  int64_t vector_cores = 1;
+  if (aclrtGetDeviceInfo(index, ACL_DEV_ATTR_VECTOR_CORE_NUM, &vector_cores) != ACL_SUCCESS ||
+      vector_cores < 1) {
+    vector_cores = 1;
+  }
   nlohmann::json result = {
       {           "schema_version",                             1},
       {                   "source",             "backend_default"},
@@ -582,9 +587,11 @@ std::string device_capabilities_json() {
       {              "device_arch",                          arch},
       {                "warp_size",                             1},
       {    "max_threads_per_block",           kMaxThreadsPerBlock},
+      {       "supports_wave_gather",                         false},
+      {          "supports_tle_smem",                         false},
       {  "shared_memory_per_block", max_dynamic_smem_bytes(index)},
       {"max_dynamic_shared_memory", max_dynamic_smem_bytes(index)},
-      {     "multiprocessor_count",                       nullptr}
+      {     "multiprocessor_count",                  vector_cores}
   };
   return result.dump();
 }

@@ -2121,19 +2121,44 @@ class V2BluesteinNode final : public CompiledRawNode {
                   V2CompiledKernel finish)
       : length_(length),
         conv_length_(conv_length),
-        direction_(std::move(direction)),
         dtype_(std::move(dtype)),
         child_fwd_(std::move(child_fwd)),
         child_inv_(std::move(child_inv)),
         prepare_(std::move(prepare)),
         pointwise_(std::move(pointwise)),
-        finish_(std::move(finish)) {}
+        finish_(std::move(finish)), workspace_(true) {
+    // Publish the convolution spectrum at plan creation so first use on
+    // any stream follows the same ordered submission path.
+    std::vector<std::complex<double>> phase(conv_length_);
+    phase[0] = {1.0, 0.0};
+    const auto sign = direction == "inverse" ? -1 : 1;
+    for (int64_t k = 1; k < length_; ++k) {
+      const auto value = prime_phase((k * k) % (2 * length_), length_, sign);
+      phase[k] = phase[conv_length_ - k] = value;
+    }
+    prime_host_fft(phase);
+    std::optional<adaptor::Stream> init;
+    if (adaptor::supports_ordered_memory()) init.emplace();
+    const auto upload = [&]<typename Scalar>() {
+      std::vector<Scalar> interleaved;
+      interleaved.reserve(2 * phase.size());
+      for (auto value : phase) {
+        interleaved.push_back(static_cast<Scalar>(value.real()));
+        interleaved.push_back(static_cast<Scalar>(value.imag()));
+      }
+      return upload_table(interleaved, init ? &*init : nullptr);
+    };
+    b_fft_ = dtype_ == "complex128" ? upload.template operator()<double>() : upload.template operator()<float>();
+  }
+
+  ~V2BluesteinNode() override {
+    workspace_.retire([this](auto stream) { b_fft_.release_ordered(stream); });
+  }
 
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
-      ensure_b_fft(ctx);
       const int64_t elem_bytes = complex_bytes_for(dtype_);
       const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
       const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
@@ -2143,60 +2168,62 @@ class V2BluesteinNode final : public CompiledRawNode {
                     ceil_div(conv_length_, pointwise_.block_size),
                     ceil_div(length_, finish_.block_size)}), kBluesteinMaxBatchChunk));
       const std::size_t buf_bytes = static_cast<std::size_t>(chunk_max * conv_length_ * elem_bytes);
-      auto work = workspace_.acquire(ctx.stream, {buf_bytes});
-
-      for (int64_t offset = 0; offset < ctx.batch; offset += chunk_max) {
-        const int64_t chunk = std::min(chunk_max, ctx.batch - offset);
-        const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
-        const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
-        // 1. Prepare padded chirped sequence
-        {
-          std::vector<JitKernelArg> args = {
-              JitKernelArg::device(in_ptr),
-              JitKernelArg::device(work.buffers[0].get()),
-              JitKernelArg::i32(static_cast<int32_t>(chunk)),
-              JitKernelArg::i64(in_dist),
-              JitKernelArg::i64(conv_length_),
-          };
-          prepare_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, prepare_.block_size),
-                                  chunk, 1);
-        }
-        // 2. Forward FFT of length M
-        {
-          RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
-          auto res = child_fwd_->execute(work.buffers[0].get(), work.buffers[0].get(), sub);
-          if (res != FLAGFFT_SUCCESS) return res;
-        }
-        // 3. Pointwise multiply with B_fft
-        {
-          std::vector<JitKernelArg> args = {
-              JitKernelArg::device(work.buffers[0].get()),
-              JitKernelArg::device(b_fft_.get()),
-              JitKernelArg::device(work.buffers[0].get()),
-              JitKernelArg::i32(static_cast<int32_t>(chunk)),
-          };
-          pointwise_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, pointwise_.block_size),
+      flagfftResult result = FLAGFFT_SUCCESS;
+      workspace_.submit(ctx.stream, {buf_bytes}, [&](const auto &buffers) {
+        const auto scratch = buffers[0].get();
+        for (int64_t offset = 0; offset < ctx.batch; offset += chunk_max) {
+          const int64_t chunk = std::min(chunk_max, ctx.batch - offset);
+          const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
+          const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
+          // 1. Prepare padded chirped sequence
+          {
+            std::vector<JitKernelArg> args = {
+                JitKernelArg::device(in_ptr),
+                JitKernelArg::device(scratch),
+                JitKernelArg::i32(static_cast<int32_t>(chunk)),
+                JitKernelArg::i64(in_dist),
+                JitKernelArg::i64(conv_length_),
+            };
+            prepare_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, prepare_.block_size),
                                     chunk, 1);
+          }
+          // 2. Forward FFT of length M
+          {
+            RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
+            result = child_fwd_->execute(scratch, scratch, sub);
+            if (result != FLAGFFT_SUCCESS) return;
+          }
+          // 3. Pointwise multiply with B_fft
+          {
+            std::vector<JitKernelArg> args = {
+                JitKernelArg::device(scratch),
+                JitKernelArg::device(b_fft_.get()),
+                JitKernelArg::device(scratch),
+                JitKernelArg::i32(static_cast<int32_t>(chunk)),
+            };
+            pointwise_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, pointwise_.block_size),
+                                      chunk, 1);
+          }
+          // 4. Inverse FFT of length M
+          {
+            RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
+            result = child_inv_->execute(scratch, scratch, sub);
+            if (result != FLAGFFT_SUCCESS) return;
+          }
+          // 5. Finish (scale 1/M and multiply chirp)
+          {
+            std::vector<JitKernelArg> args = {
+                JitKernelArg::device(scratch),
+                JitKernelArg::device(out_ptr),
+                JitKernelArg::i32(static_cast<int32_t>(chunk)),
+                JitKernelArg::i64(conv_length_),
+                JitKernelArg::i64(out_dist),
+            };
+            finish_.kernel->launch(ctx.stream, args, ceil_div(length_, finish_.block_size), chunk, 1);
+          }
         }
-        // 4. Inverse FFT of length M
-        {
-          RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
-          auto res = child_inv_->execute(work.buffers[0].get(), work.buffers[0].get(), sub);
-          if (res != FLAGFFT_SUCCESS) return res;
-        }
-        // 5. Finish (scale 1/M and multiply chirp)
-        {
-          std::vector<JitKernelArg> args = {
-              JitKernelArg::device(work.buffers[0].get()),
-              JitKernelArg::device(out_ptr),
-              JitKernelArg::i32(static_cast<int32_t>(chunk)),
-              JitKernelArg::i64(conv_length_),
-              JitKernelArg::i64(out_dist),
-          };
-          finish_.kernel->launch(ctx.stream, args, ceil_div(length_, finish_.block_size), chunk, 1);
-        }
-      }
-      return FLAGFFT_SUCCESS;
+      });
+      return result;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] Bluestein execute failed: %s\n", e.what());
       return FLAGFFT_EXEC_FAILED;
@@ -2213,62 +2240,16 @@ class V2BluesteinNode final : public CompiledRawNode {
   }
 
  private:
-  void ensure_b_fft(const RawExecutionContext &ctx) const {
-    std::lock_guard<std::mutex> lock(b_mutex_);
-    if (b_ready_) return;
-    // b[0] = 1, b[k] = b[M - k] = W_{2N}^{-sign * k^2} for 1 <= k < N
-    const double neg_sign = direction_ == "inverse" ? -1.0 : 1.0;
-    if (dtype_ == "complex128") {
-      std::vector<double> host(static_cast<std::size_t>(2 * conv_length_), 0.0);
-      host[0] = 1.0;
-      for (int64_t k = 1; k < length_; ++k) {
-        const int64_t k2 = (k * k) % (2 * length_);
-        const double angle = neg_sign * kPi * static_cast<double>(k2) / static_cast<double>(length_);
-        const double cr = std::cos(angle);
-        const double ci = std::sin(angle);
-        host[static_cast<std::size_t>(2 * k)] = cr;
-        host[static_cast<std::size_t>(2 * k + 1)] = ci;
-        host[static_cast<std::size_t>(2 * (conv_length_ - k))] = cr;
-        host[static_cast<std::size_t>(2 * (conv_length_ - k) + 1)] = ci;
-      }
-      b_fft_ = DeviceAllocation::from_doubles(host);
-    } else {
-      std::vector<float> host(static_cast<std::size_t>(2 * conv_length_), 0.0f);
-      host[0] = 1.0f;
-      for (int64_t k = 1; k < length_; ++k) {
-        const int64_t k2 = (k * k) % (2 * length_);
-        const double angle = neg_sign * kPi * static_cast<double>(k2) / static_cast<double>(length_);
-        const float cr = static_cast<float>(std::cos(angle));
-        const float ci = static_cast<float>(std::sin(angle));
-        host[static_cast<std::size_t>(2 * k)] = cr;
-        host[static_cast<std::size_t>(2 * k + 1)] = ci;
-        host[static_cast<std::size_t>(2 * (conv_length_ - k))] = cr;
-        host[static_cast<std::size_t>(2 * (conv_length_ - k) + 1)] = ci;
-      }
-      b_fft_ = DeviceAllocation::from_floats(host);
-    }
-    RawExecutionContext sub {ctx.request, ctx.stream, 1, conv_length_, conv_length_};
-    if (child_fwd_->execute(b_fft_.get(), b_fft_.get(), sub) != FLAGFFT_SUCCESS) {
-      throw std::runtime_error("failed to precompute V2 Bluestein b_fft");
-    }
-    // Publish the reusable spectrum only after the producing stream is done.
-    adaptor::synchronize();
-    b_ready_ = true;
-  }
-
   int64_t length_;
   int64_t conv_length_;
-  std::string direction_;
   std::string dtype_;
   std::shared_ptr<CompiledRawNode> child_fwd_;
   std::shared_ptr<CompiledRawNode> child_inv_;
   V2CompiledKernel prepare_;
   V2CompiledKernel pointwise_;
   V2CompiledKernel finish_;
-  mutable std::mutex b_mutex_;
-  mutable bool b_ready_ = false;
-  mutable DeviceAllocation b_fft_;
-  StreamWorkspace<1> workspace_;
+  DeviceAllocation b_fft_;
+  mutable NodeWorkspace<1> workspace_;
 };
 
 class V2Real1DNode final : public CompiledRawNode {
@@ -2949,8 +2930,19 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
 
   // 5. Large primes / arbitrary lengths (> 128): Universal Bluestein convolution
   const int64_t conv_length = ceil_power_of_two(2 * length - 1);
-  auto child_fwd = compile_v2_1d_complex(conv_length, "forward", dtype, device_arch, batch_hint, mode);
-  auto child_inv = compile_v2_1d_complex(conv_length, "inverse", dtype, device_arch, batch_hint, mode);
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const auto compile_convolution_fft = [&](const char *dir) -> std::shared_ptr<CompiledRawNode> {
+    // A vector leaf's permutations and intermediate tensors amplify its
+    // local-memory footprint. Split the convolution into short FFT axes.
+    if (mode != V2Mode::Fallback && caps.value("warp_size", int64_t{32}) == 1) {
+      const auto split = fused_fourstep_split(conv_length, elem_bytes, batch_hint);
+      if (split.row != 0) return compile_fused_four_step(split, dir, dtype, device_arch, batch_hint);
+    }
+    return compile_v2_1d_complex(conv_length, dir, dtype, device_arch, batch_hint, mode);
+  };
+  auto child_fwd = compile_convolution_fft("forward");
+  auto child_inv = compile_convolution_fft("inverse");
   auto prep = compile_v2_kernel(
       {{"kind", "bluestein_prepare"},
        {"length", length},
@@ -4230,6 +4222,16 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
   if (mode == V2Mode::Slice3) {
     const int64_t budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (is_slice3_prime_eligible(desc)) {
+      const auto length = desc.n[0];
+      if (!real_fwd && !real_inv && length > kPrimeDirectLimit &&
+          2 * length - 1 <= kMaxPower2LeafLength &&
+          json::parse(adaptor::device_capabilities_json()).value("warp_size", int64_t{32}) == 1) {
+        // Keep the convolution edges contiguous for vector blocks. The
+        // fused axes require vector scatter into a partial, strided tile.
+        out.forward = compile_v2_1d_complex(length, "forward", dtype, desc.device_arch, desc.batch, mode);
+        out.inverse = compile_v2_1d_complex(length, "inverse", dtype, desc.device_arch, desc.batch, mode);
+        return out;
+      }
       const FourStepIO io = real_fwd ? FourStepIO::RealForward :
                             real_inv ? FourStepIO::RealInverse : FourStepIO::Complex;
       if (!real_inv) out.forward = compile_prime(desc, io, "forward", dtype, budget);

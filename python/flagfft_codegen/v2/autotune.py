@@ -16,12 +16,14 @@
 
 from __future__ import annotations
 
+from contextlib import redirect_stdout
 from dataclasses import asdict, fields
 import fcntl
 import hashlib
 import json
 import math
 import os
+import sys
 from pathlib import Path
 from typing import Any
 
@@ -69,7 +71,9 @@ def generator_digest() -> str:
 
 def compiler_version() -> str:
     try:
-        import triton
+        # Keep compiler diagnostics out of the codegen CLI's JSON output.
+        with redirect_stdout(sys.stderr):
+            import triton
     except ModuleNotFoundError as exc:
         if exc.name == "triton":
             return "host"

@@ -581,6 +581,11 @@ def validate_config(
     ):
         raise ValueError("tle_smem exchange requires a coop_smem leaf")
     if spec.kind == "leaf_c2c":
+        if not caps.is_simt and is_power_of_two(spec.length) and spec.length > 1:
+            if cfg.algorithm in ("dit_register", "ct2d_register"):
+                raise ValueError("power-of-two vector blocks require the DIF register layout")
+            if cfg.twiddle_mode in ("table", "table_recurrence") or cfg.fourstep_twiddle != "compute":
+                raise ValueError("power-of-two vector blocks require computed twiddles")
         if cfg.algorithm == "thread_local":
             if cfg.exchange != "thread_local" or cfg.twiddle_mode != "compute":
                 raise ValueError("thread_local requires thread_local exchange and compute twiddles")
@@ -721,7 +726,10 @@ def _validate_prime_config(
     choices = {("direct", "register_permute")} if direct else {
         ("dif_register", "register_permute"), ("coop_smem", "tle_smem")
     }
-    phase_modes = ("table", "compute") if direct and spec.dtype == "complex64" else ("table",)
+    if direct and spec.prime_io == "complex" and not caps.is_simt:
+        phase_modes = ("compute",)
+    else:
+        phase_modes = ("table", "compute") if direct and spec.dtype == "complex64" else ("table",)
     if (cfg.algorithm, cfg.exchange) not in choices or cfg.twiddle_mode not in phase_modes:
         raise ValueError("invalid Prime FFT engine or phase representation")
     if cfg.reverse_fourstep_axis != "none" or cfg.reorder_output_in_wave or cfg.wave_radix:
@@ -731,7 +739,12 @@ def _validate_prime_config(
     if direct:
         # Products are reduced across the input axis before any output is written.
         width = next_power_of_two(spec.length // 2 + 1)
-        register_bytes = cfg.batch_pack * width * width * spec.complex_bytes * 2
+        if not caps.is_simt and spec.prime_io == "complex":
+            if cfg.batch_pack != 1:
+                raise ValueError("vector direct DFT requires one transform per block")
+            register_bytes = 2 * next_power_of_two(spec.length) * spec.complex_bytes
+        else:
+            register_bytes = cfg.batch_pack * width * width * spec.complex_bytes * 2
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
     elif cfg.algorithm == "coop_smem":
         if not caps.supports_tle_smem or not caps.is_simt or cfg.smem_buffers not in (1, 2):
@@ -745,7 +758,9 @@ def _validate_prime_config(
         live_tiles = 2 if spec.kind in ("prime_leaf", "bluestein_pointwise_col") else 1
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
         register_bytes = (live_tiles + 1) * shared_bytes
-    if register_bytes > threads * caps.register_file_bytes_per_thread:
+    register_budget = (caps.max_shared_memory_bytes if direct and not caps.is_simt and spec.prime_io == "complex"
+                       else threads * caps.register_file_bytes_per_thread)
+    if register_bytes > register_budget:
         raise PrimeCapacityError("prime kernel exceeds the CTA register budget")
     if shared_bytes > caps.max_shared_memory_bytes:
         raise PrimeCapacityError("prime kernel exceeds the CTA shared-memory budget")
@@ -765,11 +780,12 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
     direct = spec.kind == "prime_direct"
     packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
-        direct and spec.batch_hint >= 4 * caps.multiprocessor_count
+        direct and caps.is_simt and spec.batch_hint >= 4 * caps.multiprocessor_count
     )
     computed_direct = (
-        direct and spec.dtype == "complex64" and spec.prime_io == "complex" and
-        caps.is_simt and caps.warp_size >= 2 * spec.prime_axis
+        direct and spec.prime_io == "complex" and (not caps.is_simt or (
+            spec.dtype == "complex64" and caps.warp_size >= 2 * spec.prime_axis
+        ))
     )
     parallel_table_direct = (
         direct and spec.dtype == "complex128" and spec.prime_io == "complex" and
@@ -983,6 +999,8 @@ def _select_fourstep_config(
     if spec.io_layout in FOURSTEP_ROW_LAYOUTS:
         if spec.dtype == "complex64" and caps.supports_fast_trig:
             twiddle = "fast_trig"
+        elif not caps.is_simt and is_power_of_two(spec.length):
+            twiddle = "compute"
         elif spec.n1 * spec.n2 * spec.complex_bytes <= 16 * 1024 * 1024:
             twiddle = "table"
         else:
@@ -1080,7 +1098,7 @@ def _select_packed_real_config(
                 cfg = replace(cfg, twiddle_mode="fast_trig")
     if cfg.algorithm == "wave_dif" and spec.real_boundary == "packed_r2c":
         cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)
-    if cfg.twiddle_mode == "recurrence":
+    if cfg.twiddle_mode == "recurrence" and caps.is_simt:
         cfg = replace(cfg, twiddle_mode="table")
     return cfg
 
@@ -1390,7 +1408,8 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         if is_power_of_two(spec.length) and 2 <= spec.length <= MAX_POWER2_LEAF_LENGTH:
             # Radix-4 DIF reduces twiddle operations and works cleanly for
             # larger transforms and FP64 where register pressure dominates.
-            use_dif = spec.length >= 256 or spec.dtype == "complex128"
+            # Vector blocks use the DIF layout and compute stage roots.
+            use_dif = not caps.is_simt or spec.length >= 256 or spec.dtype == "complex128"
             max_elems = register_bytes_per_wave // spec.complex_bytes
             batch_pack = _choose_batch_pack(
                 caps,
@@ -1412,7 +1431,9 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 algorithm="dif_register" if use_dif else "dit_register",
                 exchange="register_permute",
                 io_mode=io_mode,
-                twiddle_mode="recurrence" if use_dif and spec.dtype == "complex64" else "table",
+                twiddle_mode="recurrence" if use_dif and (
+                    not caps.is_simt or spec.dtype == "complex64"
+                ) else "table",
                 batch_pack=batch_pack,
                 block_size=spec.length,
                 num_warps=_clamp_warps(caps, wanted_warps),

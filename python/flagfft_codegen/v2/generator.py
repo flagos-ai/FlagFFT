@@ -286,10 +286,9 @@ class _LeafIO:
         idx = self.input_index(index)
         kwargs = dict(io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask)
         if cfg.io_layout == "fourstep_real_row" or cfg.real_boundary == "packed_r2c_direct":
-            shape = r if cfg.io_layout == "fourstep_real_row" or spec.input_axis else f"({mask})"
             lines.extend([
                 f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
-                f"    {i} = tl.zeros({shape}.shape, dtype={spec.real_dtype_str})",
+                f"    {i} = tl.zeros({r}.shape, dtype={spec.real_dtype_str})",
             ])
             return
         if cfg.real_boundary == "packed_r2c":
@@ -2221,6 +2220,8 @@ def generate_kernel(
             kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
         else:
             raise ValueError(f"unsupported leaf_c2c algorithm: {cfg.algorithm}")
+    elif spec.kind == "prime_direct" and not caps.is_simt and spec.prime_io == "complex":
+        kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
     elif spec.kind in PRIME_KERNELS:
         kernel_name, body, params, radices = emit_prime(
             spec, cfg, caps, _emit_dif_register_stages, _power2_radix4_factors,
