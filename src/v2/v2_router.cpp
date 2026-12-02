@@ -4180,7 +4180,7 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
   return n <= kPrimeDirectLimit && is_prime_length(n);
 }
 
-std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
+static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
   if (mode == V2Mode::Off) {
     return std::nullopt;
   }
@@ -4215,7 +4215,7 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
     if (desc.rank == 2) return compile_slice4_2d(desc, dtype, budget);
     if (desc.rank == 3) return compile_slice4_3d(desc, dtype, budget);
     if (desc.rank != 1) return std::nullopt;
-    auto inherited = try_compile_v2_plan(desc, V2Mode::Slice3);
+    auto inherited = compile_v2_plan(desc, V2Mode::Slice3);
     if (inherited) inherited->summary = out.summary;
     return inherited;
   }
@@ -4238,7 +4238,7 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
       if (!real_fwd) out.inverse = compile_prime(desc, io, "inverse", dtype, budget);
       return out;
     }
-    auto inherited = try_compile_v2_plan(desc, V2Mode::Slice2);
+    auto inherited = compile_v2_plan(desc, V2Mode::Slice2);
     if (inherited) inherited->summary = out.summary;
     return inherited;
   }
@@ -4380,6 +4380,14 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
   }
 
   return std::nullopt;
+}
+
+std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
+  if (mode != V2Mode::Off && desc.precision == FlagFFTPrecision::Float64 &&
+      !json::parse(adaptor::device_capabilities_json()).value("supports_fp64", true)) {
+    throw PlanRejected("device capability does not support FP64 V2 transforms");
+  }
+  return compile_v2_plan(desc, mode);
 }
 
 void clear_v2_kernel_cache() {

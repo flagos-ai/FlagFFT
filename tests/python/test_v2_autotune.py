@@ -114,6 +114,22 @@ def test_orthogonal_candidate_families():
             assert {1, 2} == {cfg.smem_buffers for cfg in prime if cfg.algorithm == "coop_smem"}
 
 
+@pytest.mark.parametrize("autotune_mode", ["off", "cache", "online"])
+def test_ix_fp64_capability_applies_before_autotuning(monkeypatch, tmp_path, autotune_mode):
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", autotune_mode)
+    caps = device("ix")
+    assert not caps.supports_fp64
+    with pytest.raises(ValueError, match="FP64"):
+        emit_v2_artifact(
+            spec=TransformSpec("leaf_c2c", 128, dtype="complex128"),
+            caps=caps,
+            mode="slice4",
+            out_dir=tmp_path,
+            prepare_autotune=True,
+        )
+    assert not list(tmp_path.iterdir())
+
+
 @pytest.fixture
 def tuned(monkeypatch):
     monkeypatch.setattr(autotune, "compiler_version", lambda: "1.0.test")

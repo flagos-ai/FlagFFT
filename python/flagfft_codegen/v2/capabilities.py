@@ -132,7 +132,8 @@ _DEFAULT_CAPABILITY_TABLE: dict[str, dict[str, Any]] = {
         "max_shared_memory_bytes": 65536,
         "register_file_bytes_per_thread": 256,
         "multiprocessor_count": 64,
-        "supports_fp64": True,
+        # The CoreX Triton path has no qualified FP64 arithmetic.
+        "supports_fp64": False,
         "supports_wave_gather": True,
         "supports_packed_u64_io": True,
         "supports_fast_trig": True,

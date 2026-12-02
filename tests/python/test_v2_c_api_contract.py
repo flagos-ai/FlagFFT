@@ -61,6 +61,9 @@ def test_basic_validation_precedes_route_selection(lib, monkeypatch, mode):
     plan(lib.flagfftPlan1d, (16, C2C, 0), INVALID_VALUE)
     plan(lib.flagfftPlan1d, (0, C2C, 1), INVALID_SIZE)
     plan(lib.flagfftPlan2d, (16, -1, C2C), INVALID_SIZE)
+    limit = (1 << (ct.sizeof(ct.c_int) * 8 - 1)) - 1
+    plan(lib.flagfftPlan2d, (limit, 0, C2C), INVALID_SIZE)
+    plan(lib.flagfftPlan2d, (limit, 2, C2C), NOT_SUPPORTED)
     for shape in [(0, 16, 16), (16, -1, 16), (16, 16, 0)]:
         plan(lib.flagfftPlan3d, (*shape, C2C), INVALID_SIZE)
     args = many_args((16, 16))
@@ -69,7 +72,7 @@ def test_basic_validation_precedes_route_selection(lib, monkeypatch, mode):
     plan(lib.flagfftPlanMany, many_args((16, -1)), INVALID_SIZE)
     for function, args in [
         (lib.flagfftPlan1d, (16, C2C, 1)),
-        (lib.flagfftPlan2d, (16, 16, C2C)),
+        (lib.flagfftPlan2d, (limit, 2, C2C)),
         (lib.flagfftPlan3d, (2000, 2000, 2000, C2C)),
         (lib.flagfftPlanMany, many_args((16, 16))),
     ]:
@@ -111,6 +114,7 @@ def test_strict_rejects_valid_unsupported_rank_and_layout(lib, monkeypatch):
     plan(lib.flagfftPlanMany, many_args((2, 2, 2, 2)), NOT_SUPPORTED)
     args = many_args((16, 16))
     plan(lib.flagfftPlanMany, (*args[:3], 2, 512, *args[5:]), NOT_SUPPORTED)
+    plan(lib.flagfftPlanMany, many_args((46341, 46341)), NOT_SUPPORTED)
 
 
 @pytest.mark.parametrize("mode", ["slice4", "off"])
@@ -133,6 +137,8 @@ def test_plan3d_matches_plan_many(lib, monkeypatch, mode, api):
     oversized = (2000, 2000, 2000)
     plan(lib.flagfftPlan3d, (*oversized, APIS[api]), NOT_SUPPORTED)
     plan(lib.flagfftPlanMany, many_args(oversized, api), NOT_SUPPORTED)
+    # The full-volume side still overflows when the other side is compact.
+    plan(lib.flagfftPlan2d, (46341, 46341, APIS[api]), NOT_SUPPORTED)
 
 
 def test_plan3d_rejects_product_larger_than_int64(lib):

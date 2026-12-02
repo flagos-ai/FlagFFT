@@ -13,13 +13,16 @@
 // limitations under the License.
 
 #include "adaptor/adaptor.h"
+#include "flagfft_npu.h"
 
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 
+#include <atomic>
 #include <bit>
 #include <chrono>
 #include <condition_variable>
+#include <cstdio>
 #include <cstdlib>
 #include <map>
 #include <memory>
@@ -85,19 +88,74 @@ namespace {
     return fallback;
   }
 
+  constexpr std::size_t kBudget = std::size_t{1} << 30;
+  constexpr std::size_t kReclaimThreshold = 3 * kBudget / 4;
+  constexpr std::size_t kMaxBlocks = 4096;
+  constexpr unsigned kMaxAttempts = 3;
+  using Clock = std::chrono::steady_clock;
+
+  void pool_error(aclrtContext context, const char *operation, aclError error,
+                  std::size_t bytes = 0) noexcept {
+    std::fprintf(stderr, "[flagfft] NPU ordered pool context=%p %s aclError=%d bytes=%zu\n",
+                 context, operation, static_cast<int>(error), bytes);
+  }
+
+  class OrderedBudget {
+   public:
+    bool reserve(std::size_t bytes) noexcept {
+      auto reserved = reserved_.load();
+      do {
+        if (bytes > kBudget - reserved) return false;
+      } while (!reserved_.compare_exchange_weak(reserved, reserved + bytes));
+
+      const auto total = reserved + bytes;
+      auto peak = peak_.load();
+      while (total > peak && !peak_.compare_exchange_weak(peak, total)) {}
+      if (total > peak && logging()) {
+        std::fprintf(stderr, "[flagfft] NPU ordered pool global_reserved=%zu peak=%zu limit=%zu\n",
+                     total, total, kBudget);
+      }
+      return true;
+    }
+
+    void release(std::size_t bytes) noexcept { reserved_.fetch_sub(bytes); }
+
+    void log_drain(aclrtContext context) const noexcept {
+      if (logging()) {
+        std::fprintf(stderr, "[flagfft] NPU ordered pool drained context=%p global_reserved=%zu peak=%zu\n",
+                     context, reserved_.load(), peak_.load());
+      }
+    }
+
+   private:
+    static bool logging() noexcept {
+      const char *value = std::getenv("FLAGFFT_NPU_ORDERED_POOL_LOG");
+      return value && value[0] == '1' && value[1] == '\0';
+    }
+
+    std::atomic<std::size_t> reserved_{0};
+    std::atomic<std::size_t> peak_{0};
+  };
+
   class OrderedPool {
    public:
+    enum class State { active, retired, ready, reclaim_only, quarantined };
+
     struct Block {
       OrderedPool &pool;
+      std::size_t bytes;
       void *ptr = nullptr;
       aclrtEvent event = nullptr;
-      bool retired = false;
+      State state = State::active;
+      unsigned failures = 0;
+      Clock::time_point retry_at{};
     };
 
-    explicit OrderedPool(aclrtContext context) : context_(context) {}
+    OrderedPool(aclrtContext context, OrderedBudget &budget) : context_(context), budget_(budget) {}
 
     aclrtStream retirement_stream() {
       std::lock_guard lock(mutex_);
+      if (closing_) throw std::logic_error("NPU ordered pool is closing");
       if (retirement_ == nullptr) check(aclrtCreateStream(&retirement_), "aclrtCreateStream(retirement)");
       return retirement_;
     }
@@ -106,99 +164,264 @@ namespace {
       if (bytes > kBudget) throw std::bad_alloc();
       const auto size = std::bit_ceil(bytes);
       std::unique_lock lock(mutex_);
-      // Prefer the smallest compatible retired block. The device wait is
-      // required even if the previous owner retired it on a different stream.
+      if (closing_) throw std::logic_error("NPU ordered pool is closing");
+
       auto fit = blocks_.lower_bound(size);
-      while (fit != blocks_.end() && !fit->second.retired) ++fit;
-      if (fit != blocks_.end() &&
-          (fit->first <= size * 2 || reserved_ + size > kBudget || blocks_.size() >= kMaxBlocks)) {
+      while (fit != blocks_.end() && fit->second.state != State::retired &&
+             (fit->second.state != State::ready || !fit->second.ptr)) ++fit;
+      const auto count = blocks_.size() + freeing_;
+      const bool prefer_reuse = fit != blocks_.end() &&
+          (fit->first <= size * 2 || count >= kMaxBlocks);
+      const bool reserved = !prefer_reuse && count < kMaxBlocks && budget_.reserve(size);
+      if (!reserved) {
+        if (fit == blocks_.end()) throw std::bad_alloc();
         auto &block = fit->second;
-        check(aclrtStreamWaitEvent(stream, block.event), "aclrtStreamWaitEvent(ordered reuse)");
-        block.retired = false;
+        if (block.state == State::retired) {
+          check(aclrtStreamWaitEvent(stream, block.event), "aclrtStreamWaitEvent(ordered reuse)");
+        }
+        block.state = State::active;
+        block.failures = 0;
+        block.retry_at = {};
         return block;
       }
 
-      if (reserved_ + size > kReclaimThreshold || blocks_.size() >= 3 * kMaxBlocks / 4) {
-        request_reclamation();
+      decltype(blocks_)::iterator entry;
+      try {
+        entry = blocks_.emplace(size, Block{*this, size});
+      } catch (...) {
+        budget_.release(size);
+        throw;
       }
-      if (reserved_ + size > kBudget || blocks_.size() >= kMaxBlocks) throw std::bad_alloc();
-
-      auto entry = blocks_.emplace(size, Block{*this});
-      auto &block = entry->second;
       reserved_ += size;
+      auto &block = entry->second;
       lock.unlock();
 
-      try {
-        // Extended events retain the recording generation for queued waits.
-        check(aclrtCreateEventExWithFlag(&block.event, ACL_EVENT_SYNC), "aclrtCreateEventExWithFlag(ordered)");
-        check(aclrtMalloc(&block.ptr, size, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(ordered)");
-      } catch (...) {
-        if (block.event) (void)aclrtDestroyEvent(block.event);
+      // Extended events retain the recording generation for queued waits.
+      auto result = aclrtCreateEventExWithFlag(&block.event, ACL_EVENT_SYNC);
+      const char *operation = "aclrtCreateEventExWithFlag(ordered)";
+      if (result == ACL_SUCCESS) {
+        operation = "aclrtMalloc(ordered)";
+        result = aclrtMalloc(&block.ptr, size, ACL_MEM_MALLOC_HUGE_FIRST);
+      }
+      if (result != ACL_SUCCESS) {
         lock.lock();
-        reserved_ -= size;
-        blocks_.erase(entry);
-        throw;
+        account_free(block);
+        const auto cleanup = block.event ? aclrtDestroyEvent(block.event) : ACL_SUCCESS;
+        if (cleanup == ACL_SUCCESS) block.event = nullptr;
+        if (block.ptr || block.event) {
+          block.state = State::quarantined;
+          pool_error(context_, "failed allocation quarantined", result, size);
+        } else {
+          blocks_.erase(entry);
+        }
+        check(result, operation);
       }
       return block;
     }
 
-    void release(Block &block, aclrtStream stream) {
-      check(aclrtRecordEvent(block.event, stream), "aclrtRecordEvent(ordered retirement)");
+    aclError release(Block &block, aclrtStream stream) {
+      const auto recorded = aclrtRecordEvent(block.event, stream);
+      auto result = recorded;
+      if (recorded != ACL_SUCCESS) {
+        pool_error(context_, "record failed, synchronizing retirement stream", recorded, block.bytes);
+        aclrtContext context = nullptr;
+        if (aclrtGetCurrentContext(&context) == ACL_SUCCESS && context == context_) {
+          result = aclrtSynchronizeStream(stream);
+        }
+      }
+
       std::lock_guard lock(mutex_);
-      block.retired = true;
-      if (reclaim_) wake_.notify_one();
+      if (result != ACL_SUCCESS) {
+        block.state = State::quarantined;
+        pool_error(context_, "retirement quarantined until context drain", result, block.bytes);
+      } else {
+        block.state = recorded == ACL_SUCCESS ? State::retired : State::ready;
+      }
+      if (reclaim_ || reserved_ >= kReclaimThreshold || blocks_.size() >= 3 * kMaxBlocks / 4) {
+        start_reclamation_locked();
+      }
+      return result;
+    }
+
+    void abandon(Block &block) noexcept {
+      std::lock_guard lock(mutex_);
+      block.state = State::quarantined;
+      pool_error(context_, "missing retirement marker, quarantined until context drain", ACL_SUCCESS, block.bytes);
+    }
+
+    void request_reclamation() noexcept {
+      std::lock_guard lock(mutex_);
+      start_reclamation_locked();
+    }
+
+    flagfftResult drain() noexcept {
+      std::lock_guard drain_lock(drain_mutex_);
+      {
+        std::lock_guard lock(mutex_);
+        for (const auto &[size, block] : blocks_) {
+          if (block.state == State::active) {
+            pool_error(context_, "drain blocked by live allocation", ACL_SUCCESS, size);
+            return FLAGFFT_INVALID_VALUE;
+          }
+        }
+        closing_ = true;
+      }
+      stop_worker();
+      if (blocks_.empty() && !retirement_) return FLAGFFT_SUCCESS;
+
+      auto result = aclrtSynchronizeDevice();
+      if (result != ACL_SUCCESS) {
+        pool_error(context_, "context drain synchronization failed", result);
+        return FLAGFFT_SETUP_FAILED;
+      }
+      // No active owners remain and the worker has stopped. Closing the pool
+      // blocks new allocations and retirement-stream lookups during cleanup.
+      for (auto it = blocks_.begin(); it != blocks_.end();) {
+        const auto status = free_block(it->second);
+        account_free(it->second);
+        if (status == ACL_SUCCESS) {
+          it = blocks_.erase(it);
+        } else {
+          result = status;
+          pool_error(context_, "context drain block cleanup failed", status, it->first);
+          ++it;
+        }
+      }
+      if (retirement_) {
+        const auto status = aclrtDestroyStream(retirement_);
+        if (status == ACL_SUCCESS) {
+          retirement_ = nullptr;
+        } else {
+          result = status;
+          pool_error(context_, "context drain stream destruction failed", status);
+        }
+      }
+      return result == ACL_SUCCESS ? FLAGFFT_SUCCESS : FLAGFFT_SETUP_FAILED;
+    }
+
+    void stop_worker() noexcept {
+      if (worker_.joinable()) {
+        worker_.request_stop();
+        worker_.join();
+      }
     }
 
    private:
-    static constexpr std::size_t kBudget = 1024 * 1024 * 1024;
-    static constexpr std::size_t kReclaimThreshold = 3 * kBudget / 4;
-    static constexpr std::size_t kMaxBlocks = 4096;
+    void uncharge(std::size_t bytes) noexcept {
+      reserved_ -= bytes;
+      budget_.release(bytes);
+    }
 
-    void request_reclamation() {
-      if (!worker_.joinable()) {
-        worker_ = std::jthread([this](std::stop_token stop) { reclaim_completed(stop); });
+    aclError free_block(Block &block) noexcept {
+      if (block.ptr) {
+        const auto result = aclrtFree(block.ptr);
+        if (result != ACL_SUCCESS) return result;
+        block.ptr = nullptr;
+        // The caller may free outside the pool lock. Account for the bytes
+        // after reacquiring it.
+      }
+      if (!block.event) return ACL_SUCCESS;
+      const auto result = aclrtDestroyEvent(block.event);
+      if (result == ACL_SUCCESS) block.event = nullptr;
+      return result;
+    }
+
+    void account_free(Block &block) noexcept {
+      if (!block.ptr && block.bytes) {
+        uncharge(block.bytes);
+        block.bytes = 0;
+      }
+    }
+
+    void start_reclamation_locked() noexcept {
+      if (closing_ || blocks_.empty()) return;
+      if (!running_) {
+        if (bind_failures_ >= kMaxAttempts || Clock::now() < bind_retry_at_) return;
+        if (worker_.joinable()) worker_.join();
+        try {
+          worker_ = std::jthread([this](std::stop_token stop) { reclaim_completed(stop); });
+          running_ = true;
+        } catch (const std::exception &e) {
+          std::fprintf(stderr, "[flagfft] NPU ordered pool worker startup: %s\n", e.what());
+          bind_retry_at_ = Clock::now() + std::chrono::milliseconds(100);
+          return;
+        }
       }
       reclaim_ = true;
       wake_.notify_one();
     }
 
+    void retry(Block &block, aclError result, const char *operation) noexcept {
+      ++block.failures;
+      if (block.failures >= kMaxAttempts) {
+        block.state = State::quarantined;
+        pool_error(context_, "reclamation retries exhausted, quarantined until context drain", result, block.bytes);
+      } else {
+        block.retry_at = Clock::now() + std::chrono::milliseconds(10 << block.failures);
+        pool_error(context_, operation, result, block.bytes);
+      }
+    }
+
     void reclaim_completed(std::stop_token stop) {
-      if (aclrtSetCurrentContext(context_) != ACL_SUCCESS) return;
+      const auto bound = aclrtSetCurrentContext(context_);
       std::unique_lock lock(mutex_);
+      if (bound != ACL_SUCCESS) {
+        ++bind_failures_;
+        bind_retry_at_ = Clock::now() + std::chrono::milliseconds(50 << bind_failures_);
+        pool_error(context_, "worker context binding failed", bound);
+        running_ = false;
+        return;
+      }
+      bind_failures_ = 0;
       while (wake_.wait(lock, stop, [this] { return reclaim_; }) && !stop.stop_requested()) {
         bool waiting = false;
         for (auto it = blocks_.begin(); it != blocks_.end() && !stop.stop_requested();) {
-          const auto &block = it->second;
-          if (!block.retired) {
+          auto &block = it->second;
+          if (block.state == State::active || block.state == State::quarantined) {
             ++it;
             continue;
           }
-          aclrtEventRecordedStatus status;
-          if (aclrtQueryEventStatus(block.event, &status) != ACL_SUCCESS ||
-              status != ACL_EVENT_RECORDED_STATUS_COMPLETE) {
+          if (Clock::now() < block.retry_at) {
             waiting = true;
             ++it;
             continue;
           }
+          if (block.state == State::retired) {
+            aclrtEventRecordedStatus status;
+            const auto result = aclrtQueryEventStatus(block.event, &status);
+            if (result != ACL_SUCCESS) {
+              retry(block, result, "event query failed");
+              waiting |= block.state != State::quarantined;
+              ++it;
+              continue;
+            }
+            if (status != ACL_EVENT_RECORDED_STATUS_COMPLETE) {
+              waiting = true;
+              ++it;
+              continue;
+            }
+            block.state = State::ready;
+            block.failures = 0;
+          }
 
-          // Keep the bytes charged until the worker finishes freeing them.
-          // Execution and retirement threads never call aclrtFree here.
           auto entry = blocks_.extract(it);
+          freeing_ = 1;
           lock.unlock();
-          const auto result = aclrtFree(entry.mapped().ptr);
-          if (result == ACL_SUCCESS) (void)aclrtDestroyEvent(entry.mapped().event);
+          const auto result = free_block(entry.mapped());
           lock.lock();
-          if (result == ACL_SUCCESS) {
-            reserved_ -= entry.key();
-          } else {
-            // Quarantine a failed free while retaining its budget charge.
-            entry.mapped().retired = false;
+          freeing_ = 0;
+          account_free(entry.mapped());
+          if (result != ACL_SUCCESS) {
+            // A failed free has ambiguous pointer state. Never hand it out.
+            entry.mapped().state = State::reclaim_only;
+            retry(entry.mapped(), result, "block cleanup failed");
+            waiting |= entry.mapped().state != State::quarantined;
             blocks_.insert(std::move(entry));
           }
           it = blocks_.begin();
         }
         if (waiting) {
-          wake_.wait_for(lock, std::chrono::milliseconds(10));
+          wake_.wait_for(lock, stop, std::chrono::milliseconds(10), [] { return false; });
         } else {
           reclaim_ = false;
         }
@@ -206,25 +429,90 @@ namespace {
     }
 
     aclrtContext context_;
+    OrderedBudget &budget_;
     std::mutex mutex_;
+    std::mutex drain_mutex_;
     std::condition_variable_any wake_;
     std::multimap<std::size_t, Block> blocks_;
     std::size_t reserved_ = 0;
+    std::size_t freeing_ = 0;
     aclrtStream retirement_ = nullptr;
+    bool closing_ = false;
     bool reclaim_ = false;
+    bool running_ = false;
+    unsigned bind_failures_ = 0;
+    Clock::time_point bind_retry_at_{};
     std::jthread worker_;
   };
 
-  OrderedPool &current_pool() {
+  class OrderedPools {
+   public:
+    ~OrderedPools() {
+      if (pools_.empty()) return;
+      aclrtContext previous = nullptr;
+      (void)aclrtGetCurrentContext(&previous);
+      for (const auto &[context, pool] : pools_) {
+        const auto result = aclrtSetCurrentContext(context);
+        if (result == ACL_SUCCESS) {
+          if (pool->drain() == FLAGFFT_SUCCESS) budget_.log_drain(context);
+        } else {
+          pool_error(context, "exit context binding failed", result);
+        }
+        pool->stop_worker();
+      }
+      if (previous) (void)aclrtSetCurrentContext(previous);
+    }
+
+    std::shared_ptr<OrderedPool> get(aclrtContext context) {
+      std::lock_guard lock(mutex_);
+      auto it = pools_.find(context);
+      if (it != pools_.end()) return it->second;
+      auto pool = std::make_shared<OrderedPool>(context, budget_);
+      pools_.emplace(context, pool);
+      return pool;
+    }
+
+    void request_reclamation() noexcept {
+      std::lock_guard lock(mutex_);
+      for (const auto &[context, pool] : pools_) pool->request_reclamation();
+    }
+
+    flagfftResult drain(aclrtContext context) noexcept {
+      std::shared_ptr<OrderedPool> pool;
+      {
+        std::lock_guard lock(mutex_);
+        auto it = pools_.find(context);
+        if (it == pools_.end()) return FLAGFFT_SUCCESS;
+        pool = it->second;
+      }
+      const auto result = pool->drain();
+      if (result == FLAGFFT_SUCCESS) {
+        std::lock_guard lock(mutex_);
+        auto it = pools_.find(context);
+        if (it != pools_.end() && it->second == pool) {
+          pools_.erase(it);
+          budget_.log_drain(context);
+        }
+      }
+      return result;
+    }
+
+   private:
+    OrderedBudget budget_;
+    std::mutex mutex_;
+    std::unordered_map<aclrtContext, std::shared_ptr<OrderedPool>> pools_;
+  };
+
+  OrderedPools &ordered_pools() {
+    static OrderedPools pools;
+    return pools;
+  }
+
+  std::shared_ptr<OrderedPool> current_pool() {
     ensure_current_device();
     aclrtContext context = nullptr;
     check(aclrtGetCurrentContext(&context), "aclrtGetCurrentContext(ordered memory)");
-    static std::mutex mutex;
-    static std::unordered_map<aclrtContext, std::unique_ptr<OrderedPool>> pools;
-    std::lock_guard lock(mutex);
-    auto &pool = pools[context];
-    if (!pool) pool = std::make_unique<OrderedPool>(context);
-    return *pool;
+    return ordered_pools().get(context);
   }
 
 }  // namespace
@@ -234,21 +522,33 @@ bool supports_ordered_memory() { return true; }
 void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
   if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
   if (bytes == 0) return;
-  auto &pool = current_pool();
-  auto &block = pool.allocate(bytes, current_stream(stream));
-  ordered_block_ = &block;
-  ptr_ = reinterpret_cast<DevicePtr>(block.ptr);
-  bytes_ = bytes;
+  auto pool = current_pool();
+  try {
+    auto &block = pool->allocate(bytes, current_stream(stream));
+    ordered_block_ = &block;
+    ptr_ = reinterpret_cast<DevicePtr>(block.ptr);
+    bytes_ = bytes;
+  } catch (const std::bad_alloc &) {
+    ordered_pools().request_reclamation();
+    throw;
+  }
 }
 
 void Memory::release_ordered(StreamHandle stream) {
   if (ptr_ == 0) return;
   if (!ordered_block_) throw std::logic_error("ordered release requires an ordered allocation");
   auto &block = *static_cast<OrderedPool::Block *>(ordered_block_);
-  block.pool.release(block, current_stream(stream));
+  aclError result;
+  try {
+    result = block.pool.release(block, current_stream(stream));
+  } catch (...) {
+    reset();
+    throw;
+  }
   ordered_block_ = nullptr;
   ptr_ = 0;
   bytes_ = 0;
+  check(result, "aclrtSynchronizeStream(ordered retirement fallback)");
 }
 
 void Memory::zero_ordered(StreamHandle stream) {
@@ -257,7 +557,7 @@ void Memory::zero_ordered(StreamHandle stream) {
 }
 
 StreamHandle retirement_stream() {
-  return reinterpret_cast<StreamHandle>(current_pool().retirement_stream());
+  return reinterpret_cast<StreamHandle>(current_pool()->retirement_stream());
 }
 
 CompletionEvent::CompletionEvent() {
@@ -321,9 +621,12 @@ void Memory::allocate(std::size_t bytes) {
 }
 
 void Memory::reset() {
-  // An ordered block without a retirement marker stays charged to the pool.
-  // A failed submission must never fall back to a synchronous free here.
-  if (ptr_ != 0 && !ordered_block_) (void)aclrtFree(data());
+  if (ordered_block_) {
+    auto &block = *static_cast<OrderedPool::Block *>(ordered_block_);
+    block.pool.abandon(block);
+  } else if (ptr_ != 0) {
+    (void)aclrtFree(data());
+  }
   ordered_block_ = nullptr;
   ptr_ = 0;
   bytes_ = 0;
@@ -611,3 +914,11 @@ std::string triton_target(const std::string &device_arch) {
 }
 
 }  // namespace flagfft::adaptor
+
+extern "C" flagfftResult flagfftNpuDrainOrderedMemory() {
+  aclrtContext context = nullptr;
+  if (aclrtGetCurrentContext(&context) != ACL_SUCCESS || context == nullptr) {
+    return FLAGFFT_INVALID_VALUE;
+  }
+  return flagfft::adaptor::ordered_pools().drain(context);
+}

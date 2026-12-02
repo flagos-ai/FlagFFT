@@ -14,6 +14,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <limits>
+#include <new>
 #include <string_view>
 
 #include "adaptor/adaptor.h"
@@ -614,48 +615,52 @@ extern "C" flagfftResult flagfftPlanMany(flagfftHandle *plan,
     }
   }
 
-  flagfft::FlagFFTPlanDesc desc;
-  desc.rank = rank;
-  desc.n = flagfft::copy_dims(n, rank);
-  desc.istride = istride;
-  desc.idist = idist;
-  desc.ostride = ostride;
-  desc.odist = odist;
-  desc.batch = batch;
-  desc.type = type;
+  try {
+    flagfft::FlagFFTPlanDesc desc;
+    desc.rank = rank;
+    desc.n = flagfft::copy_dims(n, rank);
+    desc.istride = istride;
+    desc.idist = idist;
+    desc.ostride = ostride;
+    desc.odist = odist;
+    desc.batch = batch;
+    desc.type = type;
 
-  flagfftResult type_result =
-      flagfft::type_metadata(type, desc.precision, desc.kind, desc.real_input, desc.real_output);
-  if (type_result != FLAGFFT_SUCCESS) {
-    return type_result;
-  }
+    flagfftResult type_result =
+        flagfft::type_metadata(type, desc.precision, desc.kind, desc.real_input, desc.real_output);
+    if (type_result != FLAGFFT_SUCCESS) {
+      return type_result;
+    }
 
-  if (inembed != nullptr) {
-    desc.inembed = flagfft::copy_dims(inembed, rank);
-  } else if ((type == FLAGFFT_C2R || type == FLAGFFT_Z2D) && rank == 1) {
-    desc.inembed = {desc.n[0] / 2 + 1};
-  } else if ((type == FLAGFFT_C2R || type == FLAGFFT_Z2D) && rank == 2) {
-    // 2D C2R/Z2D: input embed is (n0, n1/2+1)
-    desc.inembed = {desc.n[0], desc.n[1] / 2 + 1};
-  } else if ((type == FLAGFFT_C2R || type == FLAGFFT_Z2D) && rank == 3) {
-    // 3D C2R/Z2D: input embed is (n0, n1, n2/2+1)
-    desc.inembed = {desc.n[0], desc.n[1], desc.n[2] / 2 + 1};
-  } else {
-    desc.inembed = desc.n;
-  }
-  if (onembed != nullptr) {
-    desc.onembed = flagfft::copy_dims(onembed, rank);
-  } else if ((type == FLAGFFT_R2C || type == FLAGFFT_D2Z) && rank == 1) {
-    desc.onembed = {desc.n[0] / 2 + 1};
-  } else if ((type == FLAGFFT_R2C || type == FLAGFFT_D2Z) && rank == 2) {
-    // 2D R2C/D2Z: output embed is (n0, n1/2+1)
-    desc.onembed = {desc.n[0], desc.n[1] / 2 + 1};
-  } else if ((type == FLAGFFT_R2C || type == FLAGFFT_D2Z) && rank == 3) {
-    // 3D R2C/D2Z: output embed is (n0, n1, n2/2+1)
-    desc.onembed = {desc.n[0], desc.n[1], desc.n[2] / 2 + 1};
-  } else {
-    desc.onembed = desc.n;
-  }
+    if (inembed != nullptr) {
+      desc.inembed = flagfft::copy_dims(inembed, rank);
+    } else if ((type == FLAGFFT_C2R || type == FLAGFFT_Z2D) && rank == 1) {
+      desc.inembed = {desc.n[0] / 2 + 1};
+    } else if ((type == FLAGFFT_C2R || type == FLAGFFT_Z2D) && rank == 2) {
+      // 2D C2R/Z2D: input embed is (n0, n1/2+1)
+      desc.inembed = {desc.n[0], desc.n[1] / 2 + 1};
+    } else if ((type == FLAGFFT_C2R || type == FLAGFFT_Z2D) && rank == 3) {
+      // 3D C2R/Z2D: input embed is (n0, n1, n2/2+1)
+      desc.inembed = {desc.n[0], desc.n[1], desc.n[2] / 2 + 1};
+    } else {
+      desc.inembed = desc.n;
+    }
+    if (onembed != nullptr) {
+      desc.onembed = flagfft::copy_dims(onembed, rank);
+    } else if ((type == FLAGFFT_R2C || type == FLAGFFT_D2Z) && rank == 1) {
+      desc.onembed = {desc.n[0] / 2 + 1};
+    } else if ((type == FLAGFFT_R2C || type == FLAGFFT_D2Z) && rank == 2) {
+      // 2D R2C/D2Z: output embed is (n0, n1/2+1)
+      desc.onembed = {desc.n[0], desc.n[1] / 2 + 1};
+    } else if ((type == FLAGFFT_R2C || type == FLAGFFT_D2Z) && rank == 3) {
+      // 3D R2C/D2Z: output embed is (n0, n1, n2/2+1)
+      desc.onembed = {desc.n[0], desc.n[1], desc.n[2] / 2 + 1};
+    } else {
+      desc.onembed = desc.n;
+    }
 
-  return flagfft::build_plan(plan, std::move(desc));
+    return flagfft::build_plan(plan, std::move(desc));
+  } catch (const std::bad_alloc &) {
+    return FLAGFFT_ALLOC_FAILED;
+  }
 }

@@ -532,4 +532,3 @@ def test_prime_leaf_sizes_warps_for_populated_3d_grids_without_changing_1d():
     assert select_config(bw1000, spec_3d_fp32, mode="slice4").algorithm == "dif_register"
     bw_fp64 = select_config(bw1000, spec_3d_fp64, mode="slice4")
     assert bw_fp64.algorithm == "coop_smem" and bw_fp64.num_warps == 4
-
