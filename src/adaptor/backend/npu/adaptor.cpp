@@ -129,7 +129,8 @@ namespace {
       lock.unlock();
 
       try {
-        check(aclrtCreateEventWithFlag(&block.event, ACL_EVENT_SYNC), "aclrtCreateEventWithFlag(ordered)");
+        // Extended events retain the recording generation for queued waits.
+        check(aclrtCreateEventExWithFlag(&block.event, ACL_EVENT_SYNC), "aclrtCreateEventExWithFlag(ordered)");
         check(aclrtMalloc(&block.ptr, size, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(ordered)");
       } catch (...) {
         if (block.event) (void)aclrtDestroyEvent(block.event);
@@ -262,7 +263,7 @@ StreamHandle retirement_stream() {
 CompletionEvent::CompletionEvent() {
   ensure_current_device();
   aclrtEvent event = nullptr;
-  check(aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC), "aclrtCreateEventWithFlag(completion)");
+  check(aclrtCreateEventExWithFlag(&event, ACL_EVENT_SYNC), "aclrtCreateEventExWithFlag(completion)");
   event_ = event;
 }
 
