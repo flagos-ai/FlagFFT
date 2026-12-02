@@ -116,10 +116,12 @@ StreamHandle retirement_stream() {
   ensure_current_context();
   mcCtx_t context = nullptr;
   check(mcCtxGetCurrent(&context), "mcCtxGetCurrent(retirement)");
+  unsigned long long id = 0;
+  check(mcCtxGetId(context, &id), "mcCtxGetId(retirement)");
   static std::mutex mutex;
-  static std::unordered_map<mcCtx_t, mcStream_t> streams;
+  static std::unordered_map<unsigned long long, mcStream_t> streams;
   std::lock_guard lock(mutex);
-  auto [it, inserted] = streams.try_emplace(context, nullptr);
+  auto [it, inserted] = streams.try_emplace(id, nullptr);
   if (inserted || it->second == nullptr) {
     check(mcStreamCreateWithFlags(&it->second, mcStreamNonBlocking), "mcStreamCreateWithFlags(retirement)");
   }
@@ -129,7 +131,7 @@ StreamHandle retirement_stream() {
 CompletionEvent::CompletionEvent() {
   ensure_current_context();
   mcEvent_t event = nullptr;
-  check(mcEventCreateWithFlags(&event, mcEventDisableTiming), "mcEventCreate(completion)");
+  check(mcEventCreateWithFlags(&event, mcEventDisableTiming), "mcEventCreateWithFlags(completion)");
   event_ = reinterpret_cast<void *>(event);
 }
 

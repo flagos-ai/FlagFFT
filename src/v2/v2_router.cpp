@@ -612,6 +612,7 @@ class StreamWorkspace {
     for (std::size_t i = 0; i < Count; ++i) {
       if (slot->buffers[i].size() >= sizes[i]) continue;
       if constexpr (Ordered) {
+        slot->buffers[i].release_ordered(stream);
         slot->buffers[i].allocate_ordered(sizes[i], stream);
       } else {
         slot->buffers[i] = DeviceAllocation(sizes[i]);
@@ -631,6 +632,62 @@ class StreamWorkspace {
   std::size_t max_slots_;
   mutable std::mutex mutex_;
   mutable std::unordered_map<adaptor::StreamHandle, Slot> slots_;
+};
+
+// Shared tables and scratch in a standalone node stay live until every
+// execution stream reaches its completion marker.
+template <std::size_t Count>
+class NodeWorkspace {
+ public:
+  explicit NodeWorkspace(bool owns_buffers)
+      : retirement_(owns_buffers && adaptor::supports_ordered_memory()
+                        ? adaptor::retirement_stream() : nullptr) {}
+
+  template <typename Launch>
+  void submit(adaptor::StreamHandle stream, const std::array<std::size_t, Count> &sizes,
+              Launch &&launch) const {
+    if (!retirement_) {
+      if constexpr (Count == 0) {
+        launch(std::array<DeviceAllocation, 0>{});
+      } else {
+        auto work = synchronous_.acquire(stream, sizes);
+        launch(work.buffers);
+      }
+      return;
+    }
+    std::optional<std::uint64_t> stream_id;
+    if (stream) {
+      try {
+        stream_id = adaptor::CudaGraph::stream_id(stream);
+      } catch (const std::exception &) {
+        // A recycled handle without an identity needs the event dependency.
+      }
+    }
+    auto work = ordered_.acquire(stream, sizes, &stream_id);
+    try {
+      launch(work.buffers);
+    } catch (...) {
+      work.completion.record(stream);
+      throw;
+    }
+    work.completion.record(stream);
+  }
+
+  template <typename Release>
+  void retire(Release &&release) noexcept {
+    if (!retirement_) return;
+    try {
+      ordered_.retire(retirement_);
+      release(retirement_);
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] Node retirement failed: %s\n", e.what());
+    }
+  }
+
+ private:
+  adaptor::StreamHandle retirement_;
+  StreamWorkspace<Count, true> ordered_{2};
+  StreamWorkspace<Count> synchronous_;
 };
 
 constexpr int64_t kFusedFourStepWorkspaceBytes = 512 * 1024 * 1024;
@@ -742,7 +799,11 @@ class V2LeafNode final : public CompiledRawNode {
       : length_(length),
         dtype_(std::move(dtype)),
         compiled_(std::move(compiled)),
-        roots_(std::move(roots)) {}
+        roots_(std::move(roots)), workspace_(roots_.get() != 0) {}
+
+  ~V2LeafNode() override {
+    workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
+  }
 
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
@@ -755,21 +816,23 @@ class V2LeafNode final : public CompiledRawNode {
       const int64_t max_blocks = std::max<int64_t>(1, adaptor::max_launch_blocks());
       const int64_t batch_limit = std::max<int64_t>(1, pack * max_blocks);
 
-      for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit) {
-        const int64_t chunk = std::min(batch_limit, ctx.batch - offset);
-        const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
-        const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
-        std::vector<JitKernelArg> args;
-        args.push_back(JitKernelArg::device(in_ptr));
-        args.push_back(JitKernelArg::device(out_ptr));
-        if (compiled_.requires_root_table) {
-          args.push_back(JitKernelArg::device(roots_.get()));
+      workspace_.submit(ctx.stream, {}, [&](const auto &) {
+        for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit) {
+          const int64_t chunk = std::min(batch_limit, ctx.batch - offset);
+          const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
+          const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
+          std::vector<JitKernelArg> args;
+          args.push_back(JitKernelArg::device(in_ptr));
+          args.push_back(JitKernelArg::device(out_ptr));
+          if (compiled_.requires_root_table) {
+            args.push_back(JitKernelArg::device(roots_.get()));
+          }
+          args.push_back(JitKernelArg::i32(static_cast<int32_t>(chunk)));
+          args.push_back(JitKernelArg::i64(in_dist));
+          args.push_back(JitKernelArg::i64(out_dist));
+          compiled_.kernel->launch(ctx.stream, args, ceil_div(chunk, pack), 1, 1);
         }
-        args.push_back(JitKernelArg::i32(static_cast<int32_t>(chunk)));
-        args.push_back(JitKernelArg::i64(in_dist));
-        args.push_back(JitKernelArg::i64(out_dist));
-        compiled_.kernel->launch(ctx.stream, args, ceil_div(chunk, pack), 1, 1);
-      }
+      });
       return FLAGFFT_SUCCESS;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] Leaf execute failed: %s\n", e.what());
@@ -790,6 +853,7 @@ class V2LeafNode final : public CompiledRawNode {
   std::string dtype_;
   V2CompiledKernel compiled_;
   DeviceAllocation roots_;
+  NodeWorkspace<0> workspace_;
 };
 
 enum class FourStepIO { Complex, RealForward, RealInverse };
@@ -968,16 +1032,10 @@ class V2PrimeNode final : public CompiledRawNode {
               std::vector<V2CompiledKernel> stages, PrimeTables tables, bool external_scratch = false)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), rader_(rader), stages_(std::move(stages)), tables_(std::move(tables)),
-        retirement_(m == 0 || external_scratch ? nullptr : adaptor::retirement_stream()) {}
+        workspace_(m != 0 && !external_scratch) {}
 
   ~V2PrimeNode() override {
-    if (!retirement_) return;
-    try {
-      workspace_.retire(retirement_);
-      tables_.release(retirement_);
-    } catch (const std::exception &e) {
-      std::fprintf(stderr, "[flagfft-v2] Prime retirement failed: %s\n", e.what());
-    }
+    workspace_.retire([this](auto stream) { tables_.release(stream); });
   }
 
   std::string axis_description() const {
@@ -1036,21 +1094,15 @@ class V2PrimeNode final : public CompiledRawNode {
 
       const bool fused = stages_.size() == 1;
       const auto bytes = static_cast<std::size_t>(fused ? 0 : chunk_ * m_ * elem_bytes_);
-      auto work = workspace_.acquire(ctx.stream, {bytes});
-      const auto scratch = work.buffers[0].get();
-      flagfftResult result;
-      try {
+      flagfftResult result = FLAGFFT_SUCCESS;
+      workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
+        const auto scratch = buffers[0].get();
         result = execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
                                 [&](auto src, auto dst, const auto &sub) {
           launch_lines(sub.stream, src, scratch, dst, sub.batch, in_dist, out_dist);
           return FLAGFFT_SUCCESS;
         });
-      } catch (...) {
-        // Protect any stages enqueued before an error from premature release.
-        work.completion.record(ctx.stream);
-        throw;
-      }
-      work.completion.record(ctx.stream);
+      });
       return result;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] Prime execute failed: %s\n", e.what());
@@ -1103,8 +1155,7 @@ class V2PrimeNode final : public CompiledRawNode {
   bool rader_;
   std::vector<V2CompiledKernel> stages_;
   PrimeTables tables_;
-  adaptor::StreamHandle retirement_;
-  StreamWorkspace<1, true> workspace_;
+  NodeWorkspace<1> workspace_;
 };
 
 struct AxisPitch {
@@ -1234,11 +1285,16 @@ class V2FusedFourStepNode final : public CompiledRawNode {
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
         row_twiddles_(std::move(row_twiddles)), io_(io),
         boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)),
-        row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_) {
+        row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_),
+        workspace_(!external_scratch) {
     if (external_scratch) return;
     chunk_ = std::min({batch_, line_limit(),
                        workspace_budget(kFusedFourStepWorkspaceBytes) / bytes_per_batch()});
     if (chunk_ < 1) throw std::runtime_error("FourStep transform exceeds workspace or grid limit");
+  }
+
+  ~V2FusedFourStepNode() override {
+    workspace_.retire([this](auto stream) { release_tables(stream); });
   }
 
   void launch_axes(adaptor::StreamHandle stream, adaptor::DevicePtr input,
@@ -1272,6 +1328,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 
   void release_tables(adaptor::StreamHandle stream) {
     for (auto *table : {&row_roots_, &col_roots_, &row_twiddles_}) table->release_ordered(stream);
+    if (boundary_) boundary_->roots.release_ordered(stream);
   }
 
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
@@ -1296,25 +1353,26 @@ class V2FusedFourStepNode final : public CompiledRawNode {
       }
 
       const auto bytes = static_cast<std::size_t>(std::min(chunk_, ctx.batch) * scratch_length() * elem_bytes_);
-      auto work = workspace_.acquire(ctx.stream, {bytes, boundary_ ? bytes : 0});
-      const auto scratch = work.buffers[0].get();
-      const auto packed = work.buffers[1].get();
-      for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
-        const int64_t count = std::min(chunk_, ctx.batch - offset);
-        const auto src = input + offset * in_dist * in_bytes;
-        const auto dst = output + offset * out_dist * out_bytes;
-        if (boundary_ && real_output) {
-          launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, src, packed,
-                      pair_count(), in_dist, n, count);
-          launch_axes(ctx.stream, packed, scratch, dst, n, out_dist / 2, count);
-        } else if (boundary_) {
-          launch_axes(ctx.stream, src, scratch, packed, in_dist / 2, n, count);
-          launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, packed, dst,
-                      pair_count(), n, out_dist, count);
-        } else {
-          launch_axes(ctx.stream, src, scratch, dst, in_dist, out_dist, count);
+      workspace_.submit(ctx.stream, {bytes, boundary_ ? bytes : 0}, [&](const auto &buffers) {
+        const auto scratch = buffers[0].get();
+        const auto packed = buffers[1].get();
+        for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
+          const int64_t count = std::min(chunk_, ctx.batch - offset);
+          const auto src = input + offset * in_dist * in_bytes;
+          const auto dst = output + offset * out_dist * out_bytes;
+          if (boundary_ && real_output) {
+            launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, src, packed,
+                        pair_count(), in_dist, n, count);
+            launch_axes(ctx.stream, packed, scratch, dst, n, out_dist / 2, count);
+          } else if (boundary_) {
+            launch_axes(ctx.stream, src, scratch, packed, in_dist / 2, n, count);
+            launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, packed, dst,
+                        pair_count(), n, out_dist, count);
+          } else {
+            launch_axes(ctx.stream, src, scratch, dst, in_dist, out_dist, count);
+          }
         }
-      }
+      });
       return FLAGFFT_SUCCESS;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] FusedFourStep execute failed: %s\n", e.what());
@@ -1362,7 +1420,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   std::optional<V2CompiledKernel> aligned_edge_;
   int64_t row_count_;
   int64_t chunk_ = 0;
-  StreamWorkspace<2> workspace_;
+  NodeWorkspace<2> workspace_;
 };
 
 class V2PackedRealLeaf final : public CompiledRawNode {
@@ -1370,10 +1428,14 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   V2PackedRealLeaf(int64_t length, int64_t batch, int64_t scalar_bytes, bool inverse,
                    V2CompiledKernel compiled, DeviceAllocation roots)
       : length_(length), batch_(batch), scalar_bytes_(scalar_bytes), inverse_(inverse),
-        compiled_(std::move(compiled)), roots_(std::move(roots)) {
+        compiled_(std::move(compiled)), roots_(std::move(roots)), workspace_(roots_.get() != 0) {
     const int64_t pack = compiled_.kernel->batch_per_block;
     const int64_t max_batch = std::numeric_limits<int32_t>::max();
     chunk_ = std::min({batch_, max_batch, std::min(max_grid_blocks(), max_batch) * pack});
+  }
+
+  ~V2PackedRealLeaf() override {
+    workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
   }
 
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
@@ -1390,11 +1452,13 @@ class V2PackedRealLeaf final : public CompiledRawNode {
       }
       const int64_t in_bytes = scalar_bytes_ * (inverse_ ? 2 : 1);
       const int64_t out_bytes = scalar_bytes_ * (inverse_ ? 1 : 2);
-      for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
-        launch_leaf(compiled_, roots_, ctx.stream, input + offset * in_dist * in_bytes,
-                    output + offset * out_dist * out_bytes, std::min(chunk_, ctx.batch - offset),
-                    in_dist, out_dist);
-      }
+      workspace_.submit(ctx.stream, {}, [&](const auto &) {
+        for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
+          launch_leaf(compiled_, roots_, ctx.stream, input + offset * in_dist * in_bytes,
+                      output + offset * out_dist * out_bytes, std::min(chunk_, ctx.batch - offset),
+                      in_dist, out_dist);
+        }
+      });
       return FLAGFFT_SUCCESS;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] PackedReal execute failed: %s\n", e.what());
@@ -1420,6 +1484,7 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   bool inverse_;
   V2CompiledKernel compiled_;
   DeviceAllocation roots_;
+  NodeWorkspace<0> workspace_;
   int64_t chunk_;
 };
 

@@ -117,11 +117,14 @@ StreamHandle retirement_stream() {
   static std::mutex mutex;
   static std::unordered_map<CUcontext, CUstream> streams;
   std::lock_guard lock(mutex);
-  auto [it, inserted] = streams.try_emplace(context, nullptr);
-  if (inserted || it->second == nullptr) {
-    check(cuStreamCreate(&it->second, CU_STREAM_NON_BLOCKING), "cuStreamCreate(retirement)");
+  auto &stream = streams[context];
+  CUcontext owner = nullptr;
+  // CoreX has no context generation ID. Validate a cached stream before
+  // reusing it after a caller destroys and recreates a context.
+  if (stream == nullptr || cuStreamGetCtx(stream, &owner) != CUDA_SUCCESS || owner != context) {
+    check(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate(retirement)");
   }
-  return reinterpret_cast<StreamHandle>(it->second);
+  return reinterpret_cast<StreamHandle>(stream);
 }
 
 CompletionEvent::CompletionEvent() {
