@@ -17,13 +17,16 @@
 #include <musa.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
 
-bool supports_graph_replay() { return true; }
+// Destroying an executable waits for its in-flight launches.
+bool supports_graph_replay() { return false; }
 namespace {
 
   void check(MUresult result, const std::string &context) {
@@ -81,6 +84,75 @@ namespace {
   }
 
 }  // namespace
+
+bool supports_ordered_memory() {
+  const auto device = ensure_current_context();
+  int supported = 0;
+  return muDeviceGetAttribute(&supported, MU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, device) ==
+             MUSA_SUCCESS && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  if (bytes == 0) return;
+  ensure_current_context();
+  MUdeviceptr ptr = 0;
+  check(muMemAllocAsync(&ptr, bytes, as_stream(stream)), "muMemAllocAsync");
+  ptr_ = static_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(muMemFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "muMemFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  if (bytes_ == 0) return;
+  check(muMemsetD8Async(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "muMemsetD8Async");
+}
+
+StreamHandle retirement_stream() {
+  ensure_current_context();
+  MUcontext context = nullptr;
+  check(muCtxGetCurrent(&context), "muCtxGetCurrent(retirement)");
+
+  // Keep one queue per context so destroying a plan need only enqueue frees.
+  static std::mutex mutex;
+  static std::unordered_map<MUcontext, MUstream> streams;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = streams.find(context); it != streams.end()) {
+    return reinterpret_cast<StreamHandle>(it->second);
+  }
+  MUstream stream = nullptr;
+  check(muStreamCreate(&stream, MU_STREAM_NON_BLOCKING), "muStreamCreate(retirement)");
+  streams.emplace(context, stream);
+  return reinterpret_cast<StreamHandle>(stream);
+}
+
+CompletionEvent::CompletionEvent() {
+  ensure_current_context();
+  MUevent event = nullptr;
+  check(muEventCreate(&event, MU_EVENT_DISABLE_TIMING), "muEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) muEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(muEventRecord(as_event(event_), as_stream(stream)), "muEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(muStreamWaitEvent(as_stream(stream), as_event(event_), 0), "muStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -216,20 +288,46 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept { return false; }
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_context();
   check(muStreamBeginCapture(as_stream(stream), MU_STREAM_CAPTURE_MODE_RELAXED), "muStreamBeginCapture");
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(muStreamGetId(as_stream(stream), &id), "muStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_context();
   MUgraph graph = nullptr;
   check(muStreamEndCapture(as_stream(stream), &graph), "muStreamEndCapture");
+  graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(muGraphGetNodes(graph, nullptr, &count), "muGraphGetNodes");
+    std::vector<MUgraphNode> dependencies(count);
+    check(muGraphGetNodes(graph, dependencies.data(), &count), "muGraphGetNodes");
+    MUgraphNode marker = nullptr;
+    check(muGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "muGraphAddEventRecordNode");
+  }
   MUgraphExec exec = nullptr;
   check(muGraphInstantiate(&exec, graph, 0), "muGraphInstantiate");
+  exec_ = reinterpret_cast<void *>(exec);
   check(muGraphDestroy(graph), "muGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -238,6 +336,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(muGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "muGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {

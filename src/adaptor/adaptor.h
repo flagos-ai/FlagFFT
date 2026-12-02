@@ -56,6 +56,7 @@ class Memory {
  private:
   DevicePtr ptr_ = 0;
   std::size_t bytes_ = 0;
+  void *ordered_block_ = nullptr;
 };
 
 class Stream {

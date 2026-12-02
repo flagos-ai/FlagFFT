@@ -17,11 +17,19 @@
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 
+#include <bit>
+#include <chrono>
+#include <condition_variable>
 #include <cstdlib>
+#include <map>
+#include <memory>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <thread>
+#include <unordered_map>
+#include <utility>
 
 namespace flagfft::adaptor {
 
@@ -70,7 +78,208 @@ namespace {
     return static_cast<int>(device);
   }
 
+  aclrtStream current_stream(StreamHandle stream) {
+    if (stream != nullptr) return as_stream(stream);
+    aclrtStream fallback = nullptr;
+    check(aclrtCtxGetCurrentDefaultStream(&fallback), "aclrtCtxGetCurrentDefaultStream");
+    return fallback;
+  }
+
+  class OrderedPool {
+   public:
+    struct Block {
+      OrderedPool &pool;
+      void *ptr = nullptr;
+      aclrtEvent event = nullptr;
+      bool retired = false;
+    };
+
+    explicit OrderedPool(aclrtContext context) : context_(context) {}
+
+    aclrtStream retirement_stream() {
+      std::lock_guard lock(mutex_);
+      if (retirement_ == nullptr) check(aclrtCreateStream(&retirement_), "aclrtCreateStream(retirement)");
+      return retirement_;
+    }
+
+    Block &allocate(std::size_t bytes, aclrtStream stream) {
+      if (bytes > kBudget) throw std::bad_alloc();
+      const auto size = std::bit_ceil(bytes);
+      std::unique_lock lock(mutex_);
+      // Prefer the smallest compatible retired block. The device wait is
+      // required even if the previous owner retired it on a different stream.
+      auto fit = blocks_.lower_bound(size);
+      while (fit != blocks_.end() && !fit->second.retired) ++fit;
+      if (fit != blocks_.end() &&
+          (fit->first <= size * 2 || reserved_ + size > kBudget || blocks_.size() >= kMaxBlocks)) {
+        auto &block = fit->second;
+        check(aclrtStreamWaitEvent(stream, block.event), "aclrtStreamWaitEvent(ordered reuse)");
+        block.retired = false;
+        return block;
+      }
+
+      if (reserved_ + size > kReclaimThreshold || blocks_.size() >= 3 * kMaxBlocks / 4) {
+        request_reclamation();
+      }
+      if (reserved_ + size > kBudget || blocks_.size() >= kMaxBlocks) throw std::bad_alloc();
+
+      auto entry = blocks_.emplace(size, Block{*this});
+      auto &block = entry->second;
+      reserved_ += size;
+      lock.unlock();
+
+      try {
+        check(aclrtCreateEventWithFlag(&block.event, ACL_EVENT_SYNC), "aclrtCreateEventWithFlag(ordered)");
+        check(aclrtMalloc(&block.ptr, size, ACL_MEM_MALLOC_HUGE_FIRST), "aclrtMalloc(ordered)");
+      } catch (...) {
+        if (block.event) (void)aclrtDestroyEvent(block.event);
+        lock.lock();
+        reserved_ -= size;
+        blocks_.erase(entry);
+        throw;
+      }
+      return block;
+    }
+
+    void release(Block &block, aclrtStream stream) {
+      check(aclrtRecordEvent(block.event, stream), "aclrtRecordEvent(ordered retirement)");
+      std::lock_guard lock(mutex_);
+      block.retired = true;
+      if (reclaim_) wake_.notify_one();
+    }
+
+   private:
+    static constexpr std::size_t kBudget = 1024 * 1024 * 1024;
+    static constexpr std::size_t kReclaimThreshold = 3 * kBudget / 4;
+    static constexpr std::size_t kMaxBlocks = 4096;
+
+    void request_reclamation() {
+      if (!worker_.joinable()) {
+        worker_ = std::jthread([this](std::stop_token stop) { reclaim_completed(stop); });
+      }
+      reclaim_ = true;
+      wake_.notify_one();
+    }
+
+    void reclaim_completed(std::stop_token stop) {
+      if (aclrtSetCurrentContext(context_) != ACL_SUCCESS) return;
+      std::unique_lock lock(mutex_);
+      while (wake_.wait(lock, stop, [this] { return reclaim_; }) && !stop.stop_requested()) {
+        bool waiting = false;
+        for (auto it = blocks_.begin(); it != blocks_.end() && !stop.stop_requested();) {
+          const auto &block = it->second;
+          if (!block.retired) {
+            ++it;
+            continue;
+          }
+          aclrtEventRecordedStatus status;
+          if (aclrtQueryEventStatus(block.event, &status) != ACL_SUCCESS ||
+              status != ACL_EVENT_RECORDED_STATUS_COMPLETE) {
+            waiting = true;
+            ++it;
+            continue;
+          }
+
+          // Keep the bytes charged until the worker finishes freeing them.
+          // Execution and retirement threads never call aclrtFree here.
+          auto entry = blocks_.extract(it);
+          lock.unlock();
+          const auto result = aclrtFree(entry.mapped().ptr);
+          if (result == ACL_SUCCESS) (void)aclrtDestroyEvent(entry.mapped().event);
+          lock.lock();
+          if (result == ACL_SUCCESS) {
+            reserved_ -= entry.key();
+          } else {
+            // Quarantine a failed free while retaining its budget charge.
+            entry.mapped().retired = false;
+            blocks_.insert(std::move(entry));
+          }
+          it = blocks_.begin();
+        }
+        if (waiting) {
+          wake_.wait_for(lock, std::chrono::milliseconds(10));
+        } else {
+          reclaim_ = false;
+        }
+      }
+    }
+
+    aclrtContext context_;
+    std::mutex mutex_;
+    std::condition_variable_any wake_;
+    std::multimap<std::size_t, Block> blocks_;
+    std::size_t reserved_ = 0;
+    aclrtStream retirement_ = nullptr;
+    bool reclaim_ = false;
+    std::jthread worker_;
+  };
+
+  OrderedPool &current_pool() {
+    ensure_current_device();
+    aclrtContext context = nullptr;
+    check(aclrtGetCurrentContext(&context), "aclrtGetCurrentContext(ordered memory)");
+    static std::mutex mutex;
+    static std::unordered_map<aclrtContext, std::unique_ptr<OrderedPool>> pools;
+    std::lock_guard lock(mutex);
+    auto &pool = pools[context];
+    if (!pool) pool = std::make_unique<OrderedPool>(context);
+    return *pool;
+  }
+
 }  // namespace
+
+bool supports_ordered_memory() { return true; }
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  if (bytes == 0) return;
+  auto &pool = current_pool();
+  auto &block = pool.allocate(bytes, current_stream(stream));
+  ordered_block_ = &block;
+  ptr_ = reinterpret_cast<DevicePtr>(block.ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  if (!ordered_block_) throw std::logic_error("ordered release requires an ordered allocation");
+  auto &block = *static_cast<OrderedPool::Block *>(ordered_block_);
+  block.pool.release(block, current_stream(stream));
+  ordered_block_ = nullptr;
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  if (bytes_ == 0) return;
+  check(aclrtMemsetAsync(data(), bytes_, 0, bytes_, current_stream(stream)), "aclrtMemsetAsync");
+}
+
+StreamHandle retirement_stream() {
+  return reinterpret_cast<StreamHandle>(current_pool().retirement_stream());
+}
+
+CompletionEvent::CompletionEvent() {
+  ensure_current_device();
+  aclrtEvent event = nullptr;
+  check(aclrtCreateEventWithFlag(&event, ACL_EVENT_SYNC), "aclrtCreateEventWithFlag(completion)");
+  event_ = event;
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) (void)aclrtDestroyEvent(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(aclrtRecordEvent(as_event(event_), current_stream(stream)), "aclrtRecordEvent(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(aclrtStreamWaitEvent(current_stream(stream), as_event(event_)), "aclrtStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -80,7 +289,8 @@ Memory::~Memory() {
   reset();
 }
 
-Memory::Memory(Memory &&other) noexcept : ptr_(other.ptr_), bytes_(other.bytes_) {
+Memory::Memory(Memory &&other) noexcept
+    : ptr_(other.ptr_), bytes_(other.bytes_), ordered_block_(std::exchange(other.ordered_block_, nullptr)) {
   other.ptr_ = 0;
   other.bytes_ = 0;
 }
@@ -90,6 +300,7 @@ Memory &Memory::operator=(Memory &&other) noexcept {
     reset();
     ptr_ = other.ptr_;
     bytes_ = other.bytes_;
+    ordered_block_ = std::exchange(other.ordered_block_, nullptr);
     other.ptr_ = 0;
     other.bytes_ = 0;
   }
@@ -109,11 +320,12 @@ void Memory::allocate(std::size_t bytes) {
 }
 
 void Memory::reset() {
-  if (ptr_ != 0) {
-    aclrtFree(reinterpret_cast<void *>(ptr_));
-    ptr_ = 0;
-    bytes_ = 0;
-  }
+  // An ordered block without a retirement marker stays charged to the pool.
+  // A failed submission must never fall back to a synchronous free here.
+  if (ptr_ != 0 && !ordered_block_) (void)aclrtFree(data());
+  ordered_block_ = nullptr;
+  ptr_ = 0;
+  bytes_ = 0;
 }
 
 DevicePtr Memory::get() const noexcept {
@@ -217,6 +429,22 @@ CudaGraph::~CudaGraph() {
     }
   }
   if (exec_ != nullptr) aclmdlRIDestroy(reinterpret_cast<aclmdlRI>(exec_));
+}
+
+bool CudaGraph::can_probe_ordered_replay() noexcept { return false; }
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  int32_t id = 0;
+  check(aclrtStreamGetId(current_stream(stream), &id), "aclrtStreamGetId");
+  return static_cast<std::uint64_t>(id);
+}
+
+void CudaGraph::end_capture(StreamHandle, CompletionEvent &) {
+  throw std::runtime_error("graph completion nodes are unavailable");
+}
+
+void CudaGraph::launch(StreamHandle, CompletionEvent &) {
+  throw std::runtime_error("ordered graph replay is unavailable");
 }
 
 void CudaGraph::begin_capture(StreamHandle stream) {

@@ -17,9 +17,11 @@
 #include <hggc.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
 
@@ -76,6 +78,75 @@ namespace {
   }
 
 }  // namespace
+
+bool supports_ordered_memory() {
+  const auto device = ensure_current_context();
+  int supported = 0;
+  return hgDeviceGetAttribute(&supported, HG_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, device) ==
+             HGGC_SUCCESS && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  if (bytes == 0) return;
+  ensure_current_context();
+  HGdeviceptr ptr = 0;
+  check(hgMemAllocAsync(&ptr, bytes, as_stream(stream)), "hgMemAllocAsync");
+  ptr_ = static_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(hgMemFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "hgMemFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  if (bytes_ == 0) return;
+  check(hgMemsetD8Async(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "hgMemsetD8Async");
+}
+
+StreamHandle retirement_stream() {
+  ensure_current_context();
+  HGcontext context = nullptr;
+  check(hgCtxGetCurrent(&context), "hgCtxGetCurrent(retirement)");
+
+  // Keep one queue per context so destroying a plan need only enqueue frees.
+  static std::mutex mutex;
+  static std::unordered_map<HGcontext, HGstream> streams;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = streams.find(context); it != streams.end()) {
+    return reinterpret_cast<StreamHandle>(it->second);
+  }
+  HGstream stream = nullptr;
+  check(hgStreamCreate(&stream, HG_STREAM_NON_BLOCKING), "hgStreamCreate(retirement)");
+  streams.emplace(context, stream);
+  return reinterpret_cast<StreamHandle>(stream);
+}
+
+CompletionEvent::CompletionEvent() {
+  ensure_current_context();
+  HGevent event = nullptr;
+  check(hgEventCreate(&event, HG_EVENT_DISABLE_TIMING), "hgEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) hgEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(hgEventRecord(as_event(event_), as_stream(stream)), "hgEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(hgStreamWaitEvent(as_stream(stream), as_event(event_), 0), "hgStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -211,20 +282,46 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept { return true; }
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_context();
   check(hgStreamBeginCapture(as_stream(stream), HG_STREAM_CAPTURE_MODE_RELAXED), "hgStreamBeginCapture");
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(hgStreamGetId(as_stream(stream), &id), "hgStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_context();
   HGgraph graph = nullptr;
   check(hgStreamEndCapture(as_stream(stream), &graph), "hgStreamEndCapture");
+  graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(hgGraphGetNodes(graph, nullptr, &count), "hgGraphGetNodes");
+    std::vector<HGgraphNode> dependencies(count);
+    check(hgGraphGetNodes(graph, dependencies.data(), &count), "hgGraphGetNodes");
+    HGgraphNode marker = nullptr;
+    check(hgGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "hgGraphAddEventRecordNode");
+  }
   HGgraphExec exec = nullptr;
   check(hgGraphInstantiate(&exec, graph, 0), "hgGraphInstantiate");
+  exec_ = reinterpret_cast<void *>(exec);
   check(hgGraphDestroy(graph), "hgGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -233,6 +330,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(hgGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "hgGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {

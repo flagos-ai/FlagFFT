@@ -13,10 +13,11 @@
 # limitations under the License.
 
 if(BACKEND STREQUAL "NPU")
+    find_package(Threads REQUIRED)
     target_sources(flagfft PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/backend/npu/adaptor.cpp
     )
-    target_link_libraries(flagfft PRIVATE Ascend::ascendcl Ascend::runtime)
+    target_link_libraries(flagfft PRIVATE Ascend::ascendcl Ascend::runtime Threads::Threads)
 
 elseif(BACKEND STREQUAL "CUDA")
     find_package(CUDAToolkit REQUIRED)
@@ -75,8 +76,4 @@ elseif(BACKEND STREQUAL "HCU")
     target_link_libraries(flagfft PRIVATE hip::host)
 else()
     message(FATAL_ERROR "FlagFFT adaptor currently supports only BACKEND=CUDA, BACKEND=MUSA, BACKEND=PPU, BACKEND=IX, BACKEND=MACA, BACKEND=NPU, or BACKEND=HCU")
-endif()
-
-if(NOT BACKEND MATCHES "^(CUDA|HCU|MACA|IX)$")
-    target_sources(flagfft PRIVATE ${CMAKE_CURRENT_LIST_DIR}/ordered_memory_unavailable.cpp)
 endif()
