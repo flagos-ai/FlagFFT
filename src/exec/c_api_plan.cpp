@@ -83,7 +83,7 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
     const bool require_v2 = require != nullptr && std::string_view(require) == "1";
     const bool slice4 = v2_mode == v2::V2Mode::Slice4;
-    if (slice4 && require_v2 && desc.rank > 2) return FLAGFFT_NOT_SUPPORTED;
+    if (slice4 && require_v2 && desc.rank > 3) return FLAGFFT_NOT_SUPPORTED;
     const bool is_2d = is_supported_2d_desc(desc);
     const bool is_3d = is_supported_3d_desc(desc);
     const bool legacy_supported = is_supported_minimal_desc(desc) || is_2d || is_3d;
@@ -91,7 +91,7 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
         !(v2_mode == v2::V2Mode::Slice2 && v2::is_slice2_large_real_eligible(desc)) &&
         !(v2_mode == v2::V2Mode::Slice3 && (v2::is_slice2_large_real_eligible(desc) ||
                                             v2::is_slice3_prime_eligible(desc))) &&
-        !(slice4 && (desc.rank == 2 || v2::is_slice2_large_real_eligible(desc) ||
+        !(slice4 && (desc.rank == 2 || desc.rank == 3 || v2::is_slice2_large_real_eligible(desc) ||
                                       v2::is_slice3_prime_eligible(desc)))) {
       return FLAGFFT_NOT_SUPPORTED;
     }

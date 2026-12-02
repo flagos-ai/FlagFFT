@@ -233,18 +233,33 @@ RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct"]
 
 @dataclass(frozen=True)
 class AxisLayout:
-    """Logical FFT lines mapped onto a physical plane in endpoint elements."""
+    """Logical FFT lines mapped onto a physical plane or volume in endpoint elements."""
 
     lines: int
     row_pitch: int
     plane_pitch: int
     transposed: bool = False
+    inner_lines: int = 0
+    group_pitch: int = 0
 
     def __post_init__(self) -> None:
         if min(self.lines, self.row_pitch, self.plane_pitch) < 1:
             raise ValueError("axis pitches and line count must be positive")
+        if self.inner_lines < 0 or self.group_pitch < 0:
+            raise ValueError("axis group dimensions must be non-negative")
+        if self.inner_lines > 0:
+            if self.lines % self.inner_lines != 0 or self.group_pitch < 1:
+                raise ValueError("axis group pitch requires inner_lines dividing lines")
 
     def base(self, line: str) -> str:
+        if self.inner_lines > 0:
+            index = f"({line}).to(tl.int32)"
+            rem = f"({index} % {self.lines})"
+            outer = f"({index} // {self.lines}).to(tl.int64) * {self.plane_pitch}"
+            group = f"({rem} // {self.inner_lines}).to(tl.int64) * {self.group_pitch}"
+            inner = f"({rem} % {self.inner_lines})"
+            tail = inner if self.transposed else f"{inner}.to(tl.int64) * {self.row_pitch}"
+            return f"{outer} + {group} + {tail}"
         if not self.transposed and self.lines * self.row_pitch == self.plane_pitch:
             return f"({line}) * {self.row_pitch}"
         stride = 1 if self.transposed else self.row_pitch
@@ -1074,7 +1089,10 @@ def _select_plane_axis_config(
     if spec.io_layout != "contiguous":
         return cfg
     real_axis = _packed_scalar_axis(spec)
-    if real_axis and (real_axis.transposed or real_axis.row_pitch % 2 or real_axis.plane_pitch % 2):
+    if real_axis and (
+        real_axis.transposed or real_axis.row_pitch % 2 or real_axis.plane_pitch % 2
+        or (real_axis.inner_lines > 0 and real_axis.group_pitch % 2)
+    ):
         cfg = replace(cfg, io_mode="scalar")
     both_strided = src and dst and src.transposed and dst.transposed
     if spec.length == 1 or (both_strided and spec.real_boundary == "none" and
@@ -1124,7 +1142,8 @@ def _select_plane_axis_config(
 
     strided = (src and src.transposed) or (dst and dst.transposed)
     short_complex = spec.real_boundary == "none" and (
-        (spec.dtype == "complex64" and spec.length <= 2 * caps.warp_size)
+        (spec.dtype == "complex64" and spec.length <= 2 * caps.warp_size
+         and spec.batch_hint <= 16 * caps.multiprocessor_count)
         or (spec.length == caps.warp_size and spec.batch_hint <= 4 * caps.multiprocessor_count)
     )
     short_full_real = (

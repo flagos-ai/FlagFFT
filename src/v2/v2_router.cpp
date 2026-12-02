@@ -1112,10 +1112,17 @@ struct AxisPitch {
   int64_t row_pitch;
   int64_t plane_pitch;
   bool transposed;
+  int64_t inner_lines = 0;
+  int64_t group_pitch = 0;
 
   json spec() const {
-    return {{"lines", lines}, {"row_pitch", row_pitch}, {"plane_pitch", plane_pitch},
-            {"transposed", transposed}};
+    json out = {{"lines", lines}, {"row_pitch", row_pitch}, {"plane_pitch", plane_pitch},
+                {"transposed", transposed}};
+    if (inner_lines > 0) {
+      out["inner_lines"] = inner_lines;
+      out["group_pitch"] = group_pitch;
+    }
+    return out;
   }
 };
 
@@ -2640,11 +2647,13 @@ struct Slice4Storage {
     int64_t generation = 0;
   };
 
-  Slice4Storage() : retirement(adaptor::retirement_stream()) {}
+  explicit Slice4Storage(std::size_t slots = kSlots)
+      : retirement(adaptor::retirement_stream()), workspace(slots), max_slots(slots) {}
   ~Slice4Storage() {
     try {
       workspace.retire(retirement);
-      for (auto &slot : graphs) {
+      for (std::size_t i = 0; i < max_slots; ++i) {
+        auto &slot = graphs[i];
         if (slot.generation != 0) {
           launch_completion(waiter, retirement, slot.buffer.get() + bytes, slot.blocks, slot.generation);
         }
@@ -2652,13 +2661,14 @@ struct Slice4Storage {
       }
       for (auto &release : tables) release(retirement);
     } catch (const std::exception &error) {
-      std::fprintf(stderr, "[flagfft-v2] 2D retirement failed: %s\n", error.what());
+      std::fprintf(stderr, "[flagfft-v2] multi-D retirement failed: %s\n", error.what());
     }
   }
 
   GraphSlot *graph_slot(std::uint64_t stream) {
     std::lock_guard lock(graph_mutex);
-    for (auto &slot : graphs) {
+    for (std::size_t i = 0; i < max_slots; ++i) {
+      auto &slot = graphs[i];
       if (!slot.stream) slot.stream = stream;
       if (*slot.stream == stream) return &slot;
     }
@@ -2667,6 +2677,7 @@ struct Slice4Storage {
 
   adaptor::StreamHandle retirement;
   StreamWorkspace<1, true, Slice4Replay> workspace{kSlots};
+  std::size_t max_slots = kSlots;
   std::vector<std::function<void(adaptor::StreamHandle)>> tables;
   std::mutex graph_mutex;
   std::array<GraphSlot, kSlots> graphs;
@@ -2690,8 +2701,11 @@ struct Slice4Axis {
 Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
                               const std::string &direction, const std::string &dtype,
                               const FlagFFTPlanDesc &desc, Slice4Storage &storage,
-                              adaptor::Stream &init, bool signal, bool full_real_forward = false) {
-  const auto lines = PlaneSide::checked_product(endpoints.input.lines, desc.batch);
+                              adaptor::Stream &init, bool signal, bool full_real_forward = false,
+                              int64_t batch_lines_override = 0) {
+  const auto lines = batch_lines_override > 0
+      ? batch_lines_override
+      : PlaneSide::checked_product(endpoints.input.lines, desc.batch);
   const auto elem_bytes = complex_bytes_for(dtype);
   const auto dir = io == FourStepIO::RealInverse;
   const char *boundary = "none";
@@ -3105,6 +3119,542 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   return result;
 }
 
+AxisPitch volume_inner_axis(const VolumeSide &side, int64_t n0, int64_t n1) {
+  const auto lines = PlaneSide::checked_product(n0, n1);
+  if (side.slice_pitch == PlaneSide::checked_product(n1, side.row_pitch)) {
+    return {lines, side.row_pitch, side.batch_pitch, false};
+  }
+  return {lines, side.row_pitch, side.batch_pitch, false, n1, side.slice_pitch};
+}
+
+AxisPitch volume_outer_axis(const VolumeSide &side, int64_t n1, int64_t w2) {
+  const auto lines = PlaneSide::checked_product(n1, w2);
+  if (side.row_pitch == w2 && side.slice_pitch == lines) {
+    return {lines, side.slice_pitch, side.batch_pitch, true};
+  }
+  return {lines, side.slice_pitch, side.batch_pitch, true, w2, side.row_pitch};
+}
+
+VolumeLayout volume_layout(const FlagFFTPlanDesc &desc, const std::string &dtype) {
+  const auto n0 = desc.n[0], n1 = desc.n[1], n2 = desc.n[2];
+  const auto side = [&](const std::vector<int64_t> &embed, int64_t distance,
+                        int64_t width, bool real) -> VolumeSide {
+    if (embed.size() != 3 || embed[0] < n0 || embed[1] < n1 || embed[2] < width) {
+      throw std::invalid_argument("3D embed does not cover the logical extent");
+    }
+    const auto slice_pitch = PlaneSide::checked_product(embed[1], embed[2]);
+    const auto volume_pitch = PlaneSide::checked_product(embed[0], slice_pitch);
+    if (distance < volume_pitch) throw std::invalid_argument("3D batch pitch overlaps volumes");
+    VolumeSide layout {embed[2], slice_pitch, volume_pitch, distance,
+                       real ? real_bytes_for(dtype) : complex_bytes_for(dtype)};
+    layout.span_bytes(desc.batch);
+    return layout;
+  };
+  return {side(desc.inembed, desc.idist, desc.real_output ? n2 / 2 + 1 : n2, desc.real_input),
+          side(desc.onembed, desc.odist, desc.real_input ? n2 / 2 + 1 : n2, desc.real_output)};
+}
+
+enum class Slice4ThreeDimMode {
+  CyclicViaOutput,
+  CyclicTwoBuffers,
+  PlaneThenInPlace,
+  StridedMidInPlace,
+};
+
+struct Slice4ThreeDimPasses {
+  using Pass = std::pair<int64_t, Slice4Axis>;
+  VolumeLayout layout;
+  std::array<Pass, 3> passes;
+  Slice4ThreeDimMode mode;
+  int64_t num_buffers;
+  int64_t volume_bytes;
+  int64_t bytes_per_batch;
+  int64_t chunk;
+
+  Slice4ThreeDimPasses(VolumeLayout layout, Pass first, Pass second, Pass third,
+                       Slice4ThreeDimMode mode, int64_t num_buffers, int64_t volume_bytes,
+                       int64_t batch, int64_t budget, int64_t max_chunk)
+      : layout(layout), passes{std::move(first), std::move(second), std::move(third)},
+        mode(mode), num_buffers(num_buffers), volume_bytes(volume_bytes),
+        bytes_per_batch(PlaneSide::checked_product(num_buffers, volume_bytes)),
+        chunk(std::min({batch, kV2MaxGridYZ, max_chunk})) {
+    int64_t scratch = 0;
+    for (const auto &[lines, axis] : passes) {
+      scratch = std::max(scratch, PlaneSide::checked_product(lines, axis.scratch_per_line));
+      chunk = std::min(chunk, axis.line_limit / lines);
+    }
+    if (bytes_per_batch > budget || scratch > budget - bytes_per_batch) {
+      throw std::invalid_argument("3D volume and axis scratch exceed the per-stream budget");
+    }
+    bytes_per_batch += scratch;
+    chunk = std::min(chunk, budget / bytes_per_batch);
+    if (chunk < 1) throw std::invalid_argument("3D volume exceeds the workspace or grid budget");
+  }
+};
+
+void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::StreamHandle stream,
+                      adaptor::DevicePtr input, adaptor::DevicePtr intermediate,
+                      adaptor::DevicePtr output, adaptor::DevicePtr completion = 0) {
+  const auto buf_span = plan.volume_bytes * plan.chunk;
+  const auto buf_a = intermediate;
+  const auto buf_b = plan.num_buffers > 1 ? intermediate + buf_span : 0;
+  const auto scratch = intermediate + plan.num_buffers * buf_span;
+  const auto in_pitch = plan.layout.input.batch_bytes();
+  const auto out_pitch = plan.layout.output.batch_bytes();
+  const auto &[p0_lines, p0] = plan.passes[0];
+  const auto &[p1_lines, p1] = plan.passes[1];
+  const auto &[p2_lines, p2] = plan.passes[2];
+  for (int64_t offset = 0; offset < batch; offset += plan.chunk) {
+    const auto count = std::min(batch - offset, plan.chunk);
+    const auto src = input + offset * in_pitch;
+    const auto dst = output + offset * out_pitch;
+    switch (plan.mode) {
+      case Slice4ThreeDimMode::CyclicViaOutput:
+        p0.launch(stream, src, scratch, dst, p0_lines * count, 0);
+        p1.launch(stream, dst, scratch, buf_a, p1_lines * count, 0);
+        p2.launch(stream, buf_a, scratch, dst, p2_lines * count, completion);
+        break;
+      case Slice4ThreeDimMode::CyclicTwoBuffers:
+        p0.launch(stream, src, scratch, buf_a, p0_lines * count, 0);
+        p1.launch(stream, buf_a, scratch, buf_b, p1_lines * count, 0);
+        p2.launch(stream, buf_b, scratch, dst, p2_lines * count, completion);
+        break;
+      case Slice4ThreeDimMode::PlaneThenInPlace:
+        p0.launch(stream, src, scratch, buf_a, p0_lines * count, 0);
+        p1.launch(stream, buf_a, scratch, dst, p1_lines * count, 0);
+        p2.launch(stream, dst, scratch, dst, p2_lines * count, completion);
+        break;
+      case Slice4ThreeDimMode::StridedMidInPlace:
+        p0.launch(stream, src, scratch, buf_a, p0_lines * count, 0);
+        p1.launch(stream, buf_a, scratch, buf_a, p1_lines * count, 0);
+        p2.launch(stream, buf_a, scratch, dst, p2_lines * count, completion);
+        break;
+    }
+  }
+}
+
+class Slice4ThreeDimNode final : public CompiledRawNode {
+ public:
+  Slice4ThreeDimNode(Slice4ThreeDimPasses passes, std::optional<Slice4ThreeDimPasses> inplace,
+                     int64_t batch, std::shared_ptr<Slice4Storage> storage)
+      : storage_(std::move(storage)), passes_(std::move(passes)), inplace_(std::move(inplace)),
+        batch_(batch) {
+    for (const auto *plan : {&passes_, inplace_ ? &*inplace_ : &passes_}) {
+      storage_->bytes = std::max(storage_->bytes, plan->bytes_per_batch * plan->chunk);
+    }
+  }
+
+  flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
+                        const RawExecutionContext &ctx) const override {
+    try {
+      const bool aliased = input == output;
+      if (aliased && passes_.mode == Slice4ThreeDimMode::CyclicViaOutput && !inplace_) {
+        return FLAGFFT_NOT_SUPPORTED;
+      }
+      const auto &plan = aliased && inplace_ ? *inplace_ : passes_;
+      if (!plan.layout.accepts(input, output, batch_)) return FLAGFFT_NOT_SUPPORTED;
+      const auto launch = [&](adaptor::DevicePtr intermediate) {
+        launch_slice4_3d(plan, batch_, ctx.stream, input, intermediate, output);
+      };
+      const auto replayable = ctx.stream && !aliased && batch_ == plan.chunk;
+      const Slice4Replay::Key key{this, input, output};
+      const auto blocks = plan.passes[2].second.completion_blocks;
+      std::optional<std::uint64_t> stream_id;
+      if (ctx.stream) {
+        try {
+          stream_id = adaptor::CudaGraph::stream_id(ctx.stream);
+        } catch (const std::exception &) {
+        }
+      }
+      if (replayable && stream_id && blocks != 0 && storage_->submission == Slice4Submission::CounterGraph) {
+        if (auto *slot = storage_->graph_slot(*stream_id)) {
+          std::lock_guard lock(slot->mutex);
+          const auto graph_buffer = slot->buffer.get();
+          const auto capture = [&] {
+            launch_slice4_3d(plan, batch_, ctx.stream, input, graph_buffer, output,
+                             graph_buffer + storage_->bytes);
+          };
+          if (slot->generation < std::numeric_limits<int64_t>::max() &&
+              slot->replay.try_replay(key, ctx.stream, nullptr, capture)) {
+            slot->blocks = blocks;
+            ++slot->generation;
+            return FLAGFFT_SUCCESS;
+          }
+        }
+      }
+      auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)},
+                                               &stream_id);
+      const auto intermediate = lease.buffers[0].get();
+      const auto launch_direct = [&] { launch(intermediate); };
+      try {
+        if (replayable && storage_->submission == Slice4Submission::EventGraph &&
+            lease.state.try_replay(key, ctx.stream, &lease.completion, launch_direct)) {
+          return FLAGFFT_SUCCESS;
+        }
+        launch_direct();
+      } catch (...) {
+        lease.completion.record(ctx.stream);
+        throw;
+      }
+      lease.completion.record(ctx.stream);
+      return FLAGFFT_SUCCESS;
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] 3D execute failed: %s\n", e.what());
+      return FLAGFFT_EXEC_FAILED;
+    }
+  }
+
+  const Slice4ThreeDimPasses &passes() const { return passes_; }
+
+  std::string describe() const override {
+    std::ostringstream out;
+    const auto &[p0_lines, p0] = passes_.passes[0];
+    const auto &[p1_lines, p1] = passes_.passes[1];
+    const auto &[p2_lines, p2] = passes_.passes[2];
+    const auto launches = p0.launches + p1.launches + p2.launches;
+    out << "V2ThreeDim(first=" << p0.description << ", first_lines=" << p0_lines
+        << ", second=" << p1.description << ", second_lines=" << p1_lines
+        << ", third=" << p2.description << ", third_lines=" << p2_lines
+        << ", batch_chunk=" << passes_.chunk << ", workspace_bytes=" << storage_->bytes
+        << ", workspace_slots=" << storage_->max_slots
+        << ", workspace_buffers=" << passes_.num_buffers
+        << ", launches_per_chunk=" << launches << ", launches=" << launches * ceil_div(batch_, passes_.chunk)
+        << ", input_row_pitch=" << passes_.layout.input.row_pitch
+        << ", output_row_pitch=" << passes_.layout.output.row_pitch
+        << ", input_batch_pitch=" << passes_.layout.input.batch_pitch
+        << ", output_batch_pitch=" << passes_.layout.output.batch_pitch
+        << ", replay_available=" << (storage_->submission != Slice4Submission::Direct)
+        << ", graph_workspace_bytes="
+        << (storage_->submission == Slice4Submission::CounterGraph
+            ? static_cast<int64_t>(storage_->max_slots) *
+                  (storage_->bytes + storage_->counter_blocks * static_cast<int64_t>(sizeof(uint64_t)))
+            : 0);
+    if (inplace_) {
+      out << ", inplace_input_row_pitch=" << inplace_->layout.input.row_pitch
+          << ", inplace_output_row_pitch=" << inplace_->layout.output.row_pitch;
+    }
+    out << ")";
+    return out.str();
+  }
+
+ private:
+  std::shared_ptr<Slice4Storage> storage_;
+  Slice4ThreeDimPasses passes_;
+  std::optional<Slice4ThreeDimPasses> inplace_;
+  int64_t batch_;
+};
+
+Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, int64_t batch,
+                                             int64_t budget, adaptor::Stream &init,
+                                             const V2CompiledKernel &waiter) {
+  const auto input_bytes = plan.layout.input.span_bytes(batch);
+  const auto output_bytes = plan.layout.output.span_bytes(batch);
+  const auto workspace_bytes = plan.bytes_per_batch * plan.chunk;
+  const auto blocks = plan.passes[2].second.completion_blocks;
+  const auto counter_bytes = blocks * static_cast<int64_t>(sizeof(uint64_t));
+  if (batch != plan.chunk || workspace_bytes > budget || input_bytes > budget - workspace_bytes ||
+      output_bytes > budget - workspace_bytes - input_bytes ||
+      counter_bytes > budget - workspace_bytes - input_bytes - output_bytes) {
+    return Slice4Submission::Direct;
+  }
+
+  Slice4Submission selection = Slice4Submission::Direct;
+  DeviceAllocation input, output, intermediate, counter;
+  try {
+    input.allocate_ordered(input_bytes, init.get());
+    input.zero_ordered(init.get());
+    output.allocate_ordered(output_bytes, init.get());
+    intermediate.allocate_ordered(workspace_bytes, init.get());
+    const auto launch_triple = [&](adaptor::DevicePtr completion = 0) {
+      launch_slice4_3d(plan, batch, init.get(), input.get(), intermediate.get(), output.get(), completion);
+    };
+    if (blocks != 0 && waiter.kernel) {
+      counter.allocate_ordered(counter_bytes, init.get());
+      launch_completion(waiter, init.get(), counter.get(), blocks, 0);
+    }
+    adaptor::CompletionEvent completion;
+    const auto direct = [&] {
+      launch_triple();
+      completion.record(init.get());
+    };
+    const auto median = [&](const auto &submit) {
+      submit();
+      init.sync();
+      adaptor::EventTimer timer;
+      std::array<float, 11> times;
+      for (auto &sample : times) {
+        timer.start(init.get());
+        submit();
+        timer.stop(init.get());
+        sample = timer.elapsed_ms();
+      }
+      std::sort(times.begin(), times.end());
+      return times[times.size() / 2];
+    };
+    const auto graph_time = [&](Slice4Submission mode) {
+      adaptor::CudaGraph graph;
+      graph.begin_capture(init.get());
+      try {
+        launch_triple(mode == Slice4Submission::CounterGraph ? counter.get() : 0);
+      } catch (...) {
+        try {
+          graph.end_capture(init.get());
+        } catch (const std::exception &) {
+        }
+        throw;
+      }
+      if (mode == Slice4Submission::EventGraph) {
+        graph.end_capture(init.get(), completion);
+        return median([&] { graph.launch(init.get(), completion); });
+      }
+      graph.end_capture(init.get());
+      (void)adaptor::CudaGraph::stream_id(init.get());
+      return median([&] { graph.launch(init.get()); });
+    };
+    auto threshold = 0.95f * median(direct);
+    for (auto mode : {Slice4Submission::EventGraph, Slice4Submission::CounterGraph}) {
+      if (mode == Slice4Submission::CounterGraph && counter.size() == 0) continue;
+      try {
+        const auto measured = graph_time(mode);
+        if (measured < threshold) {
+          threshold = measured;
+          selection = mode;
+        }
+      } catch (const std::exception &) {
+      }
+    }
+  } catch (const std::exception &) {
+    selection = Slice4Submission::Direct;
+  }
+  init.sync();
+  for (auto *buffer : {&input, &output, &intermediate, &counter}) buffer->release_ordered(init.get());
+  return selection;
+}
+
+V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string &dtype,
+                                 int64_t budget) {
+  if (!adaptor::supports_ordered_memory()) {
+    throw std::invalid_argument("3D execution requires stream-ordered memory");
+  }
+  const auto layout = volume_layout(desc, dtype);
+  const auto n0 = desc.n[0], n1 = desc.n[1], n2 = desc.n[2];
+  const bool real = desc.real_input || desc.real_output;
+  const auto w2 = real ? n2 / 2 + 1 : n2;
+  const auto plane_12 = PlaneSide::checked_product(n1, w2);
+  const auto plane_01 = PlaneSide::checked_product(n0, n1);
+  const auto plane_20 = PlaneSide::checked_product(w2, n0);
+  const auto vol = PlaneSide::checked_product(n0, plane_12);
+  const auto vol_bytes = PlaneSide::checked_product(vol, complex_bytes_for(dtype));
+  if (vol_bytes > budget) {
+    throw std::invalid_argument("3D intermediate volume exceeds the per-stream budget");
+  }
+  const char *replay_setting = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
+  if (replay_setting && std::string_view(replay_setting) != "0" && std::string_view(replay_setting) != "1") {
+    throw std::invalid_argument("FLAGFFT_V2_OPT_GRAPH_REPLAY must be 0 or 1");
+  }
+  const auto two_vol = vol_bytes <= budget / 2 ? 2 * vol_bytes : std::numeric_limits<int64_t>::max();
+  const bool compact_out = !desc.real_output && layout.output.row_pitch == w2 &&
+                           layout.output.slice_pitch == plane_12;
+  const bool need_single_slot = desc.real_output
+      ? (two_vol <= budget && two_vol > budget / 2) || (vol_bytes > budget / 2)
+      : (compact_out ? vol_bytes > budget / 2
+                     : (two_vol <= budget && two_vol > budget / 2) || (vol_bytes > budget / 2));
+  const std::size_t slots = need_single_slot ? 1 : Slice4Storage::kSlots;
+  const int64_t slot_budget = budget / static_cast<int64_t>(slots);
+
+  adaptor::Stream init;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
+                              caps.value("multiprocessor_count", int64_t{1});
+  const bool probe_graph = replay_setting ? std::string_view(replay_setting) == "1" :
+      desc.batch <= dispatch_bound / vol;
+  const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
+  auto storage = std::make_shared<Slice4Storage>(slots);
+
+  const auto build_passes = [&](const VolumeLayout &sides, bool inverse, bool for_inplace) {
+    const std::string direction = inverse ? "inverse" : "forward";
+    const auto &in = sides.input;
+    const auto &out = sides.output;
+    if (desc.real_output) {
+      if (two_vol <= slot_budget) {
+        // Reverse cyclic rotation: (n0,n1,w2) -> (n1,w2,n0) -> (w2,n0,n1) -> (n0,n1,n2) real.
+        AxisPitch buf_a_w {plane_12, n0, vol, false};
+        AxisPitch buf_a_r {plane_20, plane_20, vol, true};
+        AxisPitch buf_b_w {plane_20, n1, vol, false};
+        AxisPitch buf_b_r {plane_01, plane_01, vol, true};
+        auto p0 = compile_slice4_axis(
+            n0, AxisEndpoints{volume_outer_axis(in, n1, w2), buf_a_w},
+            FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
+        auto p1 = compile_slice4_axis(
+            n1, AxisEndpoints{buf_a_r, buf_b_w},
+            FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
+        auto p2 = compile_slice4_axis(
+            n2, AxisEndpoints{buf_b_r, volume_inner_axis(out, n0, n1)},
+            FourStepIO::RealInverse, direction, dtype, desc, *storage, init, signal && !for_inplace);
+        return Slice4ThreeDimPasses(sides, {plane_12, std::move(p0)}, {plane_20, std::move(p1)},
+                                    {plane_01, std::move(p2)}, Slice4ThreeDimMode::CyclicTwoBuffers,
+                                    2, vol_bytes, desc.batch, slot_budget, desc.batch);
+      }
+      if (!(n1 == 1 || has_single_cta_leaf(n1))) {
+        throw std::invalid_argument("3D real inverse exceeds the per-stream workspace budget");
+      }
+      // 1-buffer fallback when 2 volumes exceed budget: strided d0 -> in-place Leaf d1 -> contiguous d2.
+      AxisPitch buf_d0 {plane_12, plane_12, vol, true};
+      AxisPitch buf_d1 {w2, w2, plane_12, true};
+      AxisPitch buf_d2 {plane_01, w2, vol, false};
+      const auto d1_total_lines = PlaneSide::checked_product(plane_20, desc.batch);
+      auto p0 = compile_slice4_axis(
+          n0, AxisEndpoints{volume_outer_axis(in, n1, w2), buf_d0},
+          FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
+      auto p1 = compile_slice4_axis(
+          n1, AxisEndpoints{buf_d1, buf_d1},
+          FourStepIO::Complex, direction, dtype, desc, *storage, init, false, false, d1_total_lines);
+      auto p2 = compile_slice4_axis(
+          n2, AxisEndpoints{buf_d2, volume_inner_axis(out, n0, n1)},
+          FourStepIO::RealInverse, direction, dtype, desc, *storage, init, signal && !for_inplace);
+      return Slice4ThreeDimPasses(sides, {plane_12, std::move(p0)}, {plane_20, std::move(p1)},
+                                  {plane_01, std::move(p2)}, Slice4ThreeDimMode::StridedMidInPlace,
+                                  1, vol_bytes, desc.batch, slot_budget, desc.batch);
+    }
+
+    const FourStepIO inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
+    const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
+    if (!for_inplace && out_is_compact) {
+      // Forward cyclic rotation using output as Pass 0 destination: only 1 scratch volume needed.
+      AxisPitch out_rot_w {plane_01, plane_01, out.batch_pitch, true};
+      AxisPitch out_rot_r {plane_20, n1, out.batch_pitch, false};
+      AxisPitch buf_a_w {plane_20, plane_20, vol, true};
+      AxisPitch buf_a_r {plane_12, n0, vol, false};
+      AxisPitch out_nat_w {plane_12, plane_12, out.batch_pitch, true};
+      auto p0 = compile_slice4_axis(
+          n2, AxisEndpoints{volume_inner_axis(in, n0, n1), out_rot_w},
+          inner_io, direction, dtype, desc, *storage, init, false);
+      auto p1 = compile_slice4_axis(
+          n1, AxisEndpoints{out_rot_r, buf_a_w},
+          FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
+      auto p2 = compile_slice4_axis(
+          n0, AxisEndpoints{buf_a_r, out_nat_w},
+          FourStepIO::Complex, direction, dtype, desc, *storage, init, signal);
+      return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(p1)},
+                                  {plane_12, std::move(p2)}, Slice4ThreeDimMode::CyclicViaOutput,
+                                  1, vol_bytes, desc.batch, slot_budget, desc.batch);
+    }
+    if (two_vol <= slot_budget) {
+      AxisPitch buf_a_w {plane_01, plane_01, vol, true};
+      AxisPitch buf_a_r {plane_20, n1, vol, false};
+      AxisPitch buf_b_w {plane_20, plane_20, vol, true};
+      AxisPitch buf_b_r {plane_12, n0, vol, false};
+      auto p0 = compile_slice4_axis(
+          n2, AxisEndpoints{volume_inner_axis(in, n0, n1), buf_a_w},
+          inner_io, direction, dtype, desc, *storage, init, false);
+      auto p1 = compile_slice4_axis(
+          n1, AxisEndpoints{buf_a_r, buf_b_w},
+          FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
+      auto p2 = compile_slice4_axis(
+          n0, AxisEndpoints{buf_b_r, volume_outer_axis(out, n1, w2)},
+          FourStepIO::Complex, direction, dtype, desc, *storage, init, signal && !for_inplace);
+      return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(p1)},
+                                  {plane_12, std::move(p2)}, Slice4ThreeDimMode::CyclicTwoBuffers,
+                                  2, vol_bytes, desc.batch, slot_budget, desc.batch);
+    }
+    if (!(n0 == 1 || has_single_cta_leaf(n0))) {
+      throw std::invalid_argument("3D transform exceeds the per-stream workspace budget");
+    }
+    // 1-buffer in-place / padded-output fallback: plane-local (n0,n1,n2)->(n0,w2,n1)->(n0,n1,w2), then in-place d0.
+    AxisPitch buf_a_w {n1, n1, plane_12, true};
+    AxisPitch buf_a_r {plane_20, n1, vol, false};
+    AxisPitch out_d1_w {w2, out.row_pitch, out.slice_pitch, true};
+    AxisPitch out_d0 = volume_outer_axis(out, n1, w2);
+    const auto d0_total_lines = PlaneSide::checked_product(plane_01, desc.batch);
+    auto p0 = compile_slice4_axis(
+        n2, AxisEndpoints{volume_inner_axis(in, n0, n1), buf_a_w},
+        inner_io, direction, dtype, desc, *storage, init, false, false, d0_total_lines);
+    auto p1 = compile_slice4_axis(
+        n1, AxisEndpoints{buf_a_r, out_d1_w},
+        FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
+    auto p2 = compile_slice4_axis(
+        n0, AxisEndpoints{out_d0, out_d0},
+        FourStepIO::Complex, direction, dtype, desc, *storage, init, signal && !for_inplace);
+    const int64_t max_chunk =
+        out.batch_pitch == PlaneSide::checked_product(n0, out.slice_pitch) ? desc.batch : 1;
+    return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(p1)},
+                                {plane_12, std::move(p2)}, Slice4ThreeDimMode::PlaneThenInPlace,
+                                1, vol_bytes, desc.batch, slot_budget, max_chunk);
+  };
+
+  const auto build = [&](bool inverse) {
+    auto primary = build_passes(layout, inverse, false);
+    std::optional<Slice4ThreeDimPasses> inplace;
+    if (real && !layout.aliases_safely()) {
+      auto padded = layout;
+      auto &real_side = inverse ? padded.output : padded.input;
+      const auto &complex_side = inverse ? padded.input : padded.output;
+      const auto padded_w2 = 2 * w2;
+      const auto padded_slice = PlaneSide::checked_product(n1, padded_w2);
+      const auto padded_vol = PlaneSide::checked_product(n0, padded_slice);
+      if (real_side.row_pitch == n2 && real_side.slice_pitch == PlaneSide::checked_product(n1, n2) &&
+          (real_side.batch_pitch == PlaneSide::checked_product(n0, real_side.slice_pitch) ||
+           real_side.batch_pitch == padded_vol) &&
+          complex_side.row_pitch == w2 && complex_side.slice_pitch == plane_12 &&
+          complex_side.batch_pitch == vol) {
+        PlaneSide::checked_product(PlaneSide::checked_product(padded_vol, real_side.element_bytes),
+                                   desc.batch);
+        real_side = {padded_w2, padded_slice, padded_vol, padded_vol, real_side.element_bytes};
+        try {
+          inplace.emplace(build_passes(padded, inverse, true));
+        } catch (const std::invalid_argument &) {
+        }
+      }
+    } else if (primary.mode == Slice4ThreeDimMode::CyclicViaOutput && layout.aliases_safely()) {
+      try {
+        inplace.emplace(build_passes(layout, inverse, true));
+      } catch (const std::invalid_argument &) {
+      }
+    }
+    return std::make_shared<Slice4ThreeDimNode>(std::move(primary), std::move(inplace),
+                                                desc.batch, storage);
+  };
+
+  V2CompiledPlan result;
+  auto forward = desc.real_output ? nullptr : build(false);
+  auto inverse = desc.real_input ? nullptr : build(true);
+  if (probe_graph) {
+    for (const auto &node : {forward, inverse}) {
+      if (node) storage->counter_blocks =
+          std::max(storage->counter_blocks, node->passes().passes[2].second.completion_blocks);
+    }
+    const auto counter_bytes = storage->counter_blocks * static_cast<int64_t>(sizeof(uint64_t));
+    if (storage->counter_blocks && storage->bytes <= slot_budget / 2 &&
+        counter_bytes <= slot_budget - 2 * storage->bytes) {
+      storage->waiter = compile_v2_kernel({{"kind", "completion_wait"}, {"length", 1}},
+                                          desc.device_arch, V2Mode::Slice4);
+    }
+    const auto &plan = (forward ? forward : inverse)->passes();
+    storage->submission = select_slice4_3d_submission(plan, desc.batch, slot_budget, init, storage->waiter);
+    if (replay_setting && storage->submission == Slice4Submission::Direct) {
+      storage->submission = Slice4Submission::EventGraph;
+    }
+  }
+  result.forward = std::move(forward);
+  result.inverse = std::move(inverse);
+  if (storage->submission == Slice4Submission::CounterGraph) {
+    try {
+      for (std::size_t i = 0; i < storage->max_slots; ++i) {
+        auto &slot = storage->graphs[i];
+        slot.buffer.allocate_ordered(storage->bytes + storage->counter_blocks * sizeof(uint64_t), init.get());
+        launch_completion(storage->waiter, init.get(), slot.buffer.get() + storage->bytes,
+                          storage->counter_blocks, 0);
+      }
+    } catch (...) {
+      init.sync();
+      throw;
+    }
+    init.sync();
+  }
+  result.summary = "V2Router(mode=slice4)";
+  return result;
+}
+
 }  // namespace
 
 V2Mode current_v2_mode() {
@@ -3200,6 +3750,7 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
   if (mode == V2Mode::Slice4) {
     const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (desc.rank == 2) return compile_slice4_2d(desc, dtype, budget);
+    if (desc.rank == 3) return compile_slice4_3d(desc, dtype, budget);
     if (desc.rank != 1) return std::nullopt;
     auto inherited = try_compile_v2_plan(desc, V2Mode::Slice3);
     if (inherited) inherited->summary = out.summary;

@@ -62,4 +62,43 @@ struct PlaneLayout {
   }
 };
 
+struct VolumeSide {
+  int64_t row_pitch;
+  int64_t slice_pitch;
+  int64_t volume_pitch;
+  int64_t batch_pitch;
+  int64_t element_bytes;
+
+  int64_t row_bytes() const { return PlaneSide::checked_product(row_pitch, element_bytes); }
+  int64_t slice_bytes() const { return PlaneSide::checked_product(slice_pitch, element_bytes); }
+  int64_t batch_bytes() const { return PlaneSide::checked_product(batch_pitch, element_bytes); }
+
+  int64_t span_bytes(int64_t batches) const {
+    const auto full = PlaneSide::checked_product(batch_bytes(), batches);
+    return full - PlaneSide::checked_product(batch_pitch - volume_pitch, element_bytes);
+  }
+};
+
+struct VolumeLayout {
+  VolumeSide input;
+  VolumeSide output;
+
+  bool aliases_safely() const {
+    return input.row_bytes() == output.row_bytes() &&
+           input.slice_bytes() == output.slice_bytes() &&
+           input.batch_bytes() == output.batch_bytes();
+  }
+
+  bool accepts(std::uintptr_t src, std::uintptr_t dst, int64_t batches) const {
+    const auto src_span = static_cast<uint64_t>(input.span_bytes(batches));
+    const auto dst_span = static_cast<uint64_t>(output.span_bytes(batches));
+    if (src_span > std::numeric_limits<std::uintptr_t>::max() - src ||
+        dst_span > std::numeric_limits<std::uintptr_t>::max() - dst) {
+      return false;
+    }
+    if (src == dst) return aliases_safely();
+    return src < dst ? dst - src >= src_span : src - dst >= dst_span;
+  }
+};
+
 }  // namespace flagfft::v2

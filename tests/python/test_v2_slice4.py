@@ -368,3 +368,143 @@ def test_pitched_leaf_keeps_two_ctas_resident_when_tiles_fill_shared_memory():
         cfg = select_config(caps, spec, mode="slice4")
         assert cfg.algorithm == "coop_smem" and cfg.batch_pack == 2
         assert cfg.num_warps >= 4
+
+
+def test_volume_layout_enforces_64bit_bounds_and_alias_checks(tmp_path):
+    source = tmp_path / "volume_layout_test.cpp"
+    binary = tmp_path / "volume_layout_test"
+    source.write_text("""
+#include <cassert>
+#include "v2/plane_layout.hpp"
+
+int main() {
+  using flagfft::v2::VolumeLayout;
+  using flagfft::v2::VolumeSide;
+  const VolumeLayout compact {
+      VolumeSide{64, 997 * 64, 16 * 997 * 64, 16 * 997 * 64, 4},
+      VolumeSide{33, 997 * 33, 16 * 997 * 33, 16 * 997 * 33, 8},
+  };
+  assert(!compact.aliases_safely());
+  assert(!compact.accepts(0x100000, 0x100000, 2));
+  assert(compact.accepts(0x100000, 0x100000 + compact.input.span_bytes(2), 2));
+
+  const VolumeLayout padded_inplace {
+      VolumeSide{66, 997 * 66, 16 * 997 * 66, 16 * 997 * 66, 4},
+      VolumeSide{33, 997 * 33, 16 * 997 * 33, 16 * 997 * 33, 8},
+  };
+  assert(padded_inplace.aliases_safely());
+  assert(padded_inplace.accepts(0x100000, 0x100000, 2));
+
+  try {
+    const VolumeSide huge {256, 256 * 256, 256 * 256 * 256, 2147483647, 16};
+    huge.span_bytes(2147483647);
+    return 1;
+  } catch (const std::invalid_argument &) {
+  }
+  return 0;
+}
+""")
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    assert compiler is not None
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(root / "src"),
+                    str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
+def test_axis_layout_3d_group_pitch_handles_arbitrary_embeds():
+    n0, n1, n2, batches = 2, 3, 4, 2
+    e1, e2 = 5, 6
+    slice_pitch = e1 * e2
+    batch_pitch = n0 * slice_pitch + 7
+    in_ax = AxisLayout(n0 * n1, e2, batch_pitch, False, inner_lines=n1, group_pitch=slice_pitch)
+    out_ax = AxisLayout(n0 * n1, n0 * n1, n0 * n1 * n2, True)
+    caps = HardwareCapabilities(warp_size=32, multiprocessor_count=8, supports_tle_smem=True)
+    spec = TransformSpec("leaf_c2c", n2, dtype="complex128", batch_hint=n0 * n1 * batches,
+                         input_axis=in_ax, output_axis=out_ax)
+    cfg = select_config(caps, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, caps)
+
+    src = [0.0] * (2 * (batches * batch_pitch))
+    logical = []
+    for b in range(batches):
+        for i0 in range(n0):
+            for i1 in range(n1):
+                row = [complex(1.0 + b * 10 + i0 * 3 + i1 + 0.1 * k, -0.2 * k + 0.3 * i1)
+                       for k in range(n2)]
+                logical.append(row)
+                base = b * batch_pitch + i0 * slice_pitch + i1 * e2
+                for k, z in enumerate(row):
+                    src[2 * (base + k)] = z.real
+                    src[2 * (base + k) + 1] = z.imag
+    dst = [0.0] * (2 * batches * n0 * n1 * n2)
+    args = [_SimPointer(src, "f64"), _SimPointer(dst, "f64")]
+    if art.requires_root_table:
+        args.append(_SimPointer(_build_roots_flat(n2, "forward"), "f64"))
+    count = batches * n0 * n1
+    _run_simulated_kernel(art.source, art.kernel_name, (math.ceil(count / art.batch_per_block), 1, 1),
+                          *args, count, 0, 0)
+    for b in range(batches):
+        for i0 in range(n0):
+            for i1 in range(n1):
+                expected = _naive_dft_1d(logical[(b * n0 + i0) * n1 + i1], "forward")
+                line = i0 * n1 + i1
+                actual = [complex(*dst[2 * (b * n0 * n1 * n2 + k * n0 * n1 + line):
+                                       2 * (b * n0 * n1 * n2 + k * n0 * n1 + line + 1)])
+                          for k in range(n2)]
+                assert actual == pytest.approx(expected, abs=1e-11)
+
+
+def test_3d_cyclic_rotation_r2c_and_c2r_simulated_roundtrip():
+    n0, n1, n2, batches = 2, 4, 4, 2
+    w2 = n2 // 2 + 1
+    vol = n0 * n1 * w2
+    caps = HardwareCapabilities(warp_size=32, multiprocessor_count=8, supports_tle_smem=True)
+
+    # Build 3D real input
+    real_in = []
+    for idx in range(batches * n0 * n1 * n2):
+        real_in.append(math.sin((idx + 1) * 0.31) + 0.5 * math.cos((idx + 3) * 0.17))
+
+    def run_axis(length, in_ax, out_ax, src_buf, dst_buf, count, direction, real_boundary="none"):
+        leaf_len = length // 2 if real_boundary in ("packed_r2c", "packed_c2r") else length
+        spec = TransformSpec("leaf_c2c", leaf_len, direction=direction, dtype="complex128",
+                             batch_hint=count, real_boundary=real_boundary,
+                             input_axis=in_ax, output_axis=out_ax)
+        cfg = select_config(caps, spec, mode="slice4")
+        art = generate_kernel(spec, cfg, caps)
+        args = [_SimPointer(src_buf, "f64"), _SimPointer(dst_buf, "f64")]
+        if art.requires_root_table:
+            args.append(_SimPointer(_build_roots_flat(length, direction), "f64"))
+        _run_simulated_kernel(art.source, art.kernel_name, (math.ceil(count / art.batch_per_block), 1, 1),
+                              *args, count, 0, 0)
+
+    # Forward R2C CyclicViaOutput: in -> out(w2,n0,n1) -> bufA(n1,w2,n0) -> out(n0,n1,w2)
+    out_spec = [0.0] * (2 * batches * vol)
+    buf_a = [0.0] * (2 * batches * vol)
+    run_axis(n2, AxisLayout(n0 * n1, n2, n0 * n1 * n2, False),
+             AxisLayout(n0 * n1, n0 * n1, vol, True),
+             real_in, out_spec, batches * n0 * n1, "forward", "packed_r2c")
+    run_axis(n1, AxisLayout(w2 * n0, n1, vol, False),
+             AxisLayout(w2 * n0, w2 * n0, vol, True),
+             out_spec, buf_a, batches * w2 * n0, "forward")
+    run_axis(n0, AxisLayout(n1 * w2, n0, vol, False),
+             AxisLayout(n1 * w2, n1 * w2, vol, True),
+             buf_a, out_spec, batches * n1 * w2, "forward")
+
+    # Inverse C2R CyclicTwoBuffers: out_spec -> bufA(n1,w2,n0) -> bufB(w2,n0,n1) -> real_out(n0,n1,n2)
+    buf_b = [0.0] * (2 * batches * vol)
+    real_out = [0.0] * (batches * n0 * n1 * n2)
+    run_axis(n0, AxisLayout(n1 * w2, n1 * w2, vol, True),
+             AxisLayout(n1 * w2, n0, vol, False),
+             out_spec, buf_a, batches * n1 * w2, "inverse")
+    run_axis(n1, AxisLayout(w2 * n0, w2 * n0, vol, True),
+             AxisLayout(w2 * n0, n1, vol, False),
+             buf_a, buf_b, batches * w2 * n0, "inverse")
+    run_axis(n2, AxisLayout(n0 * n1, n0 * n1, vol, True),
+             AxisLayout(n0 * n1, n2, n0 * n1 * n2, False),
+             buf_b, real_out, batches * n0 * n1, "inverse", "packed_c2r")
+
+    scale = n0 * n1 * n2
+    recovered = [v / scale for v in real_out]
+    assert recovered == pytest.approx(real_in, abs=1e-11)
