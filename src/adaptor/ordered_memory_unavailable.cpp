@@ -35,6 +35,7 @@ CompletionEvent::~CompletionEvent() = default;
 void CompletionEvent::record(StreamHandle) { unavailable(); }
 void CompletionEvent::wait_on(StreamHandle) const { unavailable(); }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept { return false; }
 void CudaGraph::end_capture(StreamHandle, CompletionEvent &) { unavailable(); }
 void CudaGraph::launch(StreamHandle, CompletionEvent &) { unavailable(); }
 std::uint64_t CudaGraph::stream_id(StreamHandle) { unavailable(); }

@@ -121,6 +121,10 @@ class CudaGraph {
   CudaGraph(const CudaGraph &) = delete;
   CudaGraph &operator=(const CudaGraph &) = delete;
 
+  // Ordered replay requires nonblocking destruction while a graph is in flight.
+  // Individual capture and launch capabilities are still probed during planning.
+  static bool can_probe_ordered_replay() noexcept;
+
   // Capture subsequent kernel launches on `stream` into a graph and
   // instantiate it.  No host-side work or allocation may happen between
   // begin_capture and end_capture.

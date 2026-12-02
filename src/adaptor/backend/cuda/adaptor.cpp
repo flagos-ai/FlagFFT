@@ -293,6 +293,8 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept { return true; }
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_cuda_context();
   check(cuStreamBeginCapture(as_stream(stream), CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture");

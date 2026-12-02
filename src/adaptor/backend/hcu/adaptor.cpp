@@ -296,6 +296,8 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept { return true; }
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_device();
   check(hipStreamBeginCapture(as_stream(stream), hipStreamCaptureModeRelaxed),

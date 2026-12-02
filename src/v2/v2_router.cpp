@@ -3097,8 +3097,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
                               caps.value("multiprocessor_count", int64_t{1});
-  const bool probe_graph = replay_setting ? std::string_view(replay_setting) == "1" :
-      desc.batch <= dispatch_bound / plane;
+  const bool probe_graph = adaptor::CudaGraph::can_probe_ordered_replay() &&
+      (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / plane);
   const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
   auto storage = std::make_shared<Slice4Storage>();
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
@@ -3550,8 +3550,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
                               caps.value("multiprocessor_count", int64_t{1});
-  const bool probe_graph = replay_setting ? std::string_view(replay_setting) == "1" :
-      desc.batch <= dispatch_bound / vol;
+  const bool probe_graph = adaptor::CudaGraph::can_probe_ordered_replay() &&
+      (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / vol);
   const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
   auto storage = std::make_shared<Slice4Storage>(slots);
 

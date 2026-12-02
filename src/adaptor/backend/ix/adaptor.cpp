@@ -325,39 +325,22 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept {
+  // On CoreX 4.4, cuGraphExecDestroy waits for in-flight graphs. The
+  // presence of graph and event APIs does not qualify this lifecycle.
+  return false;
+}
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_context();
   check(cuStreamBeginCapture(as_stream(stream), CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture");
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
-  finish_capture(stream, nullptr);
-}
-
-void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
-  finish_capture(stream, &completion);
-}
-
-std::uint64_t CudaGraph::stream_id(StreamHandle) {
-  // CoreX 4.4 has no lifetime-stable stream ID. The ordered workspace
-  // must take the event dependency even when a recycled handle compares equal.
-  throw std::logic_error("native stream identity is unavailable");
-}
-
-void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_context();
   CUgraph graph = nullptr;
   check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
   graph_ = reinterpret_cast<void *>(graph);
-  if (completion) {
-    std::size_t count = 0;
-    check(cuGraphGetNodes(graph, nullptr, &count), "cuGraphGetNodes");
-    std::vector<CUgraphNode> dependencies(count);
-    check(cuGraphGetNodes(graph, dependencies.data(), &count), "cuGraphGetNodes");
-    CUgraphNode marker = nullptr;
-    check(cuGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
-                                    completion_event(completion->event_)), "cuGraphAddEventRecordNode");
-  }
   CUgraphExec exec = nullptr;
 #if CUDA_VERSION >= 11000
   check(cuGraphInstantiate(&exec, graph, 0), "cuGraphInstantiate");
@@ -370,6 +353,21 @@ void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion)
   graph_ = nullptr;
 }
 
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &) {
+  // End the caller's capture without instantiating a graph executable.
+  ensure_current_context();
+  CUgraph graph = nullptr;
+  check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
+  if (graph != nullptr) check(cuGraphDestroy(graph), "cuGraphDestroy");
+  throw std::logic_error("ordered graph replay is unavailable");
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle) {
+  // CoreX 4.4 has no lifetime-stable stream ID. The ordered workspace
+  // must take the event dependency even when a recycled handle compares equal.
+  throw std::logic_error("native stream identity is unavailable");
+}
+
 void CudaGraph::launch(StreamHandle stream) {
   ensure_current_context();
   if (exec_ == nullptr) {
@@ -378,9 +376,8 @@ void CudaGraph::launch(StreamHandle stream) {
   check(cuGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "cuGraphLaunch");
 }
 
-void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
-  launch(stream);
-  completion.recorded_ = true;
+void CudaGraph::launch(StreamHandle, CompletionEvent &) {
+  throw std::logic_error("ordered graph replay is unavailable");
 }
 
 bool CudaGraph::valid() const noexcept {
