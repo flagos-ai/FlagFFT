@@ -17,6 +17,8 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
 #include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
@@ -80,6 +82,51 @@ namespace {
     return device;
   }
 
+  // CoreX can block in cuEventDestroy while a recorded event is in flight.
+  // Keep a bounded set per context, and reuse a slot only after its GPU
+  // record has completed. The event remains valid for queued stream waits.
+  struct CompletionSlot {
+    CUevent event = nullptr;
+    std::atomic<bool> in_use{true};
+  };
+
+  CompletionSlot *acquire_completion_slot() {
+    constexpr std::size_t kMaxCompletionEvents = 4096;
+    ensure_current_context();
+    CUcontext context = nullptr;
+    check(cuCtxGetCurrent(&context), "cuCtxGetCurrent(completion)");
+    static std::mutex mutex;
+    static std::unordered_map<CUcontext, std::deque<CompletionSlot>> pools;
+    std::lock_guard lock(mutex);
+    auto &slots = pools[context];
+    for (auto &slot : slots) {
+      if (slot.in_use.load(std::memory_order_acquire)) continue;
+      const auto status = cuEventQuery(slot.event);
+      if (status == CUDA_ERROR_NOT_READY) continue;
+      // A destroyed context may have released the old native event already.
+      if (status == CUDA_ERROR_INVALID_HANDLE) {
+        check(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
+      } else {
+        check(status, "cuEventQuery(completion)");
+      }
+      slot.in_use.store(true, std::memory_order_relaxed);
+      return &slot;
+    }
+    if (slots.size() == kMaxCompletionEvents) throw std::bad_alloc();
+    auto &slot = slots.emplace_back();
+    try {
+      check(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
+    } catch (...) {
+      slots.pop_back();
+      throw;
+    }
+    return &slot;
+  }
+
+  CUevent completion_event(void *slot) {
+    return static_cast<CompletionSlot *>(slot)->event;
+  }
+
 }  // namespace
 
 bool supports_ordered_memory() {
@@ -127,25 +174,20 @@ StreamHandle retirement_stream() {
   return reinterpret_cast<StreamHandle>(stream);
 }
 
-CompletionEvent::CompletionEvent() {
-  ensure_current_context();
-  CUevent event = nullptr;
-  check(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
-  event_ = reinterpret_cast<void *>(event);
-}
+CompletionEvent::CompletionEvent() : event_(acquire_completion_slot()) {}
 
 CompletionEvent::~CompletionEvent() {
-  if (event_) cuEventDestroy(as_event(event_));
+  static_cast<CompletionSlot *>(event_)->in_use.store(false, std::memory_order_release);
 }
 
 void CompletionEvent::record(StreamHandle stream) {
-  check(cuEventRecord(as_event(event_), as_stream(stream)), "cuEventRecord(completion)");
+  check(cuEventRecord(completion_event(event_), as_stream(stream)), "cuEventRecord(completion)");
   recorded_ = true;
 }
 
 void CompletionEvent::wait_on(StreamHandle stream) const {
   if (recorded_) {
-    check(cuStreamWaitEvent(as_stream(stream), as_event(event_), 0), "cuStreamWaitEvent(completion)");
+    check(cuStreamWaitEvent(as_stream(stream), completion_event(event_), 0), "cuStreamWaitEvent(completion)");
   }
 }
 
@@ -314,7 +356,7 @@ void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion)
     check(cuGraphGetNodes(graph, dependencies.data(), &count), "cuGraphGetNodes");
     CUgraphNode marker = nullptr;
     check(cuGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
-                                    as_event(completion->event_)), "cuGraphAddEventRecordNode");
+                                    completion_event(completion->event_)), "cuGraphAddEventRecordNode");
   }
   CUgraphExec exec = nullptr;
 #if CUDA_VERSION >= 11000

@@ -2419,16 +2419,16 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
 }
 
 bool use_full_real_forward(int64_t length, const std::string &dtype) {
-  if (dtype != "complex128" || is_pow2(length) || length / 2 <= 16 ||
-      !has_single_cta_leaf(length)) {
-    return false;
-  }
+  if (length % 2 != 0 || !has_single_cta_leaf(length)) return false;
+  const auto device = json::parse(adaptor::device_capabilities_json());
+  // A full real-input FFT avoids the partner-bin gather of packed R2C.
+  if (!device.value("supports_wave_gather", true) && !device.value("supports_tle_smem", true)) return true;
+  if (dtype != "complex128" || is_pow2(length) || length / 2 <= 16) return false;
   const auto full = cooperative_axis_cost(length, length, 32);
   const auto half = cooperative_axis_cost(length / 2, length / 2, 32);
   if (full.stages != 2 || full.stages > half.stages || full.common_factor != 1) {
     return false;
   }
-  const auto device = json::parse(adaptor::device_capabilities_json());
   const auto wave_width = device.value("warp_size", int64_t{32});
   // A compact, coprime tile can consume the real input directly. This
   // avoids exchanging and recombining partners of the packed half FFT.
