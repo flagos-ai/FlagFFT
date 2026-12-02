@@ -500,6 +500,13 @@ DeviceAllocation build_root_table(int64_t length, const std::string &direction,
   return upload_table(host, init);
 }
 
+DeviceAllocation build_standalone_root_table(int64_t length, const std::string &direction,
+                                             const std::string &dtype) {
+  if (!adaptor::supports_ordered_memory()) return build_root_table(length, direction, dtype);
+  adaptor::Stream init;
+  return build_root_table(length, direction, dtype, 0, &init);
+}
+
 template <typename Scalar>
 DeviceAllocation build_fourstep_twiddles(int64_t n1, int64_t n2, int64_t group,
                                         int64_t stride, int64_t crt_step,
@@ -612,8 +619,14 @@ class StreamWorkspace {
     for (std::size_t i = 0; i < Count; ++i) {
       if (slot->buffers[i].size() >= sizes[i]) continue;
       if constexpr (Ordered) {
-        slot->buffers[i].release_ordered(stream);
-        slot->buffers[i].allocate_ordered(sizes[i], stream);
+        try {
+          slot->buffers[i].release_ordered(stream);
+          slot->buffers[i].allocate_ordered(sizes[i], stream);
+        } catch (...) {
+          // Earlier buffers in the same lease may already have been allocated.
+          slot->completion.record(stream);
+          throw;
+        }
       } else {
         slot->buffers[i] = DeviceAllocation(sizes[i]);
       }
@@ -2294,6 +2307,12 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     aligned_edge = inverse ? compile_axis(n1, row_hint, row_layout, row_budget, true)
                            : compile_axis(n2, n1, col_layout, col_budget, true);
   }
+  std::optional<adaptor::Stream> owned_init;
+  if (!init && (row.requires_root_table || col.requires_root_table || row.requires_fourstep_twiddles || packed) &&
+      adaptor::supports_ordered_memory()) {
+    owned_init.emplace();
+    init = &*owned_init;
+  }
   DeviceAllocation row_roots, col_roots, row_twiddles;
   if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype, 0, init);
   if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype, 0, init);
@@ -2313,7 +2332,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
          {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch}},
         device_arch, V2Mode::Slice2);
     DeviceAllocation roots;
-    if (kernel.requires_root_table) roots = build_root_table(2 * half, direction, dtype, half);
+    if (kernel.requires_root_table) roots = build_root_table(2 * half, direction, dtype, half, init);
     boundary.emplace(V2FusedFourStepNode::PackedBoundary {std::move(kernel), std::move(roots)});
   }
   return std::make_shared<V2FusedFourStepNode>(
@@ -2448,7 +2467,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
        {"real_boundary", boundary}},
       device_arch, V2Mode::Slice2);
   DeviceAllocation roots;
-  if (compiled.requires_root_table) roots = build_root_table(n, direction, dtype);
+  if (compiled.requires_root_table) roots = build_standalone_root_table(n, direction, dtype);
   return std::make_shared<V2PackedRealLeaf>(n, batch, real_bytes_for(dtype), inverse,
                                             std::move(compiled), std::move(roots));
 }
@@ -2477,7 +2496,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
     auto compiled = compile_v2_kernel(spec, device_arch, mode);
     DeviceAllocation roots;
     if (compiled.requires_root_table) {
-      roots = build_root_table(length, direction, dtype);
+      roots = build_standalone_root_table(length, direction, dtype);
     }
     return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots));
   }
