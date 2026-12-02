@@ -79,6 +79,8 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
   }
 
   try {
+    // Invalid mode names map to SETUP_FAILED. Off (including unset, empty,
+    // and "0") takes precedence over REQUIRE and uses legacy routing.
     const auto v2_mode = v2::current_v2_mode();
     const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
     const bool require_v2 = require != nullptr && std::string_view(require) == "1";
@@ -564,18 +566,20 @@ extern "C" flagfftResult flagfftPlan2d(flagfftHandle *plan, int nx, int ny, flag
 
 extern "C" flagfftResult flagfftPlan3d(flagfftHandle *plan, int nx, int ny, int nz, flagfftType type) {
   int n[3] = {nx, ny, nz};
-  const char *mode = std::getenv("FLAGFFT_V2_MODE");
-  const char *require = std::getenv("FLAGFFT_V2_REQUIRE");
-  if (mode && std::string_view(mode) == "slice4" && require && std::string_view(require) == "1") {
-    if (!plan) return FLAGFFT_INVALID_VALUE;
+  const bool positive = nx > 0 && ny > 0 && nz > 0;
+  const int64_t plane = positive ? static_cast<int64_t>(nx) * ny : 0;
+  // Check before multiplying by nz. The product of three ints need not fit
+  // even in int64_t, and both public batch distances are ints.
+  if (positive && plane > std::numeric_limits<int>::max() / nz) {
+    if (plan == nullptr) return FLAGFFT_INVALID_VALUE;
     *plan = nullptr;
     return FLAGFFT_NOT_SUPPORTED;
   }
   const bool real_forward = type == FLAGFFT_R2C || type == FLAGFFT_D2Z;
   const bool real_inverse = type == FLAGFFT_C2R || type == FLAGFFT_Z2D;
   const int half_nz = nz / 2 + 1;
-  const int idist = real_inverse ? nx * ny * half_nz : nx * ny * nz;
-  const int odist = real_forward ? nx * ny * half_nz : nx * ny * nz;
+  const int idist = positive ? static_cast<int>(plane * (real_inverse ? half_nz : nz)) : 0;
+  const int odist = positive ? static_cast<int>(plane * (real_forward ? half_nz : nz)) : 0;
   return flagfftPlanMany(plan, 3, n, nullptr, 1, idist, nullptr, 1, odist, type, 1);
 }
 
@@ -590,6 +594,10 @@ extern "C" flagfftResult flagfftPlanMany(flagfftHandle *plan,
                                          int odist,
                                          flagfftType type,
                                          int batch) {
+  // Basic argument errors precede mode selection. Missing arguments and
+  // nonpositive rank/batch are INVALID_VALUE; nonpositive extents are
+  // INVALID_SIZE. Strict V2 routing uses NOT_SUPPORTED for valid descriptors
+  // it cannot handle.
   if (plan == nullptr) {
     return FLAGFFT_INVALID_VALUE;
   }

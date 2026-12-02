@@ -1,5 +1,7 @@
 """Run Slice 2 NumPy checks and the shared-plan stream regression on a device."""
 
+from __future__ import annotations
+
 import argparse
 import ctypes as ct
 import itertools
@@ -10,7 +12,12 @@ from pathlib import Path
 import re
 
 import numpy as np
-import torch
+
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    import torch
+
 
 
 COMPLEX_LENGTHS = (16384, 46189, 185640, 340200, 524288, 663000)
@@ -81,6 +88,8 @@ class Plan:
 
 
 def guarded_tensors(values, oracle, inplace):
+    import torch
+
     batch = values.shape[0]
     input_type = torch.from_numpy(values).dtype
     output_type = torch.from_numpy(oracle).dtype
@@ -112,6 +121,8 @@ def guarded_tensors(values, oracle, inplace):
 
 
 def check_output(buffers, values, oracle):
+    import torch
+
     source, target, guards, pad, snapshot = buffers
     output = target[:, :oracle[0].size].cpu().numpy().reshape(oracle.shape)
     delta = output - oracle
@@ -143,6 +154,8 @@ def verify_plan(description, group, direction, batch, n, api):
 
 
 def verify(lib, case, inplace, *, cross=False, signal="random"):
+    import torch
+
     group, shape, batch, api, direction = case
     fixtures = [inputs(shape, batch, api, direction, seed=seed, signal=signal)
                 for seed in ((23, 71) if cross else (23,))]
