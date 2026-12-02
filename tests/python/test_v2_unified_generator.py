@@ -373,13 +373,14 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
 
     def _gather(src: Any, index: Any, axis: int = 0) -> _SimTensor:
         ts, ti = _to_tensor(src), _to_tensor(index)
-        assert ts.shape == ti.shape
+        assert len(ts.shape) == len(ti.shape)
+        assert all(left == right for i, (left, right) in enumerate(zip(ts.shape, ti.shape)) if i != axis)
         out = []
         for flat in range(len(ti.data)):
-            coords = list(_unflatten(flat, ts.shape))
+            coords = list(_unflatten(flat, ti.shape))
             coords[axis] = int(ti.data[flat])
             out.append(ts.data[_flatten(tuple(coords), ts.shape)])
-        return _SimTensor(out, ts.shape, ts.dtype)
+        return _SimTensor(out, ti.shape, ts.dtype)
 
     def _where(cond: Any, a: Any, b: Any) -> _SimTensor:
         tc, ta, tb = _to_tensor(cond), _to_tensor(a), _to_tensor(b)

@@ -892,6 +892,7 @@ std::string device_capabilities_json() {
       {                "warp_size",                             1},
       {    "max_threads_per_block",           kMaxThreadsPerBlock},
       {       "supports_wave_gather",                         false},
+      {     "supports_packed_u64_io",                         false},
       {          "supports_tle_smem",                         false},
       {  "shared_memory_per_block", max_dynamic_smem_bytes(index)},
       {"max_dynamic_shared_memory", max_dynamic_smem_bytes(index)},

@@ -97,7 +97,9 @@ def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
     merged = _parse_env_overrides() if mode != "fallback" else {}
     if mode != "fallback" and overrides:
         merged.update(overrides)
-    eligible = spec.kind == "leaf_c2c" or (spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES)
+    eligible = spec.kind in ("leaf_c2c", "fused_tensor") or (
+        spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES
+    )
     if autotune != "off" and mode != "fallback" and not merged and eligible:
         identity = autotune_identity(caps, spec, mode)
         cached = load_autotuned_config(out_dir, caps, spec, mode, identity=identity)

@@ -33,7 +33,7 @@ from __future__ import annotations
 
 import hashlib
 import math
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Any
 
 from .capabilities import HardwareCapabilities
@@ -44,6 +44,7 @@ from .config import (
     PACKED_FOURSTEP_BOUNDARIES,
     PRIME_KERNELS,
     SUPPORTED_CODELET_RADICES,
+    VECTOR_LEAVES,
     OptimizationConfig,
     TransformSpec,
     TwiddleMode,
@@ -55,7 +56,10 @@ from .config import (
     factorize_radices,
     is_power_of_two,
     next_power_of_two,
+    tensor_axes,
+    tensor_partitions,
     validate_config,
+    vector_ct_factors,
 )
 from .prime import emit_prime
 from .primitives import (
@@ -95,9 +99,12 @@ class GeneratedKernelV2:
     pfa_active: bool
     capabilities_fingerprint: str
     outer_pack: int = 1
+    vector_root_axes: tuple[int, ...] = ()
+    vector_root_prefix: int = 0
+    blocks_per_transform: int = 1
 
     def metadata(self, module_path: str) -> dict[str, Any]:
-        return {
+        metadata = {
             "v2_schema_version": 1,
             "kernel_name": self.kernel_name,
             "module_path": module_path,
@@ -120,6 +127,12 @@ class GeneratedKernelV2:
             "pfa_active": self.pfa_active,
             "outer_pack": self.outer_pack,
         }
+        if self.vector_root_axes:
+            metadata["vector_root_axes"] = list(self.vector_root_axes)
+            metadata["vector_root_prefix"] = self.vector_root_prefix
+        if self.blocks_per_transform > 1:
+            metadata["blocks_per_transform"] = self.blocks_per_transform
+        return metadata
 
 
 def _sign(direction: str) -> float:
@@ -281,6 +294,24 @@ class _LeafIO:
             scale = self.spec.n2 // 2 + 1
         return f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
 
+    def load_contiguous_pairs(self, real: str, imag: str, *, scalar_base: bool = False) -> None:
+        pack, n = self.cfg.leaf_pack, self.spec.length
+        base = "in_base" if scalar_base else "in_base * 2"
+        self.lines.extend([
+            f"    _io_lane = tl.arange(0, {2 * n})[None, :]",
+            f"    _io_raw = tl.load(in_ptr + {base} + _io_lane, mask=valid, other=0.0)",
+            f"    {real}, {imag} = tl.split(tl.reshape(_io_raw, ({pack}, {n}, 2)))",
+        ])
+
+    def store_contiguous_pairs(self, real: str, imag: str, mask: str, *, scalar_base: bool = False) -> None:
+        pack, n = self.cfg.leaf_pack, self.spec.length
+        base = "out_base" if scalar_base else "out_base * 2"
+        self.lines.extend([
+            f"    _io_lane = tl.arange(0, {2 * n})[None, :]",
+            f"    _io_raw = tl.reshape(tl.join({real}, {imag}), ({pack}, {2 * n}))",
+            f"    tl.store(out_ptr + {base} + _io_lane, _io_raw, mask={mask})",
+        ])
+
     def load(self, index: str, mask: str, r: str, i: str, tmp: str) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         idx = self.input_index(index)
@@ -290,6 +321,11 @@ class _LeafIO:
                 f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
                 f"    {i} = tl.zeros({r}.shape, dtype={spec.real_dtype_str})",
             ])
+            return
+        if cfg.io_mode == "vector_interleaved" and cfg.io_layout == "contiguous" and index == "idx" and (
+            not spec.input_axis or not spec.input_axis.transposed
+        ) and cfg.real_boundary != "packed_c2r":
+            self.load_contiguous_pairs(r, i, scalar_base=cfg.real_boundary == "packed_r2c")
             return
         if cfg.real_boundary == "packed_r2c":
             idx = f"in_base + ({index}) * 2" if not spec.input_axis else self.input_index(f"({index}) * 2")
@@ -305,6 +341,19 @@ class _LeafIO:
                     f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
                     f"    {i} = tl.load(in_ptr + {second}, mask={mask}, other=0.0)",
                 ])
+            return
+        if cfg.io_mode == "vector_interleaved" and cfg.real_boundary == "packed_c2r" and index == "idx" and (
+            not spec.input_axis or not spec.input_axis.transposed
+        ):
+            self.load_contiguous_pairs(r, i)
+            n = spec.length
+            pr, pi = self.gather_pair(r, i, f"({n} - idx) % {n}", (cfg.leaf_pack, n))
+            lines.extend([
+                f"    _nyquist = tl.load(in_ptr + 2 * (in_base + {n}), mask=valid, other=0.0)",
+                f"    _peer_r = tl.where(idx == 0, _nyquist, {pr})",
+                f"    _peer_i = tl.where(idx == 0, 0.0, {pi})",
+            ])
+            self._unpack_hermitian_pairs(index, r, i)
             return
         if cfg.io_layout == "fourstep_hermitian_row":
             n = spec.n1 * spec.n2
@@ -346,8 +395,11 @@ class _LeafIO:
             "    ", idx_expr=self.input_index(f"{n} - ({index})"), r_var="_peer_r",
             i_var="_peer_i", pair_var="_peer", **kwargs,
         ))
+        self._unpack_hermitian_pairs(index, r, i)
+
+    def _unpack_hermitian_pairs(self, index: str, r: str, i: str) -> None:
         self._real_phase(index)
-        lines.extend([
+        self.lines.extend([
             f"    _dr = {r} - _peer_r",
             f"    _di = {i} + _peer_i",
             f"    _zr = {r} + _peer_r - (_wi * _dr + _wr * _di)",
@@ -406,6 +458,12 @@ class _LeafIO:
         phase_prepared: bool = False,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
+        contiguous = cfg.io_mode == "vector_interleaved" and cfg.io_layout == "contiguous" and index == "idx" and (
+            not spec.output_axis or not spec.output_axis.transposed
+        )
+        if contiguous and cfg.real_boundary == "packed_c2r":
+            self.store_contiguous_pairs(r, i, mask, scalar_base=True)
+            return
         if cfg.real_boundary == "packed_c2r":
             if cfg.io_mode != "packed_u64":
                 idx = f"out_base + ({index}) * 2" if not spec.output_axis else self.output_index(f"({index}) * 2")
@@ -473,7 +531,12 @@ class _LeafIO:
             r, i = "_xr", "_xi"
         if cfg.real_boundary == "packed_r2c_direct":
             mask = f"({mask}) & (({index}) < {spec.length // 2 + 1})"
-        store_pair(idx, mask, r, i)
+        if contiguous:
+            if cfg.real_boundary == "packed_r2c_direct":
+                mask = f"(valid & (_io_lane < {2 * (spec.length // 2 + 1)}))"
+            self.store_contiguous_pairs(r, i, mask)
+        else:
+            store_pair(idx, mask, r, i)
 
     def gather_pair(
         self, r: str, i: str, index: str, shape: tuple[int, int], axis: int = 1,
@@ -673,8 +736,10 @@ def _emit_wave_dif_leaf(
 
 def _emit_dif_register_stages(
     lines: list[str], spec: TransformSpec, cfg: OptimizationConfig,
+    *, autosort: bool = False, root_offset: int = 0,
+    trailing: int = 1, rotate: bool = False,
 ) -> None:
-    """Apply the register butterfly, leaving each tile in DIF digit order."""
+    """Apply radix-4 DIF, optionally inserting each new frequency digit first."""
     n = spec.length
     pack = cfg.leaf_pack
     sign = _sign(spec.direction)
@@ -685,14 +750,24 @@ def _emit_dif_register_stages(
         if radix == 4:
             quarter = n // (4 * groups)
             bg = pack * groups
-            lines.extend(
-                [
-                    f"    _g_r = tl.reshape(tl.permute(tl.reshape(real, ({bg}, 4, {quarter})), (0, 2, 1)), ({bg}, {quarter}, 2, 2))",
-                    f"    _g_i = tl.reshape(tl.permute(tl.reshape(imag, ({bg}, 4, {quarter})), (0, 2, 1)), ({bg}, {quarter}, 2, 2))",
-                ]
-            )
-            lines.extend(_radix_split_lines("    ", "_g_r", ["ar", "br", "cr", "dr"], 4))
-            lines.extend(_radix_split_lines("    ", "_g_i", ["ai", "bi", "ci", "di"], 4))
+            if autosort:
+                lanes = quarter * trailing
+                for component, c in (("real", "r"), ("imag", "i")):
+                    lines.extend([
+                        f"    _p = tl.permute(tl.reshape({component}, ({bg}, 4, {lanes})), (0, 2, 1))",
+                        f"    _p0, _p1 = tl.split(tl.reshape(_p, ({2 * bg * lanes}, 2)))",
+                        f"    a{c}, c{c} = tl.split(tl.reshape(_p0, ({bg * lanes}, 2)))",
+                        f"    b{c}, d{c} = tl.split(tl.reshape(_p1, ({bg * lanes}, 2)))",
+                    ])
+            else:
+                lines.extend(
+                    [
+                        f"    _g_r = tl.reshape(tl.permute(tl.reshape(real, ({bg}, 4, {quarter})), (0, 2, 1)), ({bg}, {quarter}, 2, 2))",
+                        f"    _g_i = tl.reshape(tl.permute(tl.reshape(imag, ({bg}, 4, {quarter})), (0, 2, 1)), ({bg}, {quarter}, 2, 2))",
+                    ]
+                )
+                lines.extend(_radix_split_lines("    ", "_g_r", ["ar", "br", "cr", "dr"], 4))
+                lines.extend(_radix_split_lines("    ", "_g_i", ["ai", "bi", "ci", "di"], 4))
             lines.extend(
                 [
                     "    e0r = ar + cr",
@@ -731,6 +806,8 @@ def _emit_dif_register_stages(
                 )
             if quarter > 1:
                 lines.append(f"    _q = tl.arange(0, {quarter})[None, :]")
+                if autosort and not use_table:
+                    lines.append(f"    _q_flat = (tl.arange(0, {bg * lanes}) // {trailing}) % {quarter}")
                 if cfg.twiddle_mode in ("recurrence", "table_recurrence"):
                     if use_table:
                         lines.extend(emit_complex_load(
@@ -761,19 +838,33 @@ def _emit_dif_register_stages(
                     )
                 elif use_table:
                     for m in (1, 2, 3):
-                        lines.extend(
-                            emit_complex_load(
-                                "    ",
-                                io_mode=cfg.io_mode,
-                                dtype=spec.dtype,
-                                ptr_expr="roots_ptr",
-                                idx_expr=_root_index(spec, cfg, f"_q * {groups * m}"),
-                                mask_expr=None,
-                                r_var=f"_w{m}r",
-                                i_var=f"_w{m}i",
-                                pair_var=f"_tw_p_{stage_idx}_{m}",
+                        if autosort:
+                            lines.extend([
+                                f"    _w{m}r = tl.load(roots_ptr + {root_offset} + _q)",
+                                f"    _w{m}i = tl.load(roots_ptr + {root_offset + quarter} + _q)",
+                            ])
+                            for c in ("r", "i"):
+                                w = f"_w{m}{c}"
+                                if trailing == 1:
+                                    values = f"tl.broadcast_to({w}, ({bg}, {quarter}))"
+                                else:
+                                    values = f"tl.broadcast_to({w}[:, :, None], ({bg}, {quarter}, {trailing}))"
+                                lines.append(f"    {w} = tl.reshape({values}, ({bg * lanes},))")
+                            root_offset += 2 * quarter
+                        else:
+                            lines.extend(
+                                emit_complex_load(
+                                    "    ",
+                                    io_mode=cfg.io_mode,
+                                    dtype=spec.dtype,
+                                    ptr_expr="roots_ptr",
+                                    idx_expr=_root_index(spec, cfg, f"_q * {groups * m}"),
+                                    mask_expr=None,
+                                    r_var=f"_w{m}r",
+                                    i_var=f"_w{m}i",
+                                    pair_var=f"_tw_p_{stage_idx}_{m}",
+                                )
                             )
-                        )
                         lines.append(f"    y{m}r, y{m}i = _cmul(y{m}r, y{m}i, _w{m}r, _w{m}i)")
                 else:
                     for m in (1, 2, 3):
@@ -783,7 +874,7 @@ def _emit_dif_register_stages(
                                 "    ",
                                 twiddle_mode=cfg.twiddle_mode,
                                 dtype=spec.dtype,
-                                angle_expr=phase_angle("_q", step, spec.dtype),
+                                angle_expr=phase_angle("_q_flat" if autosort else "_q", step, spec.dtype),
                                 cos_var=f"_w{m}r",
                                 sin_var=f"_w{m}i",
                             )
@@ -791,12 +882,30 @@ def _emit_dif_register_stages(
                         lines.append(f"    y{m}r, y{m}i = _cmul(y{m}r, y{m}i, _w{m}r, _w{m}i)")
             jr = _radix_join_expr(["y0r", "y1r", "y2r", "y3r"], 4)
             ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
-            lines.extend(
-                [
-                    f"    real = tl.reshape(tl.permute(tl.reshape({jr}, ({bg}, {quarter}, 4)), (0, 2, 1)), ({pack}, {n}))",
-                    f"    imag = tl.reshape(tl.permute(tl.reshape({ji}, ({bg}, {quarter}, 4)), (0, 2, 1)), ({pack}, {n}))",
-                ]
-            )
+            if autosort:
+                for component, joined in (("real", jr), ("imag", ji)):
+                    if rotate and quarter == 1:
+                        ordered = f"tl.permute(tl.reshape({joined}, ({pack}, {groups}, {trailing}, 4)), (0, 2, 3, 1))"
+                    else:
+                        ordered = f"tl.permute(tl.reshape({joined}, ({pack}, {groups * lanes}, 4)), (0, 2, 1))"
+                    lines.append(f"    {component} = tl.reshape({ordered}, ({pack}, {n * trailing}))")
+            else:
+                lines.extend(
+                    [
+                        f"    real = tl.reshape(tl.permute(tl.reshape({jr}, ({bg}, {quarter}, 4)), (0, 2, 1)), ({pack}, {n}))",
+                        f"    imag = tl.reshape(tl.permute(tl.reshape({ji}, ({bg}, {quarter}, 4)), (0, 2, 1)), ({pack}, {n}))",
+                    ]
+                )
+        elif trailing != 1 or rotate:
+            for component in ("real", "imag"):
+                perm = (0, 2, 3, 1) if rotate else (0, 3, 1, 2)
+                lines.extend([
+                    f"    _low, _high = tl.split(tl.permute(tl.reshape({component}, "
+                    f"({pack * groups}, 2, {trailing})), (0, 2, 1)))",
+                    "    _pair = tl.join(_low + _high, _low - _high)",
+                    f"    {component} = tl.reshape(tl.permute(tl.reshape(_pair, "
+                    f"({pack}, {groups}, {trailing}, 2)), {perm}), ({pack}, {n * trailing}))",
+                ])
         else:
             # Terminal radix-2 stage (groups = N // 2, half = 1)
             bg = pack * groups
@@ -808,6 +917,12 @@ def _emit_dif_register_stages(
                     f"    imag = tl.reshape(tl.join(_l_i + _h_i, _l_i - _h_i), ({pack}, {n}))",
                 ]
             )
+            if autosort and groups > 1:
+                for component in ("real", "imag"):
+                    lines.append(
+                        f"    {component} = tl.reshape(tl.permute(tl.reshape({component}, "
+                        f"({pack}, {groups}, 2)), (0, 2, 1)), ({pack}, {n}))"
+                    )
         groups *= radix
 
 
@@ -899,6 +1014,197 @@ def _emit_dif_register_leaf(
             peer_index = " | ".join(terms)
         peer = io.gather_pair("real", "imag", peer_index, (pack, n))
     io.store(dst_idx_expr, "valid", "real", "imag", "_out", peer=peer)
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _vector_root_elements(length: int) -> int:
+    return 6 * sum(length // 4 ** stage for stage in range(1, (length.bit_length() - 1) // 2 + 1)
+                   if length // 4 ** stage > 1)
+
+
+def _vector_root_axes(spec: TransformSpec, cfg: OptimizationConfig, partitions: int) -> tuple[int, ...]:
+    if cfg.twiddle_mode != "table":
+        return ()
+    if cfg.algorithm == "vector_ct2d":
+        return vector_ct_factors(spec.length)
+    if cfg.algorithm == "vector_radix4":
+        return (spec.length,)
+    if cfg.algorithm == "fused_tensor":
+        first, *rest = tensor_axes(spec)
+        return (first // partitions, *rest)
+    return ()
+
+
+def _emit_vector_axis(lines, spec, cfg, length, rows, offset):
+    axis = replace(spec, length=length)
+    tile = replace(cfg, io_layout="contiguous", batch_pack=rows)
+    _emit_dif_register_stages(lines, axis, tile, autosort=True, root_offset=offset)
+    return offset + _vector_root_elements(length)
+
+
+def _emit_vector_ct2d(lines, spec, cfg, offset):
+    a, b = vector_ct_factors(spec.length)
+    pack = cfg.leaf_pack
+    _emit_dif_register_stages(
+        lines, replace(spec, length=a), cfg, autosort=True, root_offset=offset,
+        trailing=b, rotate=True,
+    )
+    offset += _vector_root_elements(a)
+    if cfg.twiddle_mode == "table":
+        cross = offset + _vector_root_elements(b)
+        lines.extend([
+            f"    _cross = tl.arange(0, {a * b})",
+            f"    wr = tl.reshape(tl.load(roots_ptr + {cross} + _cross), ({b}, {a}))",
+            f"    wi = tl.reshape(tl.load(roots_ptr + {cross + a * b} + _cross), ({b}, {a}))",
+        ])
+    else:
+        lines.append(f"    phase = tl.arange(0, {b})[:, None] * tl.arange(0, {a})[None, :]")
+        lines.extend(emit_trig(
+            "    ", twiddle_mode="compute", dtype=spec.dtype,
+            angle_expr=phase_angle("phase", _fmt_float(_sign(spec.direction) * math.tau / spec.length), spec.dtype),
+            cos_var="wr", sin_var="wi",
+        ))
+    for component in ("real", "imag"):
+        lines.append(f"    {component} = tl.reshape({component}, ({pack}, {b}, {a}))")
+    lines.append("    real, imag = _cmul(real, imag, wr[None, :, :], wi[None, :, :])")
+    _emit_dif_register_stages(
+        lines, replace(spec, length=b), cfg, autosort=True, root_offset=offset, trailing=a,
+    )
+
+
+def _emit_vector_leaf(spec, cfg):
+    n, pack = spec.length, cfg.leaf_pack
+    name = f"v2_{cfg.algorithm}_{spec.direction}_n{n}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}"
+    params = _leaf_parameters(spec, cfg, cfg.twiddle_mode == "table")
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    idx = tl.arange(0, {n})[None, :]",
+        "    valid = row < nbatch",
+    ]
+    io = _LeafIO(spec, cfg, lines)
+    lines.extend(io.bases())
+    packed_fourstep = cfg.io_mode == "vector_interleaved" and cfg.io_layout != "contiguous"
+    if packed_fourstep and cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
+        # Each packed column belongs to a different FFT. Fetch adjacent
+        # columns together and transpose only after the contiguous load.
+        lines.extend([
+            f"    _lane = tl.arange(0, {2 * pack})[None, :]",
+            f"    _column_tile = 2 * (tl.program_id(0).to(tl.int64) * {pack}"
+            f" + tl.arange(0, {n})[:, None] * {spec.n2}) + _lane",
+            "    _raw = tl.load(in_ptr + 2 * outer * in_dist + _column_tile)",
+            f"    real, imag = tl.split(tl.reshape(_raw, ({n}, {pack}, 2)))",
+            "    real, imag = tl.trans(real), tl.trans(imag)",
+        ])
+    elif packed_fourstep:
+        io.load_contiguous_pairs("real", "imag")
+    else:
+        io.load("idx", "valid", "real", "imag", "_in_pair")
+
+    offset = 4 * n if cfg.uses_real_roots(spec) else 0
+    if cfg.algorithm == "vector_ct2d":
+        _emit_vector_ct2d(lines, spec, cfg, offset)
+    else:
+        _emit_vector_axis(lines, spec, cfg, n, pack, offset)
+
+    if packed_fourstep:
+        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
+            if cfg.fourstep_twiddle == "table":
+                lines.extend([
+                    "    _phase = tl.load(twiddle_ptr + _column_tile)",
+                    f"    _tr, _ti = tl.split(tl.reshape(_phase, ({n}, {pack}, 2)))",
+                    "    _wr, _wi = tl.trans(_tr), tl.trans(_ti)",
+                ])
+            else:
+                io._fourstep_phase("idx", "row", "valid")
+            lines.append("    real, imag = _cmul(real, imag, _wr, _wi)")
+        pitch = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
+        lines.extend([
+            f"    _lane = tl.arange(0, {2 * pack})[None, :]",
+            f"    _base = 2 * (outer * out_dist + tl.program_id(0).to(tl.int64) * {pack}"
+            f" + tl.arange(0, {n})[:, None] * {pitch})",
+            f"    _raw = tl.reshape(tl.join(tl.trans(real), tl.trans(imag)), ({n}, {2 * pack}))",
+            "    tl.store(out_ptr + _base + _lane, _raw)",
+        ])
+    else:
+        peer = None
+        if cfg.real_boundary == "packed_r2c":
+            peer = io.gather_pair("real", "imag", f"({n} - idx) % {n}", (pack, n))
+        io.store("idx", "valid", "real", "imag", "_out", peer=peer)
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_fused_tensor(spec, cfg, partitions):
+    first, *rest = tensor_axes(spec)
+    width, plane = first // partitions, math.prod(rest)
+    shape = (width, *rest)
+    n = spec.length // partitions
+    name = f"v2_fused_tensor_{spec.direction}_" + "x".join(map(str, spec.tensor_shape)) + f"_p{partitions}"
+    params = _leaf_parameters(spec, cfg, True)
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) // {partitions}",
+        "    if row >= nbatch:",
+        "        return",
+    ]
+    offset = 0
+    if partitions == 1:
+        lines.extend([
+            f"    raw = tl.load(in_ptr + row * in_dist * 2 + tl.arange(0, {2 * n}))",
+            f"    real, imag = tl.split(tl.reshape(raw, ({n}, 2)))",
+        ])
+    else:
+        # Each program computes one frequency residue on the leading axis.
+        offset = 2 * partitions * first
+        lines.extend([
+            f"    residue = tl.program_id(0).to(tl.int32) % {partitions}",
+            f"    lane = tl.arange(0, {2 * n})",
+            f"    q = tl.arange(0, {width})[:, None]",
+            f"    real = tl.zeros(({width}, {plane}), tl.float32)",
+            f"    imag = tl.zeros(({width}, {plane}), tl.float32)",
+            f"    for slab in range(0, {partitions}):",
+            f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab * {2 * n} + lane)",
+            f"        r, i = tl.split(tl.reshape(raw, ({width}, {plane}, 2)))",
+            f"        phase = (residue * {partitions} + slab) * {2 * width} + q",
+            "        wr = tl.load(roots_ptr + phase)",
+            f"        wi = tl.load(roots_ptr + phase + {width})",
+            "        r, i = _cmul(r, i, wr, wi)",
+            "        real += r",
+            "        imag += i",
+        ])
+    order = tuple(range(len(shape)))
+    for axis, length in enumerate(shape):
+        if length == 1:
+            continue
+        perm = tuple(i for i in range(len(shape)) if order[i] != axis) + (order.index(axis),)
+        old_shape = tuple(shape[i] for i in order)
+        for component in ("real", "imag"):
+            value = component
+            if perm != tuple(range(len(shape))):
+                value = f"tl.permute(tl.reshape({value}, {old_shape}), {perm})"
+            lines.append(f"    {component} = tl.reshape({value}, ({n // length}, {length}))")
+        offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
+        order = tuple(order[i] for i in perm)
+    restore = tuple(order.index(i) for i in range(len(shape)))
+    if restore != tuple(range(len(shape))):
+        for component in ("real", "imag"):
+            lines.append(
+                f"    {component} = tl.permute(tl.reshape({component}, "
+                f"{tuple(shape[i] for i in order)}), {restore})"
+            )
+    output = "row * out_dist * 2"
+    if partitions > 1:
+        output += f" + 2 * {plane} * residue"
+    lines.extend([
+        f"    segment = tl.arange(0, {width})[:, None] * {2 * plane * partitions}",
+        f"    lane = tl.arange(0, {2 * plane})[None, :]",
+        f"    r = tl.reshape(real, ({width}, {plane}))",
+        f"    i = tl.reshape(imag, ({width}, {plane}))",
+        f"    packed = tl.reshape(tl.join(r, i), ({width}, {2 * plane}))",
+        f"    tl.store(out_ptr + {output} + segment + lane, packed)",
+    ])
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -1823,6 +2129,30 @@ def _emit_transpose3d(
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _convolution_pair_io(lines, cfg, ptr, distance, extent, real, imag, *, store=False):
+    if cfg.io_mode != "vector_interleaved":
+        return False
+    width = cfg.block_size
+    lines.extend([
+        f"    _lane = tl.arange(0, {2 * width})",
+        f"    _sample = tl.program_id(0).to(tl.int64) * {2 * width} + _lane",
+        f"    _pair_mask = (batch < nbatch) & (_sample < {2 * extent})",
+    ])
+    base = "0" if distance is None else f"batch * {distance} * 2"
+    address = f"{ptr} + {base} + _sample"
+    if store:
+        lines.extend([
+            f"    _raw = tl.reshape(tl.join({real}, {imag}), ({2 * width},))",
+            f"    tl.store({address}, _raw, mask=_pair_mask)",
+        ])
+    else:
+        lines.extend([
+            f"    _raw = tl.load({address}, mask=_pair_mask, other=0.0)",
+            f"    {real}, {imag} = tl.split(tl.reshape(_raw, ({width}, 2)))",
+        ])
+    return True
+
+
 def _emit_bluestein_prepare(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -1846,8 +2176,8 @@ def _emit_bluestein_prepare(
         "    src_idx = batch * in_dist + k",
         "    dst_idx = batch * out_dist + k",
     ]
-    lines.extend(
-        emit_complex_load(
+    if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
+        lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
@@ -1857,8 +2187,7 @@ def _emit_bluestein_prepare(
             r_var="xr",
             i_var="xi",
             pair_var="_in_pair",
-        )
-    )
+        ))
     lines.append(f"    _k2 = (k * k) % {2 * n}")
     lines.extend(
         emit_trig(
@@ -1877,8 +2206,8 @@ def _emit_bluestein_prepare(
             "    yi = tl.where(in_mask, yi, 0.0)",
         ]
     )
-    lines.extend(
-        emit_complex_store(
+    if not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", m, "yr", "yi", store=True):
+        lines.extend(emit_complex_store(
             "    ",
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
@@ -1888,8 +2217,7 @@ def _emit_bluestein_prepare(
             r_expr="yr",
             i_expr="yi",
             tmp_prefix="_out",
-        )
-    )
+        ))
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -1911,8 +2239,8 @@ def _emit_bluestein_pointwise(
         f"    mask = (batch < nbatch) & (k < {m})",
         f"    idx = batch * {m} + k",
     ]
-    lines.extend(
-        emit_complex_load(
+    if not _convolution_pair_io(lines, cfg, "a_ptr", str(m), m, "ar", "ai"):
+        lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
@@ -1922,10 +2250,9 @@ def _emit_bluestein_pointwise(
             r_var="ar",
             i_var="ai",
             pair_var="_a_pair",
-        )
-    )
-    lines.extend(
-        emit_complex_load(
+        ))
+    if not _convolution_pair_io(lines, cfg, "b_ptr", None, m, "br", "bi"):
+        lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
@@ -1935,11 +2262,10 @@ def _emit_bluestein_pointwise(
             r_var="br",
             i_var="bi",
             pair_var="_b_pair",
-        )
-    )
+        ))
     lines.append("    yr, yi = _cmul(ar, ai, br, bi)")
-    lines.extend(
-        emit_complex_store(
+    if not _convolution_pair_io(lines, cfg, "out_ptr", str(m), m, "yr", "yi", store=True):
+        lines.extend(emit_complex_store(
             "    ",
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
@@ -1949,8 +2275,7 @@ def _emit_bluestein_pointwise(
             r_expr="yr",
             i_expr="yi",
             tmp_prefix="_out",
-        )
-    )
+        ))
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -1977,8 +2302,8 @@ def _emit_bluestein_finish(
         "    src_idx = batch * in_dist + k",
         "    dst_idx = batch * out_dist + k",
     ]
-    lines.extend(
-        emit_complex_load(
+    if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
+        lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
@@ -1988,8 +2313,7 @@ def _emit_bluestein_finish(
             r_var="xr",
             i_var="xi",
             pair_var="_in_pair",
-        )
-    )
+        ))
     lines.append(f"    _k2 = (k * k) % {2 * n}")
     lines.extend(
         emit_trig(
@@ -2008,8 +2332,8 @@ def _emit_bluestein_finish(
             f"    yi = yi * {inv_m}",
         ]
     )
-    lines.extend(
-        emit_complex_store(
+    if not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", n, "yr", "yi", store=True):
+        lines.extend(emit_complex_store(
             "    ",
             io_mode=cfg.io_mode,
             dtype=spec.dtype,
@@ -2019,8 +2343,7 @@ def _emit_bluestein_finish(
             r_expr="yr",
             i_expr="yi",
             tmp_prefix="_out",
-        )
-    )
+        ))
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -2200,8 +2523,14 @@ def generate_kernel(
     """Emit a complete, self-contained Triton Python module for ``(spec, cfg, caps)``."""
     validate_config(caps, spec, cfg)
 
-    if spec.kind == "leaf_c2c":
-        if cfg.algorithm == "thread_local":
+    partitions = 1
+    if spec.kind == "fused_tensor":
+        partitions = tensor_partitions(caps, spec)
+        kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions)
+    elif spec.kind == "leaf_c2c":
+        if cfg.algorithm in VECTOR_LEAVES:
+            kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)
+        elif cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
         elif cfg.algorithm == "coop_smem":
             kernel_name, body, params, radices = _emit_coop_smem_leaf(spec, cfg, caps)
@@ -2220,7 +2549,7 @@ def generate_kernel(
             kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
         else:
             raise ValueError(f"unsupported leaf_c2c algorithm: {cfg.algorithm}")
-    elif spec.kind == "prime_direct" and not caps.is_simt and spec.prime_io == "complex":
+    elif spec.kind == "prime_direct" and not caps.is_simt and spec.prime_io == "complex" and cfg.io_mode == "scalar":
         kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
     elif spec.kind in PRIME_KERNELS:
         kernel_name, body, params, radices = emit_prime(
@@ -2344,4 +2673,7 @@ def generate_kernel(
         pfa_active=cfg.pfa_active(spec, caps),
         capabilities_fingerprint=caps.fingerprint,
         outer_pack=_fourstep_outer_pack(spec, cfg),
+        vector_root_axes=_vector_root_axes(spec, cfg, partitions),
+        blocks_per_transform=partitions,
+        vector_root_prefix=2 * spec.length if cfg.algorithm in VECTOR_LEAVES and cfg.uses_real_roots(spec) else 0,
     )

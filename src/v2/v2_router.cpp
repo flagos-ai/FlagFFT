@@ -273,6 +273,10 @@ struct V2CompiledKernel {
   int64_t block_size = 128;
   int64_t tile_size = 16;
   bool requires_root_table = false;
+  std::vector<int64_t> vector_root_axes;
+  int64_t vector_root_prefix = 0;
+  bool vector_ct2d = false;
+  int64_t blocks_per_transform = 1;
   bool requires_fourstep_twiddles = false;
   int64_t fourstep_twiddle_group_size = 0;
   int64_t fourstep_twiddle_stride = 0;
@@ -413,6 +417,10 @@ V2CompiledKernel load_v2_kernel(const json &meta) {
   result.block_size = meta.at("block_size").get<int64_t>();
   result.tile_size = meta.at("tile_size").get<int64_t>();
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
+  result.vector_root_axes = meta.value("vector_root_axes", std::vector<int64_t>{});
+  result.vector_root_prefix = meta.value("vector_root_prefix", int64_t{0});
+  result.vector_ct2d = cfg.at("algorithm") == "vector_ct2d";
+  result.blocks_per_transform = meta.value("blocks_per_transform", int64_t{1});
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
   result.requires_fourstep_twiddles = std::find(args.begin(), args.end(), "twiddle_ptr") != args.end();
   result.fourstep_twiddle_group_size = meta.at("fourstep_twiddle_group_size").get<int64_t>();
@@ -552,11 +560,66 @@ DeviceAllocation build_root_table(int64_t length, const std::string &direction,
   return upload_table(host, init);
 }
 
-DeviceAllocation build_standalone_root_table(int64_t length, const std::string &direction,
-                                             const std::string &dtype) {
-  if (!adaptor::supports_ordered_memory()) return build_root_table(length, direction, dtype);
+DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
+                                  const std::string &direction, const std::string &dtype,
+                                  adaptor::Stream *init) {
+  if (kernel.vector_root_axes.empty()) return build_root_table(length, direction, dtype, 0, init);
+  const double scale = (direction == "inverse" ? 2.0 : -2.0) * kPi;
+  std::vector<float> host;
+  const auto partitions = kernel.blocks_per_transform;
+  if (partitions > 1) {
+    const auto width = kernel.vector_root_axes.front();
+    const auto leading_axis = width * partitions;
+    for (int64_t residue = 0; residue < partitions; ++residue) {
+      for (int64_t slab = 0; slab < partitions; ++slab) {
+        for (bool imag : {false, true}) {
+          for (int64_t q = 0; q < width; ++q) {
+            const double phase = scale * static_cast<double>(residue * (slab * width + q)) /
+                                 static_cast<double>(leading_axis);
+            host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+          }
+        }
+      }
+    }
+  }
+  for (int64_t k = 0; k < kernel.vector_root_prefix; ++k) {
+    const double phase = scale * static_cast<double>(k) / static_cast<double>(kernel.vector_root_prefix);
+    host.push_back(static_cast<float>(std::cos(phase)));
+    host.push_back(static_cast<float>(std::sin(phase)));
+  }
+  for (const auto axis : kernel.vector_root_axes) {
+    for (auto span = axis; span >= 8; span /= 4) {
+      const auto quarter = span / 4;
+      for (int64_t m = 1; m < 4; ++m) {
+        for (bool imag : {false, true}) {
+          for (int64_t j = 0; j < quarter; ++j) {
+            const double phase = scale * static_cast<double>(m * j) / static_cast<double>(span);
+            host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+          }
+        }
+      }
+    }
+  }
+  if (kernel.vector_ct2d) {
+    const auto a = kernel.vector_root_axes.at(0), b = kernel.vector_root_axes.at(1);
+    for (bool imag : {false, true}) {
+      for (int64_t j = 0; j < b; ++j) {
+        for (int64_t k = 0; k < a; ++k) {
+          const double phase = scale * static_cast<double>(j * k) / static_cast<double>(a * b);
+          host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+        }
+      }
+    }
+  }
+  if (host.empty()) return {};
+  return upload_table(host, init);
+}
+
+DeviceAllocation build_standalone_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
+                                              const std::string &direction, const std::string &dtype) {
+  if (!adaptor::supports_ordered_memory()) return build_leaf_roots(kernel, length, direction, dtype, nullptr);
   adaptor::Stream init;
-  return build_root_table(length, direction, dtype, 0, &init);
+  return build_leaf_roots(kernel, length, direction, dtype, &init);
 }
 
 template <typename Scalar>
@@ -817,7 +880,8 @@ void launch_leaf(const V2CompiledKernel &compiled,
   if (compiled.requires_fourstep_twiddles) args.push_back(JitKernelArg::device(twiddles));
   const bool group_outer = compiled.outer_pack > 1;
   const auto bound = group_outer ? outer_count : count;
-  const auto grid_x = group_outer ? count : ceil_div(count, compiled.kernel->batch_per_block);
+  const auto grid_x = group_outer ? count : ceil_div(count, compiled.kernel->batch_per_block) *
+                                             compiled.blocks_per_transform;
   args.push_back(JitKernelArg::i32(static_cast<int32_t>(bound)));
   args.push_back(JitKernelArg::i64(in_dist));
   args.push_back(JitKernelArg::i64(out_dist));
@@ -1016,8 +1080,8 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
       TuneMemory tables(*bench_stream);
       DeviceAllocation no_roots;
       const auto &roots = !prime_launch && compiled.requires_root_table ?
-          tables.keep(build_root_table(boundary == "none" ? length : std::max(in_length, out_length),
-                                     direction, dtype, 0, tables.ordered_stream())) : no_roots;
+          tables.keep(build_leaf_roots(compiled, boundary == "none" ? length : std::max(in_length, out_length),
+                                     direction, dtype, tables.ordered_stream())) : no_roots;
       adaptor::DevicePtr twiddles = 0;
       if (compiled.requires_fourstep_twiddles) {
         twiddles = tables.keep(build_fourstep_twiddles<Scalar>(
@@ -1161,11 +1225,14 @@ class V2LeafNode final : public CompiledRawNode {
   V2LeafNode(int64_t length,
              std::string dtype,
              V2CompiledKernel compiled,
-             DeviceAllocation roots)
+             DeviceAllocation roots,
+             std::optional<PlaneLayout> tensor_layout = std::nullopt,
+             std::shared_ptr<CompiledRawNode> aliased_tensor = {})
       : length_(length),
         dtype_(std::move(dtype)),
         compiled_(std::move(compiled)),
-        roots_(std::move(roots)), workspace_(roots_.get() != 0) {}
+        roots_(std::move(roots)), workspace_(roots_.get() != 0), tensor_layout_(tensor_layout),
+        aliased_tensor_(std::move(aliased_tensor)) {}
 
   ~V2LeafNode() override {
     workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
@@ -1175,12 +1242,16 @@ class V2LeafNode final : public CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
+      if (tensor_layout_ && !tensor_layout_->accepts(input, output, ctx.batch)) {
+        return FLAGFFT_INVALID_VALUE;
+      }
+      if (input == output && aliased_tensor_) return aliased_tensor_->execute(input, output, ctx);
       const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
       const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
       const int64_t elem_bytes = complex_bytes_for(dtype_);
       const int64_t pack = std::max<int64_t>(1, compiled_.kernel->batch_per_block);
       const int64_t max_blocks = std::max<int64_t>(1, adaptor::max_launch_blocks());
-      const int64_t batch_limit = std::max<int64_t>(1, pack * max_blocks);
+      const int64_t batch_limit = std::max<int64_t>(1, pack * (max_blocks / compiled_.blocks_per_transform));
 
       workspace_.submit(ctx.stream, {}, [&](const auto &) {
         for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit) {
@@ -1199,11 +1270,16 @@ class V2LeafNode final : public CompiledRawNode {
 
   std::string describe() const override {
     std::ostringstream oss;
-    oss << "V2Leaf(n=" << length_ << ", " << compiled_.describe() << ")";
+    if (tensor_layout_) {
+      oss << "V2FusedTensor(n=" << length_ << ", workspace=0B, blocks_per_transform="
+          << compiled_.blocks_per_transform << ", " << compiled_.describe() << ")";
+    } else {
+      oss << "V2Leaf(n=" << length_ << ", " << compiled_.describe() << ")";
+    }
     return oss.str();
   }
 
-  bool is_single_kernel() const override { return true; }
+  bool is_single_kernel() const override { return !aliased_tensor_; }
 
  private:
   int64_t length_;
@@ -1211,6 +1287,8 @@ class V2LeafNode final : public CompiledRawNode {
   V2CompiledKernel compiled_;
   DeviceAllocation roots_;
   NodeWorkspace<0> workspace_;
+  std::optional<PlaneLayout> tensor_layout_;
+  std::shared_ptr<CompiledRawNode> aliased_tensor_;
 };
 
 enum class FourStepIO { Complex, RealForward, RealInverse };
@@ -2668,8 +2746,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     init = &*owned_init;
   }
   DeviceAllocation row_roots, col_roots, row_twiddles;
-  if (row.requires_root_table) row_roots = build_root_table(n1, direction, dtype, 0, init);
-  if (col.requires_root_table) col_roots = build_root_table(n2, direction, dtype, 0, init);
+  if (row.requires_root_table) row_roots = build_leaf_roots(row, n1, direction, dtype, init);
+  if (col.requires_root_table) col_roots = build_leaf_roots(col, n2, direction, dtype, init);
   if (row.requires_fourstep_twiddles) {
     const auto group = row.fourstep_twiddle_group_size;
     const auto stride = row.fourstep_twiddle_stride;
@@ -2821,7 +2899,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
        {"real_boundary", boundary}},
       device_arch, V2Mode::Slice2);
   DeviceAllocation roots;
-  if (compiled.requires_root_table) roots = build_standalone_root_table(n, direction, dtype);
+  if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
   return std::make_shared<V2PackedRealLeaf>(n, batch, real_bytes_for(dtype), inverse,
                                             std::move(compiled), std::move(roots));
 }
@@ -2850,7 +2928,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
     auto compiled = compile_v2_kernel(spec, device_arch, mode);
     DeviceAllocation roots;
     if (compiled.requires_root_table) {
-      roots = build_standalone_root_table(length, direction, dtype);
+      roots = build_standalone_leaf_roots(compiled, length, direction, dtype);
     }
     return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots));
   }
@@ -3174,7 +3252,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
         desc.device_arch, V2Mode::Slice4);
     auto roots = std::make_shared<DeviceAllocation>();
     if (kernel.requires_root_table) {
-      *roots = build_root_table(length, direction, dtype, 0, &init);
+      *roots = build_leaf_roots(kernel, length, direction, dtype, &init);
       storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
     }
     const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
@@ -4180,6 +4258,59 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
   return n <= kPrimeDirectLimit && is_prime_length(n);
 }
 
+std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype) {
+  if (desc.real_input || desc.real_output || dtype != "complex64" ||
+      desc.inembed != desc.n || desc.onembed != desc.n ||
+      !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  if (caps.value("warp_size", int64_t{32}) != 1 || caps.value("supports_packed_u64_io", true)) {
+    return std::nullopt;
+  }
+  // Match the generator's reserve for live FFT, permutation and I/O tiles.
+  const auto bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const auto budget = bytes / (6 * elem_bytes);
+  int64_t length = 1;
+  for (const auto axis : desc.n) {
+    if (axis > budget / length) return std::nullopt;
+    length *= axis;
+  }
+  const auto first = std::find_if(desc.n.begin(), desc.n.end(), [](auto axis) { return axis > 1; });
+  const auto leading = first == desc.n.end() ? int64_t{1} : *first;
+  if (desc.batch > max_grid_blocks() / leading || length / leading > std::max<int64_t>(1, budget / 2)) {
+    return std::nullopt;
+  }
+  if (desc.idist < length || desc.odist < length) {
+    throw std::invalid_argument("tensor batch pitch overlaps transforms");
+  }
+  const PlaneLayout layout {{length, length, desc.idist, elem_bytes},
+                            {length, length, desc.odist, elem_bytes}};
+  layout.input.span_bytes(desc.batch);
+  layout.output.span_bytes(desc.batch);
+  const auto compile = [&](const char *direction) {
+    return compile_v2_kernel(
+        {{"kind", "fused_tensor"}, {"length", length}, {"dtype", dtype}, {"direction", direction},
+         {"n0", desc.rank == 3 ? desc.n[0] : 0}, {"n1", desc.n[desc.rank - 2]},
+         {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch}}, desc.device_arch, V2Mode::Slice4);
+  };
+  auto forward = compile("forward");
+  auto inverse = compile("inverse");
+  V2CompiledPlan aliased;
+  if (forward.blocks_per_transform > 1 || inverse.blocks_per_transform > 1) {
+    const auto scratch = workspace_budget(kFusedFourStepWorkspaceBytes);
+    aliased = desc.rank == 2 ? compile_slice4_2d(desc, dtype, scratch) : compile_slice4_3d(desc, dtype, scratch);
+  }
+  const auto make_node = [&](V2CompiledKernel kernel, const char *direction, std::shared_ptr<CompiledRawNode> placed) {
+    auto roots = build_standalone_leaf_roots(kernel, length, direction, dtype);
+    return std::make_shared<V2LeafNode>(length, dtype, std::move(kernel), std::move(roots), layout, std::move(placed));
+  };
+  V2CompiledPlan result;
+  result.forward = make_node(std::move(forward), "forward", std::move(aliased.forward));
+  result.inverse = make_node(std::move(inverse), "inverse", std::move(aliased.inverse));
+  result.summary = "V2Router(mode=slice4)";
+  return result;
+}
+
 static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
   if (mode == V2Mode::Off) {
     return std::nullopt;
@@ -4211,6 +4342,24 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
   V2CompiledPlan out;
   out.summary = "V2Router(mode=" + v2_mode_name(mode) + ")";
   if (mode == V2Mode::Slice4) {
+    const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
+    if ((desc.rank == 2 || desc.rank == 3) && !(force_graph && std::string_view(force_graph) == "1")) {
+      const char *tensor = std::getenv("FLAGFFT_V2_OPT_FUSED_TENSOR");
+      if (tensor && std::string_view(tensor) != "0" && std::string_view(tensor) != "1") {
+        throw PlanRejected("FLAGFFT_V2_OPT_FUSED_TENSOR must be 0 or 1");
+      }
+      const char *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
+      if (replay && std::string_view(replay) != "0" && std::string_view(replay) != "1") {
+        throw PlanRejected("FLAGFFT_V2_OPT_GRAPH_REPLAY must be 0 or 1");
+      }
+      if (!tensor || std::string_view(tensor) == "1") {
+        try {
+          if (auto fused = compile_fused_tensor(desc, dtype)) return fused;
+        } catch (const std::runtime_error &error) {
+          std::fprintf(stderr, "[flagfft-v2] fused tensor preparation failed: %s\n", error.what());
+        }
+      }
+    }
     const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (desc.rank == 2) return compile_slice4_2d(desc, dtype, budget);
     if (desc.rank == 3) return compile_slice4_3d(desc, dtype, budget);

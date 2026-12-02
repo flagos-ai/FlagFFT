@@ -260,11 +260,57 @@ def _emit_paired_direct(spec, cfg, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_vector_direct(spec, name):
+    n, width = spec.length, spec.prime_axis
+    sign = 1 if spec.direction == "inverse" else -1
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        "    row = tl.program_id(0).to(tl.int64)",
+        "    if row >= nbatch:",
+        "        return",
+        f"    lane = tl.arange(0, {2 * width})",
+        f"    raw = tl.load(in_ptr + row * in_dist * 2 + lane, lane < {2 * n}, other=0.0)",
+        f"    xr, xi = tl.split(tl.reshape(raw, ({width}, 2)))",
+        f"    k = tl.arange(0, {width})",
+        f"    phase = (k[:, None] * k[None, :]) % {n}",
+        f"    reflected = phase > {n // 2}",
+        f"    phase = tl.where(reflected, {n} - phase, phase)",
+    ]
+    for component, fn in (("wr", math.cos), ("wi", math.sin)):
+        exact = [fn(sign * math.tau * j / n) for j in range(width)]
+        literal = _constant_tile(exact, spec.real_dtype_str)
+        lines.extend([
+            f"    roots = tl.reshape({literal}, ({width},))",
+            f"    {component} = tl.gather(tl.broadcast_to(roots[None, :], ({width}, {width})), phase, axis=1)",
+        ])
+    lines.extend([
+        "    wi = tl.where(reflected, -wi, wi)",
+        "    real, imag = _cmul(xr[None, :], xi[None, :], wr, wi)",
+    ])
+    size = width
+    while size > 1:
+        size //= 2
+        for component in ("real", "imag"):
+            lines.extend([
+                f"    lo, hi = tl.split(tl.reshape({component}, ({width}, {size}, 2)))",
+                f"    {component} = lo + hi",
+            ])
+    lines.extend([
+        f"    pairs = tl.reshape(tl.join(real, imag), ({2 * width},))",
+        f"    tl.store(out_ptr + row * out_dist * 2 + lane, pairs, lane < {2 * n})",
+    ])
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join):
     """Fuse the prime boundary around whole CTA register FFTs."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
     if spec.kind == "prime_direct":
+        if cfg.io_mode == "vector_interleaved":
+            return _emit_vector_direct(spec, name + "_vector")
         return _emit_paired_direct(spec, cfg, name)
     if cfg.algorithm == "coop_smem":
         return _emit_cooperative(spec, cfg, caps, name)

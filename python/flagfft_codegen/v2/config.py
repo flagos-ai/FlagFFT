@@ -58,6 +58,7 @@ VALID_PERM_3D: tuple[str, ...] = ("021", "102", "120", "201", "210")
 
 KernelKindV2 = Literal[
     "leaf_c2c",
+    "fused_tensor",
     "stockham_stage",
     "direct_dft",
     "four_step_twiddle_transpose",
@@ -88,13 +89,43 @@ PRIME_DIRECT_LIMIT = 64
 
 AlgorithmMode = Literal[
     "stockham", "dit_register", "dif_register", "wave_dif", "ct2d_register",
-    "thread_local", "coop_smem", "direct",
+    "thread_local", "coop_smem", "direct", "vector_radix4", "vector_ct2d", "fused_tensor",
 ]
 ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
-IoMode = Literal["scalar", "packed_u64"]
+IoMode = Literal["scalar", "packed_u64", "vector_interleaved"]
 TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table", "table_recurrence"]
 FourStepTwiddle = Literal["compute", "fast_trig", "recurrence", "table"]
 FOURSTEP_TWIDDLE_GROUP_SIZE = 16
+VECTOR_LEAVES = ("vector_radix4", "vector_ct2d")
+VECTOR_CONVOLUTION_EDGES = ("bluestein_prepare", "bluestein_pointwise", "bluestein_finish")
+
+
+def vector_local_elements(caps: HardwareCapabilities, spec: TransformSpec) -> int:
+    # Reserve space for the live complex tile, butterfly and layout
+    # temporaries, interleaved I/O, and the phase operands.
+    live_tiles = 6 if spec.kind == "fused_tensor" else 12
+    return caps.max_shared_memory_bytes // (live_tiles * spec.complex_bytes)
+
+
+def vector_io_supported(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
+    return not caps.is_simt and not caps.supports_packed_u64_io and spec.dtype == "complex64"
+
+
+def vector_ct_factors(length: int) -> tuple[int, int]:
+    log_length = length.bit_length() - 1
+    return 1 << (log_length // 2), 1 << ((log_length + 1) // 2)
+
+
+def tensor_axes(spec: TransformSpec) -> tuple[int, ...]:
+    return tuple(length for length in spec.tensor_shape if length != 1) or (1,)
+
+
+def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
+    active = max(1, caps.multiprocessor_count // max(1, spec.batch_hint))
+    budget = vector_local_elements(caps, spec)
+    limit = max(1, budget // 2)
+    tile = min(next_power_of_two(max(1, budget // active)), 1 << (limit.bit_length() - 1))
+    return min(tensor_axes(spec)[0], max(1, spec.length // tile))
 
 
 def is_power_of_two(value: int) -> bool:
@@ -326,6 +357,10 @@ class TransformSpec:
             raise ValueError(f"invalid 3D permutation: {self.perm!r}")
 
     @property
+    def tensor_shape(self) -> tuple[int, ...]:
+        return (self.n0, self.n1, self.n2) if self.n0 else (self.n1, self.n2)
+
+    @property
     def prime_axis(self) -> int:
         if self.kind == "prime_direct":
             return next_power_of_two(self.length)
@@ -534,8 +569,21 @@ def validate_config(
         raise ValueError(f"tile_size must be a positive power of two, got {cfg.tile_size}")
     if cfg.num_stages < 1:
         raise ValueError(f"num_stages must be positive, got {cfg.num_stages}")
-    if cfg.io_mode not in ("scalar", "packed_u64"):
+    if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved"):
         raise ValueError(f"invalid IO mode: {cfg.io_mode}")
+    if cfg.io_mode == "vector_interleaved" and (
+        not vector_io_supported(caps, spec)
+        or not (
+            spec.kind in VECTOR_CONVOLUTION_EDGES
+            or (spec.kind == "prime_direct" and spec.prime_io == "complex"
+                and spec.input_axis is None and spec.output_axis is None)
+            or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
+            or cfg.algorithm == "fused_tensor"
+        )
+    ):
+        raise ValueError("vector_interleaved requires a supported FP32 vector FFT")
+    if cfg.algorithm == "fused_tensor" and spec.kind != "fused_tensor":
+        raise ValueError("fused_tensor requires a tensor specification")
     if cfg.io_mode == "packed_u64":
         if spec.dtype != "complex64":
             raise ValueError("packed_u64 IO is only legal for complex64")
@@ -580,13 +628,43 @@ def validate_config(
         spec.kind not in ("leaf_c2c", *PRIME_KERNELS) or cfg.algorithm != "coop_smem"
     ):
         raise ValueError("tle_smem exchange requires a coop_smem leaf")
-    if spec.kind == "leaf_c2c":
+    if spec.kind == "fused_tensor":
+        if (
+            cfg.algorithm != "fused_tensor" or cfg.exchange != "register_permute"
+            or cfg.io_mode != "vector_interleaved" or cfg.twiddle_mode != "table"
+            or not all(is_power_of_two(n) for n in spec.tensor_shape)
+            or math.prod(spec.tensor_shape) != spec.length
+            or cfg.batch_pack != 1 or spec.length > vector_local_elements(caps, spec)
+            or spec.length // tensor_partitions(caps, spec) > max(1, vector_local_elements(caps, spec) // 2)
+            or spec.input_axis is not None or spec.output_axis is not None
+        ):
+            raise ValueError("unsupported fused tensor shape, layout, or resource budget")
+    elif spec.kind == "leaf_c2c":
         if not caps.is_simt and is_power_of_two(spec.length) and spec.length > 1:
             if cfg.algorithm in ("dit_register", "ct2d_register"):
                 raise ValueError("power-of-two vector blocks require the DIF register layout")
-            if cfg.twiddle_mode in ("table", "table_recurrence") or cfg.fourstep_twiddle != "compute":
+            if cfg.algorithm not in VECTOR_LEAVES and (
+                cfg.twiddle_mode in ("table", "table_recurrence") or cfg.fourstep_twiddle != "compute"
+            ):
                 raise ValueError("power-of-two vector blocks require computed twiddles")
-        if cfg.algorithm == "thread_local":
+        if cfg.algorithm in VECTOR_LEAVES:
+            if (
+                not vector_io_supported(caps, spec) or cfg.exchange != "register_permute"
+                or not is_power_of_two(spec.length) or spec.length < 2
+                or cfg.leaf_pack * spec.length > vector_local_elements(caps, spec)
+                or cfg.twiddle_mode not in ("compute", "table")
+            ):
+                raise ValueError("unsupported vector leaf shape, twiddles, or resource budget")
+            if cfg.algorithm == "vector_ct2d" and min(vector_ct_factors(spec.length)) < 2:
+                raise ValueError("vector_ct2d requires two nontrivial power-of-two factors")
+            if cfg.io_layout != "contiguous" and (
+                cfg.io_layout not in ("fourstep_row", "fourstep_col")
+                or not all(is_power_of_two(n) for n in (spec.n1, spec.n2))
+                or spec.input_axis or spec.output_axis
+                or cfg.leaf_pack > (spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1)
+            ):
+                raise ValueError("vector FourStep requires power-of-two contiguous complex endpoints")
+        elif cfg.algorithm == "thread_local":
             if cfg.exchange != "thread_local" or cfg.twiddle_mode != "compute":
                 raise ValueError("thread_local requires thread_local exchange and compute twiddles")
             strided = (spec.input_axis and spec.output_axis and
@@ -727,7 +805,7 @@ def _validate_prime_config(
         ("dif_register", "register_permute"), ("coop_smem", "tle_smem")
     }
     if direct and spec.prime_io == "complex" and not caps.is_simt:
-        phase_modes = ("compute",)
+        phase_modes = ("table",) if cfg.io_mode == "vector_interleaved" else ("compute",)
     else:
         phase_modes = ("table", "compute") if direct and spec.dtype == "complex64" else ("table",)
     if (cfg.algorithm, cfg.exchange) not in choices or cfg.twiddle_mode not in phase_modes:
@@ -739,7 +817,11 @@ def _validate_prime_config(
     if direct:
         # Products are reduced across the input axis before any output is written.
         width = next_power_of_two(spec.length // 2 + 1)
-        if not caps.is_simt and spec.prime_io == "complex":
+        if cfg.io_mode == "vector_interleaved":
+            if cfg.batch_pack != 1:
+                raise ValueError("vector direct DFT requires one transform per block")
+            register_bytes = 12 * axis * axis * spec.complex_bytes
+        elif not caps.is_simt and spec.prime_io == "complex":
             if cfg.batch_pack != 1:
                 raise ValueError("vector direct DFT requires one transform per block")
             register_bytes = 2 * next_power_of_two(spec.length) * spec.complex_bytes
@@ -1111,6 +1193,52 @@ def _packed_scalar_axis(spec: TransformSpec) -> AxisLayout | None:
     return None
 
 
+def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig) -> OptimizationConfig:
+    if vector_io_supported(caps, spec) and spec.kind in VECTOR_CONVOLUTION_EDGES:
+        return replace(cfg, io_mode="vector_interleaved")
+    if (
+        vector_io_supported(caps, spec) and spec.kind == "prime_direct" and spec.prime_io == "complex"
+        and not (spec.input_axis or spec.output_axis)
+        and spec.prime_axis ** 2 <= vector_local_elements(caps, spec)
+    ):
+        return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table")
+    if (
+        not vector_io_supported(caps, spec) or spec.kind != "leaf_c2c"
+        or not is_power_of_two(spec.length) or spec.length < 2
+        or spec.input_axis or spec.output_axis
+    ):
+        return cfg
+    fourstep = spec.io_layout in ("fourstep_row", "fourstep_col")
+    if spec.io_layout != "contiguous" and (
+        not fourstep or not all(is_power_of_two(n) for n in (spec.n1, spec.n2))
+    ):
+        return cfg
+    if not fourstep and spec.real_boundary == "none" and spec.length * spec.batch_hint < caps.multiprocessor_count:
+        return cfg
+    available = vector_local_elements(caps, spec) // spec.length
+    if available < 1:
+        return cfg
+    active_blocks = max(1, caps.multiprocessor_count // 2)
+    pack = next_power_of_two((max(1, spec.batch_hint) + active_blocks - 1) // active_blocks)
+    if fourstep:
+        pack = min(pack, spec.n2 if spec.io_layout == "fourstep_row" else spec.n1)
+    pack = min(pack, 1 << (available.bit_length() - 1))
+    short_axis, long_axis = vector_ct_factors(spec.length)
+    # Keep a single DIF tile when both factors fit in one radix-4 stage
+    # and an optional radix-2. This saves a phase multiply and layout exchange.
+    if not fourstep and spec.real_boundary == "none" and long_axis < 4 * 4:
+        return replace(cfg, io_mode="vector_interleaved", batch_pack=pack)
+    # Splitting an axis that already fits one butterfly only adds a phase
+    # multiply and a layout exchange. Use the balanced tile for more stages.
+    algorithm = "vector_ct2d" if short_axis >= 4 and long_axis > 4 else "vector_radix4"
+    return replace(
+        cfg, algorithm=algorithm, exchange="register_permute", io_mode="vector_interleaved",
+        twiddle_mode="table", block_size=spec.length, batch_pack=1 if fourstep else pack,
+        inner_pack=pack if fourstep else 1,
+        fourstep_twiddle="table" if spec.io_layout == "fourstep_row" else "compute",
+    )
+
+
 def _select_plane_axis_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -1272,7 +1400,12 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if spec.kind == "completion_wait":
+    if spec.kind == "fused_tensor":
+        cfg = OptimizationConfig(
+            algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
+            twiddle_mode="table", block_size=spec.length, num_warps=1,
+        )
+    elif spec.kind == "completion_wait":
         cfg = replace(fallback_config(caps, spec), num_warps=1, block_size=caps.warp_size)
     elif spec.kind in PRIME_KERNELS:
         cfg = _select_prime_config(caps, spec)
@@ -1288,6 +1421,8 @@ def select_config(
         cfg = _select_packed_real_config(caps, spec, cfg)
     if spec.kind == "leaf_c2c" and (spec.input_axis or spec.output_axis):
         cfg = _select_plane_axis_config(caps, spec, cfg)
+    if mode != "fallback":
+        cfg = _select_vector_config(caps, spec, cfg)
     if mode != "fallback" and spec.kind != "completion_wait" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
@@ -1575,15 +1710,21 @@ def enumerate_configs(
 
         common = replace(base, smem_buffers=1, swizzle_smem=False, wave_radix=0,
                          reorder_output_in_wave=False, real_pair_exchange="smem")
+        if base.algorithm == "dif_register" and base.io_mode == "vector_interleaved":
+            engines.append(replace(base, io_mode="scalar"))
         register_mode = "table" if spec.dtype == "complex128" else "compute"
         power2 = is_power_of_two(spec.length)
-        for algorithm in ("dit_register", "dif_register", "ct2d_register"):
+        algorithms = VECTOR_LEAVES if base.algorithm in VECTOR_LEAVES else (
+            "dit_register", "dif_register", "ct2d_register"
+        )
+        for algorithm in algorithms:
             if algorithm == base.algorithm:
                 continue
             engines.append(replace(
                 common, algorithm=algorithm, exchange="register_permute",
                 block_size=next_power_of_two(spec.length),
-                twiddle_mode=register_mode if power2 or algorithm == "ct2d_register" else "compute",
+                twiddle_mode=("table" if algorithm in VECTOR_LEAVES else
+                              register_mode if power2 or algorithm == "ct2d_register" else "compute"),
             ))
         if power2 and caps.supports_wave_gather:
             for radix in WAVE_LOCAL_RADICES:
