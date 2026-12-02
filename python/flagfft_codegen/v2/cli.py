@@ -32,8 +32,15 @@ from pathlib import Path
 from typing import Any
 
 from ..artifacts import write_text_atomic
+from .autotune import (
+    autotune_identity, autotune_limits_from_env, autotune_mode_from_env,
+    load_autotuned_config, save_autotuned_config,
+)
 from .capabilities import HardwareCapabilities, capabilities_from_device
-from .config import AxisLayout, PrimeCapacityError, TransformSpec, select_config
+from .config import (
+    PRIME_AXES, PRIME_KERNELS, AxisLayout, OptimizationConfig, PrimeCapacityError,
+    TransformSpec, enumerate_configs, select_config,
+)
 from .generator import GeneratedKernelV2, generate_kernel
 
 
@@ -84,6 +91,28 @@ def _parse_env_overrides() -> dict[str, Any]:
     return overrides
 
 
+def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
+    autotune = autotune_mode_from_env()
+    max_candidates, budget_ms = autotune_limits_from_env()
+    merged = _parse_env_overrides() if mode != "fallback" else {}
+    if mode != "fallback" and overrides:
+        merged.update(overrides)
+    eligible = spec.kind == "leaf_c2c" or (spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES)
+    if autotune != "off" and mode != "fallback" and not merged and eligible:
+        identity = autotune_identity(caps, spec, mode)
+        cached = load_autotuned_config(out_dir, caps, spec, mode, identity=identity)
+        if cached is not None:
+            return cached, True, None
+        if prepare and autotune == "online":
+            candidates = enumerate_configs(caps, spec, mode=mode, max_candidates=max_candidates)
+            return None, False, {
+                "identity": identity,
+                "budget_ms": budget_ms,
+                "candidates": [cfg.to_dict() for cfg in candidates],
+            }
+    return select_config(caps, spec, mode=mode, overrides=merged or None), False, None
+
+
 def emit_v2_artifact(
     *,
     spec: TransformSpec,
@@ -92,12 +121,12 @@ def emit_v2_artifact(
     mode: str = "auto",
     overrides: dict[str, Any] | None = None,
     compile_script: str | None = None,
+    prepare_autotune: bool = False,
 ) -> dict[str, Any]:
     """Select optimization config, generate Triton source, and persist artifact."""
-    merged_overrides = _parse_env_overrides() if mode != "fallback" else {}
-    if mode != "fallback" and overrides:
-        merged_overrides.update(overrides)
-    cfg = select_config(caps, spec, mode=mode, overrides=merged_overrides or None)
+    cfg, cache_hit, search = _resolve_config(spec, caps, out_dir, mode, overrides, prepare_autotune)
+    if search is not None:
+        return {"autotune_search": search}
     artifact: GeneratedKernelV2 = generate_kernel(spec, cfg, caps)
 
     target_dir = Path(out_dir) / "v2" / f"{caps.fingerprint}_{cfg.fingerprint}_{artifact.source_digest}"
@@ -140,6 +169,8 @@ def emit_v2_artifact(
                 )
 
     write_text_atomic(module_path.with_suffix(".json"), json.dumps(metadata, sort_keys=True))
+    if cache_hit:
+        metadata["autotune_cache_hit"] = True
     return metadata
 
 
@@ -162,6 +193,9 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "slice3", "slice4", "fallback"), default="auto")
     parser.add_argument("--overrides-json", default="", help="Optional JSON OptimizationConfig overrides")
     parser.add_argument("--compile-script", default="", help="Optional standalone compile script")
+    actions = parser.add_mutually_exclusive_group()
+    actions.add_argument("--prepare-autotune", action="store_true")
+    actions.add_argument("--save-autotune-json")
     args = parser.parse_args(argv)
 
     raw_spec = json.loads(args.spec_json)
@@ -174,6 +208,15 @@ def main(argv: list[str] | None = None) -> None:
     device = json.loads(args.device_json)
     caps = capabilities_from_device(device)
     overrides = json.loads(args.overrides_json) if args.overrides_json else None
+    if args.save_autotune_json:
+        result = json.loads(args.save_autotune_json)
+        config = OptimizationConfig(**result["config"]) if result["config"] is not None else None
+        path = save_autotuned_config(
+            args.out_dir, caps, spec, args.mode, config, evaluations=result["evaluations"],
+            expected_identity=result["identity"],
+        )
+        print(json.dumps({"path": str(path)}))
+        return
     compile_script = args.compile_script or None
     if compile_script is None and caps.standalone_compile_backend:
         compile_script = _bundled_compile_script()
@@ -186,6 +229,7 @@ def main(argv: list[str] | None = None) -> None:
             mode=args.mode,
             overrides=overrides,
             compile_script=compile_script,
+            prepare_autotune=args.prepare_autotune,
         )
     except PrimeCapacityError as exc:
         metadata = {"prime_capacity_error": str(exc)}

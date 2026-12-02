@@ -115,6 +115,9 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
       std::optional<v2::V2CompiledPlan> v2_plan;
       try {
         v2_plan = v2::try_compile_v2_plan(plan->desc, v2_mode);
+      } catch (const v2::PlanRejected &e) {
+        std::fprintf(stderr, "[flagfft-v2] plan rejected: %s\n", e.what());
+        return FLAGFFT_NOT_SUPPORTED;
       } catch (const std::bad_alloc &) {
         throw;
       } catch (const std::exception &e) {

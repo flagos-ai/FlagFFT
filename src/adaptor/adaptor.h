@@ -77,6 +77,9 @@ class Stream {
 // retirement out of unrelated streams.
 bool supports_ordered_memory();
 
+// Graph replay is qualified independently of stream-ordered allocation.
+bool supports_graph_replay();
+
 StreamHandle retirement_stream();
 
 class CompletionEvent {

@@ -14,11 +14,21 @@
 
 """FlagFFT V2 unified Triton generator package."""
 
+from .autotune import (
+    autotune_cache_path,
+    autotune_identity,
+    autotune_limits_from_env,
+    autotune_mode_from_env,
+    compiler_version,
+    generator_digest,
+    load_autotuned_config,
+    save_autotuned_config,
+)
 from .capabilities import HardwareCapabilities, capabilities_from_device
-from .cli import emit_v2_artifact
 from .config import (
     OptimizationConfig,
     TransformSpec,
+    enumerate_configs,
     factorize_radices,
     fallback_config,
     select_config,
@@ -31,11 +41,29 @@ __all__ = [
     "HardwareCapabilities",
     "OptimizationConfig",
     "TransformSpec",
+    "autotune_cache_path",
+    "autotune_identity",
+    "autotune_limits_from_env",
+    "autotune_mode_from_env",
     "capabilities_from_device",
+    "compiler_version",
+    "enumerate_configs",
     "emit_v2_artifact",
     "factorize_radices",
     "fallback_config",
     "generate_kernel",
+    "generator_digest",
+    "load_autotuned_config",
+    "save_autotuned_config",
     "select_config",
     "validate_config",
 ]
+
+
+def __getattr__(name: str):
+    if name == "emit_v2_artifact":
+        from .cli import emit_v2_artifact
+
+        globals()[name] = emit_v2_artifact
+        return emit_v2_artifact
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")

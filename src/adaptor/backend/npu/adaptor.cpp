@@ -24,6 +24,9 @@
 #include <stdexcept>
 
 namespace flagfft::adaptor {
+
+// The graph API does not provide an event-record node.
+bool supports_graph_replay() { return false; }
 namespace {
 
   void check(aclError result, const std::string &context) {

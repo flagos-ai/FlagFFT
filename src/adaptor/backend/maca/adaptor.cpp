@@ -24,6 +24,8 @@
 #include <unordered_map>
 
 namespace flagfft::adaptor {
+
+bool supports_graph_replay() { return true; }
 namespace {
 
 // C550 reports a 128 KiB opt-in value in mcDeviceProp_t, but the MACA

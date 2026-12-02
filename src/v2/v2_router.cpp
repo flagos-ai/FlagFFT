@@ -21,15 +21,18 @@
 #include <bit>
 #include <cerrno>
 #include <charconv>
+#include <chrono>
 #include <compare>
 #include <complex>
 #include <limits>
+#include <list>
 #include <cmath>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <functional>
+#include <fstream>
 #include <iomanip>
 #include <nlohmann/json.hpp>
 #include <numeric>
@@ -38,6 +41,7 @@
 #include <stdexcept>
 #include <sys/file.h>
 #include <tuple>
+#include <random>
 #include <type_traits>
 #include <unistd.h>
 #include <unordered_map>
@@ -336,54 +340,42 @@ class PrimeCapacityError : public std::runtime_error {
   using std::runtime_error::runtime_error;
 };
 
-V2CompiledKernel compile_v2_kernel(const json &spec_json,
-                                   const std::string &device_arch,
-                                   V2Mode mode) {
-  const std::string mode_str =
-      mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3 ||
-      mode == V2Mode::Slice4
-          ? v2_mode_name(mode) : "auto";
-  const std::string device_json = build_device_json(device_arch);
-  const std::string spec_str = spec_json.dump();
-  const std::string cache_key =
-      "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" +
-      (mode == V2Mode::Fallback ? "" : env_overrides_fingerprint());
-
-  auto &cache = v2_cache();
-  {
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    auto it = cache.kernels.find(cache_key);
-    if (it != cache.kernels.end()) {
-      return it->second;
+std::string_view autotune_mode_v2() {
+  const char *setting = std::getenv("FLAGFFT_V2_AUTOTUNE");
+  const std::string_view mode = setting ? setting : "off";
+  if (mode != "off" && mode != "cache" && mode != "online") {
+    throw PlanRejected("FLAGFFT_V2_AUTOTUNE must be off, cache, or online");
+  }
+  if (const char *count = std::getenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES")) {
+    const auto end = count + std::strlen(count);
+    int parsed = 0;
+    const auto [next, error] = std::from_chars(count, end, parsed);
+    if (error != std::errc{} || next != end || parsed < 1 || parsed > 32) {
+      throw PlanRejected("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES must be an integer in [1, 32]");
     }
   }
-
-  const auto out_dir = default_cache_dir();
-  const std::string lock_id = fnv_hash_hex(cache_key);
-  FileLock file_lock(out_dir / ".locks" / ("v2_" + lock_id + ".lock"));
-
-  {
-    std::lock_guard<std::mutex> lock(cache.mutex);
-    auto it = cache.kernels.find(cache_key);
-    if (it != cache.kernels.end()) {
-      return it->second;
+  if (const char *budget = std::getenv("FLAGFFT_V2_AUTOTUNE_BUDGET_MS")) {
+    const auto end = budget + std::strlen(budget);
+    double parsed = 0;
+    const auto [next, error] = std::from_chars(budget, end, parsed);
+    if (error != std::errc{} || next != end || !std::isfinite(parsed) || parsed <= 0) {
+      throw PlanRejected("FLAGFFT_V2_AUTOTUNE_BUDGET_MS must be a finite positive number");
     }
   }
+  return mode;
+}
 
-  std::ostringstream cmd;
-  cmd << shell_quote(python_executable_v2())
-      << " -m flagfft_codegen.v2.cli"
-      << " --spec-json " << shell_quote(spec_str)
-      << " --device-json " << shell_quote(device_json)
-      << " --out-dir " << shell_quote(out_dir.string())
-      << " --mode " << shell_quote(mode_str);
+using TuneClock = std::chrono::steady_clock;
+using TuneLaunch = std::function<void(const V2CompiledKernel &, adaptor::Stream &,
+                                     adaptor::DevicePtr, adaptor::DevicePtr, int64_t, int64_t, int64_t)>;
 
-  const std::string stdout_json = run_capture_stdout(cmd.str());
-  const json meta = json::parse(stdout_json);
+V2CompiledKernel tune_kernel(const json &spec, const json &search, const std::string &command,
+                             TuneClock::time_point started, const TuneLaunch &prime_launch);
+
+V2CompiledKernel load_v2_kernel(const json &meta) {
   if (meta.contains("prime_capacity_error")) {
     throw PrimeCapacityError(meta.at("prime_capacity_error").get<std::string>());
   }
-
   auto kernel = std::make_shared<JitKernel>();
   kernel->kernel_name = meta.at("kernel_name").get<std::string>();
   kernel->module_path = meta.at("module_path").get<std::string>();
@@ -422,25 +414,6 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   result.tile_size = meta.at("tile_size").get<int64_t>();
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
-  if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4) {
-    // The JIT compiles the binary at plan time but may defer native module
-    // loading until launch. Resolve that load on a private stream with a
-    // zero-batch entry, before either execution stream can use the kernel.
-    std::vector<JitKernelArg> warmup_args;
-    warmup_args.reserve(args.size());
-    for (const auto &arg : args) {
-      if (arg == "nbatch") {
-        warmup_args.push_back(JitKernelArg::i32(0));
-      } else if (arg == "in_dist" || arg == "out_dist" || arg == "expected") {
-        warmup_args.push_back(JitKernelArg::i64(0));
-      } else {
-        warmup_args.push_back(JitKernelArg::device(0));
-      }
-    }
-    adaptor::Stream init;
-    result.kernel->launch(init.get(), warmup_args, 1, 1, 1);
-    init.sync();
-  }
   result.requires_fourstep_twiddles = std::find(args.begin(), args.end(), "twiddle_ptr") != args.end();
   result.fourstep_twiddle_group_size = meta.at("fourstep_twiddle_group_size").get<int64_t>();
   result.fourstep_twiddle_stride = meta.at("fourstep_twiddle_stride").get<int64_t>();
@@ -453,7 +426,86 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
     summary << ",real_pair_exchange=" << cfg.at("real_pair_exchange").get<std::string>();
   }
   if (result.outer_pack > 1) summary << ",outer_pack=" << result.outer_pack;
+  if (meta.value("autotune_cache_hit", false)) summary << ",autotune=cache_hit";
   result.config_summary = summary.str();
+  return result;
+}
+
+void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta) {
+  const auto args = meta.at("arg_names").get<std::vector<std::string>>();
+
+  // The JIT compiles the binary at plan time but may defer native module
+  // loading until launch. Resolve that load on a private stream with a
+  // zero-batch entry, before either execution stream can use the kernel.
+  std::vector<JitKernelArg> warmup_args;
+  warmup_args.reserve(args.size());
+  for (const auto &arg : args) {
+    if (arg == "nbatch") {
+      warmup_args.push_back(JitKernelArg::i32(0));
+    } else if (arg == "in_dist" || arg == "out_dist" || arg == "expected") {
+      warmup_args.push_back(JitKernelArg::i64(0));
+    } else {
+      warmup_args.push_back(JitKernelArg::device(0));
+    }
+  }
+  adaptor::Stream init;
+  compiled.kernel->launch(init.get(), warmup_args, 1, 1, 1);
+  init.sync();
+}
+
+V2CompiledKernel compile_v2_kernel(const json &spec_json,
+                                   const std::string &device_arch,
+                                   V2Mode mode, const TuneLaunch &prime_launch = {}) {
+  const auto autotune = autotune_mode_v2();
+  const bool analytic = autotune == "off";
+  const std::string mode_str =
+      mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3 ||
+      mode == V2Mode::Slice4
+          ? v2_mode_name(mode) : "auto";
+  const std::string device_json = build_device_json(device_arch);
+  const std::string spec_str = spec_json.dump();
+  const std::string cache_key =
+      "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" +
+      (mode == V2Mode::Fallback ? "" : env_overrides_fingerprint());
+
+  auto &cache = v2_cache();
+  if (analytic) {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.kernels.find(cache_key);
+    if (it != cache.kernels.end()) {
+      return it->second;
+    }
+  }
+
+  const auto out_dir = default_cache_dir();
+  const std::string lock_id = fnv_hash_hex(cache_key);
+  FileLock file_lock(out_dir / ".locks" / ("v2_" + lock_id + ".lock"));
+
+  if (analytic) {
+    std::lock_guard<std::mutex> lock(cache.mutex);
+    auto it = cache.kernels.find(cache_key);
+    if (it != cache.kernels.end()) {
+      return it->second;
+    }
+  }
+
+  std::ostringstream cmd;
+  cmd << shell_quote(python_executable_v2())
+      << " -m flagfft_codegen.v2.cli"
+      << " --spec-json " << shell_quote(spec_str)
+      << " --device-json " << shell_quote(device_json)
+      << " --out-dir " << shell_quote(out_dir.string())
+      << " --mode " << shell_quote(mode_str);
+  const auto command = cmd.str();
+  const auto started = TuneClock::now();
+  const auto meta = json::parse(run_capture_stdout(
+      autotune == "online" ? command + " --prepare-autotune" : command));
+  if (meta.contains("autotune_search")) {
+    return tune_kernel(spec_json, meta.at("autotune_search"), command, started, prime_launch);
+  }
+  auto result = load_v2_kernel(meta);
+  if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4) warmup_v2_kernel(result, meta);
+  if (!analytic) return result;
 
   std::lock_guard<std::mutex> lock(cache.mutex);
   auto [it, inserted] = cache.kernels.emplace(cache_key, result);
@@ -773,6 +825,307 @@ void launch_leaf(const V2CompiledKernel &compiled,
   compiled.kernel->launch(stream, args, grid_x, ceil_div(outer_count, compiled.outer_pack), 1);
 }
 
+struct TuneEndpoint {
+  int64_t length;
+  int64_t scalar_count;
+  int64_t distance;
+  json pitch;
+  bool transposed;
+
+  int64_t sample(int64_t line, int64_t index) const {
+    if (pitch.is_null()) return (line * distance + index) * scalar_count;
+    const auto lines = pitch.at("lines").get<int64_t>();
+    const auto row_pitch = pitch.at("row_pitch").get<int64_t>();
+    const auto inner = pitch.value("inner_lines", lines);
+    const auto group = line % lines / inner * pitch.value("group_pitch", int64_t{0});
+    const auto base = line / lines * pitch.at("plane_pitch").get<int64_t>() + group;
+    const auto row = line % lines % inner;
+    return (base + (transposed ? row + index * row_pitch : row * row_pitch + index)) * scalar_count;
+  }
+
+  int64_t capacity(int64_t lines) const {
+    if (pitch.is_null()) return sample(lines - 1, length - 1) + scalar_count;
+    const auto plane_lines = pitch.at("lines").get<int64_t>();
+    const auto inner = pitch.value("inner_lines", plane_lines);
+    auto last = sample(lines - 1, length - 1);
+    // The final partial group may end below the preceding full group.
+    const auto full_group_end = (lines - 1) / inner * inner - 1;
+    if (full_group_end >= 0) last = std::max(last, sample(full_group_end, length - 1));
+    const auto full_plane_end = (lines - 1) / plane_lines * plane_lines - 1;
+    if (full_plane_end >= 0) last = std::max(last, sample(full_plane_end, length - 1));
+    return last + scalar_count;
+  }
+};
+
+class TuneMemory {
+ public:
+  explicit TuneMemory(adaptor::Stream &stream)
+      : stream_(stream), ordered_(adaptor::supports_ordered_memory()) {}
+
+  ~TuneMemory() {
+    try {
+      stream_.sync();
+      if (ordered_) {
+        for (auto &allocation : allocations_) allocation.release_ordered(stream_.get());
+        stream_.sync();
+      }
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] autotune memory retirement failed: %s\n", e.what());
+    }
+  }
+
+  DeviceAllocation &allocate(std::size_t bytes) {
+    auto &buffer = allocations_.emplace_back();
+    if (ordered_) {
+      buffer.allocate_ordered(bytes, stream_.get());
+      stream_.sync();
+    } else {
+      buffer.allocate(bytes);
+    }
+    return buffer;
+  }
+
+  const DeviceAllocation &keep(DeviceAllocation allocation) {
+    allocations_.push_back(std::move(allocation));
+    return allocations_.back();
+  }
+
+  adaptor::Stream *ordered_stream() { return ordered_ ? &stream_ : nullptr; }
+
+ private:
+  adaptor::Stream &stream_;
+  bool ordered_;
+  std::list<DeviceAllocation> allocations_;
+};
+
+template <typename Scalar>
+V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
+                                     const std::string &command, TuneClock::time_point started,
+                                     const TuneLaunch &prime_launch) {
+  const auto elapsed = [&] { return std::chrono::duration<double, std::milli>(TuneClock::now() - started).count(); };
+  const auto &budget = search.at("budget_ms");
+  const auto expired = [&] { return !budget.is_null() && elapsed() >= budget.get<double>(); };
+  const auto length = spec.at("length").get<int64_t>();
+  const auto dtype = spec.at("dtype").get<std::string>();
+  const auto direction = spec.at("direction").get<std::string>();
+  const auto layout = spec.value("io_layout", std::string("contiguous"));
+  const auto boundary = spec.value("real_boundary", std::string("none"));
+  const auto prime_io = spec.value("prime_io", std::string("complex"));
+  const bool fourstep = layout != "contiguous";
+  const bool row = layout.ends_with("_row");
+  const bool folded = spec.value("fold_hermitian_rows", false);
+  const auto n1 = spec.value("n1", int64_t{0});
+  const auto n2 = spec.value("n2", int64_t{0});
+  const auto row_count = folded ? n2 / 2 + 1 : n2;
+  const auto axis_lines = row ? row_count : n1;
+  const auto extent = n1 * n2;
+  int64_t in_length = length, out_length = length;
+  bool real_input = false, real_output = false;
+  if (fourstep) {
+    in_length = row ? extent : n1 * row_count;
+    out_length = row ? n1 * row_count : extent;
+    if (layout == "fourstep_hermitian_row") in_length = extent / 2 + 1;
+    if (layout == "fourstep_r2c_col") out_length = extent / 2 + 1;
+    real_input = layout == "fourstep_real_row";
+    real_output = layout == "fourstep_c2r_col";
+  } else if (prime_launch) {
+    real_input = prime_io == "real_forward";
+    real_output = prime_io == "real_inverse";
+    if (real_input) out_length = length / 2 + 1;
+    if (real_output) in_length = length / 2 + 1;
+  } else if (boundary != "none") {
+    real_input = boundary != "packed_c2r";
+    real_output = !real_input;
+    const auto real_length = boundary == "packed_r2c_direct" ? length : 2 * length;
+    in_length = real_input ? real_length : real_length / 2 + 1;
+    out_length = real_output ? real_length : real_length / 2 + 1;
+  }
+  const auto endpoint = [&](const char *name, int64_t width, bool real) {
+    const auto pitch = spec.value(name, json());
+    return TuneEndpoint{width, real ? 1 : 2, width, pitch,
+                        !pitch.is_null() && pitch.value("transposed", false)};
+  };
+  const auto in = endpoint("input_axis", in_length, real_input);
+  const auto out = endpoint("output_axis", out_length, real_output);
+  const auto target = std::max<int64_t>(1, spec.value("batch_hint", int64_t{1}));
+  auto batch = std::min(target, max_grid_blocks());
+  if (fourstep) {
+    batch = std::clamp(target / axis_lines, int64_t{1},
+                       std::max<int64_t>(1, std::min(kV2MaxGridYZ, max_grid_blocks() / axis_lines)));
+    if (spec.value("single_outer_batch", false)) batch = 1;
+  }
+  constexpr int64_t kMaxBufferBytes = 64 * 1024 * 1024;
+  const auto exceeds_memory = [&] {
+    return std::max(in.capacity(batch), out.capacity(batch)) >
+           kMaxBufferBytes / static_cast<int64_t>(sizeof(Scalar));
+  };
+  while (batch > 1 && exceeds_memory()) batch = (batch + 1) / 2;
+
+  json evaluations = json::array();
+  json winner = nullptr;
+  std::optional<V2CompiledKernel> best;
+  double best_ms = std::numeric_limits<double>::infinity();
+  std::string baseline_failure;
+  std::optional<adaptor::Stream> bench_stream;
+  std::optional<TuneMemory> buffers;
+  DeviceAllocation *in_buf = nullptr, *out_buf = nullptr;
+  std::vector<Scalar> poison, reference, actual;
+  for (const auto &config : search.at("candidates")) {
+    const auto idx = evaluations.size();
+    json entry = {{"index", idx}, {"config", config}, {"batch", batch}};
+    std::string_view status = "compile_error";
+    try {
+      if (expired()) {
+        status = "budget_exceeded";
+        throw std::runtime_error("wall-clock budget exhausted before candidate compilation");
+      }
+      const auto meta = json::parse(run_capture_stdout(
+          command + " --overrides-json " + shell_quote(config.dump())));
+      auto compiled = load_v2_kernel(meta);
+      const auto &kernel = *compiled.kernel;
+      entry["resources"] = {{"threads", kernel.num_warps * kernel.warp_size},
+                            {"num_warps", kernel.num_warps}, {"num_stages", kernel.num_stages}};
+      if (!kernel.binary_dir.empty()) {
+        std::ifstream metadata(std::filesystem::path(kernel.binary_dir) / (kernel.kernel_name + ".json"));
+        const auto resources = json::parse(metadata, nullptr, false);
+        for (auto name : {"shared", "n_regs", "n_spills"}) {
+          if (resources.is_object() && resources.contains(name)) entry["resources"][name] = resources[name];
+        }
+      }
+      if (expired()) {
+        status = "budget_exceeded";
+        throw std::runtime_error("wall-clock budget exhausted after candidate compilation");
+      }
+
+      status = "launch_error";
+      if (!bench_stream) {
+        if (exceeds_memory()) throw std::runtime_error("one transform exceeds the autotune buffer limit");
+        bench_stream.emplace();
+        buffers.emplace(*bench_stream);
+        std::vector<Scalar> input(in.capacity(batch));
+        std::mt19937 random(0x46544654);
+        for (auto &value : input) {
+          value = static_cast<Scalar>(static_cast<double>(random()) / random.max() - 0.5);
+        }
+        poison.assign(out.capacity(batch), std::numeric_limits<Scalar>::quiet_NaN());
+        actual.resize(poison.size());
+        in_buf = &buffers->allocate(input.size() * sizeof(Scalar));
+        out_buf = &buffers->allocate(poison.size() * sizeof(Scalar));
+        in_buf->copy_from_host(input.data(), input.size() * sizeof(Scalar));
+      }
+      TuneMemory tables(*bench_stream);
+      DeviceAllocation no_roots;
+      const auto &roots = !prime_launch && compiled.requires_root_table ?
+          tables.keep(build_root_table(boundary == "none" ? length : std::max(in_length, out_length),
+                                     direction, dtype, 0, tables.ordered_stream())) : no_roots;
+      adaptor::DevicePtr twiddles = 0;
+      if (compiled.requires_fourstep_twiddles) {
+        twiddles = tables.keep(build_fourstep_twiddles<Scalar>(
+            n1, n2, compiled.fourstep_twiddle_group_size, compiled.fourstep_twiddle_stride,
+            compiled.fourstep_twiddle_crt_step, direction, tables.ordered_stream())).get();
+      }
+      const auto launch = [&] {
+        const auto stream = bench_stream->get();
+        if (prime_launch) {
+          prime_launch(compiled, *bench_stream, in_buf->get(), out_buf->get(), batch, in.distance, out.distance);
+        } else {
+          launch_leaf(compiled, roots, stream, in_buf->get(), out_buf->get(),
+                      fourstep ? axis_lines : batch, in.distance, out.distance, fourstep ? batch : 1,
+                      twiddles, spec.value("completion_signal", false)
+                                    ? std::optional<adaptor::DevicePtr>(0) : std::nullopt);
+        }
+      };
+
+      out_buf->copy_from_host(poison.data(), poison.size() * sizeof(Scalar));
+      launch();
+      bench_stream->sync();
+      out_buf->copy_to_host(actual.data(), actual.size() * sizeof(Scalar));
+
+      status = "accuracy_error";
+      long double norm = 0, delta = 0;
+      for (int64_t line = 0; line < batch; ++line) {
+        for (int64_t index = 0; index < out.length; ++index) {
+          const auto offset = out.sample(line, index);
+          for (int64_t part = 0; part < out.scalar_count; ++part) {
+            const auto value = actual[offset + part];
+            if (!std::isfinite(value)) throw std::runtime_error("non-finite or unwritten output");
+            const long double expected = idx == 0 ? value : reference[offset + part];
+            const long double diff = static_cast<long double>(value) - expected;
+            norm += expected * expected;
+            delta += diff * diff;
+          }
+        }
+      }
+      if (norm == 0) throw std::runtime_error("zero reference norm for nonzero input");
+      const double error = std::sqrt(delta / norm);
+      entry["relative_l2"] = error;
+      const double tolerance = std::is_same_v<Scalar, double> ? 1e-11 : 1e-4;
+      if (!std::isfinite(error) || error > tolerance) {
+        throw std::runtime_error("relative L2 error exceeds the precision threshold");
+      }
+      if (idx == 0) reference = actual;
+
+      status = "launch_error";
+      constexpr int repeats = 32;
+      std::array<double, 3> samples {};
+      adaptor::EventTimer timer;
+      for (auto &sample : samples) {
+        if (expired()) {
+          status = "budget_exceeded";
+          throw std::runtime_error("wall-clock budget exhausted before timing");
+        }
+        timer.start(bench_stream->get());
+        for (int repeat = 0; repeat < repeats; ++repeat) launch();
+        timer.stop(bench_stream->get());
+        bench_stream->sync();
+        sample = timer.elapsed_ms() / repeats;
+        if (!std::isfinite(sample) || sample <= 0) throw std::runtime_error("invalid event latency");
+      }
+      if (expired()) {
+        status = "budget_exceeded";
+        throw std::runtime_error("wall-clock budget exhausted during timing");
+      }
+      std::sort(samples.begin(), samples.end());
+      const auto ms = samples[1];
+      entry["ms"] = ms;
+      entry["status"] = "ok";
+      if (ms < best_ms) {
+        best_ms = ms;
+        winner = config;
+        best.emplace(std::move(compiled));
+      }
+    } catch (const std::exception &e) {
+      entry["status"] = status;
+      entry["message"] = e.what();
+      if (idx == 0) baseline_failure = e.what();
+    }
+    entry["elapsed_ms"] = elapsed();
+    evaluations.push_back(std::move(entry));
+    if (!baseline_failure.empty() || status == "budget_exceeded") break;
+  }
+  buffers.reset();
+  const auto result = json{{"identity", search.at("identity")}, {"config", winner},
+                           {"evaluations", evaluations}};
+  run_capture_stdout(command + " --save-autotune-json " + shell_quote(result.dump(-1, ' ', false, json::error_handler_t::replace)));
+  if (!best) throw PlanRejected("V2 autotune baseline failed: " + baseline_failure);
+  best->config_summary += ",autotune=online";
+  return std::move(*best);
+}
+
+V2CompiledKernel tune_kernel(const json &spec, const json &search, const std::string &command,
+                             TuneClock::time_point started, const TuneLaunch &prime_launch) {
+  try {
+    if (spec.at("dtype") == "complex128") {
+      return evaluate_tune_kernel<double>(spec, search, command, started, prime_launch);
+    }
+    return evaluate_tune_kernel<float>(spec, search, command, started, prime_launch);
+  } catch (const PlanRejected &) {
+    throw;
+  } catch (const std::exception &e) {
+    throw PlanRejected(std::string("V2 autotune failed: ") + e.what());
+  }
+}
+
 class V2IdentityNode final : public CompiledRawNode {
  public:
   V2IdentityNode(int64_t elem_bytes) : elem_bytes_(elem_bytes) {}
@@ -834,16 +1187,7 @@ class V2LeafNode final : public CompiledRawNode {
           const int64_t chunk = std::min(batch_limit, ctx.batch - offset);
           const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
           const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
-          std::vector<JitKernelArg> args;
-          args.push_back(JitKernelArg::device(in_ptr));
-          args.push_back(JitKernelArg::device(out_ptr));
-          if (compiled_.requires_root_table) {
-            args.push_back(JitKernelArg::device(roots_.get()));
-          }
-          args.push_back(JitKernelArg::i32(static_cast<int32_t>(chunk)));
-          args.push_back(JitKernelArg::i64(in_dist));
-          args.push_back(JitKernelArg::i64(out_dist));
-          compiled_.kernel->launch(ctx.stream, args, ceil_div(chunk, pack), 1, 1);
+          launch_leaf(compiled_, roots_, ctx.stream, in_ptr, out_ptr, chunk, in_dist, out_dist);
         }
       });
       return FLAGFFT_SUCCESS;
@@ -938,8 +1282,9 @@ void prime_host_fft(std::vector<std::complex<double>> &data) {
 
 template <typename Scalar>
 PrimeTables build_prime_tables(int64_t n, int64_t m, int64_t n1, int64_t n2,
-                               const std::string &direction) {
-  adaptor::Stream init;
+                               const std::string &direction, adaptor::Stream *stream = nullptr) {
+  std::optional<adaptor::Stream> owned_stream;
+  auto &init = stream ? *stream : owned_stream.emplace();
   const int64_t sign = direction == "inverse" ? 1 : -1;
   PrimeTables tables;
   std::vector<std::complex<double>> chirp(static_cast<std::size_t>(n));
@@ -1007,8 +1352,9 @@ std::vector<int64_t> rader_permutation(int64_t n) {
 }
 
 template <typename Scalar>
-PrimeTables build_rader_tables(int64_t n, const std::string &direction) {
-  adaptor::Stream init;
+PrimeTables build_rader_tables(int64_t n, const std::string &direction, adaptor::Stream *stream = nullptr) {
+  std::optional<adaptor::Stream> owned_stream;
+  auto &init = stream ? *stream : owned_stream.emplace();
   PrimeTables tables;
   const int64_t sign = direction == "inverse" ? 1 : -1;
   const auto m = n - 1;
@@ -1036,6 +1382,29 @@ PrimeTables build_rader_tables(int64_t n, const std::string &direction) {
     return sum / static_cast<long double>(m);
   });
   return tables;
+}
+
+void launch_prime_stage(const V2CompiledKernel &compiled, const PrimeTables &tables, bool direct,
+                        std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
+                        adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
+                        int64_t in_dist, int64_t out_dist) {
+  auto &kernel = *compiled.kernel;
+  const auto src = JitKernelArg::device(input);
+  const auto dst = JitKernelArg::device(output);
+  const auto batch = JitKernelArg::i32(static_cast<int32_t>(count));
+  const auto idist = JitKernelArg::i64(in_dist);
+  const auto odist = JitKernelArg::i64(out_dist);
+  if (direct) {
+    kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
+    return;
+  }
+  const auto roots = stage == 1 && tables.roots_col.size() > 0 ?
+                     tables.roots_col.get() : tables.roots_row.get();
+  kernel.launch(stream, {src, dst, JitKernelArg::device(roots),
+                         JitKernelArg::device(tables.boundary.get()),
+                         JitKernelArg::device(tables.spectrum.get()),
+                         JitKernelArg::device(tables.twiddle.get()),
+                         batch, idist, odist}, gx, gy, 1);
 }
 
 class V2PrimeNode final : public CompiledRawNode {
@@ -1144,23 +1513,8 @@ class V2PrimeNode final : public CompiledRawNode {
   void launch(std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
               adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
               int64_t in_dist, int64_t out_dist) const {
-    auto &kernel = *stages_[stage].kernel;
-    const auto src = JitKernelArg::device(input);
-    const auto dst = JitKernelArg::device(output);
-    const auto batch = JitKernelArg::i32(static_cast<int32_t>(count));
-    const auto idist = JitKernelArg::i64(in_dist);
-    const auto odist = JitKernelArg::i64(out_dist);
-    if (m_ == 0) {
-      kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
-      return;
-    }
-    const auto roots = stage == 1 && tables_.roots_col.size() > 0 ?
-                       tables_.roots_col.get() : tables_.roots_row.get();
-    kernel.launch(stream, {src, dst, JitKernelArg::device(roots),
-                           JitKernelArg::device(tables_.boundary.get()),
-                           JitKernelArg::device(tables_.spectrum.get()),
-                           JitKernelArg::device(tables_.twiddle.get()),
-                           batch, idist, odist}, gx, gy, 1);
+    launch_prime_stage(stages_[stage], tables_, m_ == 0, stage, stream, input, output,
+                       gx, gy, count, in_dist, out_dist);
   }
 
   int64_t n_, m_, n1_, n2_, batch_, elem_bytes_, chunk_;
@@ -1208,6 +1562,21 @@ std::shared_ptr<V2PrimeNode> compile_prime(
   int64_t chunk = std::min(desc.batch, max_grid_blocks());
   auto spec = json{{"length", n}, {"direction", direction}, {"dtype", dtype},
                    {"batch_hint", desc.batch}, {"prime_io", boundary}};
+  std::optional<PrimeTables> tables;
+  const auto get_tables = [&](bool direct, bool rader, int64_t conv, adaptor::Stream *stream = nullptr) -> PrimeTables & {
+    if (!tables) {
+      if (direct) {
+        tables.emplace();
+      } else if (rader) {
+        tables.emplace(dtype == "complex128" ? build_rader_tables<double>(n, direction, stream) :
+                                               build_rader_tables<float>(n, direction, stream));
+      } else {
+        tables.emplace(dtype == "complex128" ? build_prime_tables<double>(n, conv, n1, n2, direction, stream) :
+                                               build_prime_tables<float>(n, conv, n1, n2, direction, stream));
+      }
+    }
+    return *tables;
+  };
   const auto compile = [&](const char *kind) {
     spec["kind"] = kind;
     auto stage = spec;
@@ -1217,7 +1586,18 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_prepare_row")
         stage["output_axis"] = endpoints->output.spec();
     }
-    return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3);
+    const bool direct = stage["kind"] == "prime_direct";
+    const bool rader = stage["kind"] == "prime_rader";
+    TuneLaunch trial;
+    if (direct || rader || stage["kind"] == "prime_leaf") {
+      trial = [&](const auto &compiled, auto &stream, auto input, auto output,
+                  auto count, auto in_dist, auto out_dist) {
+        const auto &coeffs = get_tables(direct, rader, stage.value("conv_length", int64_t{0}), &stream);
+        launch_prime_stage(compiled, coeffs, direct, 0, stream.get(), input, output,
+                           ceil_div(count, compiled.kernel->batch_per_block), 1, count, in_dist, out_dist);
+      };
+    }
+    return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3, trial);
   };
   std::vector<V2CompiledKernel> stages;
   bool rader = false;
@@ -1268,16 +1648,9 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     stages.push_back(compile("bluestein_pointwise_col"));
     stages.push_back(compile("bluestein_finish_row"));
   }
-  PrimeTables tables;
-  if (rader) {
-    tables = dtype == "complex128" ? build_rader_tables<double>(n, direction) :
-                                    build_rader_tables<float>(n, direction);
-  } else if (m != 0) {
-    tables = dtype == "complex128" ? build_prime_tables<double>(n, m, n1, n2, direction) :
-                                    build_prime_tables<float>(n, m, n1, n2, direction);
-  }
+  auto &coeffs = get_tables(m == 0, rader, m);
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
-                                      io, rader, std::move(stages), std::move(tables), endpoints != nullptr);
+                                      io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr);
 }
 
 class V2FusedFourStepNode final : public CompiledRawNode {
@@ -3056,7 +3429,7 @@ Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batc
     };
     auto threshold = 0.95f * median(direct);
     for (auto mode : {Slice4Submission::EventGraph, Slice4Submission::CounterGraph}) {
-      if (mode == Slice4Submission::CounterGraph && !counter.get()) continue;
+      if (mode == Slice4Submission::CounterGraph && (!adaptor::supports_graph_replay() || !counter.get())) continue;
       try {
         const auto elapsed = graph_time(mode);
         if (elapsed < threshold) {
@@ -3097,8 +3470,10 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
                               caps.value("multiprocessor_count", int64_t{1});
-  const bool probe_graph = adaptor::CudaGraph::can_probe_ordered_replay() &&
-      (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / plane);
+  const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
+  const bool forced = force_graph && std::string_view(force_graph) == "1";
+  const bool probe_graph = adaptor::supports_graph_replay() && adaptor::CudaGraph::can_probe_ordered_replay() &&
+      (forced || (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / plane));
   const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
   auto storage = std::make_shared<Slice4Storage>();
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
@@ -3497,7 +3872,7 @@ Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, i
     };
     auto threshold = 0.95f * median(direct);
     for (auto mode : {Slice4Submission::EventGraph, Slice4Submission::CounterGraph}) {
-      if (mode == Slice4Submission::CounterGraph && counter.size() == 0) continue;
+      if (mode == Slice4Submission::CounterGraph && (!adaptor::supports_graph_replay() || counter.size() == 0)) continue;
       try {
         const auto measured = graph_time(mode);
         if (measured < threshold) {
@@ -3550,8 +3925,10 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
                               caps.value("multiprocessor_count", int64_t{1});
-  const bool probe_graph = adaptor::CudaGraph::can_probe_ordered_replay() &&
-      (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / vol);
+  const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
+  const bool forced = force_graph && std::string_view(force_graph) == "1";
+  const bool probe_graph = adaptor::supports_graph_replay() && adaptor::CudaGraph::can_probe_ordered_replay() &&
+      (forced || (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / vol));
   const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
   auto storage = std::make_shared<Slice4Storage>(slots);
 
@@ -3814,6 +4191,16 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
   if (mode == V2Mode::Off) {
     return std::nullopt;
+  }
+  autotune_mode_v2();
+  if (const char *force = std::getenv("FLAGFFT_V2_FORCE_GRAPH")) {
+    const std::string_view setting(force);
+    if (setting != "0" && setting != "1") {
+      throw PlanRejected("FLAGFFT_V2_FORCE_GRAPH must be 0 or 1");
+    }
+    if (setting == "1" && !adaptor::supports_graph_replay()) {
+      throw PlanRejected("FLAGFFT_V2_FORCE_GRAPH requires adaptor graph replay support");
+    }
   }
   if (desc.istride != 1 || desc.ostride != 1) {
     return std::nullopt;

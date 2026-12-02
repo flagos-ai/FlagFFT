@@ -1,0 +1,240 @@
+"""Host qualification for V2 search, cache identity and import isolation."""
+
+import ast
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from flagfft_codegen.v2 import (
+    TransformSpec,
+    autotune_cache_path,
+    autotune_limits_from_env,
+    autotune_mode_from_env,
+    capabilities_from_device,
+    emit_v2_artifact,
+    enumerate_configs,
+    generator_digest,
+    load_autotuned_config,
+    save_autotuned_config,
+    select_config,
+    validate_config,
+)
+from flagfft_codegen.v2 import autotune
+from flagfft_codegen.v2.config import AxisLayout, PrimeCapacityError
+
+ROOT = Path(__file__).resolve().parents[2]
+PROFILES = ("cuda", "hcu", "maca", "ix", "musa", "ppu", "npu")
+BACKENDS = {*PROFILES, "ascend", "metax", "hygon"}
+
+
+def device(profile="maca"):
+    return capabilities_from_device({"backend": profile, "device_arch": "80"})
+
+
+@pytest.mark.parametrize("profile", PROFILES)
+def test_candidate_matrix(profile):
+    caps = device(profile)
+    axis = AxisLayout(128, 128, 16384)
+    specs = [
+        TransformSpec("leaf_c2c", length, batch_hint=64)
+        for length in (16, 64, 105, 1024, 2048)
+    ] + [
+        TransformSpec("leaf_c2c", 128, batch_hint=384, input_axis=axis,
+                      output_axis=replace(axis, transposed=True)),
+        TransformSpec("leaf_c2c", 128, n1=128, n2=128, batch_hint=256, io_layout="fourstep_row"),
+        TransformSpec("prime_direct", 23, batch_hint=8),
+    ]
+    for spec in specs:
+        for mode in ("slice4", "auto"):
+            try:
+                baseline = select_config(caps, spec, mode=mode)
+            except PrimeCapacityError:
+                with pytest.raises(PrimeCapacityError):
+                    enumerate_configs(caps, spec, mode=mode)
+                continue
+            candidates = enumerate_configs(caps, spec, mode=mode, max_candidates=32)
+            assert candidates[0] == baseline
+            assert len(set(candidates)) == len(candidates) <= 32
+            assert enumerate_configs(caps, spec, mode=mode, max_candidates=1) == [baseline]
+            assert candidates[:8] == enumerate_configs(caps, spec, mode=mode)
+            for config in candidates:
+                validate_config(caps, spec, config)
+                if not caps.is_simt:
+                    assert config.num_warps == 1
+                    assert config.exchange not in ("wave_gather", "tle_smem")
+    fallback = TransformSpec("leaf_c2c", 16)
+    assert enumerate_configs(caps, fallback, mode="fallback") == [select_config(caps, fallback, mode="fallback")]
+    if not caps.supports_fp64:
+        with pytest.raises(ValueError, match="FP64"):
+            enumerate_configs(caps, replace(specs[0], dtype="complex128"))
+
+
+def test_orthogonal_candidate_families():
+    caps = device("cuda")
+    candidates = enumerate_configs(device(), TransformSpec("leaf_c2c", 1024, batch_hint=64))
+    assert {2, 4} <= {cfg.num_warps for cfg in candidates}
+    assert {"dit_register", "dif_register", "ct2d_register"} <= {cfg.algorithm for cfg in candidates}
+    assert len({cfg.batch_pack for cfg in candidates}) > 1
+
+    wave = enumerate_configs(caps, TransformSpec("leaf_c2c", 64, batch_hint=64), max_candidates=32)
+    assert any(cfg.algorithm == "wave_dif" for cfg in wave)
+
+    spec = TransformSpec("leaf_c2c", 105, n1=105, n2=64, io_layout="fourstep_row", batch_hint=512)
+    fourstep = enumerate_configs(caps, spec, max_candidates=32)
+    assert {"table", "compute"} <= {cfg.fourstep_twiddle for cfg in fourstep}
+    assert len({cfg.inner_pack for cfg in fourstep}) > 1
+    assert {True, False} == {cfg.pfa_active(spec, caps) for cfg in fourstep}
+    assert len({cfg.num_stages for cfg in fourstep}) > 1
+    assert any(cfg.algorithm == "coop_smem" for cfg in fourstep)
+    shared = enumerate_configs(caps, TransformSpec("leaf_c2c", 128, n1=128, n2=128,
+                                                     io_layout="fourstep_row", batch_hint=512),
+                               max_candidates=32)
+    assert {1, 2} == {cfg.smem_buffers for cfg in shared if cfg.algorithm == "coop_smem"}
+    assert {False, True} == {cfg.swizzle_smem for cfg in shared if cfg.algorithm == "coop_smem"}
+
+    spec = TransformSpec("prime_leaf", 997, conv_length=2048, batch_hint=16)
+    for profile in PROFILES:
+        prime_caps = device(profile)
+        try:
+            prime = enumerate_configs(prime_caps, spec, max_candidates=32)
+        except PrimeCapacityError:
+            with pytest.raises(PrimeCapacityError):
+                select_config(prime_caps, spec)
+            continue
+        for cfg in prime:
+            validate_config(prime_caps, spec, cfg)
+        if prime[0].algorithm == "coop_smem":
+            assert len({cfg.num_warps for cfg in prime if cfg.algorithm == "coop_smem"}) > 1
+            assert {1, 2} == {cfg.smem_buffers for cfg in prime if cfg.algorithm == "coop_smem"}
+
+
+@pytest.fixture
+def tuned(monkeypatch):
+    monkeypatch.setattr(autotune, "compiler_version", lambda: "1.0.test")
+    caps = device()
+    spec = TransformSpec("leaf_c2c", 1024, batch_hint=64)
+    config = enumerate_configs(caps, spec)[1]
+    evaluations = [{"config": config.to_dict(), "status": "ok", "relative_l2": 2e-7, "ms": .004}]
+    return caps, spec, config, evaluations
+
+
+def test_cache_identity_and_entry_validation(tmp_path, monkeypatch, tuned):
+    caps, spec, cfg, evaluations = tuned
+    path = save_autotuned_config(tmp_path, caps, spec, "slice4", cfg, evaluations=evaluations)
+    assert load_autotuned_config(tmp_path, caps, spec, "slice4") == cfg
+    for changed in (
+        replace(spec, direction="inverse"),
+        replace(spec, dtype="complex128"),
+        replace(spec, input_axis=AxisLayout(8, 8, 2048, True)),
+        replace(spec, output_axis=AxisLayout(8, 1028, 8224)),
+    ):
+        assert load_autotuned_config(tmp_path, caps, changed, "slice4") is None
+    assert load_autotuned_config(tmp_path, replace(caps, multiprocessor_count=200), spec, "slice4") is None
+    assert load_autotuned_config(tmp_path, caps, spec, "slice3") is None
+    with monkeypatch.context() as patch:
+        patch.setattr(autotune, "compiler_version", lambda: "2.0.test")
+        assert load_autotuned_config(tmp_path, caps, spec, "slice4") is None
+    with monkeypatch.context() as patch:
+        patch.setattr(autotune, "generator_digest", lambda: "0" * 64)
+        assert load_autotuned_config(tmp_path, caps, spec, "slice4") is None
+    payload = json.loads(path.read_text())
+    entry = next(iter(payload["entries"].values()))
+    assert entry["identity"]["generator_digest"] == generator_digest()
+    assert entry["identity"]["compiler_version"] == "1.0.test"
+    entry["identity"]["compiler_version"] = "stale"
+    path.write_text(json.dumps(payload))
+    assert load_autotuned_config(tmp_path, caps, spec, "slice4") is None
+    path.write_text("{broken")
+    assert load_autotuned_config(tmp_path, caps, spec, "slice4") is None
+
+
+def test_concurrent_atomic_cache_preserves_failures(tmp_path, tuned):
+    caps, spec, cfg, evaluations = tuned
+    failures = [{"status": reason, "message": reason} for reason in
+                ("compile_error", "launch_error", "accuracy_error", "budget_exceeded")]
+    with ThreadPoolExecutor(max_workers=8) as workers:
+        def save(batch):
+            return save_autotuned_config(tmp_path, caps, replace(spec, batch_hint=batch),
+                                         "slice4", cfg, evaluations=evaluations + failures)
+        assert set(workers.map(save, range(1, 17))) == {autotune_cache_path(tmp_path, caps)}
+    path = autotune_cache_path(tmp_path, caps)
+    payload = json.loads(path.read_text())
+    assert len(payload["entries"]) == 16
+    for batch in range(1, 17):
+        assert load_autotuned_config(tmp_path, caps, replace(spec, batch_hint=batch), "slice4") == cfg
+    assert all(entry["evaluations"][1:] == failures for entry in payload["entries"].values())
+    assert sorted(file.suffix for file in path.parent.iterdir()) == [".json", ".lock"]
+    with pytest.raises(ValueError, match="winner"):
+        save_autotuned_config(tmp_path, caps, spec, "slice4", cfg, evaluations=failures)
+    save_autotuned_config(tmp_path, caps, spec, "slice4", None, evaluations=failures)
+    assert load_autotuned_config(tmp_path, caps, spec, "slice4") is None
+
+
+def test_cli_cache_and_overrides(tmp_path, monkeypatch, tuned):
+    caps, spec, cfg, evaluations = tuned
+    save_autotuned_config(tmp_path, caps, spec, "slice4", cfg, evaluations=evaluations)
+    args = dict(spec=spec, caps=caps, out_dir=tmp_path, mode="slice4")
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "off")
+    baseline = emit_v2_artifact(**args)
+    assert "autotune_cache_hit" not in baseline
+    assert baseline["config"] == select_config(caps, spec, mode="slice4").to_dict()
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "cache")
+    cached = emit_v2_artifact(**args)
+    assert cached["autotune_cache_hit"] and cached["config"] == cfg.to_dict()
+    override = emit_v2_artifact(**args, overrides={"num_warps": baseline["num_warps"]})
+    assert "autotune_cache_hit" not in override and override["config"] == baseline["config"]
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "online")
+    args["spec"] = replace(spec, direction="inverse")
+    search = emit_v2_artifact(**args, prepare_autotune=True)["autotune_search"]
+    assert search["candidates"][0] == select_config(caps, args["spec"], mode="slice4").to_dict()
+
+
+@pytest.mark.parametrize(("name", "value"), [
+    ("FLAGFFT_V2_AUTOTUNE", "bogus"), ("FLAGFFT_V2_AUTOTUNE", ""),
+    ("FLAGFFT_V2_AUTOTUNE", "1"), ("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES", "0"),
+    ("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES", "33"), ("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES", "2.5"),
+    ("FLAGFFT_V2_AUTOTUNE_BUDGET_MS", "NaN"), ("FLAGFFT_V2_AUTOTUNE_BUDGET_MS", "-1"),
+    ("FLAGFFT_V2_AUTOTUNE_BUDGET_MS", "inf"), ("FLAGFFT_V2_AUTOTUNE_BUDGET_MS", ""),
+])
+def test_invalid_environment(tmp_path, monkeypatch, name, value):
+    monkeypatch.setenv(name, value)
+    with pytest.raises(ValueError, match=name):
+        emit_v2_artifact(spec=TransformSpec("leaf_c2c", 16), caps=device(), out_dir=tmp_path)
+
+
+def test_default_environment(monkeypatch):
+    for name in ("AUTOTUNE", "AUTOTUNE_MAX_CANDIDATES", "AUTOTUNE_BUDGET_MS"):
+        monkeypatch.delenv("FLAGFFT_V2_" + name, raising=False)
+    assert autotune_mode_from_env() == "off"
+    assert autotune_limits_from_env() == (8, None)
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE_BUDGET_MS", "12.5")
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES", "32")
+    assert autotune_limits_from_env() == (32, 12.5)
+
+
+def test_no_vendor_literals_or_legacy_imports():
+    for name in ("config.py", "autotune.py", "cli.py", "__init__.py"):
+        path = ROOT / "python" / "flagfft_codegen" / "v2" / name
+        for node in ast.walk(ast.parse(path.read_text())):
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                assert node.value.lower() not in BACKENDS, (name, node.lineno)
+            if isinstance(node, ast.ImportFrom):
+                assert node.level < 2 or node.module == "artifacts"
+    subprocess.run([sys.executable, "-c", """
+import sys
+class RejectLegacy:
+    def find_spec(self, fullname, *args):
+        if fullname.startswith('flagfft_codegen.kernels_') or fullname == 'triton':
+            raise AssertionError(fullname)
+sys.meta_path.insert(0, RejectLegacy())
+import flagfft_codegen.v2 as v2
+assert 'flagfft_codegen.v2.cli' not in sys.modules
+assert callable(v2.emit_v2_artifact)
+assert not any(name.startswith('flagfft_codegen.kernels_') for name in sys.modules)
+"""], env=dict(os.environ, PYTHONPATH=str(ROOT / "python")), check=True)

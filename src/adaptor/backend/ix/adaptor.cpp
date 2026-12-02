@@ -26,6 +26,9 @@
 #include <unordered_map>
 
 namespace flagfft::adaptor {
+
+// Executable destruction waits for in-flight graphs on CoreX 4.4.
+bool supports_graph_replay() { return false; }
 namespace {
 
   void check(CUresult result, const std::string &context) {

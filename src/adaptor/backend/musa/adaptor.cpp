@@ -22,6 +22,8 @@
 #include <stdexcept>
 
 namespace flagfft::adaptor {
+
+bool supports_graph_replay() { return true; }
 namespace {
 
   void check(MUresult result, const std::string &context) {

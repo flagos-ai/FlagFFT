@@ -24,6 +24,8 @@
 #include <unordered_map>
 
 namespace flagfft::adaptor {
+
+bool supports_graph_replay() { return true; }
 namespace {
 
 void check(hipError_t result, const std::string &context) {

@@ -16,6 +16,7 @@
 
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <string>
 
 #include "exec/c_api_internal.hpp"
@@ -41,6 +42,13 @@ bool is_slice1_eligible(const FlagFFTPlanDesc &desc);
 // Validate pitches for large 1D real transforms, including custom distances.
 bool is_slice2_large_real_eligible(const FlagFFTPlanDesc &desc);
 bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc);
+
+// Explicit runtime controls and failed numerical qualification must surface
+// through the public plan API even when legacy routing is generally allowed.
+class PlanRejected : public std::runtime_error {
+ public:
+  using std::runtime_error::runtime_error;
+};
 
 struct V2CompiledPlan {
   std::shared_ptr<CompiledRawNode> forward;
