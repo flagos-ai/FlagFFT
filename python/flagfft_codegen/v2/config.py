@@ -141,19 +141,24 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     for count in partitions:
         tile = spec.length // count
         size = tile * spec.complex_bytes
-        for warps in caps.legal_num_warps():
-            registers = warps * caps.warp_size * caps.register_file_bytes_per_thread
-            for exchange in ("register_permute", "tle_smem"):
-                shared = exchange == "tle_smem"
-                if shared and (not caps.supports_tle_smem or size > caps.max_shared_memory_bytes):
-                    continue
-                live_tiles = 2 if shared else 3
-                if size * live_tiles > registers:
-                    continue
+        resident_warps = [
+            warps for warps in caps.legal_num_warps()
+            if 2 * size <= warps * caps.warp_size * caps.register_file_bytes_per_thread
+        ]
+        # Prefer a full butterfly temporary tile when possible. Triton may
+        # lower register permutations to shared memory across waves.
+        resident_warps.sort(key=lambda warps: (
+            3 * size > warps * caps.warp_size * caps.register_file_bytes_per_thread, warps,
+        ))
+        exchanges = ["register_permute"]
+        if caps.supports_tle_smem and size <= caps.max_shared_memory_bytes:
+            exchanges.append("tle_smem")
+        for exchange in exchanges:
+            for warps in resident_warps:
                 yield OptimizationConfig(
                     algorithm="fused_tensor", exchange=exchange, io_mode="scalar",
                     twiddle_mode="table", block_size=tile, num_warps=warps,
-                    smem_buffers=1, swizzle_smem=shared and caps.supports_smem_swizzle,
+                    smem_buffers=1, swizzle_smem=exchange == "tle_smem" and caps.supports_smem_swizzle,
                 )
 
 
