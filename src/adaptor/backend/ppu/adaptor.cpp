@@ -100,6 +100,8 @@ bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
   return true;
 }
 
+bool has_native_ordered_memory_pool() noexcept { return true; }
+
 bool supports_ordered_memory() {
   const auto device = ensure_current_context();
   int supported = 0;

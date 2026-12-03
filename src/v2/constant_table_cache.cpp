@@ -122,10 +122,59 @@ class ConstantTableCache {
     return table;
   }
 
+  ScratchLease scratch(std::uint64_t stream_id, std::size_t bytes) {
+    const auto cap = limit_bytes("FLAGFFT_V2_SCRATCH_ARENA_BYTES", 256 * 1024 * 1024);
+    if (bytes == 0 || bytes > std::min(cap, kMaxScratchBlockBytes)) return {};
+    const auto context = adaptor::current_context_key();
+    std::shared_ptr<ScratchSlot> slot;
+    {
+      std::lock_guard lock(mutex_);
+      auto &storage = contexts_[context];
+      const auto found = storage.scratch.find(stream_id);
+      if (found != storage.scratch.end()) {
+        slot = found->second;
+      } else {
+        if (scratch_bytes_ > cap - bytes) return {};
+        slot = std::make_shared<ScratchSlot>();
+        storage.scratch.emplace(stream_id, slot);
+      }
+    }
+
+    std::unique_lock lock(slot->mutex);
+    if (slot->buffers.empty() || slot->buffers.back().size() < bytes) {
+      std::lock_guard budget_lock(mutex_);
+      // An enqueue using the previous pointer might still be in flight.
+      // Retain it until context drain and include it in the same byte cap.
+      if (scratch_bytes_ <= cap - bytes) {
+        try {
+          slot->buffers.emplace_back(bytes);
+          scratch_bytes_ += bytes;
+          contexts_.at(context).scratch_bytes += bytes;
+        } catch (const std::exception &) {
+          // The ordered fallback can still run when arena allocation fails.
+        }
+      }
+      if (slot->buffers.empty() && slot.use_count() == 2) {
+        contexts_.at(context).scratch.erase(stream_id);
+      }
+      if (slot->buffers.empty() || slot->buffers.back().size() < bytes) return {};
+    }
+    return {std::move(slot), std::move(lock)};
+  }
+
  private:
   struct Tables {
     std::size_t bytes = 0;
     std::map<std::pair<std::size_t, Digest>, std::shared_ptr<adaptor::Memory>> entries;
+    std::size_t scratch_bytes = 0;
+    std::map<std::uint64_t, std::shared_ptr<ScratchSlot>> scratch;
+
+    void forget() noexcept {
+      for (const auto &[key, table] : entries) table->forget_context_allocation();
+      for (const auto &[id, slot] : scratch) {
+        for (auto &buffer : slot->buffers) buffer.forget_context_allocation();
+      }
+    }
   };
 
   ConstantTableCache() {
@@ -141,18 +190,17 @@ class ConstantTableCache {
           static_cast<ConstantTableCache *>(state)->drain_at_exit();
         }, this)) return;
 
-    for (auto &[context, tables] : contexts_) {
-      for (const auto &[key, table] : tables.entries) table->forget_context_allocation();
-    }
+    for (auto &[context, tables] : contexts_) tables.forget();
   }
 
   void drain_at_exit() noexcept {
     for (auto &[context, tables] : contexts_) {
-      if (tables.entries.empty()) continue;
+      if (tables.entries.empty() && tables.scratch_bytes == 0) continue;
       if (adaptor::bind_context(context)) {
         try {
           adaptor::synchronize();
           for (const auto &[key, table] : tables.entries) table->reset();
+          tables.scratch.clear();
           continue;
         } catch (const std::exception &error) {
           std::fprintf(stderr, "[flagfft-v2] Constant cache exit drain failed: %s\n", error.what());
@@ -160,7 +208,7 @@ class ConstantTableCache {
       }
       // A destroyed context has reclaimed the allocation already. If the
       // runtime cannot synchronize at exit, let it finish reclamation.
-      for (const auto &[key, table] : tables.entries) table->forget_context_allocation();
+      tables.forget();
     }
   }
 
@@ -171,16 +219,25 @@ class ConstantTableCache {
     for (const auto &[key, table] : it->second.entries) {
       if (table.use_count() != 1) return FLAGFFT_INVALID_VALUE;
     }
-    if (!it->second.entries.empty()) adaptor::synchronize();
+    for (const auto &[id, slot] : it->second.scratch) {
+      if (slot.use_count() != 1) return FLAGFFT_INVALID_VALUE;
+    }
+    if (!it->second.entries.empty() || it->second.scratch_bytes != 0) adaptor::synchronize();
+    scratch_bytes_ -= it->second.scratch_bytes;
     contexts_.erase(it);
     return FLAGFFT_SUCCESS;
   }
 
   std::mutex mutex_;
+  std::size_t scratch_bytes_ = 0;
   std::map<adaptor::ContextKey, Tables> contexts_;
 };
 
 }  // namespace
+
+ScratchLease acquire_scratch(std::uint64_t stream_id, std::size_t bytes) {
+  return ConstantTableCache::instance().scratch(stream_id, bytes);
+}
 
 ConstantTable upload_constant_table(const void *data, std::size_t bytes, adaptor::Stream *init) {
   ConstantTable table;

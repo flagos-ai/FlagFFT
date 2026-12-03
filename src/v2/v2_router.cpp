@@ -687,6 +687,56 @@ std::optional<std::uint64_t> workspace_stream_id(adaptor::StreamHandle stream) n
   return std::nullopt;
 }
 
+bool use_native_ordered_scratch() {
+  if (adaptor::has_native_stream_id() || !adaptor::has_native_ordered_memory_pool()) return false;
+  const char *setting = std::getenv("FLAGFFT_V2_OPT_NATIVE_ORDERED_SCRATCH");
+  return setting && std::string_view(setting) == "1";
+}
+
+template <std::size_t Count, typename Launch>
+bool submit_direct_scratch(adaptor::StreamHandle stream, std::optional<std::uint64_t> stream_id,
+                           bool native_ordered, const std::array<std::size_t, Count> &sizes,
+                           Launch &&launch) {
+  constexpr std::size_t alignment = 256;
+  std::array<std::size_t, Count> offsets{};
+  std::size_t bytes = 0;
+  for (std::size_t i = 0; i < Count; ++i) {
+    if (sizes[i] > kMaxScratchBlockBytes - bytes) return false;
+    offsets[i] = bytes;
+    bytes += (sizes[i] + alignment - 1) / alignment * alignment;
+  }
+  if (bytes == 0) return false;
+  const auto run = [&](adaptor::DevicePtr base) {
+    std::array<adaptor::DevicePtr, Count> pointers{};
+    for (std::size_t i = 0; i < Count; ++i) {
+      if (sizes[i]) pointers[i] = base + offsets[i];
+    }
+    launch(pointers);
+  };
+  if (stream_id) {
+    if (auto lease = acquire_scratch(*stream_id, bytes)) {
+      run(lease.data());
+      return true;
+    }
+  } else if (native_ordered) {
+    DeviceAllocation buffer;
+    try {
+      buffer.allocate_ordered(bytes, stream);
+    } catch (const std::runtime_error &) {
+      return false;
+    }
+    try {
+      run(buffer.get());
+    } catch (...) {
+      buffer.release_ordered(stream);
+      throw;
+    }
+    buffer.release_ordered(stream);
+    return true;
+  }
+  return false;
+}
+
 template <std::size_t Count, bool Ordered = false, typename State = EmptyWorkspaceState>
 class StreamWorkspace {
   struct NoCompletion {};
@@ -784,25 +834,37 @@ class StreamWorkspace {
 template <std::size_t Count>
 class NodeWorkspace {
  public:
-  explicit NodeWorkspace(bool owns_buffers)
+  explicit NodeWorkspace(bool owns_buffers, bool can_reuse = false)
       : retirement_(owns_buffers && adaptor::supports_ordered_memory()
-                        ? adaptor::retirement_stream() : nullptr) {}
+                        ? adaptor::retirement_stream() : nullptr),
+        can_reuse_(can_reuse), native_ordered_(can_reuse && use_native_ordered_scratch()) {}
 
   template <typename Launch>
   void submit(adaptor::StreamHandle stream, const std::array<std::size_t, Count> &sizes,
               Launch &&launch) const {
+    const auto launch_existing = [&](const auto &buffers) {
+      std::array<adaptor::DevicePtr, Count> pointers{};
+      if constexpr (Count > 0) {
+        for (std::size_t i = 0; i < Count; ++i) pointers[i] = buffers[i].get();
+      }
+      launch(pointers);
+    };
     if (!retirement_) {
       if constexpr (Count == 0) {
-        launch(std::array<DeviceAllocation, 0>{});
+        launch(std::array<adaptor::DevicePtr, 0>{});
       } else {
         auto work = synchronous_.acquire(stream, sizes);
-        launch(work.buffers);
+        launch_existing(work.buffers);
       }
       return;
     }
-    auto work = ordered_.acquire(stream, sizes, workspace_stream_id(stream));
+    const auto stream_id = workspace_stream_id(stream);
+    if constexpr (Count > 0) {
+      if (can_reuse_ && submit_direct_scratch(stream, stream_id, native_ordered_, sizes, launch)) return;
+    }
+    auto work = ordered_.acquire(stream, sizes, stream_id);
     try {
-      launch(work.buffers);
+      launch_existing(work.buffers);
     } catch (...) {
       work.completion.record(stream);
       throw;
@@ -823,6 +885,8 @@ class NodeWorkspace {
 
  private:
   adaptor::StreamHandle retirement_;
+  bool can_reuse_;
+  bool native_ordered_;
   StreamWorkspace<Count, true> ordered_{2};
   StreamWorkspace<Count> synchronous_;
 };
@@ -1517,7 +1581,8 @@ class V2PrimeNode final : public CompiledRawNode {
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), rader_(rader), stages_(std::move(stages)), tables_(std::move(tables)),
         owns_uncached_buffers_(tables_.owns_uncached_buffers()),
-        workspace_(!external_scratch && (stages_.size() > 1 || owns_uncached_buffers_)) {}
+        workspace_(!external_scratch && (stages_.size() > 1 || owns_uncached_buffers_),
+                   !external_scratch && !owns_uncached_buffers_) {}
 
   ~V2PrimeNode() override {
     workspace_.retire([this](auto stream) { tables_.release(stream); });
@@ -1538,6 +1603,7 @@ class V2PrimeNode final : public CompiledRawNode {
   int64_t scratch_per_line() const { return stages_.size() == 1 ? 0 : m_ * elem_bytes_; }
   int64_t launches() const { return static_cast<int64_t>(stages_.size()); }
   void release_tables(adaptor::StreamHandle stream) { tables_.release(stream); }
+  bool owns_uncached_tables() const { return owns_uncached_buffers_; }
 
   void launch_lines(adaptor::StreamHandle stream, adaptor::DevicePtr src, adaptor::DevicePtr scratch,
                     adaptor::DevicePtr dst, int64_t lines, int64_t in_dist, int64_t out_dist) const {
@@ -1610,7 +1676,7 @@ class V2PrimeNode final : public CompiledRawNode {
       const auto bytes = static_cast<std::size_t>(fused ? 0 : chunk_ * m_ * elem_bytes_);
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
-        result = submit(buffers[0].get());
+        result = submit(buffers[0]);
       });
       return result;
     } catch (const std::exception &e) {
@@ -1829,7 +1895,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
         row_twiddles_(std::move(row_twiddles)), io_(io),
         boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)),
         row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_),
-        workspace_(!external_scratch) {
+        workspace_(!external_scratch, !external_scratch && !owns_uncached_tables()) {
     if (external_scratch) return;
     chunk_ = std::min({batch_, line_limit(),
                        workspace_budget(kFusedFourStepWorkspaceBytes) / bytes_per_batch()});
@@ -1874,6 +1940,11 @@ class V2FusedFourStepNode final : public CompiledRawNode {
     if (boundary_) boundary_->roots.release_ordered(stream);
   }
 
+  bool owns_uncached_tables() const {
+    return row_roots_.owns_uncached_buffer() || col_roots_.owns_uncached_buffer() ||
+           row_twiddles_.owns_uncached_buffer() || (boundary_ && boundary_->roots.owns_uncached_buffer());
+  }
+
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
@@ -1897,8 +1968,8 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 
       const auto bytes = static_cast<std::size_t>(std::min(chunk_, ctx.batch) * scratch_length() * elem_bytes_);
       workspace_.submit(ctx.stream, {bytes, boundary_ ? bytes : 0}, [&](const auto &buffers) {
-        const auto scratch = buffers[0].get();
-        const auto packed = buffers[1].get();
+        const auto scratch = buffers[0];
+        const auto packed = buffers[1];
         for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
           const int64_t count = std::min(chunk_, ctx.batch - offset);
           const auto src = input + offset * in_dist * in_bytes;
@@ -2043,7 +2114,7 @@ class V2StockhamNode final : public CompiledRawNode {
       : length_(length),
         dtype_(std::move(dtype)),
         stages_(std::move(stages)),
-        roots_(std::move(roots)) {}
+        roots_(std::move(roots)), workspace_(true, !roots_.owns_uncached_buffer()) {}
 
   ~V2StockhamNode() override {
     workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
@@ -2092,7 +2163,7 @@ class V2StockhamNode final : public CompiledRawNode {
  private:
   flagfftResult execute_chunk(adaptor::DevicePtr input, adaptor::DevicePtr output,
                               const RawExecutionContext &ctx,
-                              const std::array<DeviceAllocation, 2> &scratch) const {
+                              const std::array<adaptor::DevicePtr, 2> &scratch) const {
     const int64_t elem_bytes = complex_bytes_for(dtype_);
     const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
     const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
@@ -2102,10 +2173,10 @@ class V2StockhamNode final : public CompiledRawNode {
     for (std::size_t s = 0; s < stages_.size(); ++s) {
       const bool last = (s + 1 == stages_.size());
       adaptor::DevicePtr cur_out =
-          last ? output : ((s % 2 == 0) ? scratch[0].get() : scratch[1].get());
+          last ? output : scratch[s % 2];
       if (last && cur_out == cur_in) {
         // Ensure out-of-place stage when single-stage in-place
-        cur_out = scratch[0].get();
+        cur_out = scratch[0];
       }
       const int64_t cur_out_dist = last && cur_out == output ? out_dist : length_;
       const auto &st = stages_[s];
@@ -2145,7 +2216,7 @@ class V2StockhamNode final : public CompiledRawNode {
   std::string dtype_;
   std::vector<Stage> stages_;
   ConstantTable roots_;
-  NodeWorkspace<2> workspace_{true};
+  NodeWorkspace<2> workspace_;
 };
 
 class V2FourStepNode final : public CompiledRawNode {
@@ -2336,7 +2407,7 @@ class V2BluesteinNode final : public CompiledRawNode {
       const std::size_t buf_bytes = static_cast<std::size_t>(chunk_max * conv_length_ * elem_bytes);
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {buf_bytes}, [&](const auto &buffers) {
-        const auto scratch = buffers[0].get();
+        const auto scratch = buffers[0];
         for (int64_t offset = 0; offset < ctx.batch; offset += chunk_max) {
           const int64_t chunk = std::min(chunk_max, ctx.batch - offset);
           const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
@@ -3305,6 +3376,14 @@ struct Slice4Storage {
     return nullptr;
   }
 
+  template <typename Launch>
+  bool submit_scratch(adaptor::StreamHandle stream, std::optional<std::uint64_t> id, Launch &&launch) const {
+    return submission != Slice4Submission::EventGraph && tables.empty() &&
+           submit_direct_scratch(stream, id, native_ordered,
+                                 std::array{static_cast<std::size_t>(bytes)},
+                                 [&](const auto &buffers) { launch(buffers[0]); });
+  }
+
   adaptor::StreamHandle retirement;
   StreamWorkspace<1, true, Slice4Replay> workspace{kSlots};
   std::size_t max_slots = kSlots;
@@ -3312,6 +3391,7 @@ struct Slice4Storage {
   std::mutex graph_mutex;
   std::array<GraphSlot, kSlots> graphs;
   Slice4Submission submission = Slice4Submission::Direct;
+  bool native_ordered = use_native_ordered_scratch();
   V2CompiledKernel waiter;
   int64_t bytes = 0;
   int64_t counter_blocks = 0;
@@ -3356,7 +3436,9 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
     auto roots = std::make_shared<ConstantTable>();
     if (kernel.requires_root_table) {
       *roots = build_leaf_roots(kernel, length, direction, dtype, &init);
-      storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+      if (roots->owns_uncached_buffer()) {
+        storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+      }
     }
     const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
                                          max_grid_blocks() * kernel.kernel->batch_per_block);
@@ -3373,7 +3455,9 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   if (split.row != 0) {
     auto node = compile_fused_four_step(split, direction, dtype, desc.device_arch, lines, io,
                                        false, &endpoints, &init);
-    storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
+    if (node->owns_uncached_tables()) {
+      storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
+    }
     const auto name = std::string(io == FourStepIO::Complex ? "FourStep" : "RealFourStep") +
                       "(n=" + std::to_string(length) + ", " + node->axis_description() + ")";
     return {[node](auto stream, auto src, auto scratch, auto dst, auto count, auto) {
@@ -3384,7 +3468,9 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   axis.n = {length};
   axis.batch = lines;
   auto node = compile_prime(axis, io, direction, dtype, 0, &endpoints);
-  storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
+  if (node->owns_uncached_tables()) {
+    storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
+  }
   return {[node](auto stream, auto src, auto scratch, auto dst, auto count, auto) {
             node->launch_lines(stream, src, scratch, dst, count, 0, 0);
           }, node->line_limit(), node->scratch_per_line(), node->launches(), node->axis_description()};
@@ -3469,6 +3555,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
           }
         }
       }
+      if (storage_->submit_scratch(ctx.stream, stream_id, launch)) return FLAGFFT_SUCCESS;
       auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)},
                                                stream_id);
       const auto intermediate = lease.buffers[0].get();
@@ -3530,7 +3617,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
 
 Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batch,
                                           int64_t budget, adaptor::Stream &init,
-                                          const V2CompiledKernel &waiter) {
+                                          const V2CompiledKernel &waiter, bool event_free) {
   const auto input_bytes = plan.layout.input.span_bytes(batch);
   const auto output_bytes = plan.layout.output.span_bytes(batch);
   const auto workspace_bytes = plan.bytes_per_batch * plan.chunk;
@@ -3559,7 +3646,7 @@ Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batc
     adaptor::CompletionEvent completion;
     const auto direct = [&] {
       launch_pair();
-      completion.record(init.get());
+      if (!event_free) completion.record(init.get());
     };
     const auto median = [&](const auto &submit) {
       submit();
@@ -3722,7 +3809,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                                            desc.device_arch, V2Mode::Slice4);
     }
     const auto &plan = (forward ? forward : inverse)->passes();
-    storage->submission = select_slice4_submission(plan, desc.batch, slot_budget, init, storage->waiter);
+    storage->submission = select_slice4_submission(plan, desc.batch, slot_budget, init, storage->waiter,
+        storage->tables.empty() && adaptor::has_native_stream_id() &&
+        storage->bytes <= static_cast<int64_t>(kMaxScratchBlockBytes));
     if (replay_setting && storage->submission == Slice4Submission::Direct) {
       storage->submission = Slice4Submission::EventGraph;
     }
@@ -3903,6 +3992,7 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
           }
         }
       }
+      if (storage_->submit_scratch(ctx.stream, stream_id, launch)) return FLAGFFT_SUCCESS;
       auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)},
                                                stream_id);
       const auto intermediate = lease.buffers[0].get();
@@ -3967,7 +4057,7 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
 
 Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, int64_t batch,
                                              int64_t budget, adaptor::Stream &init,
-                                             const V2CompiledKernel &waiter) {
+                                             const V2CompiledKernel &waiter, bool event_free) {
   const auto input_bytes = plan.layout.input.span_bytes(batch);
   const auto output_bytes = plan.layout.output.span_bytes(batch);
   const auto workspace_bytes = plan.bytes_per_batch * plan.chunk;
@@ -3996,7 +4086,7 @@ Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, i
     adaptor::CompletionEvent completion;
     const auto direct = [&] {
       launch_triple();
-      completion.record(init.get());
+      if (!event_free) completion.record(init.get());
     };
     const auto median = [&](const auto &submit) {
       submit();
@@ -4253,7 +4343,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                           desc.device_arch, V2Mode::Slice4);
     }
     const auto &plan = (forward ? forward : inverse)->passes();
-    storage->submission = select_slice4_3d_submission(plan, desc.batch, slot_budget, init, storage->waiter);
+    storage->submission = select_slice4_3d_submission(plan, desc.batch, slot_budget, init, storage->waiter,
+        storage->tables.empty() && adaptor::has_native_stream_id() &&
+        storage->bytes <= static_cast<int64_t>(kMaxScratchBlockBytes));
     if (replay_setting && storage->submission == Slice4Submission::Direct) {
       storage->submission = Slice4Submission::EventGraph;
     }
@@ -4370,7 +4462,9 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
         desc.device_arch, V2Mode::Slice4);
     auto roots = std::make_shared<ConstantTable>();
     *roots = build_leaf_roots(kernel, plane, direction, dtype, &init);
-    storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+    if (roots->owns_uncached_buffer()) {
+      storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+    }
     const auto max_lines = std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max());
     const auto name = "FusedPlane(" + kernel.describe() + ")";
     Slice4Axis inner{

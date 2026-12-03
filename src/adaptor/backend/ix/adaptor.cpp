@@ -148,6 +148,8 @@ bool has_native_stream_id() noexcept { return false; }
 
 bool try_stream_id(StreamHandle, std::uint64_t &) noexcept { return false; }
 
+bool has_native_ordered_memory_pool() noexcept { return true; }
+
 bool supports_ordered_memory() {
   const auto device = ensure_current_context();
   // CoreX exposes and implements these APIs even though CUDA_VERSION is 10020.

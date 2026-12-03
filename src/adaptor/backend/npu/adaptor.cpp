@@ -534,6 +534,8 @@ bool has_native_stream_id() noexcept { return false; }
 
 bool try_stream_id(StreamHandle, std::uint64_t &) noexcept { return false; }
 
+bool has_native_ordered_memory_pool() noexcept { return false; }
+
 bool supports_ordered_memory() { return true; }
 
 void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
