@@ -994,31 +994,45 @@ struct TuneEndpoint {
   int64_t length;
   int64_t scalar_count;
   int64_t distance;
-  json pitch;
-  bool transposed;
+  int64_t plane_lines = 0;
+  int64_t row_pitch = 0;
+  int64_t plane_pitch = 0;
+  int64_t inner_lines = 0;
+  int64_t group_pitch = 0;
+  bool transposed = false;
 
-  int64_t sample(int64_t line, int64_t index) const {
-    if (pitch.is_null()) return (line * distance + index) * scalar_count;
-    const auto lines = pitch.at("lines").get<int64_t>();
-    const auto row_pitch = pitch.at("row_pitch").get<int64_t>();
-    const auto inner = pitch.value("inner_lines", lines);
-    const auto group = line % lines / inner * pitch.value("group_pitch", int64_t{0});
-    const auto base = line / lines * pitch.at("plane_pitch").get<int64_t>() + group;
-    const auto row = line % lines % inner;
-    return (base + (transposed ? row + index * row_pitch : row * row_pitch + index)) * scalar_count;
+  TuneEndpoint(int64_t width, int64_t count, int64_t distance, const json &pitch)
+      : length(width), scalar_count(count), distance(distance) {
+    if (pitch.is_null()) return;
+    plane_lines = pitch.at("lines").get<int64_t>();
+    row_pitch = pitch.at("row_pitch").get<int64_t>();
+    plane_pitch = pitch.at("plane_pitch").get<int64_t>();
+    inner_lines = pitch.value("inner_lines", plane_lines);
+    group_pitch = pitch.value("group_pitch", int64_t{0});
+    transposed = pitch.value("transposed", false);
   }
 
+  int64_t line_base(int64_t line) const {
+    if (plane_lines == 0) return line * distance * scalar_count;
+    const auto within = line % plane_lines;
+    const auto group = within / inner_lines * group_pitch;
+    const auto base = line / plane_lines * plane_pitch + group;
+    const auto row = within % inner_lines;
+    return (base + row * (transposed ? 1 : row_pitch)) * scalar_count;
+  }
+
+  int64_t index_stride() const { return (transposed ? row_pitch : 1) * scalar_count; }
+
   int64_t capacity(int64_t lines) const {
-    if (pitch.is_null()) return sample(lines - 1, length - 1) + scalar_count;
-    const auto plane_lines = pitch.at("lines").get<int64_t>();
-    const auto inner = pitch.value("inner_lines", plane_lines);
-    auto last = sample(lines - 1, length - 1);
-    // The final partial group may end below the preceding full group.
-    const auto full_group_end = (lines - 1) / inner * inner - 1;
-    if (full_group_end >= 0) last = std::max(last, sample(full_group_end, length - 1));
-    const auto full_plane_end = (lines - 1) / plane_lines * plane_lines - 1;
-    if (full_plane_end >= 0) last = std::max(last, sample(full_plane_end, length - 1));
-    return last + scalar_count;
+    auto last = line_base(lines - 1);
+    if (plane_lines != 0) {
+      // The final partial group may end below the preceding full group.
+      const auto full_group_end = (lines - 1) / inner_lines * inner_lines - 1;
+      if (full_group_end >= 0) last = std::max(last, line_base(full_group_end));
+      const auto full_plane_end = (lines - 1) / plane_lines * plane_lines - 1;
+      if (full_plane_end >= 0) last = std::max(last, line_base(full_plane_end));
+    }
+    return last + (length - 1) * index_stride() + scalar_count;
   }
 };
 
@@ -1110,8 +1124,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   }
   const auto endpoint = [&](const char *name, int64_t width, bool real) {
     const auto pitch = spec.value(name, json());
-    return TuneEndpoint{width, real ? 1 : 2, width, pitch,
-                        !pitch.is_null() && pitch.value("transposed", false)};
+    return TuneEndpoint{width, real ? 1 : 2, width, pitch};
   };
   const auto in = endpoint("input_axis", in_length, real_input);
   const auto out = endpoint("output_axis", out_length, real_output);
@@ -1133,14 +1146,11 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
            limit / static_cast<int64_t>(sizeof(Scalar));
   };
   auto limit = cyclic_transpose ? hard_limit : std::min(kPreferredBufferBytes, hard_limit);
-  if (exceeds_memory(1, limit) && (!in.pitch.is_null() || !out.pitch.is_null())) {
+  if (exceeds_memory(1, limit) && (in.plane_lines != 0 || out.plane_lines != 0)) {
     // Reducing the number of sampled lines cannot shrink the stride within
     // one line. Keep the real pitch and time as much of one volume as fits.
     limit = hard_limit;
-    const auto lines = [](const TuneEndpoint &side) {
-      return side.pitch.is_null() ? int64_t{1} : side.pitch.at("lines").get<int64_t>();
-    };
-    if (!fourstep) batch = std::min(batch, std::max(lines(in), lines(out)));
+    if (!fourstep) batch = std::min(batch, std::max({int64_t{1}, in.plane_lines, out.plane_lines}));
   }
   while (batch > 1 && exceeds_memory(batch, limit)) batch = batch / 2 + batch % 2;
 
@@ -1234,9 +1244,10 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
 
       status = "accuracy_error";
       long double norm = 0, delta = 0;
+      const auto stride = out.index_stride();
       for (int64_t line = 0; line < batch; ++line) {
-        for (int64_t index = 0; index < out.length; ++index) {
-          const auto offset = out.sample(line, index);
+        auto offset = out.line_base(line);
+        for (int64_t index = 0; index < out.length; ++index, offset += stride) {
           for (int64_t part = 0; part < out.scalar_count; ++part) {
             const auto value = actual[offset + part];
             if (!std::isfinite(value)) throw std::runtime_error("non-finite or unwritten output");
@@ -4382,9 +4393,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       const auto in_len = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
       const auto out_len = io == FourStepIO::RealForward ? length / 2 + 1 : length;
       const TuneEndpoint input{in_len, io == FourStepIO::RealForward ? 1 : 2,
-                               in_len, fused.input.spec(), fused.input.transposed};
+                               in_len, fused.input.spec()};
       const TuneEndpoint output{out_len, io == FourStepIO::RealInverse ? 1 : 2,
-                                out_len, fused.output.spec(), fused.output.transposed};
+                                out_len, fused.output.spec()};
       const auto batch = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes),
           max_grid_blocks() / blocks, fused_axis.line_limit / lines, plain_axis.line_limit / lines});
       if (batch == 0) return fused_axis;
