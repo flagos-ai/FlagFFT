@@ -93,7 +93,7 @@ AlgorithmMode = Literal[
     "vector_radix4", "vector_ct2d", "fused_tensor", "prefetched_direct",
 ]
 ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
-IoMode = Literal["scalar", "packed_u64", "vector_interleaved"]
+IoMode = Literal["scalar", "packed_u64", "vector_interleaved", "interleaved_pair"]
 TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table", "table_recurrence"]
 FourStepTwiddle = Literal["compute", "fast_trig", "recurrence", "table"]
 FOURSTEP_TWIDDLE_GROUP_SIZE = 16
@@ -475,10 +475,12 @@ class TransformSpec:
             raise ValueError("the cooperative register budget must be nonnegative")
         if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
             raise ValueError(f"invalid 3D permutation: {self.perm!r}")
-        if self.tiled_transpose and (self.kind != "transpose3d" or self.perm not in ("201", "120")
-                                     or min(self.tensor_shape) <= 0
-                                     or math.prod(self.tensor_shape) != self.length):
-            raise ValueError("tiled transpose requires a cyclic 3D permutation and matching dimensions")
+        if self.tiled_transpose:
+            is_rotation = self.kind == "transpose3d" and self.perm in ("201", "120")
+            is_matrix = self.kind == "transpose2d" and self.n0 == 0
+            if (not (is_rotation or is_matrix) or min(self.tensor_shape) <= 0
+                    or math.prod(self.tensor_shape) != self.length):
+                raise ValueError("tiled transpose requires a matrix or cyclic permutation with matching dimensions")
 
     @property
     def tensor_shape(self) -> tuple[int, ...]:
@@ -718,8 +720,10 @@ def validate_config(
     if spec.tiled_transpose and (not caps.is_simt or cfg.tile_size not in (16, 32)
                                  or 2 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
         raise ValueError("cyclic transpose tile exceeds the shared-memory budget")
-    if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved"):
+    if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved", "interleaved_pair"):
         raise ValueError(f"invalid IO mode: {cfg.io_mode}")
+    if cfg.io_mode == "interleaved_pair" and not _interleaved_pair_supported(caps, spec, cfg):
+        raise ValueError("interleaved_pair requires SIMT FP64 tiled or pitched IO")
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
@@ -1876,6 +1880,17 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
     return base
 
 
+def _interleaved_pair_supported(caps, spec, cfg):
+    if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
+        return False
+    if spec.tiled_transpose:
+        return True
+    return (spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
+            and cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
+            and cfg.leaf_pack > 1
+            and any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)))
+
+
 def _wide_pitched_axis(caps, spec):
     return any(axis and axis.transposed and axis.row_pitch > caps.warp_size ** 2
                and axis.lines >= 4 * caps.warp_size for axis in (spec.input_axis, spec.output_axis))
@@ -1930,6 +1945,13 @@ def _stockham_candidates(caps, spec, base, packed_axis):
             wave_radix=0, reorder_output_in_wave=False, real_pair_exchange="smem",
             reuse_fourstep_table=False, reverse_fourstep_axis="none", **fields,
         ))
+    if variants and packed_axis and length >= 16 * caps.warp_size:
+        single = next((cfg for cfg in variants if cfg.leaf_pack == 1), None)
+        if single is not None:
+            variants[:0] = [
+                replace(single, twiddle_mode="table"),
+                replace(single, twiddle_mode="table", num_warps=_clamp_warps(caps, 4)),
+            ]
     if variants and not packed_axis and caps.warp_size >= 64 and length >= 16 * caps.warp_size:
         first = variants[0]
         measured_orders = [cfg for cfg in variants
@@ -1969,8 +1991,17 @@ def enumerate_configs(
         preferred = [(warps, tile, order) for warps, tile in tiles[:2] for order in orders]
         preferred += [(warps, 16, "destination") for warps in (2, 8)]
         sweep = [(warps, tile, order) for warps, tile in tiles for order in orders]
-        for warps, tile, order in dict.fromkeys((*preferred, *sweep)):
-            cfg = replace(base, tile_size=tile, block_size=tile, num_warps=warps, transpose_order=order)
+        scalar_tiles = [(*shape, base.io_mode) for shape in (*preferred, *sweep)]
+        pair_tiles = [
+            (warps, tile, order, "interleaved_pair")
+            for warps, tile, order in ((2, 16, "destination"), (4, 16, "destination"),
+                                      (4, 32, "destination"), (4, 16, "source"),
+                                      (4, 16, "diagonal"), (2, 32, "destination"), *sweep)
+        ] if _interleaved_pair_supported(caps, spec, base) else []
+        preferred_io = (*pair_tiles[:5], *scalar_tiles[:len(preferred)], *pair_tiles[5:], *scalar_tiles)
+        for warps, tile, order, io_mode in dict.fromkeys(preferred_io):
+            cfg = replace(base, tile_size=tile, block_size=tile, num_warps=warps,
+                          transpose_order=order, io_mode=io_mode)
             if cfg in candidates:
                 continue
             try:
@@ -2075,7 +2106,7 @@ def enumerate_configs(
                 if lanes != caps.warp_size:
                     continue
                 if wide_pitch:
-                    wave_tiles = ((8, 8), (16, 8), (32, 8), (8, 4), (16, 4), (4, 4), (2, 2), (1, 1))
+                    wave_tiles = ((32, 8), (16, 4), (16, 8), (8, 4), (8, 8), (4, 4), (2, 2), (1, 1))
                 elif packed_axis:
                     wave_tiles = ((8, 8), (4, 4), (2, 2), (1, 1))
                 else:
@@ -2252,7 +2283,28 @@ def enumerate_configs(
         if spec.dtype == "complex128" and not packed_axis and cfg.swizzle_smem
         and cfg.twiddle_mode == "table_recurrence" and cfg.num_warps >= 8
     ][:1]
-    groups = (wide_fp64, early, cooperative[:reserved], *zip_longest(
+    pairs = []
+    if spec.kind == "leaf_c2c" and packed_axis:
+        ranked = []
+        for family in (wave, stockham, cooperative, [base, *packing, *engines]):
+            for cfg in family:
+                if not _interleaved_pair_supported(caps, spec, cfg):
+                    continue
+                candidate = replace(cfg, io_mode="interleaved_pair")
+                try:
+                    validate_config(caps, spec, candidate)
+                except ValueError:
+                    continue
+                ranked.append(candidate)
+                break
+        if wide_pitch:
+            pairs = ranked[:4]
+        elif spec.length <= 2 * caps.warp_size and spec.real_boundary == "none":
+            # Retain the low-warp scalar register alternatives ahead of the
+            # higher-pack shared-memory and occupancy sweeps.
+            registers = [cfg for cfg in stockham if cfg.algorithm == "dit_register"]
+            pairs = [*registers[:2], *ranked[:2]]
+    groups = (wide_fp64, pairs, early, cooperative[:reserved], *zip_longest(
         engines, occupancy, packing, shared, phases, stages, stockham, wave, cooperative[reserved:],
     )) if early or caps.is_simt else (cooperative[:reserved], *zip_longest(
         occupancy, packing, engines, shared, phases, stages, cooperative[reserved:],

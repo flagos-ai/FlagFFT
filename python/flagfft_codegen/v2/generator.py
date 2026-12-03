@@ -526,6 +526,8 @@ class _LeafIO:
                 else:
                     lines.extend([
                         f"    _nyquist = {r} - {i}",
+                        f"    _zero = tl.full(_nyquist.shape, 0.0, {spec.real_dtype_str})"
+                        if cfg.io_mode == "interleaved_pair" else
                         f"    _zero = tl.zeros((), dtype={spec.real_dtype_str})",
                     ])
                     # The offset and mask broadcast over the same shape as the values.
@@ -2420,6 +2422,8 @@ def _emit_four_step_twiddle_transpose(
     cfg: OptimizationConfig,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Tiled 2D transpose ``(n1, n2) -> (n2, n1)`` with optional fused FourStep twiddle."""
+    if spec.tiled_transpose:
+        return _emit_cyclic_transpose(spec, cfg, spec.n1, spec.n2)
     n1 = spec.n1
     n2 = spec.n2
     tile = cfg.tile_size
@@ -2560,7 +2564,8 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols):
     row_tiles = (rows + tile - 1) // tile
     col_tiles = (cols + tile - 1) // tile
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
-    name = (f"v2_transpose3d_{spec.perm}_{rows}x{cols}_tile{tile}_"
+    kind = f"transpose3d_{spec.perm}" if spec.kind == "transpose3d" else "transpose2d"
+    name = (f"v2_{kind}_{rows}x{cols}_tile{tile}_"
             f"{cfg.transpose_order}_{cfg.io_mode}_{spec.dtype_suffix}")
     # CTA coordinates stay i32 when the padded plane fits. Batch distances
     # are signed i64 regardless of the tile geometry.

@@ -208,6 +208,11 @@ def emit_complex_load(
             f"{indent}{i_var} = tl.cast(tl.cast({pair_var} >> 32, tl.uint32), tl.float32, bitcast=True)",
         ]
 
+    if io_mode == "interleaved_pair":
+        addr = f"tl.expand_dims(({idx_expr}) * 2, -1) + tl.arange(0, 2)"
+        mask = "" if mask_expr is None else f", mask=tl.expand_dims({mask_expr}, -1), other=0.0"
+        return [f"{indent}{r_var}, {i_var} = tl.split(tl.load({ptr_expr} + {addr}{mask}))"]
+
     zero = "0.0"
     if mask_expr is None:
         return [
@@ -250,6 +255,11 @@ def emit_complex_store(
             f"{indent}{hi} = tl.cast(tl.cast({i_expr}, tl.uint32, bitcast=True), tl.uint64)",
             store_stmt,
         ]
+
+    if io_mode == "interleaved_pair":
+        addr = f"tl.expand_dims(({idx_expr}) * 2, -1) + tl.arange(0, 2)"
+        mask = "" if mask_expr is None else f", mask=tl.expand_dims({mask_expr}, -1)"
+        return [f"{indent}tl.store({ptr_expr} + {addr}, tl.join({r_expr}, {i_expr}){mask})"]
 
     if mask_expr is None:
         return [
