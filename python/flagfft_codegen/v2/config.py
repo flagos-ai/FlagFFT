@@ -1948,7 +1948,7 @@ def _stockham_candidates(caps, spec, base, packed_axis):
             wave_radix=0, reorder_output_in_wave=False, real_pair_exchange="smem",
             reuse_fourstep_table=False, reverse_fourstep_axis="none", **fields,
         ))
-    if variants and length >= 16 * caps.warp_size:
+    if variants and (spec.input_axis or spec.output_axis) and length >= 16 * caps.warp_size:
         single = next((cfg for cfg in variants if cfg.leaf_pack == 1), None)
         if single is not None:
             desired = max(2, math.ceil(length * spec.complex_bytes /
