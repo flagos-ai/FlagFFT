@@ -270,6 +270,7 @@ class FileLock {
 
 struct V2CompiledKernel {
   std::shared_ptr<JitKernel> kernel;
+  std::shared_ptr<JitKernel> unaligned_kernel;
   int64_t outer_pack = 1;
   int64_t block_size = 128;
   int64_t tile_size = 16;
@@ -285,6 +286,10 @@ struct V2CompiledKernel {
   int64_t fourstep_twiddle_crt_step = 0;
   std::string config_summary;
   std::string source_digest;
+
+  JitKernel &for_buffers(adaptor::DevicePtr input, adaptor::DevicePtr output) const {
+    return unaligned_kernel && ((input | output) & 15) != 0 ? *unaligned_kernel : *kernel;
+  }
 
   std::string describe() const {
     return "kernel=" + kernel->kernel_name + ", " + config_summary;
@@ -468,6 +473,19 @@ void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta) {
   init.sync();
 }
 
+void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const std::string &command) {
+  if (config.at("io_mode") != "interleaved_pair") return;
+  // The vector ABI uses sixteen-byte alignment. User pointers and real
+  // batch offsets may only be eight-byte aligned. Keep the same launch
+  // geometry and tables when substituting the scalar IO variant.
+  auto scalar = config;
+  scalar["io_mode"] = "scalar";
+  const auto meta = json::parse(run_capture_stdout(command + " --overrides-json " + shell_quote(scalar.dump())));
+  auto fallback = load_v2_kernel(meta);
+  warmup_v2_kernel(fallback, meta);
+  compiled.unaligned_kernel = std::move(fallback.kernel);
+}
+
 V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    const std::string &device_arch,
                                    V2Mode mode, const TuneLaunch &prime_launch = {}) {
@@ -519,6 +537,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
     return tune_kernel(spec_json, meta.at("autotune_search"), command, started, prime_launch);
   }
   auto result = load_v2_kernel(meta);
+  prepare_unaligned_io(result, meta.at("config"), command);
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4) warmup_v2_kernel(result, meta);
   if (!analytic) return result;
 
@@ -962,8 +981,8 @@ void launch_leaf(const V2CompiledKernel &compiled,
   args[used++] = JitKernelArg::i64(in_dist);
   args[used++] = JitKernelArg::i64(out_dist);
   if (completion) args[used++] = JitKernelArg::device(*completion);
-  compiled.kernel->launch_args(stream, std::span(args).first(used), grid_x,
-                               ceil_div(outer_count, compiled.outer_pack), 1);
+  compiled.for_buffers(input, output).launch_args(stream, std::span(args).first(used), grid_x,
+                                                ceil_div(outer_count, compiled.outer_pack), 1);
 }
 
 struct CyclicTranspose {
@@ -974,7 +993,7 @@ struct CyclicTranspose {
 
   void launch(adaptor::StreamHandle stream, adaptor::DevicePtr src, adaptor::DevicePtr dst,
               int64_t batch) const {
-    compiled.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
+    compiled.for_buffers(src, dst).launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
         JitKernelArg::i32(static_cast<int32_t>(batch)), JitKernelArg::i64(in_dist),
         JitKernelArg::i64(out_dist)}, blocks, batch, 1);
   }
@@ -1327,6 +1346,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
                            {"evaluations", evaluations}};
   run_capture_stdout(command + " --save-autotune-json " + shell_quote(result.dump(-1, ' ', false, json::error_handler_t::replace)));
   if (!best) throw PlanRejected("V2 autotune baseline failed: " + baseline_failure);
+  prepare_unaligned_io(*best, winner, command);
   best->config_summary += ",autotune=online";
   return std::move(*best);
 }

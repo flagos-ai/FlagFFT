@@ -3112,6 +3112,7 @@ def generate_kernel(
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
         spec.input_axis or spec.output_axis
+        or (spec.tiled_transpose and spec.dtype == "complex128")
         or spec.packed_fourstep_axis
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES
         or cfg.io_layout in (
@@ -3124,7 +3125,7 @@ def generate_kernel(
     )
     signature = ",".join(
         ("*fp64" if spec.dtype == "complex128" else "*fp32")
-        if unaligned_chunk and p in ("in_ptr", "out_ptr")
+        if unaligned_chunk and cfg.io_mode != "interleaved_pair" and p in ("in_ptr", "out_ptr")
         and not (spec.aligned_complex_edge and (
             (p == "in_ptr" and cfg.io_layout == "fourstep_hermitian_row")
             or (p == "out_ptr" and cfg.io_layout == "fourstep_r2c_col")
