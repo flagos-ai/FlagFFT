@@ -1955,18 +1955,22 @@ def enumerate_configs(
         return candidates
     if spec.tiled_transpose:
         # Cover each traversal and tile before filling in the warp sweep.
-        for warps, tile in ((4, 16), (4, 32), (2, 16), (8, 16), (2, 32), (8, 32)):
-            for order in ("destination", "diagonal", "source"):
-                cfg = replace(base, tile_size=tile, block_size=tile, num_warps=warps, transpose_order=order)
-                if cfg in candidates:
-                    continue
-                try:
-                    validate_config(caps, spec, cfg)
-                except ValueError:
-                    continue
-                candidates.append(cfg)
-                if len(candidates) == max_candidates:
-                    return candidates
+        tiles = ((4, 16), (4, 32), (2, 16), (8, 16), (2, 32), (8, 32))
+        orders = ("destination", "diagonal", "source")
+        preferred = [(warps, tile, order) for warps, tile in tiles[:2] for order in orders]
+        preferred += [(warps, 16, "destination") for warps in (2, 8)]
+        sweep = [(warps, tile, order) for warps, tile in tiles for order in orders]
+        for warps, tile, order in dict.fromkeys((*preferred, *sweep)):
+            cfg = replace(base, tile_size=tile, block_size=tile, num_warps=warps, transpose_order=order)
+            if cfg in candidates:
+                continue
+            try:
+                validate_config(caps, spec, cfg)
+            except ValueError:
+                continue
+            candidates.append(cfg)
+            if len(candidates) == max_candidates:
+                return candidates
         return candidates
     if spec.kind == "fused_tensor" and caps.is_simt:
         # Try different tilings before sweeping the remaining warp counts.
@@ -2057,9 +2061,12 @@ def enumerate_configs(
                 lanes = spec.length // radix
                 if lanes != caps.warp_size:
                     continue
-                wave_tiles = ((8, 8), (16, 8), (32, 8), (8, 4), (16, 4), (4, 4), (2, 2), (1, 1)
-                              if wide_pitch else ((8, 8), (4, 4), (2, 2), (1, 1)) if packed_axis
-                              else ((base.leaf_pack, base.leaf_pack),))
+                if wide_pitch:
+                    wave_tiles = ((8, 8), (16, 8), (32, 8), (8, 4), (16, 4), (4, 4), (2, 2), (1, 1))
+                elif packed_axis:
+                    wave_tiles = ((8, 8), (4, 4), (2, 2), (1, 1))
+                else:
+                    wave_tiles = ((base.leaf_pack, base.leaf_pack),)
                 for pack, count in wave_tiles:
                     if (pack > spec.batch_hint or count not in caps.legal_num_warps() or
                             2 * spec.length * pack * spec.complex_bytes >
@@ -2215,8 +2222,11 @@ def enumerate_configs(
             alternate = [cfg for cfg in preferred if cfg.stage_radices != first.stage_radices]
             table = [cfg for cfg in stockham if cfg.twiddle_mode == "table"]
             scalar = [cfg for cfg in table if cfg.io_mode != first.io_mode]
-            early = [*preferred[:1], *cooperative[:1], first, *table[:1],
-                     *alternate[:1], *scalar[:1], *preferred[1:2], *cooperative[1:2]]
+            wider = preferred[1:2]
+            table_warps = wider[0].num_warps if wider else first.num_warps
+            table_tile = [replace(cfg, num_warps=table_warps) for cfg in table[:1]]
+            early = [*wider, *cooperative[:1], first, *table_tile,
+                     *alternate[:1], *scalar[:1], *preferred[:1], *cooperative[1:2]]
         else:
             # Keep both factor orders and distinct phase/IO forms on the grid.
             early = [stockham[0], *[cfg for cfg in stockham if cfg.leaf_pack == 1][1:4]]
