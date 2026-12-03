@@ -1136,24 +1136,12 @@ def _emit_vector_leaf(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _tensor_tile_index(shape, order):
-    """Map the flat lanes of a permuted tile back to row-major offsets."""
-    return " + ".join(
-        f"((lane_id // {math.prod(shape[j] for j in order[pos + 1:])}) % {shape[axis]})"
-        f" * {math.prod(shape[axis + 1:])}"
-        for pos, axis in enumerate(order) if shape[axis] > 1
-    ) or "lane_id"
-
-
 def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     first, *rest = tensor_axes(spec)
     width, plane = first // partitions, math.prod(rest)
     shape = (width, *rest)
     n = spec.length // partitions
     name = f"v2_fused_tensor_{spec.direction}_" + "x".join(map(str, spec.tensor_shape)) + f"_p{partitions}"
-    shared = cfg.exchange == "tle_smem"
-    if shared:
-        name += "_smem_swizzle" if cfg.swizzle_smem else "_smem"
     if slabs > 1:
         name += f"_dft{slabs}"
     params = _leaf_parameters(spec, cfg, True)
@@ -1207,37 +1195,15 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                 "        imag += tl.sum(i, axis=0)",
             ])
     order = tuple(range(len(shape)))
-    if shared:
-        lines.append(f"    lane_id = tl.arange(0, {n})")
-        for component in ("real", "imag"):
-            lines.append(emit_smem_alloc(f"tensor_{component}", n, spec.real_dtype_str))
-
-    def exchange_axes(next_order):
-        for label, layout in (("write_index", order), ("read_index", next_order)):
-            lines.append(f"    {label} = {_tensor_tile_index(shape, layout)}")
-            if cfg.swizzle_smem:
-                width = min(shape[-1], 32)
-                lines.append(f"    {label} = {label} ^ (({label} // {shape[-1]}) % {width})")
-        for component in ("real", "imag"):
-            ptr = smem_ptr(f"tensor_{component}", "write_index")
-            lines.append(f"    tl.store({ptr}, tl.reshape({component}, ({n},)))")
-        lines.append(emit_smem_barrier())
-        for component in ("real", "imag"):
-            ptr = smem_ptr(f"tensor_{component}", "read_index")
-            lines.append(f"    {component} = tl.load({ptr})")
-        lines.append(emit_smem_barrier())
-
     for axis, length in enumerate(shape):
         if length == 1:
             continue
         next_order = tuple(i for i in order if i != axis) + (axis,)
-        if shared and order != next_order:
-            exchange_axes(next_order)
         perm = tuple(order.index(i) for i in next_order)
         old_shape = tuple(shape[i] for i in order)
         for component in ("real", "imag"):
             value = component
-            if not shared and perm != tuple(range(len(shape))):
+            if perm != tuple(range(len(shape))):
                 value = f"tl.permute(tl.reshape({value}, {old_shape}), {perm})"
             lines.append(f"    {component} = tl.reshape({value}, ({n // length}, {length}))")
         offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)

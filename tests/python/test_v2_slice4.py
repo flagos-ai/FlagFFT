@@ -290,6 +290,27 @@ def test_pitched_fourstep_fp64_phase_uses_double():
     v2_tests.TestV2ArchitectureGates()._check_phase_products(generate_kernel(spec, cfg, caps))
 
 
+def test_simt_rank_two_fusion_register_budget_and_exchange_capabilities(tmp_path):
+    source = tmp_path / "plane_fusion.cpp"
+    source.write_text("""
+#include "v2/plane_layout.hpp"
+using flagfft::v2::allows_simt_plane_fusion;
+
+static_assert(allows_simt_plane_fusion(4096, 8, 32, 128, false, false));
+static_assert(!allows_simt_plane_fusion(4096, 8, 32, 128, true, false));
+static_assert(!allows_simt_plane_fusion(4096, 8, 32, 128, false, true));
+static_assert(!allows_simt_plane_fusion(2048, 8, 32, 128, true, true));
+static_assert(allows_simt_plane_fusion(1024, 8, 32, 128, true, true));
+static_assert(!allows_simt_plane_fusion(1024, 16, 32, 128, true, true));
+static_assert(allows_simt_plane_fusion(4096, 8, 64, 256, true, true));
+""")
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    assert compiler is not None
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                    "-I", str(root / "src"), str(source)], check=True)
+
+
 def test_plane_layout_checks_byte_ranges_and_overflow(tmp_path):
     source = tmp_path / "placement.cpp"
     binary = tmp_path / "placement"

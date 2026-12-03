@@ -135,11 +135,12 @@ def test_simt_fused_tensor(shape, shared, wave, direction):
                          n0=shape[0] if len(shape) == 3 else 0, n1=shape[-2], n2=shape[-1])
     expected = np.fft.fftn(signal) if direction == "forward" else n * np.fft.ifftn(signal)
     candidates = enumerate_configs(caps, spec)
-    assert candidates[0].exchange == "register_permute"
+    assert {cfg.exchange for cfg in candidates} == {"register_permute"}
+    assert not any(cfg.swizzle_smem for cfg in candidates)
     assert candidates[0].tile_size == (4 if len(shape) == 3 else 1)
     if shared:
-        assert any(cfg.swizzle_smem for cfg in candidates)
-        assert any(cfg.exchange == "tle_smem" and not cfg.swizzle_smem for cfg in candidates)
+        with pytest.raises(ValueError, match="tle_smem exchange requires a coop_smem leaf"):
+            validate_config(caps, spec, replace(candidates[0], exchange="tle_smem"))
     for cfg in candidates:
         artifact = generate_kernel(spec, cfg, caps)
         blocks = artifact.blocks_per_transform

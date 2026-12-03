@@ -461,7 +461,9 @@ std::string device_capabilities_json() {
       {    "max_threads_per_block",             attribute(HG_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)},
       {  "shared_memory_per_block",       attribute(HG_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)},
       {"max_dynamic_shared_memory", attribute(HG_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)},
-      {     "multiprocessor_count",              attribute(HG_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)}
+      {     "multiprocessor_count",              attribute(HG_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)},
+      {      "supports_wave_gather",                                                            false},
+      {         "supports_tle_smem",                                                             true}
   };
   return result.dump();
 }

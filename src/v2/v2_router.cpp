@@ -4324,7 +4324,8 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   // Match the generator's reserve for live FFT, permutation and I/O tiles.
   const auto bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto elem_bytes = complex_bytes_for(dtype);
-  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128}) *
+  const auto reg_bytes_per_thread = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto registers = reg_bytes_per_thread *
                          std::min(16 * warp, caps.value("max_threads_per_block", int64_t{1024}));
   const auto budget = simt ? registers / (2 * elem_bytes) : bytes / (6 * elem_bytes);
   const auto plane_axis = desc.rank - 2;
@@ -4335,6 +4336,12 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     length *= desc.n[i];
   }
   const auto plane = length;
+  if (simt && desc.rank == 2 &&
+      !allows_simt_plane_fusion(plane, elem_bytes, warp, reg_bytes_per_thread,
+                                caps.value("supports_wave_gather", false),
+                                caps.value("supports_tle_smem", false))) {
+    return std::nullopt;
+  }
   if (simt && desc.rank == 3) length = PlaneSide::checked_product(length, desc.n[0]);
   const auto first = std::find_if(desc.n.begin(), desc.n.end(), [](auto axis) { return axis > 1; });
   const auto leading = first == desc.n.end() ? int64_t{1} : *first;

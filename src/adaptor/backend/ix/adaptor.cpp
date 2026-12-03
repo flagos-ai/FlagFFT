@@ -509,7 +509,9 @@ std::string device_capabilities_json() {
       {"max_dynamic_shared_memory", attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)},
       // CoreX Triton also fails FP64 arithmetic with integer loads.
       {             "supports_fp64",                                                            false},
-      {     "multiprocessor_count",              attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)}
+      {     "multiprocessor_count",              attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)},
+      {      "supports_wave_gather",                                                             true},
+      {         "supports_tle_smem",                                                             true}
   };
   return result.dump();
 }

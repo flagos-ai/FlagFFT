@@ -142,27 +142,23 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     for count in partitions:
         tile = spec.length // count
         size = tile * spec.complex_bytes
-        exchanges = ["register_permute"]
-        if caps.supports_tle_smem and size <= caps.max_shared_memory_bytes:
-            exchanges.append("tle_smem")
-        for exchange in exchanges:
-            for slabs in (4, 2, 1):
-                if slabs > count:
-                    continue
-                live_bytes = 2 * slabs * size
-                resident_warps = [
-                    warps for warps in caps.legal_num_warps()
-                    if live_bytes <= warps * registers_per_wave
-                ]
-                # Reserve a butterfly temporary tile when possible. Triton may
-                # lower register permutations to shared memory across waves.
-                resident_warps.sort(key=lambda warps: (3 * size > warps * registers_per_wave, warps))
-                for warps in resident_warps:
-                    yield OptimizationConfig(
-                        algorithm="fused_tensor", exchange=exchange, io_mode="scalar",
-                        twiddle_mode="table", block_size=tile, tile_size=slabs, num_warps=warps,
-                        smem_buffers=1, swizzle_smem=exchange == "tle_smem" and caps.supports_smem_swizzle,
-                    )
+        for slabs in (4, 2, 1):
+            if slabs > count:
+                continue
+            live_bytes = 2 * slabs * size
+            resident_warps = [
+                warps for warps in caps.legal_num_warps()
+                if live_bytes <= warps * registers_per_wave
+            ]
+            # Reserve a butterfly temporary tile when possible. Triton may
+            # lower register permutations to shared memory across waves.
+            resident_warps.sort(key=lambda warps: (3 * size > warps * registers_per_wave, warps))
+            for warps in resident_warps:
+                yield OptimizationConfig(
+                    algorithm="fused_tensor", exchange="register_permute", io_mode="scalar",
+                    twiddle_mode="table", block_size=tile, tile_size=slabs, num_warps=warps,
+                    smem_buffers=1,
+                )
 
 
 def is_power_of_two(value: int) -> bool:
@@ -661,17 +657,14 @@ def validate_config(
         or not caps.supports_wave_gather or not is_power_of_two(spec.length)
     ):
         raise ValueError("wave pairing requires power-of-two cooperative real output and wave gather")
-    if cfg.exchange == "tle_smem" and spec.kind != "fused_tensor" and (
+    if cfg.exchange == "tle_smem" and (
         spec.kind not in ("leaf_c2c", *PRIME_KERNELS) or cfg.algorithm != "coop_smem"
     ):
         raise ValueError("tle_smem exchange requires a coop_smem leaf")
     if spec.kind == "fused_tensor":
         if caps.is_simt:
-            legal = any(
-                cfg == candidate or cfg == replace(candidate, swizzle_smem=False)
-                for candidate in _simt_tensor_configs(caps, spec)
-            )
-            if not legal or spec.input_axis or spec.output_axis:
+            if (spec.input_axis or spec.output_axis or
+                    cfg not in _simt_tensor_configs(caps, spec)):
                 raise ValueError("unsupported SIMT fused tensor layout or resource budget")
         elif (
             cfg.algorithm != "fused_tensor" or cfg.exchange != "register_permute"
@@ -1734,13 +1727,10 @@ def enumerate_configs(
     if mode == "fallback" or max_candidates == 1:
         return candidates
     if spec.kind == "fused_tensor" and caps.is_simt:
-        legal = list(_simt_tensor_configs(caps, spec))
-        legal += [replace(cfg, swizzle_smem=False) for cfg in legal if cfg.swizzle_smem]
-        # Try the other exchange and other partition counts before sweeping
-        # the remaining warp counts on the same tile.
+        # Try different tilings before sweeping the remaining warp counts.
         families = {}
-        for cfg in legal:
-            families.setdefault((cfg.block_size, cfg.tile_size, cfg.exchange, cfg.swizzle_smem), []).append(cfg)
+        for cfg in _simt_tensor_configs(caps, spec):
+            families.setdefault((cfg.block_size, cfg.tile_size), []).append(cfg)
         families = dict(sorted(families.items(), key=lambda item: abs(item[0][0] - base.block_size)))
         for group in zip_longest(*families.values()):
             for cfg in group:
@@ -1860,18 +1850,24 @@ def enumerate_configs(
                           for phase in ("table", "compute", "recurrence")
                           if phase != base.fourstep_twiddle)
     elif spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES:
-        if base.algorithm == "coop_smem":
+        if spec.kind == "prime_leaf" and base.algorithm == "coop_smem":
+            # Keep the search in the resident cooperative engine. A register
+            # convolution can spill heavily even when its tile is legal.
+            shared = [replace(base, smem_buffers=3 - base.smem_buffers)]
+            if caps.supports_smem_swizzle:
+                shared.extend(replace(cfg, swizzle_smem=not base.swizzle_smem)
+                              for cfg in (base, shared[0]))
+            shared.extend(replace(shared[0], num_warps=count) for count in warps
+                          if count != base.num_warps)
+        elif spec.kind == "prime_leaf" and caps.is_simt and caps.supports_tle_smem:
+            cooperative = [
+                replace(base, algorithm="coop_smem", exchange="tle_smem",
+                        num_warps=count, smem_buffers=buffers)
+                for buffers in (1, 2) for count in warps
+            ]
+        elif base.algorithm == "coop_smem":
             shared = [replace(base, smem_buffers=3 - base.smem_buffers, num_warps=count)
                       for count in (base.num_warps, *warps)]
-        if spec.kind == "prime_leaf" and caps.is_simt and caps.supports_tle_smem:
-            algorithm, exchange = (("dif_register", "register_permute") if base.algorithm == "coop_smem"
-                                   else ("coop_smem", "tle_smem"))
-            variants = [replace(base, algorithm=algorithm, exchange=exchange, num_warps=count)
-                        for count in warps]
-            if base.algorithm == "coop_smem":
-                engines = variants
-            else:
-                cooperative = [replace(cfg, smem_buffers=buffers) for buffers in (1, 2) for cfg in variants]
         if spec.kind != "prime_rader":
             packing = [replace(base, batch_pack=pack) for pack in (1, 2, 4)
                        if pack <= spec.batch_hint]

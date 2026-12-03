@@ -469,7 +469,9 @@ std::string device_capabilities_json() {
       {"max_threads_per_block", properties.maxThreadsPerBlock},
       {"shared_memory_per_block", static_cast<int64_t>(properties.sharedMemPerBlock)},
       {"max_dynamic_shared_memory", max_dynamic_smem_bytes(index)},
-      {"multiprocessor_count", properties.multiProcessorCount},
+      {"multiprocessor_count", properties.multiProcessorCount},,
+      {"supports_wave_gather", true},
+      {"supports_tle_smem", true}
   };
   return result.dump();
 }

@@ -20,6 +20,13 @@
 
 namespace flagfft::v2 {
 
+constexpr bool allows_simt_plane_fusion(int64_t plane, int64_t element_bytes, int64_t warp,
+                                        int64_t register_bytes_per_thread, bool supports_wave_gather,
+                                        bool supports_tle_smem) {
+  return plane <= 2 * warp * register_bytes_per_thread / element_bytes ||
+         (!supports_wave_gather && !supports_tle_smem);
+}
+
 struct PlaneSide {
   int64_t row_pitch;
   int64_t plane_pitch;

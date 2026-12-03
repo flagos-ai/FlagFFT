@@ -114,6 +114,19 @@ def test_orthogonal_candidate_families():
             assert {1, 2} == {cfg.smem_buffers for cfg in prime if cfg.algorithm == "coop_smem"}
 
 
+@pytest.mark.parametrize("batch", [1, 16])
+def test_prime_cooperative_search_keeps_large_convolution_in_shared_memory(batch):
+    caps = device("cuda")
+    spec = TransformSpec("prime_leaf", 997, conv_length=2048, batch_hint=batch)
+    candidates = enumerate_configs(caps, spec)
+    assert candidates[0] == select_config(caps, spec)
+    assert {cfg.algorithm for cfg in enumerate_configs(caps, spec, max_candidates=32)} == {"coop_smem"}
+    assert {cfg.smem_buffers for cfg in candidates[:4]} == {1, 2}
+    assert {cfg.swizzle_smem for cfg in candidates} == {False, True}
+    assert len({cfg.num_warps for cfg in candidates}) > 1
+    assert {cfg.batch_pack for cfg in candidates} == ({1} if batch == 1 else {1, 2})
+
+
 @pytest.mark.parametrize("profile", ["cuda", "ix", "ppu"])
 @pytest.mark.parametrize("length", [1024, 2048])
 def test_default_search_includes_cooperative_phases(profile, length):
