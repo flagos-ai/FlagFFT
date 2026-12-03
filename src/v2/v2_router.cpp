@@ -560,12 +560,11 @@ DeviceAllocation build_root_table(int64_t length, const std::string &direction,
   return upload_table(host, init);
 }
 
-DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
-                                  const std::string &direction, const std::string &dtype,
-                                  adaptor::Stream *init) {
-  if (kernel.vector_root_axes.empty()) return build_root_table(length, direction, dtype, 0, init);
+template <typename Scalar>
+DeviceAllocation build_tensor_roots(const V2CompiledKernel &kernel, const std::string &direction,
+                                    adaptor::Stream *init) {
   const double scale = (direction == "inverse" ? 2.0 : -2.0) * kPi;
-  std::vector<float> host;
+  std::vector<Scalar> host;
   const auto partitions = kernel.blocks_per_transform;
   if (partitions > 1) {
     const auto width = kernel.vector_root_axes.front();
@@ -576,7 +575,7 @@ DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length
           for (int64_t q = 0; q < width; ++q) {
             const double phase = scale * static_cast<double>(residue * (slab * width + q)) /
                                  static_cast<double>(leading_axis);
-            host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+            host.push_back(static_cast<Scalar>(imag ? std::sin(phase) : std::cos(phase)));
           }
         }
       }
@@ -584,8 +583,8 @@ DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length
   }
   for (int64_t k = 0; k < kernel.vector_root_prefix; ++k) {
     const double phase = scale * static_cast<double>(k) / static_cast<double>(kernel.vector_root_prefix);
-    host.push_back(static_cast<float>(std::cos(phase)));
-    host.push_back(static_cast<float>(std::sin(phase)));
+    host.push_back(static_cast<Scalar>(std::cos(phase)));
+    host.push_back(static_cast<Scalar>(std::sin(phase)));
   }
   for (const auto axis : kernel.vector_root_axes) {
     for (auto span = axis; span >= 8; span /= 4) {
@@ -594,7 +593,7 @@ DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length
         for (bool imag : {false, true}) {
           for (int64_t j = 0; j < quarter; ++j) {
             const double phase = scale * static_cast<double>(m * j) / static_cast<double>(span);
-            host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+            host.push_back(static_cast<Scalar>(imag ? std::sin(phase) : std::cos(phase)));
           }
         }
       }
@@ -606,13 +605,21 @@ DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length
       for (int64_t j = 0; j < b; ++j) {
         for (int64_t k = 0; k < a; ++k) {
           const double phase = scale * static_cast<double>(j * k) / static_cast<double>(a * b);
-          host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+          host.push_back(static_cast<Scalar>(imag ? std::sin(phase) : std::cos(phase)));
         }
       }
     }
   }
   if (host.empty()) return {};
   return upload_table(host, init);
+}
+
+DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
+                                  const std::string &direction, const std::string &dtype,
+                                  adaptor::Stream *init) {
+  if (kernel.vector_root_axes.empty()) return build_root_table(length, direction, dtype, 0, init);
+  if (dtype == "complex128") return build_tensor_roots<double>(kernel, direction, init);
+  return build_tensor_roots<float>(kernel, direction, init);
 }
 
 DeviceAllocation build_standalone_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
@@ -3331,9 +3338,9 @@ void launch_slice4(const Slice4Passes &plan, int64_t batch, adaptor::StreamHandl
 class Slice4TwoDimNode final : public CompiledRawNode {
  public:
   Slice4TwoDimNode(Slice4Passes passes, std::optional<Slice4Passes> inplace, int64_t batch,
-                   std::shared_ptr<Slice4Storage> storage)
+                   std::shared_ptr<Slice4Storage> storage, bool fused_planes = false)
       : storage_(std::move(storage)), passes_(std::move(passes)), inplace_(std::move(inplace)),
-        batch_(batch) {
+        batch_(batch), fused_planes_(fused_planes) {
     for (const auto *plan : {&passes_, inplace_ ? &*inplace_ : &passes_}) {
       storage_->bytes = std::max(storage_->bytes, plan->bytes_per_batch * plan->chunk);
     }
@@ -3402,7 +3409,8 @@ class Slice4TwoDimNode final : public CompiledRawNode {
     const auto &[first_lines, first] = passes_.passes[0];
     const auto &[second_lines, second] = passes_.passes[1];
     const auto launches = first.launches + second.launches;
-    out << "V2TwoDim(first=" << first.description << ", first_lines=" << first_lines
+    out << (fused_planes_ ? "V2FusedPlanes(first=" : "V2TwoDim(first=")
+        << first.description << ", first_lines=" << first_lines
         << ", second=" << second.description << ", second_lines=" << second_lines
         << ", batch_chunk=" << passes_.chunk << ", workspace_bytes=" << storage_->bytes
         << ", workspace_slots=" << Slice4Storage::kSlots
@@ -3428,6 +3436,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   Slice4Passes passes_;
   std::optional<Slice4Passes> inplace_;
   int64_t batch_;
+  bool fused_planes_;
 };
 
 Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batch,
@@ -4258,26 +4267,79 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
   return n <= kPrimeDirectLimit && is_prime_length(n);
 }
 
-std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype) {
-  if (desc.real_input || desc.real_output || dtype != "complex64" ||
+std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, const std::string &dtype,
+                                                   const PlaneLayout &layout) {
+  if (desc.rank != 3 || !adaptor::supports_ordered_memory()) return std::nullopt;
+  const auto length = layout.input.plane_pitch;
+  const auto n0 = desc.n[0], n1 = desc.n[1], n2 = desc.n[2];
+  const auto plane = n1 * n2;
+  const auto bytes = PlaneSide::checked_product(length, complex_bytes_for(dtype));
+  const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes) / Slice4Storage::kSlots;
+  if (layout.input.batch_pitch != length || bytes > budget || !has_single_cta_leaf(n0)) {
+    return std::nullopt;
+  }
+  auto storage = std::make_shared<Slice4Storage>();
+  adaptor::Stream init;
+  const auto node = [&](const char *direction) {
+    auto kernel = compile_v2_kernel(
+        {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
+         {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)}},
+        desc.device_arch, V2Mode::Slice4);
+    auto roots = std::make_shared<DeviceAllocation>();
+    *roots = build_leaf_roots(kernel, plane, direction, dtype, &init);
+    storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+    const auto max_lines = std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max());
+    const auto name = "FusedPlane(" + kernel.describe() + ")";
+    Slice4Axis inner{
+        [kernel = std::move(kernel), roots, plane](auto stream, auto input, auto, auto output, auto count, auto) {
+          launch_leaf(kernel, *roots, stream, input, output, count, plane, plane);
+        },
+        max_lines, 0, 1, name};
+    const AxisEndpoints endpoints{{plane, plane, length, true}, {plane, plane, desc.odist, true}};
+    auto outer = compile_slice4_axis(n0, endpoints, FourStepIO::Complex, direction, dtype,
+                                     desc, *storage, init, false);
+    return std::make_shared<Slice4TwoDimNode>(
+        Slice4Passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget),
+        std::nullopt, desc.batch, storage, true);
+  };
+  V2CompiledPlan result;
+  result.forward = node("forward");
+  result.inverse = node("inverse");
+  result.summary = "V2Router(mode=slice4)";
+  return result;
+}
+
+std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
+                                                  bool planes_only) {
+  if (desc.real_input || desc.real_output ||
       desc.inembed != desc.n || desc.onembed != desc.n ||
       !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
   const auto caps = json::parse(adaptor::device_capabilities_json());
-  if (caps.value("warp_size", int64_t{32}) != 1 || caps.value("supports_packed_u64_io", true)) {
+  const auto warp = caps.value("warp_size", int64_t{32});
+  const bool simt = warp >= 16;
+  if (!simt && (warp != 1 || caps.value("supports_packed_u64_io", true) ||
+                dtype != "complex64" || planes_only)) {
     return std::nullopt;
   }
   // Match the generator's reserve for live FFT, permutation and I/O tiles.
   const auto bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto elem_bytes = complex_bytes_for(dtype);
-  const auto budget = bytes / (6 * elem_bytes);
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128}) *
+                         std::min(16 * warp, caps.value("max_threads_per_block", int64_t{1024}));
+  const auto budget = simt ? registers / (2 * elem_bytes) : bytes / (6 * elem_bytes);
+  const auto plane_axis = desc.rank - 2;
   int64_t length = 1;
-  for (const auto axis : desc.n) {
-    if (axis > budget / length) return std::nullopt;
-    length *= axis;
+  const auto bounded_axes = simt ? plane_axis : 0;
+  for (int i = bounded_axes; i < desc.rank; ++i) {
+    if (desc.n[i] > budget / length) return std::nullopt;
+    length *= desc.n[i];
   }
+  const auto plane = length;
+  if (simt && desc.rank == 3) length = PlaneSide::checked_product(length, desc.n[0]);
   const auto first = std::find_if(desc.n.begin(), desc.n.end(), [](auto axis) { return axis > 1; });
   const auto leading = first == desc.n.end() ? int64_t{1} : *first;
-  if (desc.batch > max_grid_blocks() / leading || length / leading > std::max<int64_t>(1, budget / 2)) {
+  if (!simt && (desc.batch > max_grid_blocks() / leading ||
+                length / leading > std::max<int64_t>(1, budget / 2))) {
     return std::nullopt;
   }
   if (desc.idist < length || desc.odist < length) {
@@ -4287,6 +4349,14 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
                             {length, length, desc.odist, elem_bytes}};
   layout.input.span_bytes(desc.batch);
   layout.output.span_bytes(desc.batch);
+  if (simt) {
+    const auto outer = length / plane;
+    // A wide leading-axis DFT would reread a large volume in each CTA.
+    if (planes_only || outer > max_grid_blocks() ||
+        (length > budget && outer > warp / 2)) {
+      return compile_fused_planes(desc, dtype, layout);
+    }
+  }
   const auto compile = [&](const char *direction) {
     return compile_v2_kernel(
         {{"kind", "fused_tensor"}, {"length", length}, {"dtype", dtype}, {"direction", direction},
@@ -4345,16 +4415,17 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
     const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
     if ((desc.rank == 2 || desc.rank == 3) && !(force_graph && std::string_view(force_graph) == "1")) {
       const char *tensor = std::getenv("FLAGFFT_V2_OPT_FUSED_TENSOR");
-      if (tensor && std::string_view(tensor) != "0" && std::string_view(tensor) != "1") {
-        throw PlanRejected("FLAGFFT_V2_OPT_FUSED_TENSOR must be 0 or 1");
+      const std::string_view tensor_setting = tensor ? tensor : "1";
+      if (tensor_setting != "0" && tensor_setting != "1" && tensor_setting != "plane") {
+        throw PlanRejected("FLAGFFT_V2_OPT_FUSED_TENSOR must be 0, 1, or plane");
       }
       const char *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
       if (replay && std::string_view(replay) != "0" && std::string_view(replay) != "1") {
         throw PlanRejected("FLAGFFT_V2_OPT_GRAPH_REPLAY must be 0 or 1");
       }
-      if (!tensor || std::string_view(tensor) == "1") {
+      if (tensor_setting != "0") {
         try {
-          if (auto fused = compile_fused_tensor(desc, dtype)) return fused;
+          if (auto fused = compile_fused_tensor(desc, dtype, tensor_setting == "plane")) return fused;
         } catch (const std::runtime_error &error) {
           std::fprintf(stderr, "[flagfft-v2] fused tensor preparation failed: %s\n", error.what());
         }

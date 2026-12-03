@@ -121,6 +121,45 @@ def test_fused_tensor_frequency_partitions_cover_each_output_once():
     assert dst[-2:] == [173, 173]
 
 
+@pytest.mark.parametrize("shape", [(8, 16), (4, 8, 16)])
+@pytest.mark.parametrize("shared,wave", [(False, False), (False, True), (True, False), (True, True)])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_simt_fused_tensor(shape, shared, wave, direction):
+    caps = HardwareCapabilities(
+        supports_tle_smem=shared, supports_smem_swizzle=shared, supports_wave_gather=wave,
+    )
+    rng = np.random.default_rng(7612)
+    signal = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    n = math.prod(shape)
+    spec = TransformSpec("fused_tensor", n, direction,
+                         n0=shape[0] if len(shape) == 3 else 0, n1=shape[-2], n2=shape[-1])
+    expected = np.fft.fftn(signal) if direction == "forward" else n * np.fft.ifftn(signal)
+    candidates = enumerate_configs(caps, spec)
+    if shared:
+        assert any(cfg.swizzle_smem for cfg in candidates)
+        assert any(cfg.exchange == "tle_smem" and not cfg.swizzle_smem for cfg in candidates)
+    for cfg in candidates:
+        artifact = generate_kernel(spec, cfg, caps)
+        blocks = artifact.blocks_per_transform
+        if len(shape) == 2:
+            assert blocks == 1
+        dst = [173.] * (2 * (n + 2))
+        src = [173., 173.] + list(signal.ravel().view(np.float64)) + [173., 173.]
+        _run_simulated_kernel(
+            artifact.source, artifact.kernel_name, (blocks, 1, 1),
+            _SimPointer(src) + 2, _SimPointer(dst) + 2, _roots(artifact, direction), 1, n, n,
+        )
+        np.testing.assert_allclose(np.asarray(dst[2:-2]).view(np.complex128).reshape(shape), expected, atol=1e-12)
+        assert dst[:2] == dst[-2:] == [173., 173.]
+        if blocks == 1:
+            ptr = _SimPointer(src) + 2
+            _run_simulated_kernel(
+                artifact.source, artifact.kernel_name, (1, 1, 1), ptr, ptr,
+                _roots(artifact, direction), 1, n, n,
+            )
+            np.testing.assert_allclose(src, dst, atol=1e-12)
+
+
 def test_vector_enumeration_and_resource_bounds():
     short = TransformSpec("leaf_c2c", 64, batch_hint=32)
     short_candidates = enumerate_configs(VECTOR, short, max_candidates=3)

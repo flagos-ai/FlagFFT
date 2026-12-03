@@ -114,6 +114,34 @@ def test_orthogonal_candidate_families():
             assert {1, 2} == {cfg.smem_buffers for cfg in prime if cfg.algorithm == "coop_smem"}
 
 
+@pytest.mark.parametrize("profile", ["cuda", "ix", "ppu"])
+@pytest.mark.parametrize("length", [1024, 2048])
+def test_default_search_includes_cooperative_phases(profile, length):
+    caps = device(profile)
+    dtype = "complex128" if caps.supports_fp64 else "complex64"
+    spec = TransformSpec("leaf_c2c", length, dtype=dtype, batch_hint=64)
+    candidates = enumerate_configs(caps, spec)
+    shared = [cfg for cfg in candidates if cfg.algorithm == "coop_smem"]
+    assert any(cfg.twiddle_mode == "table_recurrence" and cfg.swizzle_smem == caps.supports_smem_swizzle
+               for cfg in shared)
+    assert any(cfg.num_warps * caps.warp_size in (128, 256) for cfg in shared)
+
+
+def test_default_search_couples_axis_pack_and_warps():
+    caps = device("ix")
+    for layout in ("fourstep_row", "fourstep_col"):
+        spec = TransformSpec("leaf_c2c", 128, n1=128, n2=128, io_layout=layout, batch_hint=128)
+        candidates = enumerate_configs(caps, spec)
+        assert {4, 8} <= {cfg.inner_pack for cfg in candidates
+                          if cfg.algorithm == "coop_smem" and cfg.num_warps > 1}
+        assert any(cfg.algorithm == "wave_dif" and cfg.inner_pack == cfg.num_warps == 8
+                   for cfg in candidates)
+    axis = AxisLayout(128, 128, 16384, transposed=True)
+    spec = TransformSpec("leaf_c2c", 128, input_axis=axis, output_axis=axis, batch_hint=128)
+    assert any(cfg.algorithm == "wave_dif" and cfg.batch_pack == cfg.num_warps == 8
+               for cfg in enumerate_configs(caps, spec))
+
+
 @pytest.mark.parametrize("autotune_mode", ["off", "cache", "online"])
 def test_ix_fp64_capability_applies_before_autotuning(monkeypatch, tmp_path, autotune_mode):
     monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", autotune_mode)

@@ -128,6 +128,35 @@ def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
     return min(tensor_axes(spec)[0], max(1, spec.length // tile))
 
 
+def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
+    """Enumerate resident tiles for a plane or a frequency residue of a volume."""
+    if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
+        return
+    leading = spec.n0 or 1
+    useful_blocks = max(1, caps.multiprocessor_count // max(1, spec.batch_hint))
+    partitions = [1]
+    if 1 < leading <= caps.warp_size:
+        partitions.extend(1 << bit for bit in range(1, leading.bit_length()))
+    partitions.sort(key=lambda count: (abs(count - useful_blocks), count))
+    for count in partitions:
+        tile = spec.length // count
+        size = tile * spec.complex_bytes
+        for warps in caps.legal_num_warps():
+            registers = warps * caps.warp_size * caps.register_file_bytes_per_thread
+            for exchange in ("register_permute", "tle_smem"):
+                shared = exchange == "tle_smem"
+                if shared and (not caps.supports_tle_smem or size > caps.max_shared_memory_bytes):
+                    continue
+                live_tiles = 2 if shared else 3
+                if size * live_tiles > registers:
+                    continue
+                yield OptimizationConfig(
+                    algorithm="fused_tensor", exchange=exchange, io_mode="scalar",
+                    twiddle_mode="table", block_size=tile, num_warps=warps,
+                    smem_buffers=1, swizzle_smem=shared and caps.supports_smem_swizzle,
+                )
+
+
 def is_power_of_two(value: int) -> bool:
     return value > 0 and (value & (value - 1)) == 0
 
@@ -624,12 +653,19 @@ def validate_config(
         or not caps.supports_wave_gather or not is_power_of_two(spec.length)
     ):
         raise ValueError("wave pairing requires power-of-two cooperative real output and wave gather")
-    if cfg.exchange == "tle_smem" and (
+    if cfg.exchange == "tle_smem" and spec.kind != "fused_tensor" and (
         spec.kind not in ("leaf_c2c", *PRIME_KERNELS) or cfg.algorithm != "coop_smem"
     ):
         raise ValueError("tle_smem exchange requires a coop_smem leaf")
     if spec.kind == "fused_tensor":
-        if (
+        if caps.is_simt:
+            legal = any(
+                cfg == candidate or cfg == replace(candidate, swizzle_smem=False)
+                for candidate in _simt_tensor_configs(caps, spec)
+            )
+            if not legal or spec.input_axis or spec.output_axis:
+                raise ValueError("unsupported SIMT fused tensor layout or resource budget")
+        elif (
             cfg.algorithm != "fused_tensor" or cfg.exchange != "register_permute"
             or cfg.io_mode != "vector_interleaved" or cfg.twiddle_mode != "table"
             or not all(is_power_of_two(n) for n in spec.tensor_shape)
@@ -1401,10 +1437,15 @@ def select_config(
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
     if spec.kind == "fused_tensor":
-        cfg = OptimizationConfig(
-            algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
-            twiddle_mode="table", block_size=spec.length, num_warps=1,
-        )
+        if caps.is_simt:
+            cfg = next(_simt_tensor_configs(caps, spec), None)
+            if cfg is None:
+                raise ValueError("tensor does not fit a SIMT fused tile")
+        else:
+            cfg = OptimizationConfig(
+                algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
+                twiddle_mode="table", block_size=spec.length, num_warps=1,
+            )
     elif spec.kind == "completion_wait":
         cfg = replace(fallback_config(caps, spec), num_warps=1, block_size=caps.warp_size)
     elif spec.kind in PRIME_KERNELS:
@@ -1684,6 +1725,22 @@ def enumerate_configs(
     candidates = [base]
     if mode == "fallback" or max_candidates == 1:
         return candidates
+    if spec.kind == "fused_tensor" and caps.is_simt:
+        legal = list(_simt_tensor_configs(caps, spec))
+        legal += [replace(cfg, swizzle_smem=False) for cfg in legal if cfg.swizzle_smem]
+        # Try the other exchange and other partition counts before sweeping
+        # the remaining warp counts on the same tile.
+        families = {}
+        for cfg in legal:
+            families.setdefault((cfg.block_size, cfg.exchange, cfg.swizzle_smem), []).append(cfg)
+        families = dict(sorted(families.items(), key=lambda item: abs(item[0][0] - base.block_size)))
+        for group in zip_longest(*families.values()):
+            for cfg in group:
+                if cfg is not None and cfg not in candidates:
+                    candidates.append(cfg)
+                    if len(candidates) == max_candidates:
+                        return candidates
+        return candidates
 
     warps = sorted(caps.legal_num_warps(),
                    key=lambda count: (abs(count.bit_length() - base.num_warps.bit_length()), count))
@@ -1696,8 +1753,14 @@ def enumerate_configs(
     packing: list[OptimizationConfig] = []
     shared: list[OptimizationConfig] = []
     phases: list[OptimizationConfig] = []
+    cooperative: list[OptimizationConfig] = []
     if spec.kind == "leaf_c2c":
-        for pack in dict.fromkeys((max(1, base.leaf_pack // 2), base.leaf_pack * 2, 1, 2, 4, 8)):
+        strided = any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis))
+        packed_axis = base.io_layout != "contiguous" or strided
+        packs = (4, 8, 2, 1) if caps.is_simt and packed_axis else (
+            max(1, base.leaf_pack // 2), base.leaf_pack * 2, 1, 2, 4, 8
+        )
+        for pack in dict.fromkeys(packs):
             if pack > max(1, spec.batch_hint):
                 continue
             fields = ({"batch_pack": pack} if base.io_layout == "contiguous" else {"inner_pack": pack})
@@ -1705,6 +1768,8 @@ def enumerate_configs(
                 fields["block_size"] = base.block_size // base.leaf_pack * pack
             if base.algorithm == "wave_dif":
                 lanes = spec.length // (base.wave_radix or (spec.length // caps.warp_size))
+                if caps.is_simt:
+                    fields["block_size"] = lanes * pack
                 fields["num_warps"] = _clamp_warps(caps, math.ceil(lanes * pack / caps.warp_size))
             packing.append(replace(base, **fields))
 
@@ -1731,22 +1796,48 @@ def enumerate_configs(
                 lanes = spec.length // radix
                 if lanes != caps.warp_size:
                     continue
-                engines.append(replace(
-                    common, algorithm="wave_dif", exchange="wave_gather",
-                    twiddle_mode=register_mode, block_size=lanes, wave_radix=radix,
-                    reorder_output_in_wave=True, num_warps=_clamp_warps(caps, base.leaf_pack),
-                ))
-        if caps.supports_tle_smem:
+                wave_packs = (8, 4, 2, 1) if packed_axis else (base.leaf_pack,)
+                for pack in wave_packs:
+                    if pack > spec.batch_hint or pack not in caps.legal_num_warps():
+                        continue
+                    fields = {"batch_pack": pack} if base.io_layout == "contiguous" else {"inner_pack": pack}
+                    cfg = replace(
+                        common, algorithm="wave_dif", exchange="wave_gather",
+                        twiddle_mode=register_mode, block_size=lanes * pack, wave_radix=radix,
+                        reorder_output_in_wave=True, num_warps=pack, **fields,
+                    )
+                    (cooperative if packed_axis else engines).append(cfg)
+        if caps.is_simt and caps.supports_tle_smem:
             factors = cooperative_radices(
                 spec.length, cooperative_radix_limit(caps, spec),
                 fused=base.io_layout != "contiguous" or base.real_boundary != "none",
             )
-            if factors and base.algorithm != "coop_smem":
-                work = base.leaf_pack * next_power_of_two(spec.length // min(factors))
-                engines.append(replace(
-                    common, algorithm="coop_smem", exchange="tle_smem", twiddle_mode=register_mode,
-                    block_size=work, num_warps=_clamp_warps(caps, math.ceil(work / caps.warp_size)),
-                ))
+            if factors:
+                # Keep one transform per CTA on the contiguous grid. On
+                # strided axes, bring neighboring lines into the same CTA.
+                shared_packs = packs if packed_axis else (1, base.leaf_pack)
+                swizzle = caps.supports_smem_swizzle and (
+                    power2 or (base.io_layout in FOURSTEP_ROW_LAYOUTS and len(factors) == 2)
+                )
+                variants = []
+                for pack in dict.fromkeys(shared_packs):
+                    if pack > spec.batch_hint:
+                        continue
+                    fields = {"batch_pack": pack} if base.io_layout == "contiguous" else {"inner_pack": pack}
+                    work = pack * next_power_of_two(spec.length // min(factors))
+                    min_warps = min(4, max(1, pack // 2))
+                    wanted = min(256, max(min_warps * caps.warp_size, work))
+                    target = _clamp_warps(caps, math.ceil(wanted / caps.warp_size))
+                    variant = replace(
+                        common, algorithm="coop_smem", exchange="tle_smem", twiddle_mode="table_recurrence",
+                        block_size=work, num_warps=target, swizzle_smem=swizzle, **fields,
+                    )
+                    variants.append(variant)
+                cooperative = [
+                    *variants[:2], *cooperative, *variants[2:],
+                    *(replace(cfg, twiddle_mode="table", num_warps=_clamp_warps(caps, cfg.num_warps // 2))
+                      for cfg in variants),
+                ]
         if base.algorithm == "coop_smem":
             shared = [replace(base, smem_buffers=buffers, swizzle_smem=swizzle)
                       for buffers, swizzle in ((3 - base.smem_buffers, base.swizzle_smem),
@@ -1764,11 +1855,15 @@ def enumerate_configs(
         if base.algorithm == "coop_smem":
             shared = [replace(base, smem_buffers=3 - base.smem_buffers, num_warps=count)
                       for count in (base.num_warps, *warps)]
-        if spec.kind == "prime_leaf" and caps.supports_tle_smem:
+        if spec.kind == "prime_leaf" and caps.is_simt and caps.supports_tle_smem:
             algorithm, exchange = (("dif_register", "register_permute") if base.algorithm == "coop_smem"
                                    else ("coop_smem", "tle_smem"))
-            engines = [replace(base, algorithm=algorithm, exchange=exchange, num_warps=count)
-                       for count in warps]
+            variants = [replace(base, algorithm=algorithm, exchange=exchange, num_warps=count)
+                        for count in warps]
+            if base.algorithm == "coop_smem":
+                engines = variants
+            else:
+                cooperative = [replace(cfg, smem_buffers=buffers) for buffers in (1, 2) for cfg in variants]
         if spec.kind != "prime_rader":
             packing = [replace(base, batch_pack=pack) for pack in (1, 2, 4)
                        if pack <= spec.batch_hint]
@@ -1778,7 +1873,13 @@ def enumerate_configs(
     # Interleave families so the default limit covers more than occupancy alone.
 
     seen = {base}
-    for group in zip_longest(occupancy, packing, engines, shared, phases, stages):
+    # Reserve early slots for distinct shared-memory tilings on packed axes
+    # and for both phase forms on a contiguous cooperative leaf.
+    reserved = 4 if spec.kind == "leaf_c2c" and packed_axis else 2
+    groups = (cooperative[:reserved], *zip_longest(
+        occupancy, packing, engines, shared, phases, stages, cooperative[reserved:],
+    ))
+    for group in groups:
         for cfg in group:
             if cfg is None or cfg in seen:
                 continue

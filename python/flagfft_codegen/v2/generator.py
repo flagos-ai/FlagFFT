@@ -1136,12 +1136,24 @@ def _emit_vector_leaf(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _tensor_tile_index(shape, order):
+    """Map the flat lanes of a permuted tile back to row-major offsets."""
+    return " + ".join(
+        f"((lane_id // {math.prod(shape[j] for j in order[pos + 1:])}) % {shape[axis]})"
+        f" * {math.prod(shape[axis + 1:])}"
+        for pos, axis in enumerate(order) if shape[axis] > 1
+    ) or "lane_id"
+
+
 def _emit_fused_tensor(spec, cfg, partitions):
     first, *rest = tensor_axes(spec)
     width, plane = first // partitions, math.prod(rest)
     shape = (width, *rest)
     n = spec.length // partitions
     name = f"v2_fused_tensor_{spec.direction}_" + "x".join(map(str, spec.tensor_shape)) + f"_p{partitions}"
+    shared = cfg.exchange == "tle_smem"
+    if shared:
+        name += "_smem_swizzle" if cfg.swizzle_smem else "_smem"
     params = _leaf_parameters(spec, cfg, True)
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -1162,8 +1174,8 @@ def _emit_fused_tensor(spec, cfg, partitions):
             f"    residue = tl.program_id(0).to(tl.int32) % {partitions}",
             f"    lane = tl.arange(0, {2 * n})",
             f"    q = tl.arange(0, {width})[:, None]",
-            f"    real = tl.zeros(({width}, {plane}), tl.float32)",
-            f"    imag = tl.zeros(({width}, {plane}), tl.float32)",
+            f"    real = tl.zeros(({width}, {plane}), {spec.real_dtype_str})",
+            f"    imag = tl.zeros(({width}, {plane}), {spec.real_dtype_str})",
             f"    for slab in range(0, {partitions}):",
             f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab * {2 * n} + lane)",
             f"        r, i = tl.split(tl.reshape(raw, ({width}, {plane}, 2)))",
@@ -1175,18 +1187,41 @@ def _emit_fused_tensor(spec, cfg, partitions):
             "        imag += i",
         ])
     order = tuple(range(len(shape)))
+    if shared:
+        lines.append(f"    lane_id = tl.arange(0, {n})")
+        for component in ("real", "imag"):
+            lines.append(emit_smem_alloc(f"tensor_{component}", n, spec.real_dtype_str))
+
+    def exchange_axes(next_order):
+        for label, layout in (("write_index", order), ("read_index", next_order)):
+            lines.append(f"    {label} = {_tensor_tile_index(shape, layout)}")
+            if cfg.swizzle_smem:
+                width = min(shape[-1], 32)
+                lines.append(f"    {label} = {label} ^ (({label} // {shape[-1]}) % {width})")
+        for component in ("real", "imag"):
+            ptr = smem_ptr(f"tensor_{component}", "write_index")
+            lines.append(f"    tl.store({ptr}, tl.reshape({component}, ({n},)))")
+        lines.append(emit_smem_barrier())
+        for component in ("real", "imag"):
+            ptr = smem_ptr(f"tensor_{component}", "read_index")
+            lines.append(f"    {component} = tl.load({ptr})")
+        lines.append(emit_smem_barrier())
+
     for axis, length in enumerate(shape):
         if length == 1:
             continue
-        perm = tuple(i for i in range(len(shape)) if order[i] != axis) + (order.index(axis),)
+        next_order = tuple(i for i in order if i != axis) + (axis,)
+        if shared and order != next_order:
+            exchange_axes(next_order)
+        perm = tuple(order.index(i) for i in next_order)
         old_shape = tuple(shape[i] for i in order)
         for component in ("real", "imag"):
             value = component
-            if perm != tuple(range(len(shape))):
+            if not shared and perm != tuple(range(len(shape))):
                 value = f"tl.permute(tl.reshape({value}, {old_shape}), {perm})"
             lines.append(f"    {component} = tl.reshape({value}, ({n // length}, {length}))")
         offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
-        order = tuple(order[i] for i in perm)
+        order = next_order
     restore = tuple(order.index(i) for i in range(len(shape)))
     if restore != tuple(range(len(shape))):
         for component in ("real", "imag"):
@@ -2525,7 +2560,7 @@ def generate_kernel(
 
     partitions = 1
     if spec.kind == "fused_tensor":
-        partitions = tensor_partitions(caps, spec)
+        partitions = spec.length // cfg.block_size if caps.is_simt else tensor_partitions(caps, spec)
         kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions)
     elif spec.kind == "leaf_c2c":
         if cfg.algorithm in VECTOR_LEAVES:
