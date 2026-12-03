@@ -276,6 +276,7 @@ struct V2CompiledKernel {
   std::vector<int64_t> vector_root_axes;
   int64_t vector_root_prefix = 0;
   bool vector_ct2d = false;
+  bool prefetched_direct = false;
   int64_t blocks_per_transform = 1;
   bool requires_fourstep_twiddles = false;
   int64_t fourstep_twiddle_group_size = 0;
@@ -421,6 +422,7 @@ V2CompiledKernel load_v2_kernel(const json &meta) {
   result.vector_root_axes = meta.value("vector_root_axes", std::vector<int64_t>{});
   result.vector_root_prefix = meta.value("vector_root_prefix", int64_t{0});
   result.vector_ct2d = cfg.at("algorithm") == "vector_ct2d";
+  result.prefetched_direct = cfg.at("algorithm") == "prefetched_direct";
   result.blocks_per_transform = meta.value("blocks_per_transform", int64_t{1});
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
   result.requires_fourstep_twiddles = std::find(args.begin(), args.end(), "twiddle_ptr") != args.end();
@@ -1568,6 +1570,11 @@ class V2PrimeNode final : public CompiledRawNode {
                                        {write_extent, write_extent, out_dist, out_bytes}};
           non_aliasing = in_dist >= read_extent && out_dist >= write_extent &&
                          placement.accepts(input, output, ctx.batch);
+        }
+        if (stages_.front().prefetched_direct &&
+            ((input != output && !non_aliasing) ||
+             (ctx.batch > 1 && (in_dist < n_ || out_dist < n_)))) {
+          return FLAGFFT_NOT_SUPPORTED;
         }
         const auto submit = [&] {
           return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
@@ -2932,9 +2939,15 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io);
 }
 
-bool use_full_real_forward(int64_t length, const std::string &dtype) {
+bool use_full_real_forward(int64_t length, const std::string &dtype, bool contiguous = false) {
   if (length % 2 != 0 || !has_single_cta_leaf(length)) return false;
   const auto device = json::parse(adaptor::device_capabilities_json());
+  if (contiguous && length >= 4 && device.value("warp_size", int64_t{32}) == 1 &&
+      dtype == "complex64" && is_pow2(length) &&
+      !device.value("supports_packed_u64_io", true) &&
+      length / 2 <= device.value("max_dynamic_shared_memory", int64_t{0}) / (12 * complex_bytes_for(dtype))) {
+    return false;
+  }
   // A full real-input FFT avoids the partner-bin gather of packed R2C.
   if (!device.value("supports_wave_gather", true) && !device.value("supports_tle_smem", true)) return true;
   if (dtype != "complex128" || is_pow2(length) || length / 2 <= 16) return false;
@@ -2952,7 +2965,7 @@ bool use_full_real_forward(int64_t length, const std::string &dtype) {
 std::shared_ptr<CompiledRawNode> compile_packed_real(
     int64_t n, bool inverse, const std::string &dtype, const std::string &device_arch,
     int64_t batch) {
-  const bool direct = !inverse && use_full_real_forward(n, dtype);
+  const bool direct = !inverse && use_full_real_forward(n, dtype, true);
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
   const char *boundary = inverse ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
@@ -3074,9 +3087,16 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto elem_bytes = complex_bytes_for(dtype);
   const auto compile_convolution_fft = [&](const char *dir) -> std::shared_ptr<CompiledRawNode> {
-    // A vector leaf's permutations and intermediate tensors amplify its
-    // local-memory footprint. Split the convolution into short FFT axes.
     if (mode != V2Mode::Fallback && caps.value("warp_size", int64_t{32}) == 1) {
+      const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
+      if (dtype == "complex64" && !caps.value("supports_packed_u64_io", true) &&
+          conv_length <= std::min(kMaxPower2LeafLength, local_bytes / (12 * elem_bytes))) {
+        try {
+          return compile_v2_1d_complex(conv_length, dir, dtype, device_arch, batch_hint, mode);
+        } catch (const std::runtime_error &error) {
+          std::fprintf(stderr, "[flagfft-v2] resident convolution axis rejected: %s\n", error.what());
+        }
+      }
       const auto split = fused_fourstep_split(conv_length, elem_bytes, batch_hint);
       if (split.row != 0) return compile_fused_four_step(split, dir, dtype, device_arch, batch_hint);
     }
@@ -4385,8 +4405,11 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
                          std::min(16 * warp, caps.value("max_threads_per_block", int64_t{1024}));
   const auto budget = simt ? registers / (2 * elem_bytes) : bytes / (6 * elem_bytes);
   const auto plane_axis = desc.rank - 2;
+  const auto first = std::find_if(desc.n.begin(), desc.n.end(), [](auto axis) { return axis > 1; });
+  const auto leading = first == desc.n.end() ? int64_t{1} : *first;
+  const int bounded_axes = simt ? plane_axis :
+      std::min(desc.rank, static_cast<int>(first - desc.n.begin()) + 1);
   int64_t length = 1;
-  const auto bounded_axes = simt ? plane_axis : 0;
   for (int i = bounded_axes; i < desc.rank; ++i) {
     if (desc.n[i] > budget / length) return std::nullopt;
     length *= desc.n[i];
@@ -4399,11 +4422,11 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     return std::nullopt;
   }
   if (simt && desc.rank == 3) length = PlaneSide::checked_product(length, desc.n[0]);
-  const auto first = std::find_if(desc.n.begin(), desc.n.end(), [](auto axis) { return axis > 1; });
-  const auto leading = first == desc.n.end() ? int64_t{1} : *first;
-  if (!simt && (desc.batch > max_grid_blocks() / leading ||
-                length / leading > std::max<int64_t>(1, budget / 2))) {
-    return std::nullopt;
+  if (!simt) {
+    const auto partitions = std::min<int64_t>(32, leading);
+    if (desc.batch > max_grid_blocks() / partitions ||
+        length > (budget / 2) / (leading / partitions)) return std::nullopt;
+    length = PlaneSide::checked_product(length, leading);
   }
   if (desc.idist < length || desc.odist < length) {
     throw std::invalid_argument("tensor batch pitch overlaps transforms");
@@ -4509,8 +4532,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       if (!real_fwd && !real_inv && length > kPrimeDirectLimit &&
           2 * length - 1 <= kMaxPower2LeafLength &&
           json::parse(adaptor::device_capabilities_json()).value("warp_size", int64_t{32}) == 1) {
-        // Keep the convolution edges contiguous for vector blocks. The
-        // fused axes require vector scatter into a partial, strided tile.
+        // Keep the chirp and spectrum edges contiguous on vector blocks.
         out.forward = compile_v2_1d_complex(length, "forward", dtype, desc.device_arch, desc.batch, mode);
         out.inverse = compile_v2_1d_complex(length, "inverse", dtype, desc.device_arch, desc.batch, mode);
         return out;

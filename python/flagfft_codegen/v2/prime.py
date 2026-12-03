@@ -304,6 +304,56 @@ def _emit_vector_direct(spec, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_prefetched_direct(spec, cfg, name):
+    n, pack = spec.length, cfg.batch_pack
+    width = 1 << (n - 1).bit_length()
+    words = 2 * pack * width
+    # The existing dense root table is planar and padded by frequency row.
+    # Load the rows up to N//2. The remaining roots follow by conjugation.
+    table = width * (1 << (n // 2).bit_length())
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist", "non_aliasing"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
+        f"    base = tl.program_id(0).to(tl.int64) * {pack}",
+        f"    rows = tl.arange(0, {pack})",
+        f"    lane = tl.arange(0, {words})",
+        f"    live = lane < {2 * n * pack}",
+        f"    if in_dist == {n}:",
+        f"        data = tl.load(in_ptr + base * {2 * n} + lane, live & (lane < (nbatch - base) * {2 * n}), 0.)",
+        "    else:",
+        f"        row = base + lane // {2 * n}",
+        f"        word = lane % {2 * n}",
+        "        data = tl.load(in_ptr + row * in_dist * 2 + word, live & (row < nbatch), 0.)",
+        f"    k = tl.arange(0, {width})",
+        f"    coefficients = tl.arange(0, {table})",
+        "    wr_all = tl.load(roots_ptr + coefficients)",
+        f"    wi_all = tl.load(roots_ptr + {width * width} + coefficients)",
+        f"    start = rows * {2 * n}",
+        f"    ar = tl.broadcast_to(tl.gather(data, start, 0)[:, None], ({pack}, {width}))",
+        f"    ai = tl.broadcast_to(tl.gather(data, start + 1, 0)[:, None], ({pack}, {width}))",
+    ]
+    for j in range(1, n // 2 + 1):
+        lines.extend([
+            f"    xr = tl.gather(data, start + {2 * j}, 0)",
+            f"    xi = tl.gather(data, start + {2 * j + 1}, 0)",
+            f"    yr = tl.gather(data, start + {2 * (n - j)}, 0)",
+            f"    yi = tl.gather(data, start + {2 * (n - j) + 1}, 0)",
+            f"    wr = tl.gather(wr_all, {j * width} + k, 0)[None, :]",
+            f"    wi = tl.gather(wi_all, {j * width} + k, 0)[None, :]",
+            "    ar = ar + (xr + yr)[:, None] * wr - (xi - yi)[:, None] * wi",
+            "    ai = ai + (xi + yi)[:, None] * wr + (xr - yr)[:, None] * wi",
+        ])
+    lines.extend([
+        f"    lane = tl.arange(0, {2 * width})[None, :]",
+        f"    pairs = tl.reshape(tl.join(ar, ai), ({pack}, {2 * width}))",
+        "    row = base + rows[:, None]",
+        f"    tl.store(out_ptr + row * out_dist * 2 + lane, pairs, (row < nbatch) & (lane < {2 * n}))",
+    ])
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_dense_direct(spec, cfg, name):
     n = spec.length
     width = 1 << (n - 1).bit_length()
@@ -374,6 +424,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
     if spec.kind == "prime_direct":
+        if cfg.algorithm == "prefetched_direct":
+            return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
         if cfg.algorithm == "dense_direct":
             return _emit_dense_direct(spec, cfg, name + "_dense")
         if cfg.io_mode == "vector_interleaved":

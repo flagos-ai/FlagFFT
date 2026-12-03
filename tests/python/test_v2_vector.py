@@ -179,8 +179,9 @@ def test_vector_enumeration_and_resource_bounds():
     assert cfg.io_mode == "vector_interleaved"
     assert cfg.batch_pack > 1
     assert select_config(replace(VECTOR, multiprocessor_count=128), spec).batch_pack < cfg.batch_pack
-    with pytest.raises(ValueError, match="resource budget"):
-        validate_config(VECTOR, spec, replace(cfg, batch_pack=2 * cfg.batch_pack))
+    for io_mode in (cfg.io_mode, "scalar"):
+        with pytest.raises(ValueError, match="resource budget"):
+            validate_config(VECTOR, spec, replace(cfg, io_mode=io_mode, batch_pack=2 * cfg.batch_pack))
     for caps in (replace(VECTOR, supports_packed_u64_io=True), HardwareCapabilities()):
         with pytest.raises(ValueError, match="FP32 vector FFT"):
             validate_config(caps, spec, cfg)
@@ -188,7 +189,7 @@ def test_vector_enumeration_and_resource_bounds():
     tensor = TransformSpec("fused_tensor", 2048, n1=32, n2=64)
     assert enumerate_configs(VECTOR, tensor, mode="slice4")[0].algorithm == "fused_tensor"
     with pytest.raises(ValueError, match="budget"):
-        select_config(replace(VECTOR, max_shared_memory_bytes=32 * 1024), tensor)
+        select_config(replace(VECTOR, max_shared_memory_bytes=4 * 1024), tensor)
 
 
 @pytest.mark.parametrize("supports_matrix_unit", [False, True])
@@ -226,3 +227,133 @@ def test_simt_source_unchanged(profile, sha256, monkeypatch):
     caps = capabilities_from_device({"backend": profile})
     artifact = generate_kernel(spec, select_config(caps, spec), caps)
     assert hashlib.sha256(artifact.source.encode()).hexdigest() == sha256
+
+
+@pytest.mark.parametrize("length,packs", [(64, {1, 2, 4, 8}), (256, {1, 2, 4, 8}), (1024, {1, 2})])
+def test_vector_batch_sweep_respects_local_capacity(length, packs):
+    spec = TransformSpec("leaf_c2c", length, batch_hint=32)
+    configs = enumerate_configs(VECTOR, spec, max_candidates=32)
+    base = configs[0]
+    assert {c.batch_pack for c in configs if c == replace(base, batch_pack=c.batch_pack)} == packs
+    with pytest.raises(ValueError, match="resource budget"):
+        validate_config(VECTOR, spec, replace(base, batch_pack=2 * (2048 // length)))
+
+
+@pytest.mark.parametrize("layout", ["fourstep_row", "fourstep_col"])
+def test_vector_inner_pack_sweep(layout):
+    spec = TransformSpec("leaf_c2c", 128, n1=128, n2=128, io_layout=layout, batch_hint=128)
+    configs = enumerate_configs(VECTOR, spec, max_candidates=32)
+    assert {4, 8, 16} <= {c.inner_pack for c in configs}
+    with pytest.raises(ValueError, match="resource budget"):
+        validate_config(VECTOR, spec, replace(configs[0], inner_pack=32))
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("pack", [1, 2, 4, 8])
+def test_prefetched_direct_pairs(direction, pack):
+    n, width, batch, pitch = 23, 32, 5, 25
+    spec = TransformSpec("prime_direct", n, direction, batch_hint=8)
+    configs = enumerate_configs(VECTOR, spec, max_candidates=32)
+    cfg = next(c for c in configs if c.algorithm == "prefetched_direct" and c.batch_pack == pack)
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    rng = np.random.default_rng(268)
+    signal = rng.normal(size=(batch, pitch)) + 1j * rng.normal(size=(batch, pitch))
+    actual = list(signal.ravel().view(np.float64))
+    sign = -1 if direction == "forward" else 1
+    phase = sign * 2j * np.pi * np.arange(width)[:, None] * np.arange(width)[None, :] / n
+    roots = np.exp(phase)
+    table = _SimPointer(np.concatenate((roots.real.ravel(), roots.imag.ravel())))
+    args = _SimPointer(actual), _SimPointer(actual), table, batch, pitch, pitch, 0
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (math.ceil(batch / pack), 1, 1), *args)
+    actual = np.asarray(actual).view(np.complex128).reshape(batch, pitch)
+    fft = np.fft.fft if direction == "forward" else lambda x: n * np.fft.ifft(x)
+    np.testing.assert_allclose(actual[:, :n], fft(signal[:, :n]), atol=1e-12)
+    np.testing.assert_array_equal(actual[:, n:], signal[:, n:])
+
+
+@pytest.mark.parametrize("boundary", ["packed_r2c", "packed_c2r"])
+@pytest.mark.parametrize("pack", [1, 2, 4, 8])
+def test_vector_half_real_in_place(boundary, pack):
+    n, batch = 256, 3
+    inverse = boundary == "packed_c2r"
+    direction = "inverse" if inverse else "forward"
+    spec = TransformSpec("leaf_c2c", n // 2, direction, real_boundary=boundary, batch_hint=8)
+    cfg = next(c for c in enumerate_configs(VECTOR, spec, max_candidates=32)
+               if c.algorithm == "vector_ct2d" and c.batch_pack == pack and c.twiddle_mode == "table")
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    signal = np.random.default_rng(591).normal(size=(batch, n))
+    spectrum = np.fft.rfft(signal)
+    # Include the real transform's padded complex slot and additional guard words.
+    distance = n + 4
+    expected = spectrum.view(np.float64) if not inverse else n * signal
+    original = np.full((batch, distance), 173.0)
+    source = spectrum.view(np.float64) if inverse else signal
+    original[:, :source.shape[1]] = source
+    data = list(original.ravel())
+    ptr = _SimPointer(data)
+    pitches = (distance // 2, distance) if inverse else (distance, distance // 2)
+    _run_simulated_kernel(
+        artifact.source, artifact.kernel_name, (math.ceil(batch / pack), 1, 1),
+        ptr, ptr, _roots(artifact, direction, cross=True), batch, *pitches,
+    )
+    actual = np.asarray(data).reshape(batch, distance)
+    np.testing.assert_allclose(actual[:, :expected.shape[1]], expected, atol=1e-12)
+    np.testing.assert_array_equal(actual[:, expected.shape[1]:], original[:, expected.shape[1]:])
+
+
+def test_resident_vector_ct2d_recurrence():
+    n = 2048
+    spec = TransformSpec("leaf_c2c", n)
+    base = select_config(VECTOR, spec)
+    assert base.algorithm == "vector_ct2d" and base.batch_pack == 1
+    cfg = replace(base, twiddle_mode="table_recurrence")
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    signal = np.random.default_rng(818).normal(size=2 * n)
+    out = list(np.zeros(2 * n))
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (1, 1, 1),
+                          _SimPointer(signal), _SimPointer(out), _roots(artifact, "forward", cross=True), 1, n, n)
+    np.testing.assert_allclose(np.asarray(out).view(np.complex128),
+                               np.fft.fft(signal.view(np.complex128)), atol=1e-12)
+    with pytest.raises(ValueError, match="resource budget"):
+        validate_config(replace(VECTOR, max_shared_memory_bytes=192 * 1024 - 1), spec, cfg)
+
+
+@pytest.mark.parametrize("slabs", [1, 2, 4])
+def test_vector_tensor_partition_reduction(slabs):
+    shape = (8, 8, 8)
+    n = math.prod(shape)
+    spec = TransformSpec("fused_tensor", n, "inverse", n0=shape[0], n1=shape[1], n2=shape[2])
+    configs = enumerate_configs(VECTOR, spec, max_candidates=32)
+    assert {n // c.block_size for c in configs} == {1, 2, 4, 8}
+    cfg = next(c for c in configs if c.tile_size == slabs and c.block_size == n // 4)
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    signal = np.random.default_rng(831).normal(size=(n, 2)).ravel()
+    out = [173.0] * (2 * n + 2)
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (4, 1, 1),
+                          _SimPointer(signal), _SimPointer(out), _roots(artifact, "inverse"), 1, n, n)
+    np.testing.assert_allclose(np.asarray(out[:-2]).view(np.complex128).reshape(shape),
+                               n * np.fft.ifftn(signal.view(np.complex128).reshape(shape)), atol=1e-12)
+    assert out[-2:] == [173.0, 173.0]
+    with pytest.raises(ValueError, match="resource budget"):
+        validate_config(VECTOR, spec, replace(cfg, tile_size=8))
+
+
+@pytest.mark.parametrize("pack", [4, 8, 16])
+def test_fourstep_row_carries_contiguous_twiddles(pack):
+    a, b = 64, 32
+    spec = TransformSpec("leaf_c2c", a, n1=a, n2=b, io_layout="fourstep_row", batch_hint=b)
+    cfg = select_config(VECTOR, spec, overrides={"algorithm": "vector_radix4", "inner_pack": pack})
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    rng = np.random.default_rng(1204)
+    signal = rng.normal(size=(a, b)) + 1j * rng.normal(size=(a, b))
+    phase = np.exp(-2j * np.pi * np.arange(a)[:, None] * np.arange(b)[None, :] / (a * b))
+    out = [173.] * (2 * a * b + 2)
+    _run_simulated_kernel(
+        artifact.source, artifact.kernel_name, (b // pack, 1, 1),
+        _SimPointer(list(signal.ravel().view(np.float64))), _SimPointer(out),
+        _roots(artifact, "forward"), _SimPointer(list(phase.ravel().view(np.float64))),
+        b, a * b, a * b,
+    )
+    np.testing.assert_allclose(np.asarray(out[:-2]).view(np.complex128).reshape(a, b),
+                               np.fft.fft(signal, axis=0) * phase, atol=1e-12)
+    assert out[-2:] == [173., 173.]

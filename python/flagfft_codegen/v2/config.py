@@ -90,7 +90,7 @@ PRIME_DIRECT_LIMIT = 64
 AlgorithmMode = Literal[
     "stockham", "dit_register", "dif_register", "wave_dif", "ct2d_register",
     "thread_local", "coop_smem", "stockham_reg", "direct", "dense_direct",
-    "vector_radix4", "vector_ct2d", "fused_tensor",
+    "vector_radix4", "vector_ct2d", "fused_tensor", "prefetched_direct",
 ]
 ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
 IoMode = Literal["scalar", "packed_u64", "vector_interleaved"]
@@ -127,6 +127,26 @@ def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
     limit = max(1, budget // 2)
     tile = min(next_power_of_two(max(1, budget // active)), 1 << (limit.bit_length() - 1))
     return min(tensor_axes(spec)[0], max(1, spec.length // tile))
+
+
+def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
+    if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
+        return
+    leading = min(32, tensor_axes(spec)[0])
+    preferred = min(leading, tensor_partitions(caps, spec))
+    counts = sorted((1 << bit for bit in range(leading.bit_length())),
+                    key=lambda count: (abs(count.bit_length() - preferred.bit_length()), count))
+    limit = vector_local_elements(caps, spec) // 2
+    for count, slabs in dict.fromkeys(
+        [(preferred, 1), (preferred * 2, 1), (preferred, 2)] +
+        [(count, slabs) for slabs in (1, 2, 4) for count in counts]
+    ):
+        tile = spec.length // count
+        if slabs <= count <= leading and tile * slabs <= limit:
+            yield OptimizationConfig(
+                algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
+                twiddle_mode="table", block_size=tile, tile_size=slabs, num_warps=1,
+            )
 
 
 def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
@@ -703,7 +723,7 @@ def validate_config(
         raise ValueError("stage radices require a supported Stockham transform")
     if cfg.algorithm == "stockham_reg" and spec.kind not in ("leaf_c2c", "prime_leaf"):
         raise ValueError("register Stockham requires a leaf or prime convolution")
-    if cfg.algorithm == "dense_direct" and spec.kind != "prime_direct":
+    if cfg.algorithm in ("dense_direct", "prefetched_direct") and spec.kind != "prime_direct":
         raise ValueError("dense DirectDFT requires a direct prime transform")
     if cfg.algorithm == "fused_tensor" and spec.kind != "fused_tensor":
         raise ValueError("fused_tensor requires a tensor specification")
@@ -737,7 +757,7 @@ def validate_config(
             raise ValueError("packed FourStep boundaries require fast_trig or table phases")
 
     if cfg.twiddle_mode == "table_recurrence" and (
-        spec.kind != "leaf_c2c" or cfg.algorithm not in ("coop_smem", "dif_register")
+        spec.kind != "leaf_c2c" or cfg.algorithm not in ("coop_smem", "dif_register", *VECTOR_LEAVES)
     ):
         raise ValueError("table_recurrence twiddles require a cooperative or DIF leaf")
     if cfg.real_pair_exchange not in ("smem", "wave"):
@@ -756,15 +776,8 @@ def validate_config(
             if (spec.input_axis or spec.output_axis or
                     cfg not in _simt_tensor_configs(caps, spec) and cfg not in _flat_tensor_configs(caps, spec)):
                 raise ValueError("unsupported SIMT fused tensor layout or resource budget")
-        elif (
-            cfg.algorithm != "fused_tensor" or cfg.exchange != "register_permute"
-            or cfg.io_mode != "vector_interleaved" or cfg.twiddle_mode != "table"
-            or not all(is_power_of_two(n) for n in spec.tensor_shape)
-            or math.prod(spec.tensor_shape) != spec.length
-            or cfg.batch_pack != 1 or spec.length > vector_local_elements(caps, spec)
-            or spec.length // tensor_partitions(caps, spec) > max(1, vector_local_elements(caps, spec) // 2)
-            or spec.input_axis is not None or spec.output_axis is not None
-        ):
+        elif (spec.input_axis or spec.output_axis or not vector_io_supported(caps, spec)
+              or cfg not in _vector_tensor_configs(caps, spec)):
             raise ValueError("unsupported fused tensor shape, layout, or resource budget")
     elif spec.kind == "leaf_c2c":
         if not caps.is_simt and is_power_of_two(spec.length) and spec.length > 1:
@@ -774,12 +787,14 @@ def validate_config(
                 cfg.twiddle_mode in ("table", "table_recurrence") or cfg.fourstep_twiddle != "compute"
             ):
                 raise ValueError("power-of-two vector blocks require computed twiddles")
+        if ((cfg.io_mode == "vector_interleaved" or cfg.algorithm in VECTOR_LEAVES)
+                and cfg.leaf_pack * spec.length > vector_local_elements(caps, spec)):
+            raise ValueError("vector pack exceeds the local-memory resource budget")
         if cfg.algorithm in VECTOR_LEAVES:
             if (
                 not vector_io_supported(caps, spec) or cfg.exchange != "register_permute"
                 or not is_power_of_two(spec.length) or spec.length < 2
-                or cfg.leaf_pack * spec.length > vector_local_elements(caps, spec)
-                or cfg.twiddle_mode not in ("compute", "table")
+                or cfg.twiddle_mode not in ("compute", "table", "table_recurrence")
             ):
                 raise ValueError("unsupported vector leaf shape, twiddles, or resource budget")
             if cfg.algorithm == "vector_ct2d" and min(vector_ct_factors(spec.length)) < 2:
@@ -933,6 +948,19 @@ def _validate_prime_config(
     choices = {("direct", "register_permute")} if direct else {
         ("dif_register", "register_permute"), ("coop_smem", "tle_smem")
     }
+    if cfg.algorithm == "prefetched_direct":
+        # One input window and two coefficient planes, plus pair gathers
+        # and the complex accumulators for the independent rows.
+        width = next_power_of_two(spec.length)
+        elements = width * (next_power_of_two(spec.length // 2 + 1) + 5 * cfg.batch_pack)
+        if (not direct or not vector_io_supported(caps, spec) or spec.prime_io != "complex"
+                or spec.input_axis or spec.output_axis or spec.length < 3 or spec.length % 2 == 0
+                or cfg.num_warps != 1 or cfg.io_mode != "vector_interleaved"
+                or cfg.exchange != "register_permute" or cfg.twiddle_mode != "table"
+                or cfg.batch_pack not in (1, 2, 4, 8)
+                or elements * spec.complex_bytes > caps.max_shared_memory_bytes):
+            raise PrimeCapacityError("prefetched pair tile exceeds the vector layout or memory budget")
+        return
     if cfg.algorithm == "dense_direct":
         if (not caps.is_simt or cfg.batch_pack != 1 or cfg.twiddle_mode != "table"
                 or spec.input_axis is not None or spec.output_axis is not None):
@@ -1547,10 +1575,9 @@ def select_config(
             if cfg is None:
                 raise ValueError("tensor does not fit a SIMT fused tile")
         else:
-            cfg = OptimizationConfig(
-                algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
-                twiddle_mode="table", block_size=spec.length, num_warps=1,
-            )
+            cfg = next(_vector_tensor_configs(caps, spec), None)
+            if cfg is None:
+                raise ValueError("tensor does not fit the vector fused tile budget")
     elif spec.kind == "completion_wait":
         cfg = replace(fallback_config(caps, spec), num_warps=1, block_size=caps.warp_size)
     elif spec.kind in PRIME_KERNELS:
@@ -1896,6 +1923,9 @@ def enumerate_configs(
                         return candidates
         return candidates
 
+    if spec.kind == "fused_tensor":
+        return list(_vector_tensor_configs(caps, spec))[:max_candidates]
+
     warps = sorted(caps.legal_num_warps(),
                    key=lambda count: (abs(count.bit_length() - base.num_warps.bit_length()), count))
     occupancy = [replace(base, num_warps=count) for count in warps if count != base.num_warps]
@@ -1917,8 +1947,11 @@ def enumerate_configs(
         packs = (4, 8, 2, 1) if caps.is_simt and packed_axis else (
             max(1, base.leaf_pack // 2), base.leaf_pack * 2, 1, 2, 4, 8
         )
+        if base.io_mode == "vector_interleaved":
+            packs = (4, 8, 16, 2, 1) if packed_axis else (1, 4, 8, 2)
         for pack in dict.fromkeys(packs):
-            if pack > max(1, spec.batch_hint):
+            if pack > (next_power_of_two(spec.batch_hint) if base.io_mode == "vector_interleaved"
+                       else max(1, spec.batch_hint)):
                 continue
             fields = ({"batch_pack": pack} if base.io_layout == "contiguous" else {"inner_pack": pack})
             if base.algorithm in ("thread_local", "coop_smem"):
@@ -1932,6 +1965,11 @@ def enumerate_configs(
 
         common = replace(base, smem_buffers=1, swizzle_smem=False, wave_radix=0,
                          reorder_output_in_wave=False, real_pair_exchange="smem")
+        if base.algorithm in VECTOR_LEAVES:
+            phases.append(replace(base, twiddle_mode="table_recurrence"))
+        if base.algorithm == "dif_register" and base.io_mode == "vector_interleaved":
+            phases.extend(replace(base, algorithm="vector_radix4", twiddle_mode="table", batch_pack=pack)
+                          for pack in dict.fromkeys((base.batch_pack, *packs)) if pack <= spec.batch_hint)
         if base.algorithm == "dif_register" and base.io_mode == "vector_interleaved":
             engines.append(replace(base, io_mode="scalar"))
         register_mode = "table" if spec.dtype == "complex128" else "compute"
@@ -2027,6 +2065,12 @@ def enumerate_configs(
     elif spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES:
         if spec.kind == "prime_leaf":
             stockham = _stockham_candidates(caps, spec, base, False)
+        if spec.kind == "prime_direct" and vector_io_supported(caps, spec):
+            engines.extend(
+                replace(base, algorithm="prefetched_direct", exchange="register_permute",
+                        io_mode="vector_interleaved", twiddle_mode="table", batch_pack=pack)
+                for pack in (8, 4, 2, 1) if pack == 1 or pack <= next_power_of_two(spec.batch_hint)
+            )
         if spec.kind == "prime_direct" and caps.is_simt:
             engines.extend(
                 replace(base, algorithm="dense_direct", exchange="register_permute",
