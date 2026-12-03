@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+import numpy as np
 import pytest
 
 import test_v2_unified_generator as v2_tests
@@ -295,6 +296,10 @@ def test_simt_rank_two_fusion_register_budget_and_exchange_capabilities(tmp_path
     source.write_text("""
 #include "v2/plane_layout.hpp"
 using flagfft::v2::allows_simt_plane_fusion;
+using flagfft::v2::prefer_split_simt_volume;
+static_assert(prefer_split_simt_volume(32768, 32, 16384, 32));
+static_assert(prefer_split_simt_volume(32768, 32, 16384, 64));
+static_assert(!prefer_split_simt_volume(4096, 16, 2048, 64));
 
 static_assert(allows_simt_plane_fusion(4096, 8, 32, 128, false, false));
 static_assert(!allows_simt_plane_fusion(4096, 8, 32, 128, true, false));
@@ -553,3 +558,64 @@ def test_prime_leaf_sizes_warps_for_populated_3d_grids_without_changing_1d():
     assert select_config(bw1000, spec_3d_fp32, mode="slice4").algorithm == "dif_register"
     bw_fp64 = select_config(bw1000, spec_3d_fp64, mode="slice4")
     assert bw_fp64.algorithm == "coop_smem" and bw_fp64.num_warps == 4
+
+
+@pytest.mark.parametrize(("order", "mode", "io"), [
+    ((16, 8, 16), "table", "packed_u64"),
+    ((16, 16, 8), "recurrence", "scalar"),
+    ((16, 8), "table", "scalar"),
+    ((8, 4, 4), "recurrence", "packed_u64"),
+])
+def test_stockham_register_permutation_on_padded_planes(order, mode, io):
+    length, count, pack = math.prod(order), 3, 2
+    caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
+                                supports_packed_u64_io=True)
+    plane = length * 5 + 1
+    spec = TransformSpec("leaf_c2c", length, batch_hint=count,
+                         input_axis=AxisLayout(count, length + 1, count * (length + 1)),
+                         output_axis=AxisLayout(count, 5, plane, transposed=True))
+    cfg = select_config(caps, spec, overrides={
+        "algorithm": "stockham_reg", "exchange": "register_permute", "stage_radices": order,
+        "twiddle_mode": mode, "io_mode": io, "batch_pack": pack, "num_warps": 8,
+        "swizzle_smem": False, "wave_radix": 0, "reorder_output_in_wave": False,
+    })
+    kernel = generate_kernel(spec, cfg, caps)
+    assert "tl.join" in kernel.source and "tl.split" in kernel.source
+    assert "local_ptr" not in kernel.source
+    signal = np.random.default_rng(8).normal(size=(count, length + 1, 2)).astype(np.float32)
+    source = _SimPointer(signal.ravel().tolist())
+    dest = _SimPointer([353.0] * (2 * plane))
+    args = [source, dest]
+    if kernel.requires_root_table:
+        args.append(_SimPointer(_build_roots_flat(length, "forward")))
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), *args, count, 0, 0)
+    got = np.asarray(dest.buf).reshape(-1, 2)[:-1].reshape(length, 5, 2)
+    expected = np.fft.fft(signal[:, :length, 0] + 1j * signal[:, :length, 1]).T
+    np.testing.assert_allclose(got[:, :count, 0] + 1j * got[:, :count, 1],
+                               expected, rtol=6e-6, atol=8e-5)
+    assert np.all(got[:, count:] == 353.0)
+    assert dest.buf[-2:] == [353.0, 353.0]
+
+
+def test_flat_tensor_wave_gather_matches_fft():
+    from flagfft_codegen.v2 import enumerate_configs
+
+    shape = (16, 4, 8)
+    outer, *inner = shape
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
+    spec = TransformSpec("fused_tensor", math.prod(shape), n0=outer, n1=inner[0], n2=inner[1])
+    cfg = next(cfg for cfg in enumerate_configs(caps, spec) if cfg.exchange == "wave_gather")
+    kernel = generate_kernel(spec, cfg, caps)
+    assert cfg.num_warps == 4 and kernel.blocks_per_transform == outer
+    assert "tl.gather(real, partner, 0)" in kernel.source
+    assert "tl.static_range(16)" in kernel.source
+    signal = np.random.default_rng(9).normal(size=(*shape, 2))
+    src = _SimPointer(signal.ravel().tolist())
+    dst = _SimPointer([float("nan")] * (2 * spec.length))
+    phase = np.exp(-2j * np.pi * np.outer(np.arange(outer), np.arange(outer)) / outer)
+    table = phase.ravel().view(np.float64).tolist() + _build_roots_flat(max(inner), "forward")
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (outer, 1, 1), src, dst,
+                          _SimPointer(table), 1, spec.length, spec.length)
+    expected = np.fft.fftn(signal[..., 0] + 1j * signal[..., 1])
+    np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128).reshape(shape),
+                               expected, rtol=2e-6, atol=3e-6)

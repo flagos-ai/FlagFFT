@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <cstdint>
 #include <limits>
 #include <stdexcept>
@@ -25,6 +26,12 @@ constexpr bool allows_simt_plane_fusion(int64_t plane, int64_t element_bytes, in
                                         bool supports_tle_smem) {
   return plane <= 2 * warp * register_bytes_per_thread / element_bytes ||
          (!supports_wave_gather && !supports_tle_smem);
+}
+
+constexpr bool prefer_split_simt_volume(int64_t length, int64_t outer, int64_t budget, int64_t warp) {
+  // A partitioned CTA rereads the input. Bound that traffic once the
+  // whole volume exceeds the resident register budget.
+  return length > budget && outer > std::min<int64_t>(16, warp / 2);
 }
 
 struct PlaneSide {

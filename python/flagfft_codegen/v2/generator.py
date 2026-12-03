@@ -1031,6 +1031,8 @@ def _vector_root_axes(spec: TransformSpec, cfg: OptimizationConfig, partitions: 
         return (spec.length,)
     if cfg.algorithm == "fused_tensor":
         first, *rest = tensor_axes(spec)
+        if cfg.exchange == "wave_gather":
+            return (first // partitions,)
         return (first // partitions, *rest)
     return ()
 
@@ -1133,6 +1135,102 @@ def _emit_vector_leaf(spec, cfg):
         if cfg.real_boundary == "packed_r2c":
             peer = io.gather_pair("real", "imag", f"({n} - idx) % {n}", (pack, n))
         io.store("idx", "valid", "real", "imag", "_out", peer=peer)
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_flat_tensor(spec, cfg, partitions):
+    shape = tensor_axes(spec)
+    if partitions > 1:
+        shape = shape[1:] or (1,)
+    plane = math.prod(shape)
+    root_period = max(shape)
+    offset = 2 * partitions * partitions if partitions > 1 else 0
+    name = f"v2_flat_tensor_{spec.direction}_" + "x".join(map(str, spec.tensor_shape))
+    params = _leaf_parameters(spec, cfg, True)
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        f"    row = tl.program_id(0).to(tl.int64) // {partitions}",
+        "    if row >= nbatch:",
+        "        return",
+        f"    lane = tl.arange(0, {plane})",
+    ]
+    stride = plane
+    reverse_terms = []
+    for axis, length in enumerate(shape):
+        stride //= length
+        if length > 1:
+            digit = f"axis{axis}"
+            lines.append(f"    {digit} = lane // {stride} % {length}")
+            reverse_terms.append(f"{stride} * {_bit_reverse_expr(digit, length.bit_length() - 1)}")
+    lines.append("    source = " + (" + ".join(reverse_terms) or "lane"))
+    lines.append("    src = 2 * (row * in_dist + source)")
+    if partitions == 1:
+        lines.extend([
+            "    real = tl.load(in_ptr + src)",
+            "    imag = tl.load(in_ptr + src + 1)",
+        ])
+    else:
+        lines.extend([
+            f"    residue = tl.program_id(0) % {partitions}",
+            f"    real = tl.full(({plane},), 0.0, {spec.real_dtype_str})",
+            f"    imag = tl.full(({plane},), 0.0, {spec.real_dtype_str})",
+            f"    for slab in tl.static_range({partitions}):",
+            f"        phase = 2 * (residue * {partitions} + slab)",
+            "        wr = tl.load(roots_ptr + phase)",
+            "        wi = tl.load(roots_ptr + phase + 1)",
+            f"        ar = tl.load(in_ptr + src + slab * {2 * plane})",
+            f"        ai = tl.load(in_ptr + src + slab * {2 * plane} + 1)",
+            "        real += wr * ar - wi * ai",
+            "        imag += wr * ai + wi * ar",
+        ])
+    if partitions == 1 and cfg.num_warps > 1:
+        lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+                      "        tl.debug_barrier()"])
+    stride = 1
+    for axis in reversed(range(len(shape))):
+        length = shape[axis]
+        if length > 1:
+            lines.extend([
+                f"    for stage in tl.static_range({length.bit_length() - 1}):",
+                "        step = 1 << stage",
+                f"        partner = lane ^ ({stride} * step)",
+                "        pr = tl.gather(real, partner, 0)",
+                "        pi = tl.gather(imag, partner, 0)",
+                f"        digit = axis{axis}",
+                "        upper = (digit & step) != 0",
+                "        ar = tl.where(upper, pr, real)",
+                "        ai = tl.where(upper, pi, imag)",
+                "        br = tl.where(upper, real, pr)",
+                "        bi = tl.where(upper, imag, pi)",
+                "        if stage == 0:",
+                "            tr, ti = br, bi",
+            ])
+            if length >= 4:
+                quarter_r, quarter_i = ("bi", "-br") if spec.direction == "forward" else ("-bi", "br")
+                lines.extend([
+                    "        elif stage == 1:",
+                    f"            tr = tl.where((digit & 1) != 0, {quarter_r}, br)",
+                    f"            ti = tl.where((digit & 1) != 0, {quarter_i}, bi)",
+                ])
+            if length >= 8:
+                lines.extend([
+                    "        else:",
+                    f"            phase = {offset} + 2 * (digit & (step - 1)) * ({root_period} >> (stage + 1))",
+                    "            wr = tl.load(roots_ptr + phase)",
+                    "            wi = tl.load(roots_ptr + phase + 1)",
+                    "            tr, ti = _cmul(br, bi, wr, wi)",
+                ])
+            lines.extend(["        real = tl.where(upper, ar - tr, ar + tr)",
+                          "        imag = tl.where(upper, ai - ti, ai + ti)"])
+        stride *= length
+    output = "row * out_dist + lane"
+    if partitions > 1:
+        output += f" + residue * {plane}"
+    lines.extend([
+        f"    dst = 2 * ({output})",
+        "    tl.store(out_ptr + dst, real)",
+        "    tl.store(out_ptr + dst + 1, imag)",
+    ])
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -1631,6 +1729,165 @@ def _emit_stockham_twiddle(
     lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _w{d}r, _w{d}i)")
 
 
+def _join_register_bank(values: list[str]) -> str:
+    if len(values) == 1:
+        return values[0]
+    return f"tl.join({_join_register_bank(values[::2])}, {_join_register_bank(values[1::2])})"
+
+
+def _split_register_bank(lines, bank, values):
+    if len(values) == 1:
+        lines.append(f"    {values[0]} = {bank}")
+    elif len(values) == 2:
+        lines.append(f"    {values[0]}, {values[1]} = tl.split({bank})")
+    else:
+        lo, hi = f"{bank}_lo", f"{bank}_hi"
+        lines.append(f"    {lo}, {hi} = tl.split({bank})")
+        _split_register_bank(lines, lo, values[::2])
+        _split_register_bank(lines, hi, values[1::2])
+
+
+def _emit_stockham_register_stages(
+    lines, spec, cfg, caps, *, load=None, store=None, conjugate_roots=False,
+):
+    """Exchange complete codelet banks using static permutations of the radix digits."""
+    n, pack = spec.length, cfg.leaf_pack
+    factors = cfg.stage_radices
+    interleaved = cfg.io_layout != "contiguous" or any(
+        axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)
+    )
+    span = 1
+    for stage, radix in enumerate(factors):
+        lanes = n // radix
+        block = max(lanes, caps.warp_size // pack)
+        last = stage == len(factors) - 1
+        reals = [f"r{digit}" for digit in range(radix)]
+        imags = [f"i{digit}" for digit in range(radix)]
+        lines.append(f"    lane = tl.arange(0, {pack * block})")
+        if interleaved:
+            lines.extend([f"    k = lane // {pack}", f"    slot = lane % {pack}"])
+        else:
+            lines.extend([f"    k = lane % {block}", f"    slot = lane // {block}"])
+        lines.append(f"    j = k % {span}")
+        if stage == 0 and load is not None:
+            load(lines, block, lanes, reals, imags)
+        else:
+            for bank, values in (("real", reals), ("imag", imags)):
+                # The previous stage yields a natural-index bank (pack, N).
+                # Extract the next radix digit into the trailing bit axes.
+                perm = (2, 0, 1) if interleaved else (0, 2, 1)
+                lines.append(
+                    f"    _bank = tl.permute(tl.reshape({bank}, ({pack}, {radix}, {lanes})), {perm})"
+                )
+                padded = lanes
+                while padded < block:
+                    pad_order = (3, 0, 1, 2) if interleaved else (0, 3, 1, 2)
+                    shape = (2 * padded, pack, radix) if interleaved else (pack, 2 * padded, radix)
+                    lines.append(
+                        "    _bank = tl.reshape(tl.permute(tl.join(_bank, tl.zeros_like(_bank)), "
+                        f"{pad_order}), {shape})"
+                    )
+                    padded *= 2
+                split_shape = (pack * block, *((2,) * (radix.bit_length() - 1)))
+                lines.append(f"    _bank = tl.reshape(_bank, {split_shape})")
+                _split_register_bank(lines, "_bank", values)
+        if span > 1:
+            for digit in range(1, radix):
+                wr, wi = f"wr{digit}", f"wi{digit}"
+                if cfg.twiddle_mode == "table":
+                    stride = n // (radix * span)
+                    lines.extend(emit_complex_load(
+                        "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
+                        idx_expr=_root_index(spec, cfg, f"j * {digit * stride}"),
+                        mask_expr=None, r_var=wr, i_var=wi, pair_var="_tw",
+                    ))
+                    if conjugate_roots:
+                        lines.append(f"    {wi} = -{wi}")
+                elif cfg.twiddle_mode == "recurrence" and digit > 1:
+                    a, b = digit // 2, digit - digit // 2
+                    lines.append(f"    {wr}, {wi} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
+                else:
+                    step = _fmt_float(_sign(spec.direction) * math.tau * digit / (radix * span))
+                    lines.extend(emit_trig(
+                        "    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                        angle_expr=phase_angle("j", step, spec.dtype), cos_var=wr, sin_var=wi,
+                    ))
+                r, i = reals[digit], imags[digit]
+                lines.append(f"    {r}, {i} = _cmul({r}, {i}, {wr}, {wi})")
+        lines.extend(emit_codelet_call("    ", radix, spec.direction, reals, imags))
+        if last and store is not None:
+            store(lines, block, lanes, reals, imags)
+            break
+
+        for bank, values in (("real", reals), ("imag", imags)):
+            groups = lanes // span
+            pad_bits = (block // lanes).bit_length() - 1
+            bit_axes = (2,) * pad_bits
+            shape = (*bit_axes, groups, span, pack, radix) if interleaved else (
+                pack, *bit_axes, groups, span, radix
+            )
+            # Recombine before discarding padding so all codelet outputs
+            # traverse the permutation in the same tensor.
+            if interleaved:
+                order = (pad_bits + 2, pad_bits, pad_bits + 3, pad_bits + 1, *range(pad_bits))
+            else:
+                order = (0, pad_bits + 1, pad_bits + 3, pad_bits + 2, *range(1, pad_bits + 1))
+            lines.append(
+                f"    _bank = tl.permute(tl.reshape({_join_register_bank(values)}, {shape}), {order})"
+            )
+            for _ in bit_axes:
+                lines.append("    _bank, _padding = tl.split(_bank)")
+            lines.append(f"    {bank} = tl.reshape(_bank, ({pack}, {n}))")
+        span *= radix
+
+
+def _emit_stockham_register_leaf(spec, cfg, caps):
+    n, pack = spec.length, cfg.leaf_pack
+    factors = cfg.stage_radices
+    tag = "x".join(map(str, factors))
+    name = f"v2_stockham_reg_{spec.direction}_n{n}_f{tag}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    params = _leaf_parameters(spec, cfg, cfg.twiddle_mode == "table" and len(factors) > 1)
+    lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
+    io = _LeafIO(spec, cfg, lines)
+    bound = "nbatch"
+    if spec.single_outer_batch:
+        bound = str(spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1)
+        if spec.fold_hermitian_rows and cfg.io_layout == "fourstep_hermitian_row":
+            bound = str(spec.n2 // 2 + 1)
+        # The warmup launch passes null pointers and zero work.
+        lines.extend(["    if nbatch == 0:", "        return"])
+
+    def setup(slot, mask):
+        lines.extend([
+            f"    row = tl.program_id(0).to(tl.int64) * {pack} + {slot}",
+            f"    valid = (row < {bound}){mask}",
+            *io.bases(),
+        ])
+
+    def load(_, block, lanes, reals, imags):
+        setup("slot", f" & (k < {lanes})" if block != lanes else "")
+        for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
+            io.load(f"k + {digit * lanes}", "valid", r, i, f"_in_{digit}")
+        if cfg.num_warps > 1 and cfg.io_layout == "contiguous":
+            lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+                          "        tl.debug_barrier()"])
+
+    def store(_, block, lanes, reals, imags):
+        setup("slot", f" & (k < {lanes})" if block != lanes else "")
+        for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
+            io.store(f"k + {digit * lanes}", "valid", r, i, f"_out_{digit}")
+
+    packed_forward = cfg.real_boundary == "packed_r2c"
+    _emit_stockham_register_stages(lines, spec, cfg, caps, load=load,
+                                   store=None if packed_forward else store)
+    if packed_forward:
+        setup(f"tl.arange(0, {pack})[:, None]", "")
+        lines.append(f"    idx = tl.arange(0, {n})[None, :]")
+        peer = io.gather_pair("real", "imag", f"({n} - idx) % {n}", (pack, n))
+        io.store("idx", "valid", "real", "imag", "_out", peer=peer)
+    return name, "\n".join(lines) + "\n", params, factors
+
+
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -1638,7 +1895,7 @@ def _emit_coop_smem_leaf(
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Run each Stockham butterfly on one lane and exchange stages within the CTA."""
     n, pack = spec.length, cfg.leaf_pack
-    factors = cooperative_radices(
+    factors = cfg.stage_radices or cooperative_radices(
         n, cooperative_radix_limit(caps, spec),
         fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
     )
@@ -2548,12 +2805,17 @@ def generate_kernel(
     if spec.kind == "fused_tensor":
         partitions = spec.length // cfg.block_size if caps.is_simt else tensor_partitions(caps, spec)
         slabs = cfg.tile_size if caps.is_simt else 1
-        kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions, slabs)
+        if cfg.exchange == "wave_gather":
+            kernel_name, body, params, radices = _emit_flat_tensor(spec, cfg, partitions)
+        else:
+            kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions, slabs)
     elif spec.kind == "leaf_c2c":
         if cfg.algorithm in VECTOR_LEAVES:
             kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)
         elif cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
+        elif cfg.algorithm == "stockham_reg":
+            kernel_name, body, params, radices = _emit_stockham_register_leaf(spec, cfg, caps)
         elif cfg.algorithm == "coop_smem":
             kernel_name, body, params, radices = _emit_coop_smem_leaf(spec, cfg, caps)
         elif cfg.algorithm == "wave_dif":
@@ -2576,7 +2838,7 @@ def generate_kernel(
     elif spec.kind in PRIME_KERNELS:
         kernel_name, body, params, radices = emit_prime(
             spec, cfg, caps, _emit_dif_register_stages, _power2_radix4_factors,
-            _radix_split_lines, _radix_join_expr,
+            _radix_split_lines, _radix_join_expr, _emit_stockham_register_stages,
         )
     elif spec.kind == "stockham_stage":
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
@@ -2697,5 +2959,9 @@ def generate_kernel(
         outer_pack=_fourstep_outer_pack(spec, cfg),
         vector_root_axes=_vector_root_axes(spec, cfg, partitions),
         blocks_per_transform=partitions,
-        vector_root_prefix=2 * spec.length if cfg.algorithm in VECTOR_LEAVES and cfg.uses_real_roots(spec) else 0,
+        vector_root_prefix=(
+            max(tensor_axes(spec)[1:] if partitions > 1 else tensor_axes(spec), default=1)
+            if cfg.algorithm == "fused_tensor" and cfg.exchange == "wave_gather" else
+            2 * spec.length if cfg.algorithm in VECTOR_LEAVES and cfg.uses_real_roots(spec) else 0
+        ),
     )

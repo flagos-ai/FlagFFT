@@ -85,6 +85,9 @@ def _parse_env_overrides() -> dict[str, Any]:
             if value not in ("0", "1"):
                 raise ValueError(f"{env_key} must be 0 or 1")
             overrides[field] = value == "1"
+    stage_radices = os.environ.get("FLAGFFT_V2_OPT_STAGE_RADICES")
+    if stage_radices:
+        overrides["stage_radices"] = tuple(map(int, stage_radices.split(",")))
     wave_radix = os.environ.get("FLAGFFT_V2_OPT_WAVE_RADIX")
     if wave_radix:
         overrides["wave_radix"] = int(wave_radix)

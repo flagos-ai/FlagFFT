@@ -122,7 +122,8 @@ def load_autotuned_config(
     if not isinstance(entry, dict) or entry.get("identity") != identity:
         return None
     raw = entry.get("config")
-    if not isinstance(raw, dict) or raw.keys() != {field.name for field in fields(OptimizationConfig)}:
+    required = {field.name for field in fields(OptimizationConfig)} - {"stage_radices"}
+    if not isinstance(raw, dict) or not required <= raw.keys() <= required | {"stage_radices"}:
         return None
     try:
         cfg = OptimizationConfig(**raw)

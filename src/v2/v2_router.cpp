@@ -301,6 +301,7 @@ V2CacheState &v2_cache() {
 std::string env_overrides_fingerprint() {
   static constexpr const char *kEnvKeys[] = {
       "FLAGFFT_V2_OPT_ALGORITHM",
+      "FLAGFFT_V2_OPT_STAGE_RADICES",
       "FLAGFFT_V2_OPT_EXCHANGE",
       "FLAGFFT_V2_OPT_IO_MODE",
       "FLAGFFT_V2_OPT_TWIDDLE_MODE",
@@ -433,6 +434,7 @@ V2CompiledKernel load_v2_kernel(const json &meta) {
   if (cfg.at("real_boundary") == "packed_r2c" && cfg.at("algorithm") == "coop_smem") {
     summary << ",real_pair_exchange=" << cfg.at("real_pair_exchange").get<std::string>();
   }
+  if (cfg.contains("stage_radices")) summary << ",stage_radices=" << cfg.at("stage_radices").dump();
   if (result.outer_pack > 1) summary << ",outer_pack=" << result.outer_pack;
   if (meta.value("autotune_cache_hit", false)) summary << ",autotune=cache_hit";
   result.config_summary = summary.str();
@@ -1480,7 +1482,12 @@ void launch_prime_stage(const V2CompiledKernel &compiled, const PrimeTables &tab
   const auto idist = JitKernelArg::i64(in_dist);
   const auto odist = JitKernelArg::i64(out_dist);
   if (direct) {
-    kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
+    if (compiled.requires_root_table) {
+      kernel.launch(stream, {src, dst, JitKernelArg::device(tables.roots_row.get()), batch, idist, odist},
+                    gx, gy, 1);
+    } else {
+      kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
+    }
     return;
   }
   const auto roots = stage == 1 && tables.roots_col.size() > 0 ?
@@ -1499,7 +1506,7 @@ class V2PrimeNode final : public CompiledRawNode {
               std::vector<V2CompiledKernel> stages, PrimeTables tables, bool external_scratch = false)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), rader_(rader), stages_(std::move(stages)), tables_(std::move(tables)),
-        workspace_(m != 0 && !external_scratch) {}
+        workspace_(!external_scratch && (m != 0 || tables_.roots_row.size() > 0)) {}
 
   ~V2PrimeNode() override {
     workspace_.retire([this](auto stream) { tables_.release(stream); });
@@ -1551,12 +1558,18 @@ class V2PrimeNode final : public CompiledRawNode {
       }
 
       if (m_ == 0) {
-        return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
-                              [&](auto src, auto dst, const auto &sub) {
-          launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
-                 sub.batch, in_dist, out_dist);
-          return FLAGFFT_SUCCESS;
-        });
+        const auto submit = [&] {
+          return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
+                                [&](auto src, auto dst, const auto &sub) {
+            launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
+                   sub.batch, in_dist, out_dist);
+            return FLAGFFT_SUCCESS;
+          });
+        };
+        if (!stages_.front().requires_root_table) return submit();
+        flagfftResult result = FLAGFFT_SUCCESS;
+        workspace_.submit(ctx.stream, {0}, [&](const auto &) { result = submit(); });
+        return result;
       }
 
       const bool fused = stages_.size() == 1;
@@ -1662,6 +1675,22 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     }
     return *tables;
   };
+  const auto direct_coefficients = [&](PrimeTables &coeffs, adaptor::Stream *init) {
+    if (coeffs.roots_row.size() > 0) return;
+    const int64_t sign = direction == "inverse" ? 1 : -1;
+    const auto values = [&]<typename Scalar>() {
+      std::vector<Scalar> host(static_cast<std::size_t>(2 * n * n));
+      for (int64_t j = 0; j < n; ++j) {
+        for (int64_t k = 0; k < n; ++k) {
+          const auto phase = prime_phase(2 * ((j * k) % n), n, sign);
+          host[2 * (j * n + k)] = static_cast<Scalar>(phase.real());
+          host[2 * (j * n + k) + 1] = static_cast<Scalar>(phase.imag());
+        }
+      }
+      return upload_table(host, init);
+    };
+    coeffs.roots_row = dtype == "complex128" ? values.operator()<double>() : values.operator()<float>();
+  };
   const auto compile = [&](const char *kind) {
     spec["kind"] = kind;
     auto stage = spec;
@@ -1677,7 +1706,10 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     if (direct || rader || stage["kind"] == "prime_leaf") {
       trial = [&](const auto &compiled, auto &stream, auto input, auto output,
                   auto count, auto in_dist, auto out_dist) {
-        const auto &coeffs = get_tables(direct, rader, stage.value("conv_length", int64_t{0}), &stream);
+        auto &coeffs = get_tables(direct, rader, stage.value("conv_length", int64_t{0}), &stream);
+        if (direct && compiled.requires_root_table) {
+          direct_coefficients(coeffs, adaptor::supports_ordered_memory() ? &stream : nullptr);
+        }
         launch_prime_stage(compiled, coeffs, direct, 0, stream.get(), input, output,
                            ceil_div(count, compiled.kernel->batch_per_block), 1, count, in_dist, out_dist);
       };
@@ -1734,6 +1766,11 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     stages.push_back(compile("bluestein_finish_row"));
   }
   auto &coeffs = get_tables(m == 0, rader, m);
+  if (m == 0 && stages.front().requires_root_table && coeffs.roots_row.size() == 0) {
+    std::optional<adaptor::Stream> init;
+    if (adaptor::supports_ordered_memory()) init.emplace();
+    direct_coefficients(coeffs, init ? &*init : nullptr);
+  }
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
                                       io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr);
 }
@@ -3573,7 +3610,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto short_axis = std::min(n0, n1);
     const bool transposed_dense_complex = short_axis > wave &&
         is_pow2(n0) && is_pow2(n1) && desc.batch >= ceil_div(4 * cores, short_axis);
-    const bool row_major_complex = !real &&
+    const bool row_major_complex = !real && !caps.value("supports_wave_gather", false) &&
         wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave &&
         !transposed_dense_complex;
     const bool transposed = transpose_inverse || (!row_major_spectrum && !row_major_complex && !outer_first &&
@@ -4360,7 +4397,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     const auto outer = length / plane;
     // A wide leading-axis DFT would reread a large volume in each CTA.
     if (planes_only || outer > max_grid_blocks() ||
-        (length > budget && outer > warp / 2)) {
+        prefer_split_simt_volume(length, outer, budget, warp)) {
       return compile_fused_planes(desc, dtype, layout);
     }
   }

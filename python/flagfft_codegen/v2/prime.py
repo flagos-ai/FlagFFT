@@ -304,16 +304,84 @@ def _emit_vector_direct(spec, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join):
+def _emit_dense_direct(spec, cfg, name):
+    n = spec.length
+    width = 1 << (n - 1).bit_length()
+    extent = n // 2 + 1 if spec.prime_io == "real_forward" else n
+    output_width = 1 << (extent - 1).bit_length()
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(0).to(tl.int64)",
+        "    if batch >= nbatch:",
+        "        return",
+        f"    j = tl.arange(0, {width})[:, None]",
+        f"    k = tl.arange(0, {output_width})",
+    ]
+    _load_input(lines, spec, cfg, "j", f"j < {n}")
+    _load(lines, spec, cfg, "roots_ptr", f"j * {n} + k[None, :]",
+          f"(j < {n}) & (k[None, :] < {extent})", "wr", "wi")
+    lines.extend([
+        "    xr = tl.sum(real * wr - imag * wi, axis=0)",
+        "    xi = tl.sum(real * wi + imag * wr, axis=0)",
+    ])
+    if cfg.num_warps > 1:
+        # The same plan supports in-place execution across multiple waves.
+        lines.append(emit_smem_barrier())
+    lines.append("    real, imag = xr, xi")
+    _store_output(lines, spec, cfg, "k", "batch < nbatch")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
+    n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
+    params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr",
+              "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
+        f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    j = tl.arange(0, {axis})[None, :]",
+    ]
+    mask = f"(batch < nbatch) & (j < {n})"
+    _load_input(lines, spec, cfg, "j", mask)
+    _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
+    lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+    if cfg.num_warps > 1:
+        lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+                      "        tl.debug_barrier()"])
+    butterfly = replace(spec, length=axis, direction="forward", prime_io="complex",
+                        input_axis=None, output_axis=None)
+    stockham_stages(lines, butterfly, cfg, caps)
+    lines.append(f"    j = tl.arange(0, {axis})[None, :]")
+    _load(lines, spec, cfg, "b_ptr", "j", None, "br", "bi")
+    lines.append("    real, imag = _cmul(real, imag, br, bi)")
+    stockham_stages(lines, replace(butterfly, direction="inverse"), cfg, caps, conjugate_roots=True)
+    lines.append(f"    j = tl.arange(0, {axis})[None, :]")
+    _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
+    lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+    _store_output(lines, spec, cfg, "j", "batch < nbatch")
+    return name, "\n".join(lines) + "\n", params, cfg.stage_radices
+
+
+def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join,
+               stockham_stages):
     """Fuse the prime boundary around whole CTA register FFTs."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
     if spec.kind == "prime_direct":
+        if cfg.algorithm == "dense_direct":
+            return _emit_dense_direct(spec, cfg, name + "_dense")
         if cfg.io_mode == "vector_interleaved":
             return _emit_vector_direct(spec, name + "_vector")
         return _emit_paired_direct(spec, cfg, name)
     if cfg.algorithm == "coop_smem":
         return _emit_cooperative(spec, cfg, caps, name)
+    if cfg.algorithm == "stockham_reg":
+        tag = "x".join(map(str, cfg.stage_radices))
+        return _emit_stockham_prime(spec, cfg, caps, name + "_stockham_" + tag, stockham_stages)
+
 
     leaf = spec.kind == "prime_leaf"
     prepare = spec.kind == "bluestein_prepare_row"

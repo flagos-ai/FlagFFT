@@ -29,7 +29,7 @@ VECTOR = HardwareCapabilities(
 def _roots(artifact, direction, *, cross=False):
     sign = 1 if direction == "inverse" else -1
     prefix = artifact.vector_root_prefix
-    values = list(np.exp(sign * 2j * np.pi * np.arange(prefix) / prefix).view(np.float64)) if prefix else []
+    values = []
     partitions = artifact.blocks_per_transform
     if partitions > 1:
         width = artifact.vector_root_axes[0]
@@ -39,6 +39,8 @@ def _roots(artifact, direction, *, cross=False):
                 tile = np.exp(sign * 2j * np.pi * residue * j / (width * partitions))
                 values.extend(tile.real)
                 values.extend(tile.imag)
+    if prefix:
+        values.extend(np.exp(sign * 2j * np.pi * np.arange(prefix) / prefix).view(np.float64))
     for axis in artifact.vector_root_axes:
         span = axis
         while span >= 8:
@@ -135,7 +137,7 @@ def test_simt_fused_tensor(shape, shared, wave, direction):
                          n0=shape[0] if len(shape) == 3 else 0, n1=shape[-2], n2=shape[-1])
     expected = np.fft.fftn(signal) if direction == "forward" else n * np.fft.ifftn(signal)
     candidates = enumerate_configs(caps, spec)
-    assert {cfg.exchange for cfg in candidates} == {"register_permute"}
+    assert {cfg.exchange for cfg in candidates} == ({"register_permute", "wave_gather"} if wave else {"register_permute"})
     assert not any(cfg.swizzle_smem for cfg in candidates)
     assert candidates[0].tile_size == (4 if len(shape) == 3 else 1)
     if shared:

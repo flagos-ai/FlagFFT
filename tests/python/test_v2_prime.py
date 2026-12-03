@@ -217,3 +217,41 @@ def test_direct_fp64_reductions_use_more_waves_on_an_underfilled_grid():
     assert narrow.num_warps == 4
     assert wide.num_warps == filled.num_warps == 1
     assert "tl.debug_barrier()" in narrow.source
+
+
+@pytest.mark.parametrize("aliased", [False, True])
+def test_dense_prime_direct_reduction_includes_inplace_barrier(aliased):
+    n, batch = 23, 8
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256)
+    spec = TransformSpec("prime_direct", n, dtype="complex128", batch_hint=batch)
+    kernel = artifact(spec, caps, algorithm="dense_direct", exchange="register_permute",
+                      twiddle_mode="table", num_warps=4)
+    assert "tl.debug_barrier()" in kernel.source
+    assert kernel.source.index("tl.debug_barrier()") < kernel.source.index("tl.store")
+    signal = np.random.default_rng(17).normal(size=(batch, n)) * (1 + 0.25j)
+    src = fp64(signal)
+    dst = src if aliased else fp64(np.full((batch, n), complex(np.nan, np.nan)))
+    phase = np.exp(-2j * np.pi * np.outer(np.arange(n), np.arange(n)) / n)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch, 1, 1), src, dst, fp64(phase),
+                          batch, n, n)
+    np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128).reshape(batch, n),
+                               np.fft.fft(signal), atol=1e-12)
+
+
+def test_bluestein_stockham_register_uses_natural_frequency_order():
+    n, m = 997, 2048
+    caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256)
+    spec = TransformSpec("prime_leaf", n, conv_length=m, dtype="complex128")
+    kernel = artifact(spec, caps, algorithm="stockham_reg", exchange="register_permute",
+                      stage_radices=(16, 8, 16), twiddle_mode="table", num_warps=8)
+    t = np.arange(n)
+    chirp = np.exp(-1j * np.pi * ((t * t) % (2 * n)) / n)
+    conv = np.zeros(m, dtype=np.complex128)
+    conv[:n] = chirp.conj()
+    conv[-(n - 1):] = chirp[:0:-1].conj()
+    signal = np.random.default_rng(19).normal(size=n) * (1 - 0.5j)
+    memory = fp64(signal)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), memory, memory,
+                          roots(m), fp64(chirp), fp64(np.fft.fft(conv) / m), fp64([]), 1, n, n)
+    np.testing.assert_allclose(np.asarray(memory.buf).view(np.complex128),
+                               np.fft.fft(signal), atol=4e-12)

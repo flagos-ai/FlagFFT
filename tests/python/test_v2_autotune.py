@@ -77,7 +77,8 @@ def test_candidate_matrix(profile):
 
 def test_orthogonal_candidate_families():
     caps = device("cuda")
-    candidates = enumerate_configs(device(), TransformSpec("leaf_c2c", 1024, batch_hint=64))
+    candidates = enumerate_configs(device(), TransformSpec("leaf_c2c", 1024, batch_hint=64),
+                                   max_candidates=32)
     assert {2, 4} <= {cfg.num_warps for cfg in candidates}
     assert {"dit_register", "dif_register", "ct2d_register"} <= {cfg.algorithm for cfg in candidates}
     assert len({cfg.batch_pack for cfg in candidates}) > 1
@@ -115,16 +116,36 @@ def test_orthogonal_candidate_families():
 
 
 @pytest.mark.parametrize("batch", [1, 16])
-def test_prime_cooperative_search_keeps_large_convolution_in_shared_memory(batch):
+def test_prime_search_keeps_cooperative_and_register_convolutions(batch):
     caps = device("cuda")
     spec = TransformSpec("prime_leaf", 997, conv_length=2048, batch_hint=batch)
     candidates = enumerate_configs(caps, spec)
     assert candidates[0] == select_config(caps, spec)
-    assert {cfg.algorithm for cfg in enumerate_configs(caps, spec, max_candidates=32)} == {"coop_smem"}
-    assert {cfg.smem_buffers for cfg in candidates[:4]} == {1, 2}
+    assert {cfg.algorithm for cfg in candidates} == {"coop_smem", "stockham_reg"}
+    assert {cfg.smem_buffers for cfg in candidates if cfg.algorithm == "coop_smem"} == {1, 2}
     assert {cfg.swizzle_smem for cfg in candidates} == {False, True}
     assert len({cfg.num_warps for cfg in candidates}) > 1
     assert {cfg.batch_pack for cfg in candidates} == ({1} if batch == 1 else {1, 2})
+
+
+def test_register_stockham_candidate_order_and_layouts():
+    for profile in ("maca", "ix"):
+        caps = device(profile)
+        spec = TransformSpec("leaf_c2c", 2048, batch_hint=64)
+        stockham = [cfg for cfg in enumerate_configs(caps, spec) if cfg.algorithm == "stockham_reg"]
+        assert {(16, 8, 16), (16, 16, 8)} <= {cfg.stage_radices for cfg in stockham}
+        assert {"recurrence", "table"} <= {cfg.twiddle_mode for cfg in stockham}
+        assert {"scalar", "packed_u64"} <= {cfg.io_mode for cfg in stockham}
+        assert all(cfg.exchange == "register_permute" for cfg in stockham)
+        with pytest.raises(ValueError, match="Stockham"):
+            validate_config(caps, spec, replace(stockham[0], stage_radices=(16, 8, 3)))
+    for layout in ("fourstep_row", "fourstep_col"):
+        spec = TransformSpec("leaf_c2c", 128, n1=128, n2=128, io_layout=layout, batch_hint=128)
+        pool = enumerate_configs(device("ppu"), spec)
+        assert {4, 8, 16} <= {cfg.inner_pack for cfg in pool if cfg.algorithm == "stockham_reg"}
+        assert any(cfg.stage_radices == (8, 4, 4) and cfg.inner_pack == 8
+                   and cfg.smem_buffers == 2 and cfg.num_warps == 4 and not cfg.swizzle_smem
+                   for cfg in pool)
 
 
 @pytest.mark.parametrize("profile", ["cuda", "ix", "ppu"])

@@ -121,6 +121,10 @@ class _SimPointer:
         self.elem_type = elem_type  # "f32", "f64", "u64"
         self.offset = offset
 
+    def to(self, dtype: str) -> int:
+        assert dtype == "u64" and self.offset == 0
+        return id(self.buf)
+
     def cast_u64(self) -> "_SimPointer":
         assert self.elem_type == "f32" and self.offset == 0
         return _SimPointer(self.buf, "u64", 0)
@@ -134,6 +138,10 @@ class _SimPtrTensor:
     def __init__(self, base: _SimPointer, offsets: "_SimTensor") -> None:
         self.base = base
         self.offsets = offsets
+
+    def to(self, dtype: str) -> int:
+        assert dtype == "u64" and self.offsets.shape == ()
+        return self.base.to(dtype) + self.offsets.data[0]
 
     def __add__(self, other: Any) -> "_SimPtrTensor":
         return _SimPtrTensor(self.base, self.offsets + other)
@@ -306,6 +314,7 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
     tl_mod.float64 = "f64"
     tl_mod.pointer_type = lambda dt: ("ptr", dt)
 
+    tl_mod.static_range = range
     tl_mod.program_id = lambda axis: _SimScalar(pid_ref[0][axis])
     tl_mod.arange = lambda start, end: _SimTensor(list(range(start, end)), (end - start,), "i64")
     def _full(shape, value, dtype):
@@ -315,6 +324,7 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
 
     tl_mod.full = _full
     tl_mod.zeros = lambda shape, dtype="f32": _full(shape, 0.0, dtype)
+    tl_mod.zeros_like = lambda value: _full(value.shape, 0.0, value.dtype)
 
     def _broadcast_to(x: Any, shape: tuple[int, ...]) -> _SimTensor:
         t = _to_tensor(x)
