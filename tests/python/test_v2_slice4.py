@@ -653,3 +653,104 @@ def test_wave_dif_coalesces_transposed_complex_store(pack, dtype, io_mode):
     out = np.asarray(dst.buf, dtype=real_type).view(complex_type).reshape(n, n)
     np.testing.assert_allclose(out[:, :pack], np.fft.fft(rows).T, atol=atol)
     assert np.all(out[:, pack:] == 0)
+
+
+@pytest.mark.parametrize("shape", [(17, 3, 21), (5, 1, 17)])
+@pytest.mark.parametrize("traversal", ["destination", "diagonal", "source"])
+@pytest.mark.parametrize("dtype,io", [("complex64", "packed_u64"), ("complex128", "interleaved_pair"),
+                                      ("complex128", "scalar")])
+def test_tiled_middle_slice_transpose(shape, traversal, dtype, io):
+    a, b, c = shape
+    vol = math.prod(shape)
+    caps = HardwareCapabilities(supports_packed_u64_io=True)
+    spec = TransformSpec("transpose3d", vol, n0=a, n1=b, n2=c, dtype=dtype,
+                         perm="210", tiled_transpose=True)
+    cfg = select_config(caps, spec, overrides={"tile_size": 16, "transpose_order": traversal, "io_mode": io})
+    kernel = generate_kernel(spec, cfg, caps)
+    scalar = "f32" if dtype == "complex64" else "f64"
+    src = _SimPointer(list(map(float, range(4 * (vol + 2)))), scalar)
+    dst = _SimPointer([-5.0] * (4 * (vol + 3)), scalar)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name,
+                          (math.ceil(a / 16) * math.ceil(c / 16), 2 * b, 1),
+                          src, dst, 2, vol + 2, vol + 3)
+    data = np.asarray(src.buf).reshape(2, vol + 2, 2)
+    actual = np.asarray(dst.buf).reshape(2, vol + 3, 2)
+    np.testing.assert_array_equal(actual[:, :vol].reshape(2, c, b, a, 2),
+                                  data[:, :vol].reshape(2, a, b, c, 2).transpose(0, 3, 2, 1, 4))
+    assert np.all(actual[:, vol:] == -5)
+
+
+@pytest.mark.parametrize("n2", [6, 8])
+@pytest.mark.parametrize("dtype", ["complex128", "complex64"])
+@pytest.mark.parametrize("kind", ["complex", "real_forward", "real_inverse"])
+@pytest.mark.parametrize("alias", [False, True])
+def test_plane_local_3d_matches_numpy(n2, dtype, kind, alias):
+    n0, n1, count = 4, 4, 2
+    w2 = n2 if kind == "complex" else n2 // 2 + 1
+    p01, p20, p12 = n0 * n1, w2 * n0, n1 * w2
+    vol = n0 * p12
+    complex_dtype = np.dtype(dtype)
+    real_dtype = np.empty(0, dtype=complex_dtype).real.dtype
+    scalar = "f32" if dtype == "complex64" else "f64"
+    caps = HardwareCapabilities(supports_packed_u64_io=True, supports_tle_smem=True)
+    rng = np.random.default_rng(73)
+    signal = rng.normal(size=(count, n0, n1, n2)).astype(real_dtype)
+    real_pitch = 2 * w2 if alias else n2
+    real_axis = AxisLayout(p01, real_pitch, p01 * real_pitch)
+    signal_data = np.pad(signal, ((0, 0), (0, 0), (0, 0), (0, real_pitch - n2))) if kind != "complex" else signal
+    natural = AxisLayout(p12, p12, vol, True)
+    outer = AxisLayout(p12, p01, vol, False, w2, n0)
+    mid_transposed = AxisLayout(p20, n0, vol, True, n0, p01)
+    buf_a = _SimPointer([0.0] * (2 * vol * count), scalar)
+
+    def do_fft(n, input_axis, output_axis, src, dst, boundary="none"):
+        direction = "inverse" if kind == "real_inverse" else "forward"
+        rows = input_axis.lines * count
+        spec = TransformSpec("leaf_c2c", n, direction=direction, dtype=dtype, real_boundary=boundary,
+                             batch_hint=rows, input_axis=input_axis, output_axis=output_axis)
+        cfg = select_config(caps, spec)
+        k = generate_kernel(spec, cfg, caps)
+        args = [src, dst]
+        if k.requires_root_table:
+            args.append(_SimPointer(_build_roots_flat(n * (2 if boundary != "none" else 1), direction), scalar))
+        _run_simulated_kernel(k.source, k.kernel_name, (math.ceil(rows / k.batch_per_block), 1, 1),
+                              *args, rows, 0, 0)
+
+    if kind == "real_inverse":
+        spectrum = np.fft.rfftn(signal, axes=(-3, -2, -1)).astype(complex_dtype)
+        src = _SimPointer(spectrum.ravel().view(real_dtype).tolist(), scalar)
+        dst = src if alias else _SimPointer([-3.0] * (count * p01 * real_pitch), scalar)
+        buf_b = _SimPointer([0.0] * (2 * vol * count), scalar)
+        do_fft(n0, natural, outer, src, buf_a)
+        do_fft(n1, mid_transposed, AxisLayout(p20, p12, vol, False, n0, n1), buf_a, buf_b)
+        do_fft(n2 // 2, AxisLayout(p01, n1, vol, True, n1, p12), real_axis,
+               buf_b, dst, "packed_c2r")
+        actual = np.asarray(dst.buf).reshape(count, n0, n1, real_pitch)[..., :n2]
+        expected = signal * (n0 * n1 * n2)
+    else:
+        is_real = kind == "real_forward"
+        if not is_real:
+            signal = (signal + 1j * rng.normal(size=signal.shape)).astype(complex_dtype)
+            signal_data = signal.view(real_dtype)
+        src = _SimPointer(signal_data.ravel().tolist(), scalar)
+        dst = src if alias else _SimPointer([0.0] * (2 * vol * count), scalar)
+        first = _SimPointer([0.0] * (2 * vol * count), scalar) if alias else dst
+        inner = real_axis if is_real else AxisLayout(p01, n2, vol)
+        do_fft(n2 // 2 if is_real else n2, inner, AxisLayout(p01, n1, vol, True, n1, p12),
+               src, first, "packed_r2c" if is_real else "none")
+        do_fft(n1, AxisLayout(p20, p12, vol, False, n0, n1), mid_transposed, first, buf_a)
+        do_fft(n0, outer, natural, buf_a, dst)
+        actual = np.asarray(dst.buf, dtype=real_dtype).view(complex_dtype).reshape(count, n0, n1, w2)
+        oracle = np.fft.rfftn if is_real else np.fft.fftn
+        expected = oracle(signal, axes=(-3, -2, -1))
+    np.testing.assert_allclose(actual, expected, rtol=1e-5, atol=2e-5)
+
+
+def test_grouped_leaf_rejects_crossing_pack_boundaries():
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
+    spec = TransformSpec("leaf_c2c", 128, batch_hint=256,
+                         input_axis=AxisLayout(66, 128, 8448, False, 33, 4224),
+                         output_axis=AxisLayout(66, 66, 8448, True))
+    assert select_config(caps, spec).leaf_pack == 1
+    with pytest.raises(ValueError, match="axis group"):
+        select_config(caps, spec, overrides={"batch_pack": 2})
