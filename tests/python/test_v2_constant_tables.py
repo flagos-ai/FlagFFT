@@ -10,13 +10,15 @@ import pytest
 ROOT = Path(__file__).resolve().parents[2]
 
 
-def test_constant_table_cache(tmp_path):
+@pytest.mark.parametrize("exit_worker", [False, True])
+def test_constant_table_cache(tmp_path, exit_worker):
     cxx = shutil.which("c++")
     if cxx is None:
         pytest.skip("requires a C++20 compiler")
     exe = tmp_path / "constant_table_cache"
+    defines = ["-DFLAGFFT_MUSA_CONTEXT_EXIT_WORKER=1"] if exit_worker else []
     subprocess.run(
-        [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread",
+        [cxx, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-pthread", *defines,
          "-I", str(ROOT), "-I", str(ROOT / "include"), "-I", str(ROOT / "src"),
          str(ROOT / "tests/python/v2_constant_table_probe.cpp"),
          str(ROOT / "src/adaptor/context.cpp"), "-o", str(exe)],

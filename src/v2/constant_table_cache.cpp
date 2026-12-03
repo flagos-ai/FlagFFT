@@ -136,6 +136,17 @@ class ConstantTableCache {
 
   ~ConstantTableCache() {
     adaptor::register_context_drain_hook(nullptr);
+    if (contexts_.empty()) return;
+    if (adaptor::run_context_exit_cleanup([](void *state) noexcept {
+          static_cast<ConstantTableCache *>(state)->drain_at_exit();
+        }, this)) return;
+
+    for (auto &[context, tables] : contexts_) {
+      for (const auto &[key, table] : tables.entries) table->forget_context_allocation();
+    }
+  }
+
+  void drain_at_exit() noexcept {
     for (auto &[context, tables] : contexts_) {
       if (tables.entries.empty()) continue;
       if (adaptor::bind_context(context)) {

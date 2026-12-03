@@ -28,10 +28,12 @@ elseif(BACKEND STREQUAL "CUDA")
     )
     target_link_libraries(flagfft PRIVATE CUDA::cuda_driver)
 elseif(BACKEND STREQUAL "MUSA")
+    find_package(Threads REQUIRED)
+    target_compile_definitions(flagfft PRIVATE FLAGFFT_MUSA_CONTEXT_EXIT_WORKER=1)
     target_sources(flagfft PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/backend/musa/adaptor.cpp
     )
-    target_link_libraries(flagfft PRIVATE MUSA::musa_runtime)
+    target_link_libraries(flagfft PRIVATE MUSA::musa_runtime Threads::Threads)
 elseif(BACKEND STREQUAL "PPU")
     target_sources(flagfft PRIVATE
         ${CMAKE_CURRENT_LIST_DIR}/backend/ppu/adaptor.cpp

@@ -7,6 +7,10 @@
 #include <cstdio>
 #include <exception>
 
+#if defined(FLAGFFT_MUSA_CONTEXT_EXIT_WORKER)
+#include <thread>
+#endif
+
 namespace flagfft::adaptor {
 namespace {
 constinit std::atomic<ContextDrainHook> drain_hook{nullptr};
@@ -24,6 +28,22 @@ flagfftResult drain_current_context() noexcept {
     std::fprintf(stderr, "[flagfft] Context drain failed: %s\n", error.what());
     return FLAGFFT_SETUP_FAILED;
   }
+}
+
+bool run_context_exit_cleanup(void (*cleanup)(void *) noexcept, void *state) noexcept {
+#if defined(FLAGFFT_MUSA_CONTEXT_EXIT_WORKER)
+  // The runtime's Python bindings may still be tearing down allocator state
+  // on the exiting thread. Bind and drain its contexts on a fresh thread.
+  try {
+    std::jthread worker(cleanup, state);
+  } catch (const std::system_error &error) {
+    std::fprintf(stderr, "[flagfft] Context exit worker failed: %s\n", error.what());
+    return false;
+  }
+#else
+  cleanup(state);
+#endif
+  return true;
 }
 
 }  // namespace flagfft::adaptor

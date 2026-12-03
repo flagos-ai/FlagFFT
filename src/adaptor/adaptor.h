@@ -39,6 +39,8 @@ bool bind_context(ContextKey context) noexcept;
 using ContextDrainHook = flagfftResult (*)(ContextKey);
 void register_context_drain_hook(ContextDrainHook hook) noexcept;
 flagfftResult drain_current_context() noexcept;
+// Returns false when the backend cannot establish a safe teardown thread.
+bool run_context_exit_cleanup(void (*cleanup)(void *) noexcept, void *state) noexcept;
 
 bool has_native_stream_id() noexcept;
 bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept;
