@@ -1074,7 +1074,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   const auto expired = [&] { return !budget.is_null() && elapsed() >= budget.get<double>(); };
   const auto length = spec.at("length").get<int64_t>();
   const auto dtype = spec.at("dtype").get<std::string>();
-  const auto direction = spec.at("direction").get<std::string>();
+  const auto direction = spec.value("direction", std::string("forward"));
   const auto layout = spec.value("io_layout", std::string("contiguous"));
   const auto boundary = spec.value("real_boundary", std::string("none"));
   const auto prime_io = spec.value("prime_io", std::string("complex"));
