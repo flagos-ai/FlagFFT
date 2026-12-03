@@ -2516,6 +2516,8 @@ def _emit_transpose3d(
     n0, n1, n2 = spec.n0, spec.n1, spec.n2
     perm = spec.perm
     if spec.tiled_transpose:
+        if perm == "210":
+            return _emit_cyclic_transpose(spec, cfg, n0, n2, slices=n1)
         rows, cols = (n0 * n1, n2) if perm == "201" else (n0, n1 * n2)
         return _emit_cyclic_transpose(spec, cfg, rows, cols)
     p0, p1, p2 = int(perm[0]), int(perm[1]), int(perm[2])
@@ -2571,18 +2573,33 @@ def _emit_transpose3d(
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_cyclic_transpose(spec, cfg, rows, cols):
+def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None):
     tile = cfg.tile_size
     row_tiles = (rows + tile - 1) // tile
     col_tiles = (cols + tile - 1) // tile
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     kind = f"transpose3d_{spec.perm}" if spec.kind == "transpose3d" else "transpose2d"
-    name = (f"v2_{kind}_{rows}x{cols}_tile{tile}_"
+    dimensions = f"{rows}x{slices}x{cols}" if slices is not None else f"{rows}x{cols}"
+    name = (f"v2_{kind}_{dimensions}_tile{tile}_"
             f"{cfg.transpose_order}_{cfg.io_mode}_{spec.dtype_suffix}")
     # CTA coordinates stay i32 when the padded plane fits. Batch distances
     # are signed i64 regardless of the tile geometry.
     bounded = row_tiles * col_tiles * tile * tile <= 1 << 31
     block = "tl.program_id(0)" + ("" if bounded else ".to(tl.int64)")
+    batch = ["    batch = tl.program_id(1).to(tl.int64)"]
+    src = f"(row[:, None] * {cols} + col[None, :])"
+    dst = f"(col[:, None] * {rows} + row[None, :])"
+    if slices is not None:
+        if slices <= 65535:
+            batch = ["    slice_id = tl.program_id(1)",
+                     f"    batch = tl.cast(slice_id // {slices}, tl.int64)",
+                     f"    middle = tl.cast(slice_id % {slices}, tl.int64)"]
+        else:
+            tiles = row_tiles * col_tiles
+            batch.append(f"    middle = tl.cast(tl.program_id(0) // {tiles}, tl.int64)")
+            block = f"({block}) % {tiles}"
+        src = f"(row[:, None].to(tl.int64) * {slices} + middle) * {cols} + col[None, :]"
+        dst = f"(col[:, None].to(tl.int64) * {slices} + middle) * {rows} + row[None, :]"
     if cfg.transpose_order == "source":
         row_tile, col_tile = f"block // {col_tiles}", f"block % {col_tiles}"
     else:
@@ -2594,11 +2611,11 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols):
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
         f"    block = {block}",
-        "    batch = tl.program_id(1).to(tl.int64)",
+        *batch,
         f"    row = ({row_tile}) * {tile} + tl.arange(0, {tile})",
         f"    col = ({col_tile}) * {tile} + tl.arange(0, {tile})",
-        f"    src = batch * in_dist + (row[:, None] * {cols} + col[None, :])",
-        f"    dst = batch * out_dist + (col[:, None] * {rows} + row[None, :])",
+        f"    src = batch * in_dist + {src}",
+        f"    dst = batch * out_dist + {dst}",
         f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (col[None, :] < {cols})",
         "    dst_mask = tl.trans(src_mask)",
     ]

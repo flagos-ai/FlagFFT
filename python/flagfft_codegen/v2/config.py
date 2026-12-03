@@ -479,7 +479,7 @@ class TransformSpec:
         if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
             raise ValueError(f"invalid 3D permutation: {self.perm!r}")
         if self.tiled_transpose:
-            is_rotation = self.kind == "transpose3d" and self.perm in ("201", "120")
+            is_rotation = self.kind == "transpose3d" and self.perm in ("201", "120", "210")
             is_matrix = self.kind == "transpose2d" and self.n0 == 0
             if (not (is_rotation or is_matrix) or min(self.tensor_shape) <= 0
                     or math.prod(self.tensor_shape) != self.length):
@@ -707,6 +707,10 @@ def validate_config(
         )
     if cfg.batch_pack < 1 or not is_power_of_two(cfg.batch_pack):
         raise ValueError(f"batch_pack must be a positive power of two, got {cfg.batch_pack}")
+    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous" and any(
+        axis and axis.inner_lines % cfg.leaf_pack for axis in (spec.input_axis, spec.output_axis)
+    ):
+        raise ValueError("leaf pack must divide the number of lines in each axis group")
     if cfg.block_size < 1 or not is_power_of_two(cfg.block_size):
         raise ValueError(f"block_size must be a positive power of two, got {cfg.block_size}")
     if cfg.tile_size < 1 or not is_power_of_two(cfg.tile_size):
@@ -760,7 +764,8 @@ def validate_config(
         if not caps.supports_packed_u64_io:
             raise ValueError("packed_u64 IO requested on hardware without packed_u64 support")
         real_axis = _packed_scalar_axis(spec)
-        if real_axis and (real_axis.transposed or real_axis.row_pitch % 2 or real_axis.plane_pitch % 2):
+        if real_axis and (real_axis.transposed or real_axis.row_pitch % 2 or real_axis.plane_pitch % 2
+                          or real_axis.group_pitch % 2):
             raise ValueError("packed real IO requires even contiguous scalar pairs")
     if cfg.twiddle_mode not in ("compute", "fast_trig", "recurrence", "table", "table_recurrence"):
         raise ValueError(f"invalid twiddle mode: {cfg.twiddle_mode}")
@@ -1608,6 +1613,7 @@ def select_config(
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
+                      else "interleaved_pair" if spec.dtype == "complex128" and spec.perm == "210"
                       else "scalar", num_warps=_clamp_warps(caps, 4))
     elif spec.kind == "fused_tensor":
         if caps.is_simt:
@@ -1636,6 +1642,24 @@ def select_config(
         cfg = _select_plane_axis_config(caps, spec, cfg)
     if mode != "fallback":
         cfg = _select_vector_config(caps, spec, cfg)
+    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous":
+        pack = cfg.leaf_pack
+        for axis in (spec.input_axis, spec.output_axis):
+            if axis:
+                pack = math.gcd(pack, axis.inner_lines)
+        if pack != cfg.leaf_pack:
+            if cfg.algorithm == "wave_dif":
+                lanes = spec.length // (cfg.wave_radix or (spec.length // caps.warp_size))
+                if lanes < caps.warp_size and lanes * pack < caps.warp_size:
+                    cfg = replace(cfg, algorithm="dit_register", exchange="register_permute",
+                                  block_size=spec.length, num_warps=1, wave_radix=0,
+                                  reorder_output_in_wave=False)
+                else:
+                    cfg = replace(cfg, block_size=lanes * pack,
+                                  num_warps=_clamp_warps(caps, math.ceil(lanes * pack / caps.warp_size)))
+            elif cfg.algorithm in ("thread_local", "coop_smem"):
+                cfg = replace(cfg, block_size=cfg.block_size // cfg.leaf_pack * pack)
+            cfg = replace(cfg, batch_pack=pack)
     if mode != "fallback" and spec.kind != "completion_wait" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
@@ -1998,7 +2022,8 @@ def enumerate_configs(
         preferred = [(warps, tile, order) for warps, tile in tiles[:2] for order in orders]
         preferred += [(warps, 16, "destination") for warps in (2, 8)]
         sweep = [(warps, tile, order) for warps, tile in tiles for order in orders]
-        scalar_tiles = [(*shape, base.io_mode) for shape in (*preferred, *sweep)]
+        other_io = "scalar" if base.io_mode == "interleaved_pair" else base.io_mode
+        scalar_tiles = [(*shape, other_io) for shape in (*preferred, *sweep)]
         pair_tiles = [
             (warps, tile, order, "interleaved_pair")
             for warps, tile, order in ((2, 16, "destination"), (4, 16, "destination"),
@@ -2303,6 +2328,28 @@ def enumerate_configs(
         and cfg.twiddle_mode == "table_recurrence" and cfg.num_warps >= 8
     ][:1]
     pairs = []
+    short_pitched = []
+    if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous" and spec.real_boundary == "none"
+            and spec.input_axis and not spec.input_axis.transposed
+            and spec.output_axis and spec.output_axis.transposed
+            and caps.supports_wave_gather and 4 * spec.length <= caps.warp_size
+            and (split := choose_ct2d_split(spec.length)) is not None):
+        # Keep register tiles and a table-driven shared-memory tile in the
+        # bounded search when a transform occupies only a fraction of a wave.
+        bytes_per_line = 2 * spec.length * spec.complex_bytes
+        wave_lines = max(1, caps.warp_size * caps.register_file_bytes_per_thread // bytes_per_line)
+        pack = min(1 << (wave_lines.bit_length() - 1), spec.batch_hint)
+        pack = 1 << (pack.bit_length() - 1)
+        ct = replace(common, algorithm="ct2d_register", exchange="register_permute",
+                     block_size=spec.length, twiddle_mode=register_mode)
+        sparse_pack = max(1, caps.warp_size // max(map(next_power_of_two, split)) // 2)
+        short_pitched = [replace(ct, batch_pack=p, num_warps=1)
+                         for p in dict.fromkeys((pack, sparse_pack, max(1, pack // 2)))]
+        if base.algorithm == "dif_register":
+            short_pitched += [replace(base, batch_pack=p, num_warps=1) for p in (2, 8)]
+        else:
+            short_pitched += [replace(cfg, twiddle_mode="table", num_warps=1)
+                              for cfg in cooperative if cfg.leaf_pack in (1, 4)]
     if spec.kind == "leaf_c2c" and packed_axis and spec.dtype == "complex128":
         def first_pair(family):
             for cfg in family:
@@ -2327,7 +2374,7 @@ def enumerate_configs(
             pairs = [*stock[:1], first_pair(stock), *register[:2], first_pair(wave)]
         else:
             pairs = [first_pair(stockham), first_pair(cooperative)]
-    groups = (wide_fp64, pairs, early, cooperative[:reserved], *zip_longest(
+    groups = (short_pitched, wide_fp64, pairs, early, cooperative[:reserved], *zip_longest(
         engines, occupancy, packing, shared, phases, stages, stockham, wave, cooperative[reserved:],
     )) if early or caps.is_simt else (cooperative[:reserved], *zip_longest(
         occupancy, packing, engines, shared, phases, stages, cooperative[reserved:],

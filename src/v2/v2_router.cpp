@@ -990,14 +990,23 @@ struct CyclicTranspose {
   int64_t blocks;
   int64_t in_dist;
   int64_t out_dist;
+  int64_t slices_per_batch = 1;
+
+  int64_t batch_limit() const { return kV2MaxGridYZ / slices_per_batch; }
 
   void launch(adaptor::StreamHandle stream, adaptor::DevicePtr src, adaptor::DevicePtr dst,
               int64_t batch) const {
     compiled.for_buffers(src, dst).launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
         JitKernelArg::i32(static_cast<int32_t>(batch)), JitKernelArg::i64(in_dist),
-        JitKernelArg::i64(out_dist)}, blocks, batch, 1);
+        JitKernelArg::i64(out_dist)}, blocks, batch * slices_per_batch, 1);
   }
 };
+
+int64_t transpose_slices_per_batch(const json &spec) {
+  if (spec.value("perm", "") != "210") return 1;
+  const auto slices = spec.at("n1").get<int64_t>();
+  return slices <= kV2MaxGridYZ ? slices : 1;
+}
 
 int64_t cyclic_transpose_blocks(const json &spec, int64_t tile) {
   if (spec.at("kind") == "transpose2d") {
@@ -1007,6 +1016,10 @@ int64_t cyclic_transpose_blocks(const json &spec, int64_t tile) {
   const auto n0 = spec.at("n0").get<int64_t>();
   const auto n1 = spec.at("n1").get<int64_t>();
   const auto n2 = spec.at("n2").get<int64_t>();
+  if (spec.at("perm") == "210") {
+    const auto tiles = PlaneSide::checked_product(ceil_div(n0, tile), ceil_div(n2, tile));
+    return PlaneSide::checked_product(tiles, n1 / transpose_slices_per_batch(spec));
+  }
   const bool reverse = spec.at("perm") == "120";
   const auto rows = reverse ? n0 : n0 * n1;
   const auto cols = reverse ? n1 * n2 : n2;
@@ -1154,7 +1167,8 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   const auto target = std::max<int64_t>(1, spec.value("batch_hint", int64_t{1}));
   auto batch = std::min(target, max_grid_blocks());
   if (cyclic_transpose) {
-    batch = std::min({batch, kV2MaxGridYZ, max_grid_blocks() / cyclic_transpose_blocks(spec, 16)});
+    batch = std::min({batch, kV2MaxGridYZ / transpose_slices_per_batch(spec),
+                      max_grid_blocks() / cyclic_transpose_blocks(spec, 16)});
   }
   if (fourstep) {
     batch = std::clamp(target / axis_lines, int64_t{1},
@@ -1244,7 +1258,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
       }
       const auto rotation = cyclic_transpose
           ? std::optional(CyclicTranspose{compiled, cyclic_transpose_blocks(spec, compiled.tile_size),
-                                          in.distance, out.distance})
+                                          in.distance, out.distance, transpose_slices_per_batch(spec)})
           : std::nullopt;
       const auto launch = [&] {
         const auto stream = bench_stream->get();
@@ -4106,6 +4120,8 @@ VolumeLayout volume_layout(const FlagFFTPlanDesc &desc, const std::string &dtype
 enum class Slice4ThreeDimMode {
   CyclicViaOutput,
   CyclicTwoBuffers,
+  PlaneLocalHybrid,
+  PlaneLocalHybridInverse,
   PlaneThenInPlace,
   StridedMidInPlace,
 };
@@ -4135,7 +4151,7 @@ struct Slice4ThreeDimPasses {
       chunk = std::min(chunk, axis.line_limit / lines);
     }
     for (const auto &rotation : this->transposes) {
-      if (rotation) chunk = std::min(chunk, max_grid_blocks() / rotation->blocks);
+      if (rotation) chunk = std::min({chunk, rotation->batch_limit(), max_grid_blocks() / rotation->blocks});
     }
     if (bytes_per_batch > budget || scratch > budget - bytes_per_batch) {
       throw std::invalid_argument("3D volume and axis scratch exceed the per-stream budget");
@@ -4143,6 +4159,11 @@ struct Slice4ThreeDimPasses {
     bytes_per_batch += scratch;
     chunk = std::min(chunk, budget / bytes_per_batch);
     if (chunk < 1) throw std::invalid_argument("3D volume exceeds the workspace or grid budget");
+  }
+
+  bool uses_output_as_intermediate() const {
+    return mode == Slice4ThreeDimMode::CyclicViaOutput ||
+           (mode == Slice4ThreeDimMode::PlaneLocalHybrid && num_buffers == 1);
   }
 };
 
@@ -4173,6 +4194,7 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
         if (t2) t2->launch(stream, buf_a, dst, count);
         break;
       case Slice4ThreeDimMode::CyclicTwoBuffers:
+      case Slice4ThreeDimMode::PlaneLocalHybridInverse:
         if (t0) t0->launch(stream, src, buf_a, count);
         p0.launch(stream, t0 ? buf_a : src, scratch, buf_a, p0_lines * count, 0);
         if (t1) t1->launch(stream, buf_a, buf_b, count);
@@ -4180,6 +4202,15 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
         if (t2) t2->launch(stream, buf_b, buf_a, count);
         p2.launch(stream, t2 ? buf_a : buf_b, scratch, dst, p2_lines * count, completion);
         break;
+      case Slice4ThreeDimMode::PlaneLocalHybrid: {
+        const auto first = plan.num_buffers == 1 ? dst : buf_a;
+        const auto second = plan.num_buffers == 1 ? buf_a : buf_b;
+        p0.launch(stream, src, scratch, first, p0_lines * count, 0);
+        p1.launch(stream, first, scratch, second, p1_lines * count, 0);
+        p2.launch(stream, second, scratch, t2 ? second : dst, p2_lines * count, completion);
+        if (t2) t2->launch(stream, second, dst, count);
+        break;
+      }
       case Slice4ThreeDimMode::PlaneThenInPlace:
         p0.launch(stream, src, scratch, buf_a, p0_lines * count, 0);
         p1.launch(stream, buf_a, scratch, dst, p1_lines * count, 0);
@@ -4209,7 +4240,7 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
                         const RawExecutionContext &ctx) const override {
     try {
       const bool aliased = input == output;
-      if (aliased && passes_.mode == Slice4ThreeDimMode::CyclicViaOutput && !inplace_) {
+      if (aliased && passes_.uses_output_as_intermediate() && !inplace_) {
         return FLAGFFT_NOT_SUPPORTED;
       }
       const auto &plan = aliased && inplace_ ? *inplace_ : passes_;
@@ -4288,6 +4319,10 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
             ? static_cast<int64_t>(storage_->max_slots) *
                   (storage_->bytes + storage_->counter_blocks * static_cast<int64_t>(sizeof(uint64_t)))
             : 0);
+    if (passes_.mode == Slice4ThreeDimMode::PlaneLocalHybrid ||
+        passes_.mode == Slice4ThreeDimMode::PlaneLocalHybridInverse) {
+      out << ", decomposition=PlaneLocalHybrid";
+    }
     for (const auto &rotation : passes_.transposes) {
       if (rotation) out << ", transpose=[" << rotation->compiled.describe() << "]";
     }
@@ -4446,7 +4481,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       int64_t length, const AxisEndpoints &fused, const AxisPitch &contiguous,
       FourStepIO io, const std::string &direction, bool signal_leaf, bool reverse,
       bool compact, bool inplace, int64_t buffers, std::array<int64_t, 3> dims,
-      std::optional<CyclicTranspose> &selected) -> Slice4Axis {
+      std::optional<CyclicTranspose> &selected, bool plane_local = false) -> Slice4Axis {
     const auto &strided = reverse ? fused.input : fused.output;
     const auto chunk = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes)});
     const auto tune_lines = PlaneSide::checked_product(strided.lines, std::max<int64_t>(1, chunk));
@@ -4456,7 +4491,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     };
     const auto axis_length = io == FourStepIO::Complex ? length : length / 2;
     if (!compact || wave < 16 || smem < 2 * 16 * 16 * elem_bytes ||
-        !strided.transposed || strided.row_pitch < (64 * 1024) / elem_bytes ||
+        !strided.transposed || (!plane_local && strided.row_pitch < (64 * 1024) / elem_bytes) ||
         !has_single_cta_leaf(axis_length) || (io != FourStepIO::Complex && length % 2 != 0)) {
       return compile(fused, signal_leaf);
     }
@@ -4469,7 +4504,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
 
     const auto spec = json{{"kind", "transpose3d"}, {"length", vol}, {"n0", dims[0]},
                            {"n1", dims[1]}, {"n2", dims[2]}, {"dtype", dtype},
-                           {"perm", reverse ? "120" : "201"}, {"tiled_transpose", true},
+                           {"perm", plane_local ? "210" : reverse ? "120" : "201"}, {"tiled_transpose", true},
                            {"batch_hint", std::max<int64_t>(1, chunk)}};
     auto fused_axis = compile(fused, signal_leaf);
     try {
@@ -4477,9 +4512,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
       CyclicTranspose rotation{std::move(kernel), blocks,
                               reverse || inplace ? fused.input.plane_pitch : vol,
-                              reverse ? vol : fused.output.plane_pitch};
-      const AxisEndpoints endpoints = reverse ? AxisEndpoints{contiguous, fused.output}
-                                              : AxisEndpoints{fused.input, contiguous};
+                              reverse ? vol : fused.output.plane_pitch, transpose_slices_per_batch(spec)};
+      const AxisEndpoints endpoints = plane_local ? AxisEndpoints{contiguous, contiguous}
+          : reverse ? AxisEndpoints{contiguous, fused.output} : AxisEndpoints{fused.input, contiguous};
       auto plain_axis = compile(endpoints, signal_leaf && reverse);
       const auto lines = strided.lines;
       const auto in_len = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
@@ -4488,7 +4523,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                in_len, fused.input.spec()};
       const TuneEndpoint output{out_len, io == FourStepIO::RealInverse ? 1 : 2,
                                 out_len, fused.output.spec()};
-      const auto batch = std::min({chunk, max_grid_blocks() / blocks,
+      const auto batch = std::min({chunk, rotation.batch_limit(), max_grid_blocks() / blocks,
           fused_axis.line_limit / lines, plain_axis.line_limit / lines});
       if (batch == 0) return fused_axis;
       const auto input_bytes = input.capacity(lines * batch) * (elem_bytes / 2);
@@ -4510,10 +4545,72 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     return fused_axis;
   };
 
+  const bool plane_local = wave >= 16 && smem >= 2 * 16 * 16 * elem_bytes &&
+      vol_bytes >= 8 * 1024 * 1024 &&
+      (std::max({plane_01, plane_20, plane_12}) > smem / elem_bytes ||
+       std::min({plane_01, plane_20, plane_12}) > 4 * std::max({n0, n1, w2})) &&
+      has_single_cta_leaf(n0) && has_single_cta_leaf(n1) &&
+      (real ? n2 % 2 == 0 && has_single_cta_leaf(n2 / 2) : has_single_cta_leaf(n2));
+
+  const auto build_plane_local = [&](const VolumeLayout &sides, const std::string &direction,
+                                     bool for_inplace, int64_t buffers) {
+    const auto &in = sides.input;
+    const auto &out = sides.output;
+    const auto chunk = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes)});
+    const AxisPitch outer_contiguous{plane_12, n0, vol, false};
+    const AxisPitch outer_grouped{plane_12, plane_01, vol, false, w2, n0};
+    const AxisPitch middle_transposed{plane_20, n0, vol, true, n0, plane_01};
+    const auto compile = [&](int64_t length, AxisEndpoints ends, FourStepIO io, bool signal_leaf) {
+      return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
+                                 signal_leaf, false, PlaneSide::checked_product(ends.input.lines, chunk));
+    };
+    std::array<std::optional<CyclicTranspose>, 3> transposes;
+    if (desc.real_output) {
+      // (n0,n1,w2) -> (w2,n1,n0) -> (n0,w2,n1) -> (n0,n1,n2).
+      auto p0 = compile_cyclic_axis(n0, {volume_outer_axis(in, n1, w2), outer_grouped},
+          outer_contiguous, FourStepIO::Complex, direction, false, true,
+          in.row_pitch == w2 && in.slice_pitch == plane_12, true, buffers, {n0, n1, w2},
+          transposes[0], true);
+      auto p1 = compile(n1, {middle_transposed, {plane_20, plane_12, vol, false, n0, n1}},
+                        FourStepIO::Complex, false);
+      auto p2 = compile(n2, {{plane_01, n1, vol, true, n1, plane_12}, volume_inner_axis(out, n0, n1)},
+                        FourStepIO::RealInverse, signal && !for_inplace);
+      return Slice4ThreeDimPasses(sides, {plane_12, std::move(p0)}, {plane_20, std::move(p1)},
+                                  {plane_01, std::move(p2)}, Slice4ThreeDimMode::PlaneLocalHybridInverse,
+                                  buffers, vol_bytes, desc.batch, slot_budget, chunk, std::move(transposes));
+    }
+
+    // (n0,n1,n2) -> (n0,w2,n1) -> (w2,n1,n0) -> (n0,n1,w2).
+    const auto first_pitch = buffers == 1 ? out.batch_pitch : vol;
+    auto p0 = compile(n2, {volume_inner_axis(in, n0, n1),
+                          {plane_01, n1, first_pitch, true, n1, plane_12}},
+                      desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex, false);
+    auto p1 = compile(n1, {{plane_20, plane_12, first_pitch, false, n0, n1}, middle_transposed},
+                      FourStepIO::Complex, false);
+    auto p2 = compile_cyclic_axis(n0, {outer_grouped, volume_outer_axis(out, n1, w2)},
+        outer_contiguous, FourStepIO::Complex, direction, signal && !for_inplace, false,
+        out.row_pitch == w2 && out.slice_pitch == plane_12, true, buffers, {w2, n1, n0},
+        transposes[2], true);
+    return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(p1)},
+                                {plane_12, std::move(p2)}, Slice4ThreeDimMode::PlaneLocalHybrid,
+                                buffers, vol_bytes, desc.batch, slot_budget, chunk, std::move(transposes));
+  };
+
   const auto build_passes = [&](const VolumeLayout &sides, bool inverse, bool for_inplace) {
     const std::string direction = inverse ? "inverse" : "forward";
     const auto &in = sides.input;
     const auto &out = sides.output;
+    const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
+    if (plane_local) {
+      const auto buffers = !desc.real_output && !for_inplace && out_is_compact ? 1 : 2;
+      if (vol_bytes <= slot_budget / buffers) {
+        try {
+          return build_plane_local(sides, direction, for_inplace, buffers);
+        } catch (const std::invalid_argument &e) {
+          std::fprintf(stderr, "[flagfft-v2] plane-local decomposition unavailable: %s\n", e.what());
+        }
+      }
+    }
     if (desc.real_output) {
       if (two_vol <= slot_budget) {
         // Reverse cyclic rotation: (n0,n1,w2) -> (n1,w2,n0) -> (w2,n0,n1) -> (n0,n1,n2) real.
@@ -4561,7 +4658,6 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     }
 
     const FourStepIO inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
-    const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
     if (!for_inplace && out_is_compact) {
       // Forward cyclic rotation using output as Pass 0 destination: only 1 scratch volume needed.
       AxisPitch out_rot_w {plane_01, plane_01, out.batch_pitch, true};
@@ -4650,7 +4746,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         } catch (const std::invalid_argument &) {
         }
       }
-    } else if (primary.mode == Slice4ThreeDimMode::CyclicViaOutput && layout.aliases_safely()) {
+    } else if (primary.uses_output_as_intermediate() && layout.aliases_safely()) {
       try {
         inplace.emplace(build_passes(layout, inverse, true));
       } catch (const std::invalid_argument &) {
