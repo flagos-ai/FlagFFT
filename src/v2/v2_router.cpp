@@ -2063,7 +2063,7 @@ class V2StockhamNode final : public CompiledRawNode {
       }
       const auto chunk = fallback_chunk_limit(2 * length_ * elem_bytes, blocks_per_batch,
                                              std::numeric_limits<int32_t>::max());
-      const auto bytes = static_cast<std::size_t>(chunk * length_ * elem_bytes);
+      const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, chunk) * length_ * elem_bytes);
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes : 0}, [&](const auto &buffers) {
         result = execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
