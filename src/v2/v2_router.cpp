@@ -4427,10 +4427,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       FourStepIO io, const std::string &direction, bool signal_leaf, bool reverse,
       bool compact, bool inplace, int64_t buffers, std::array<int64_t, 3> dims,
       std::optional<CyclicTranspose> &selected) -> Slice4Axis {
-    const auto compile = [&](const AxisEndpoints &endpoints, bool signal_axis) {
-      return compile_slice4_axis(length, endpoints, io, direction, dtype, desc, *storage, init, signal_axis);
-    };
     const auto &strided = reverse ? fused.input : fused.output;
+    const auto chunk = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes)});
+    const auto tune_lines = PlaneSide::checked_product(strided.lines, std::max<int64_t>(1, chunk));
+    const auto compile = [&](const AxisEndpoints &endpoints, bool signal_axis) {
+      return compile_slice4_axis(length, endpoints, io, direction, dtype, desc, *storage, init,
+                                 signal_axis, false, tune_lines);
+    };
     const auto axis_length = io == FourStepIO::Complex ? length : length / 2;
     if (!compact || wave < 16 || smem < 2 * 16 * 16 * elem_bytes ||
         !strided.transposed || strided.row_pitch < (64 * 1024) / elem_bytes ||
@@ -4447,7 +4450,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto spec = json{{"kind", "transpose3d"}, {"length", vol}, {"n0", dims[0]},
                            {"n1", dims[1]}, {"n2", dims[2]}, {"dtype", dtype},
                            {"perm", reverse ? "120" : "201"}, {"tiled_transpose", true},
-                           {"batch_hint", desc.batch}};
+                           {"batch_hint", std::max<int64_t>(1, chunk)}};
     auto fused_axis = compile(fused, signal_leaf);
     try {
       auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
@@ -4465,8 +4468,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                in_len, fused.input.spec()};
       const TuneEndpoint output{out_len, io == FourStepIO::RealInverse ? 1 : 2,
                                 out_len, fused.output.spec()};
-      const auto batch = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes),
-          max_grid_blocks() / blocks, fused_axis.line_limit / lines, plain_axis.line_limit / lines});
+      const auto batch = std::min({chunk, max_grid_blocks() / blocks,
+          fused_axis.line_limit / lines, plain_axis.line_limit / lines});
       if (batch == 0) return fused_axis;
       const auto input_bytes = input.capacity(lines * batch) * (elem_bytes / 2);
       const auto output_bytes = output.capacity(lines * batch) * (elem_bytes / 2);

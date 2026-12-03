@@ -322,7 +322,10 @@ def _validate_stockham_register(caps, spec, cfg):
             or cfg.reuse_fourstep_table or cfg.reverse_fourstep_axis != "none"):
         raise ValueError("unsupported register Stockham factors, twiddles, or exchange")
     threads = caps.warp_size * cfg.num_warps
-    live_tiles = 3 if spec.kind == "prime_leaf" else 2
+    # The radix stages can reuse registers after consuming a butterfly.
+    # Keep the conservative two-tile estimate for analytical selection and
+    # let timing decide whether a narrower single-axis CTA spills.
+    live_tiles = 3 if spec.kind == "prime_leaf" else 1
     if live_tiles * cfg.leaf_pack * axis * spec.complex_bytes > threads * caps.register_file_bytes_per_thread:
         raise ValueError("register Stockham tile exceeds the CTA register budget")
     if cfg.io_layout != "contiguous":
@@ -1945,12 +1948,16 @@ def _stockham_candidates(caps, spec, base, packed_axis):
             wave_radix=0, reorder_output_in_wave=False, real_pair_exchange="smem",
             reuse_fourstep_table=False, reverse_fourstep_axis="none", **fields,
         ))
-    if variants and packed_axis and length >= 16 * caps.warp_size:
+    if variants and length >= 16 * caps.warp_size:
         single = next((cfg for cfg in variants if cfg.leaf_pack == 1), None)
         if single is not None:
+            desired = max(2, math.ceil(length * spec.complex_bytes /
+                                       (caps.warp_size * caps.register_file_bytes_per_thread)))
+            narrow = _clamp_warps(caps, next_power_of_two(desired))
             variants[:0] = [
-                replace(single, twiddle_mode="table"),
-                replace(single, twiddle_mode="table", num_warps=_clamp_warps(caps, 4)),
+                replace(single, stage_radices=factors[0], block_size=length // min(factors[0]),
+                        twiddle_mode="table", num_warps=count)
+                for count in dict.fromkeys((narrow, single.num_warps))
             ]
     if variants and not packed_axis and caps.warp_size >= 64 and length >= 16 * caps.warp_size:
         first = variants[0]
@@ -2103,9 +2110,14 @@ def enumerate_configs(
         if power2 and caps.supports_wave_gather:
             for radix in WAVE_LOCAL_RADICES:
                 lanes = spec.length // radix
-                if lanes != caps.warp_size:
+                if wide_pitch and spec.input_axis and spec.output_axis and caps.warp_size // 4 <= lanes < caps.warp_size:
+                    # Put consecutive transforms into subwaves to coalesce the
+                    # transposed edge without a shared-memory exchange.
+                    wave_tiles = tuple((count * caps.warp_size // lanes, count)
+                                       for count in (8, 4, 2) if count * caps.warp_size // lanes <= 32)
+                elif lanes != caps.warp_size:
                     continue
-                if wide_pitch:
+                elif wide_pitch:
                     wave_tiles = ((32, 8), (16, 4), (16, 8), (8, 4), (8, 8), (4, 4), (2, 2), (1, 1))
                 elif packed_axis:
                     wave_tiles = ((8, 8), (4, 4), (2, 2), (1, 1))
@@ -2113,7 +2125,7 @@ def enumerate_configs(
                     wave_tiles = ((base.leaf_pack, base.leaf_pack),)
                 for pack, count in wave_tiles:
                     if (pack > spec.batch_hint or count not in caps.legal_num_warps() or
-                            2 * spec.length * pack * spec.complex_bytes >
+                            (1 if wide_pitch else 2) * spec.length * pack * spec.complex_bytes >
                             count * caps.warp_size * caps.register_file_bytes_per_thread):
                         continue
                     fields = {"batch_pack": pack} if base.io_layout == "contiguous" else {"inner_pack": pack}
@@ -2249,6 +2261,13 @@ def enumerate_configs(
         cfg.leaf_pack < (8 if spec.output_axis and spec.output_axis.transposed else 4),
         cfg.twiddle_mode == "table" and spec.dtype == "complex64" and caps.supports_fast_trig,
     ))
+    if spec.kind == "leaf_c2c" and wide_pitch:
+        # Keep a high-pack subwave and a full-wave tile before sweeping
+        # either width. Each also represents a different memory traversal.
+        first_subwave = next((cfg for cfg in wave if spec.length // cfg.wave_radix < caps.warp_size), None)
+        if first_subwave is not None:
+            wave.remove(first_subwave)
+            wave.insert(0, first_subwave)
     if stockham:
         if spec.kind == "leaf_c2c" and packed_axis:
             transposed_output = spec.output_axis is not None and spec.output_axis.transposed
@@ -2284,9 +2303,8 @@ def enumerate_configs(
         and cfg.twiddle_mode == "table_recurrence" and cfg.num_warps >= 8
     ][:1]
     pairs = []
-    if spec.kind == "leaf_c2c" and packed_axis:
-        ranked = []
-        for family in (wave, stockham, cooperative, [base, *packing, *engines]):
+    if spec.kind == "leaf_c2c" and packed_axis and spec.dtype == "complex128":
+        def first_pair(family):
             for cfg in family:
                 if not _interleaved_pair_supported(caps, spec, cfg):
                     continue
@@ -2295,15 +2313,20 @@ def enumerate_configs(
                     validate_config(caps, spec, candidate)
                 except ValueError:
                     continue
-                ranked.append(candidate)
-                break
+                return candidate
+            return None
+
         if wide_pitch:
-            pairs = ranked[:4]
+            pairs = [first_pair(wave[:1]), first_pair(wave[1:]), first_pair(stockham),
+                     first_pair(cooperative), first_pair([base, *packing, *engines])]
         elif spec.length <= 2 * caps.warp_size and spec.real_boundary == "none":
-            # Retain the low-warp scalar register alternatives ahead of the
-            # higher-pack shared-memory and occupancy sweeps.
-            registers = [cfg for cfg in stockham if cfg.algorithm == "dit_register"]
-            pairs = [*registers[:2], *ranked[:2]]
+            # Keep both IO forms of the lower-warp Stockham tile as well as
+            # the small register and wave candidates.
+            register = [cfg for cfg in stockham if cfg.algorithm == "dit_register"]
+            stock = [cfg for cfg in stockham if cfg.algorithm == "stockham_reg"]
+            pairs = [*stock[:1], first_pair(stock), *register[:2], first_pair(wave)]
+        else:
+            pairs = [first_pair(stockham), first_pair(cooperative)]
     groups = (wide_fp64, pairs, early, cooperative[:reserved], *zip_longest(
         engines, occupancy, packing, shared, phases, stages, stockham, wave, cooperative[reserved:],
     )) if early or caps.is_simt else (cooperative[:reserved], *zip_longest(

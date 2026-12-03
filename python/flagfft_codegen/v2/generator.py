@@ -329,6 +329,12 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c":
             idx = f"in_base + ({index}) * 2" if not spec.input_axis else self.input_index(f"({index}) * 2")
             second = f"{idx} + 1" if not spec.input_axis else self.input_index(f"({index}) * 2 + 1")
+            if cfg.io_mode == "interleaved_pair" and (not spec.input_axis or not spec.input_axis.transposed):
+                lines.append(
+                    f"    {r}, {i} = tl.split(tl.load(in_ptr + tl.expand_dims({idx}, -1) + "
+                    f"tl.arange(0, 2), mask=tl.expand_dims({mask}, -1), other=0.0))"
+                )
+                return
             if cfg.io_mode == "packed_u64":
                 # The padded real distance is in scalars and is always even in-place.
                 lines.extend(emit_complex_load(
@@ -467,6 +473,12 @@ class _LeafIO:
             if cfg.io_mode != "packed_u64":
                 idx = f"out_base + ({index}) * 2" if not spec.output_axis else self.output_index(f"({index}) * 2")
                 second = f"{idx} + 1" if not spec.output_axis else self.output_index(f"({index}) * 2 + 1")
+                if cfg.io_mode == "interleaved_pair" and (not spec.output_axis or not spec.output_axis.transposed):
+                    lines.append(
+                        f"    tl.store(out_ptr + tl.expand_dims({idx}, -1) + tl.arange(0, 2), "
+                        f"tl.join({r}, {i}), mask=tl.expand_dims({mask}, -1))"
+                    )
+                    return
                 lines.extend([
                     f"    tl.store(out_ptr + {idx}, {r}, mask={mask})",
                     f"    tl.store(out_ptr + {second}, {i}, mask={mask})",
