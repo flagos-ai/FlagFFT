@@ -622,25 +622,34 @@ def test_flat_tensor_wave_gather_matches_fft():
 
 
 @pytest.mark.parametrize("pack", [4, 8])
-def test_wave_dif_coalesces_transposed_complex_store(pack):
+@pytest.mark.parametrize("dtype,io_mode", [("complex128", "scalar"), ("complex64", "packed_u64")])
+def test_wave_dif_coalesces_transposed_complex_store(pack, dtype, io_mode):
     n = 128
-    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True, supports_packed_u64_io=True)
     src_axis = AxisLayout(n, n, n * n)
     dst_axis = AxisLayout(n, n, n * n, transposed=True)
-    spec = TransformSpec("leaf_c2c", n, dtype="complex128", batch_hint=pack,
+    spec = TransformSpec("leaf_c2c", n, dtype=dtype, batch_hint=pack,
                          input_axis=src_axis, output_axis=dst_axis)
     cfg = select_config(caps, spec, overrides={
         "algorithm": "wave_dif", "exchange": "wave_gather", "batch_pack": pack,
         "num_warps": pack, "wave_radix": 2, "reorder_output_in_wave": True,
-        "twiddle_mode": "table",
+        "twiddle_mode": "table", "io_mode": io_mode,
     })
     kernel = generate_kernel(spec, cfg, caps)
-    assert "tl.trans(tl.reshape(" in kernel.source
-    rows = np.asarray(_random_complex_batch(pack, n))
-    src = _SimPointer(rows.ravel().view(np.float64).tolist(), "f64")
-    dst = _SimPointer([0.0] * (2 * n * n), "f64")
-    roots = _SimPointer(_build_roots_flat(n, "forward"), "f64")
+    if io_mode == "packed_u64":
+        assert kernel.source.count("tl.trans(z)") == 1
+        assert "tl.trans(tl.reshape(" not in kernel.source
+    else:
+        assert kernel.source.count("tl.trans(tl.reshape(") == 2
+    complex_type, real_type, scalar_type, atol = (
+        (np.complex64, np.float32, "f32", 4e-6) if dtype == "complex64"
+        else (np.complex128, np.float64, "f64", 1e-12)
+    )
+    rows = np.asarray(_random_complex_batch(pack, n), dtype=complex_type)
+    src = _SimPointer(rows.ravel().view(real_type).tolist(), scalar_type)
+    dst = _SimPointer([0.0] * (2 * n * n), scalar_type)
+    roots = _SimPointer(_build_roots_flat(n, "forward"), scalar_type)
     _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), src, dst, roots, pack, 0, 0)
-    out = np.asarray(dst.buf).view(np.complex128).reshape(n, n)
-    np.testing.assert_allclose(out[:, :pack], np.fft.fft(rows).T, atol=1e-12)
+    out = np.asarray(dst.buf, dtype=real_type).view(complex_type).reshape(n, n)
+    np.testing.assert_allclose(out[:, :pack], np.fft.fft(rows).T, atol=atol)
     assert np.all(out[:, pack:] == 0)

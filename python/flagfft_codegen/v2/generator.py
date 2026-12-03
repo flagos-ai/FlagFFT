@@ -733,7 +733,9 @@ def _emit_wave_dif_leaf(
             ))):
         for component in ("r", "i"):
             bank = _join_register_bank([f"{component}{q}" for q in range(radix)])
-            lines.append(f"    {component} = tl.reshape({bank}, ({pack}, {n}))")
+            matrix = f"tl.reshape({bank}, ({pack}, {n}))"
+            values = matrix if cfg.io_mode == "packed_u64" else f"tl.trans({matrix})"
+            lines.append(f"    {component} = {values}")
         if cfg.io_mode == "packed_u64":
             lines.extend([
                 "    _lo = tl.cast(tl.cast(r, tl.uint32, bitcast=True), tl.uint64)",
@@ -741,8 +743,6 @@ def _emit_wave_dif_leaf(
                 "    z = _lo | (_hi << 32)",
                 "    z = tl.trans(z)",
             ])
-        else:
-            lines.extend(["    r = tl.trans(r)", "    i = tl.trans(i)"])
         lines.extend([
             f"    idx = tl.arange(0, {n})[:, None]",
             f"    out_base = tl.max_contiguous(tl.multiple_of(tl.trans(out_base), (1, {pack})), (1, {pack}))",
