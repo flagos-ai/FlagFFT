@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdlib>
 #include <functional>
+#include <span>
 
 #include <string>
 
@@ -150,6 +151,8 @@ struct JitKernel {
               int64_t grid_x,
               int64_t grid_y,
               int64_t grid_z);
+  void launch_args(adaptor::StreamHandle stream, std::span<const JitKernelArg> args,
+                   int64_t grid_x, int64_t grid_y, int64_t grid_z);
 
   std::string kernel_name;
   std::string module_path;

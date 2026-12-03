@@ -142,22 +142,28 @@ class ConstantTableCache {
 
     std::unique_lock lock(slot->mutex);
     if (slot->buffers.empty() || slot->buffers.back().size() < bytes) {
-      std::lock_guard budget_lock(mutex_);
       // An enqueue using the previous pointer might still be in flight.
       // Retain it until context drain and include it in the same byte cap.
-      if (scratch_bytes_ <= cap - bytes) {
-        try {
-          slot->buffers.emplace_back(bytes);
-          scratch_bytes_ += bytes;
-          contexts_.at(context).scratch_bytes += bytes;
-        } catch (const std::exception &) {
-          // The ordered fallback can still run when arena allocation fails.
+      {
+        std::lock_guard budget_lock(mutex_);
+        auto &storage = contexts_.at(context);
+        if (scratch_bytes_ > cap - bytes) {
+          if (slot->buffers.empty() && slot.use_count() == 2) storage.scratch.erase(stream_id);
+          return {};
         }
+        scratch_bytes_ += bytes;
+        storage.scratch_bytes += bytes;
       }
-      if (slot->buffers.empty() && slot.use_count() == 2) {
-        contexts_.at(context).scratch.erase(stream_id);
+      try {
+        slot->buffers.emplace_back(bytes);
+      } catch (const std::exception &) {
+        std::lock_guard budget_lock(mutex_);
+        auto &storage = contexts_.at(context);
+        scratch_bytes_ -= bytes;
+        storage.scratch_bytes -= bytes;
+        if (slot->buffers.empty() && slot.use_count() == 2) storage.scratch.erase(stream_id);
+        return {};
       }
-      if (slot->buffers.empty() || slot->buffers.back().size() < bytes) return {};
     }
     return {std::move(slot), std::move(lock)};
   }

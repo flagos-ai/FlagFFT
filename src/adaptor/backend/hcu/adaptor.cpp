@@ -105,6 +105,12 @@ bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
   return true;
 }
 
+bool can_reuse_stream_scratch(StreamHandle stream) noexcept {
+  hipStreamCaptureStatus status;
+  return hipStreamIsCapturing(as_stream(stream), &status) == hipSuccess &&
+         status == hipStreamCaptureStatusNone;
+}
+
 bool has_native_ordered_memory_pool() noexcept { return true; }
 
 bool supports_ordered_memory() {

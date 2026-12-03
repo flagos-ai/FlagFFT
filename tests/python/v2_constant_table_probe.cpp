@@ -80,7 +80,7 @@ int main() {
          (Digest{0x248d6a61, 0xd20638b8, 0xe5c02693, 0x0c3e6039,
                  0xa33ce459, 0x64ff2167, 0xf6ecedd4, 0x19db06c1}));
   assert(flagfftDrainConstantTables() == FLAGFFT_SUCCESS);
-  std::atexit([] { assert(allocations == 0 && synchronizations == 5); });
+  std::atexit([] { assert(allocations == 0 && synchronizations == 7); });
 
   setenv("FLAGFFT_V2_CONSTANT_CACHE_BYTES", "5", 1);
   setenv("FLAGFFT_V2_CONSTANT_MAX_ENTRY_BYTES", "4", 1);
@@ -114,6 +114,25 @@ int main() {
   current = {1};
   assert(flagfftDrainConstantTables() == FLAGFFT_SUCCESS);
   assert(allocations == 0 && synchronizations == 4);
+
+  setenv("FLAGFFT_V2_SCRATCH_ARENA_BYTES", "1024", 1);
+  DevicePtr original = 0;
+  {
+    auto lease = acquire_scratch(7, 256);
+    assert(lease && flagfftDrainConstantTables() == FLAGFFT_INVALID_VALUE);
+    original = lease.data();
+  }
+  assert(acquire_scratch(7, 128).data() == original && allocations == 1);
+  assert(acquire_scratch(7, 512).data() != original && allocations == 2);
+  assert(acquire_scratch(8, 256).data() != original && allocations == 3);
+  assert(!acquire_scratch(9, 256) && allocations == 3);
+  current = {1, 1};
+  assert(!acquire_scratch(7, 256));
+  current = {1};
+  assert(flagfftDrainConstantTables() == FLAGFFT_SUCCESS && allocations == 0);
+  current = {1, 1};
+  assert(acquire_scratch(7, 256) && allocations == 1);
+  current = {1};
   auto a = upload_constant_table("abcd", 4, &init);
   auto b = upload_constant_table("z", 1, &init);
   assert(a.get() && b.get() && b.get() != a.get());

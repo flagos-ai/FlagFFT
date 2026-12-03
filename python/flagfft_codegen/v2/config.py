@@ -310,7 +310,7 @@ def stockham_factor_orders(caps: HardwareCapabilities, spec: TransformSpec) -> t
 def _validate_stockham_register(caps, spec, cfg):
     axis = spec.prime_axis if spec.kind == "prime_leaf" else spec.length
     if (not caps.is_simt or cfg.exchange != "register_permute"
-            or cfg.twiddle_mode not in ("table", "recurrence", "compute", "fast_trig")
+            or cfg.twiddle_mode not in ("table", "table_recurrence", "recurrence", "compute", "fast_trig")
             or not cfg.stage_radices
             or any(radix not in (2, 4, 8, 16) or radix * spec.complex_bytes >
                    cooperative_register_budget(caps, spec) for radix in cfg.stage_radices)
@@ -449,6 +449,7 @@ class TransformSpec:
     input_axis: AxisLayout | None = None
     output_axis: AxisLayout | None = None
     completion_signal: bool = False
+    tiled_transpose: bool = False
 
     def __post_init__(self) -> None:
         if self.direction not in ("forward", "inverse"):
@@ -471,6 +472,10 @@ class TransformSpec:
             raise ValueError("the cooperative register budget must be nonnegative")
         if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
             raise ValueError(f"invalid 3D permutation: {self.perm!r}")
+        if self.tiled_transpose and (self.kind != "transpose3d" or self.perm not in ("201", "120")
+                                     or min(self.tensor_shape) <= 0
+                                     or math.prod(self.tensor_shape) != self.length):
+            raise ValueError("tiled transpose requires a cyclic 3D permutation and matching dimensions")
 
     @property
     def tensor_shape(self) -> tuple[int, ...]:
@@ -698,6 +703,9 @@ def validate_config(
         raise ValueError(f"tile_size must be a positive power of two, got {cfg.tile_size}")
     if cfg.num_stages < 1:
         raise ValueError(f"num_stages must be positive, got {cfg.num_stages}")
+    if spec.tiled_transpose and (not caps.is_simt or cfg.tile_size not in (16, 32)
+                                 or 2 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
+        raise ValueError("cyclic transpose tile exceeds the shared-memory budget")
     if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved"):
         raise ValueError(f"invalid IO mode: {cfg.io_mode}")
     if cfg.io_mode == "vector_interleaved" and (
@@ -756,10 +764,11 @@ def validate_config(
         if cfg.twiddle_mode not in ("fast_trig", "table"):
             raise ValueError("packed FourStep boundaries require fast_trig or table phases")
 
-    if cfg.twiddle_mode == "table_recurrence" and (
-        spec.kind != "leaf_c2c" or cfg.algorithm not in ("coop_smem", "dif_register", *VECTOR_LEAVES)
+    if cfg.twiddle_mode == "table_recurrence" and not (
+        (spec.kind == "leaf_c2c" and cfg.algorithm in ("coop_smem", "dif_register", *VECTOR_LEAVES))
+        or (spec.kind in ("leaf_c2c", "prime_leaf") and cfg.algorithm == "stockham_reg")
     ):
-        raise ValueError("table_recurrence twiddles require a cooperative or DIF leaf")
+        raise ValueError("table_recurrence twiddles require a supported FFT leaf")
     if cfg.real_pair_exchange not in ("smem", "wave"):
         raise ValueError(f"invalid real pair exchange: {cfg.real_pair_exchange}")
     if cfg.real_pair_exchange == "wave" and (
@@ -974,7 +983,7 @@ def _validate_prime_config(
     else:
         phase_modes = ("table", "compute") if direct and spec.dtype == "complex64" else ("table",)
     if cfg.algorithm == "stockham_reg":
-        phase_modes = ("table", "recurrence")
+        phase_modes = ("table", "table_recurrence", "recurrence")
     if (cfg.algorithm, cfg.exchange) not in choices or cfg.twiddle_mode not in phase_modes:
         raise ValueError("invalid Prime FFT engine or phase representation")
     if cfg.reverse_fourstep_axis != "none" or cfg.reorder_output_in_wave or cfg.wave_radix:
@@ -1569,7 +1578,12 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if spec.kind == "fused_tensor":
+    if spec.tiled_transpose:
+        tile = 32 if 2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
+        cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
+                      io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
+                      else "scalar", num_warps=_clamp_warps(caps, 4))
+    elif spec.kind == "fused_tensor":
         if caps.is_simt:
             cfg = next(_simt_tensor_configs(caps, spec), None)
             if cfg is None:
@@ -1843,6 +1857,11 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
     return base
 
 
+def _wide_pitched_axis(caps, spec):
+    return any(axis and axis.transposed and axis.row_pitch > caps.warp_size ** 2
+               and axis.lines >= 4 * caps.warp_size for axis in (spec.input_axis, spec.output_axis))
+
+
 def _stockham_candidates(caps, spec, base, packed_axis):
     if not caps.is_simt:
         return []
@@ -1852,6 +1871,8 @@ def _stockham_candidates(caps, spec, base, packed_axis):
     length = spec.prime_axis if spec.kind == "prime_leaf" else spec.length
     if spec.io_layout != "contiguous":
         packs = (4, 8, 16, 2, 1)
+    elif _wide_pitched_axis(caps, spec):
+        packs = (32, 16, 8, 4, 2, 1)
     elif packed_axis:
         packs = (4, 8, 2, 1)
     else:
@@ -1890,6 +1911,21 @@ def _stockham_candidates(caps, spec, base, packed_axis):
             wave_radix=0, reorder_output_in_wave=False, real_pair_exchange="smem",
             reuse_fourstep_table=False, reverse_fourstep_axis="none", **fields,
         ))
+    if variants and not packed_axis and caps.warp_size >= 64 and length >= 16 * caps.warp_size:
+        first = variants[0]
+        measured_orders = [cfg for cfg in variants
+                           if cfg.leaf_pack == 1 and cfg.io_mode == first.io_mode]
+        extra = [
+            replace(first, twiddle_mode="table_recurrence"),
+            replace(first, twiddle_mode="table_recurrence", num_warps=2 * first.num_warps),
+            replace(first, twiddle_mode="recurrence", num_warps=2 * first.num_warps),
+            *[replace(cfg, twiddle_mode="table_recurrence") for cfg in measured_orders
+              if cfg.stage_radices != first.stage_radices][:1],
+        ]
+        if spec.kind == "leaf_c2c" and spec.batch_hint >= caps.multiprocessor_count // 2:
+            extra.append(replace(first, twiddle_mode="table_recurrence", batch_pack=2,
+                                 block_size=2 * first.block_size, num_warps=2 * first.num_warps))
+        variants = [first, *extra, *variants[1:]]
     return variants
 
 
@@ -1914,7 +1950,9 @@ def enumerate_configs(
             families.setdefault((cfg.block_size, cfg.tile_size, cfg.exchange), []).append(cfg)
         families = dict(sorted(families.items(), key=lambda item: abs(item[0][0] - base.block_size)))
         flat = tuple(_flat_tensor_configs(caps, spec))
-        groups = (flat[:2], *zip_longest(*families.values()))
+        whole = tuple(cfg for cfg in _simt_tensor_configs(caps, spec)
+                      if cfg.block_size == spec.length and cfg != base)
+        groups = (whole[:1] if spec.n0 > 1 else (), flat[:2], *zip_longest(*families.values()))
         for group in groups:
             for cfg in group:
                 if cfg is not None and cfg not in candidates:
@@ -1943,12 +1981,15 @@ def enumerate_configs(
     if spec.kind == "leaf_c2c":
         strided = any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis))
         packed_axis = base.io_layout != "contiguous" or strided
+        wide_pitch = _wide_pitched_axis(caps, spec)
         stockham = _stockham_candidates(caps, spec, base, packed_axis)
         packs = (4, 8, 2, 1) if caps.is_simt and packed_axis else (
             max(1, base.leaf_pack // 2), base.leaf_pack * 2, 1, 2, 4, 8
         )
         if base.io_mode == "vector_interleaved":
             packs = (4, 8, 16, 2, 1) if packed_axis else (1, 4, 8, 2)
+        elif caps.is_simt and wide_pitch:
+            packs = (32, 16, 8, 4, 2, 1)
         for pack in dict.fromkeys(packs):
             if pack > (next_power_of_two(spec.batch_hint) if base.io_mode == "vector_interleaved"
                        else max(1, spec.batch_hint)):
@@ -2026,8 +2067,9 @@ def enumerate_configs(
                         continue
                     fields = {"batch_pack": pack} if base.io_layout == "contiguous" else {"inner_pack": pack}
                     work = pack * next_power_of_two(spec.length // min(factors))
-                    min_warps = min(4, max(1, pack // 2))
-                    wanted = min(256, max(min_warps * caps.warp_size, work))
+                    min_warps = min(8 if wide_pitch else 4, max(1, pack // 2))
+                    wanted = min(max(256, min_warps * caps.warp_size),
+                                 max(min_warps * caps.warp_size, work))
                     target = _clamp_warps(caps, math.ceil(wanted / caps.warp_size))
                     variant = replace(
                         common, algorithm="coop_smem", exchange="tle_smem", twiddle_mode="table_recurrence",
@@ -2062,6 +2104,16 @@ def enumerate_configs(
             phases.extend(replace(base, fourstep_twiddle=phase, reuse_fourstep_table=False)
                           for phase in ("table", "compute", "recurrence")
                           if phase != base.fourstep_twiddle)
+        if (caps.warp_size >= 64 and strided and not wide_pitch and spec.dtype == "complex128"
+                and is_power_of_two(spec.length) and spec.length <= 2 * caps.warp_size
+                and spec.real_boundary == "none"):
+            stockham[:0] = [
+                replace(common, algorithm="dit_register", exchange="register_permute",
+                        twiddle_mode="table", block_size=spec.length, batch_pack=pack, num_warps=warps)
+                for pack, warps in ((2, 1), (4, 2), (4, 1))
+                if spec.batch_hint >= pack and 2 * pack * spec.length * spec.complex_bytes
+                   <= warps * caps.warp_size * caps.register_file_bytes_per_thread
+            ]
     elif spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES:
         if spec.kind == "prime_leaf":
             stockham = _stockham_candidates(caps, spec, base, False)
@@ -2112,12 +2164,20 @@ def enumerate_configs(
     wave.sort(key=lambda cfg: (cfg.leaf_pack not in (4, 8), cfg.twiddle_mode == "table" and cfg.leaf_pack == 8))
     if stockham:
         if spec.kind == "leaf_c2c" and packed_axis:
-            early = [cfg for group in zip_longest(stockham[:4], wave[:3], cooperative[:2])
+            early = [cfg for group in zip_longest(stockham[:4], cooperative[:3], wave[:3])
                      for cfg in group if cfg is not None]
         elif spec.kind == "prime_leaf" and caps.warp_size < 64:
             early = stockham[:1]
         elif spec.batch_hint <= 1:
             early = stockham[:3]
+        elif caps.warp_size >= 64 and spec.length >= 16 * caps.warp_size:
+            first = stockham[0]
+            preferred = [cfg for cfg in stockham if cfg.twiddle_mode == "table_recurrence"]
+            alternate = [cfg for cfg in preferred if cfg.stage_radices != first.stage_radices]
+            table = [cfg for cfg in stockham if cfg.twiddle_mode == "table"]
+            scalar = [cfg for cfg in table if cfg.io_mode != first.io_mode]
+            early = [*preferred[:1], *cooperative[:1], first, *table[:1],
+                     *alternate[:1], *scalar[:1], *preferred[1:2], *cooperative[1:2]]
         else:
             # Keep both factor orders and distinct phase/IO forms on the grid.
             early = [stockham[0], *[cfg for cfg in stockham if cfg.leaf_pack == 1][1:4]]

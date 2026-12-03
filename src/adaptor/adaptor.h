@@ -44,6 +44,8 @@ bool run_context_exit_cleanup(void (*cleanup)(void *) noexcept, void *state) noe
 
 bool has_native_stream_id() noexcept;
 bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept;
+// Captured kernels may be replayed on a different stream.
+bool can_reuse_stream_scratch(StreamHandle stream) noexcept;
 
 class Memory {
  public:

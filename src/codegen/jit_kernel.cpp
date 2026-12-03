@@ -94,6 +94,7 @@ void JitKernel::compile() {
 #if defined(BACKEND_NPU)
   function->compile(signature,npu_compile_options(*this),
                     triton_jit::DefaultBackend::get_device_index());
+  direct_launch = function->prepare_direct_launch(signature, npu_compile_options(*this));
 #else
   function->compile(signature,
                     static_cast<unsigned int>(num_warps),
@@ -115,6 +116,11 @@ void JitKernel::launch(adaptor::StreamHandle stream,
                        int64_t grid_x,
                        int64_t grid_y,
                        int64_t grid_z) {
+  launch_args(stream, kernel_args, grid_x, grid_y, grid_z);
+}
+
+void JitKernel::launch_args(adaptor::StreamHandle stream, std::span<const JitKernelArg> kernel_args,
+                            int64_t grid_x, int64_t grid_y, int64_t grid_z) {
   compile();
 #if !defined(BACKEND_NPU)
   adaptor::DevicePtr global_scratch = 0;
@@ -150,16 +156,8 @@ void JitKernel::launch(adaptor::StreamHandle stream,
   args[index++] = &global_scratch;
   args[index++] = &profile_scratch;
 #endif
-#if !defined(BACKEND_MACA)
+#if !defined(BACKEND_MACA) && !defined(BACKEND_NPU)
   auto *function = static_cast<triton_jit::TritonJITFunction *>(jit_function);
-#endif
-#if defined(BACKEND_NPU)
-  {
-    std::lock_guard<std::mutex> lock(mutex);
-    if (direct_launch == nullptr) {
-      direct_launch = function->prepare_direct_launch(signature,npu_compile_options(*this));
-    }
-  }
 #endif
   // Diagnostic timings synchronise each launch and must not be used as
   // end-to-end benchmark results. Disabled unless explicitly requested.

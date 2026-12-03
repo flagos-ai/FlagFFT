@@ -1862,7 +1862,8 @@ def _emit_stockham_register_stages(
         if span > 1:
             for digit in range(1, radix):
                 wr, wi = f"wr{digit}", f"wi{digit}"
-                if cfg.twiddle_mode == "table":
+                from_table = cfg.twiddle_mode == "table" or (cfg.twiddle_mode == "table_recurrence" and digit == 1)
+                if from_table:
                     stride = n // (radix * span)
                     lines.extend(emit_complex_load(
                         "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
@@ -1871,7 +1872,7 @@ def _emit_stockham_register_stages(
                     ))
                     if conjugate_roots:
                         lines.append(f"    {wi} = -{wi}")
-                elif cfg.twiddle_mode == "recurrence" and digit > 1:
+                elif cfg.twiddle_mode in ("recurrence", "table_recurrence") and digit > 1:
                     a, b = digit // 2, digit - digit // 2
                     lines.append(f"    {wr}, {wi} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
                 else:
@@ -1928,7 +1929,7 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     factors = cfg.stage_radices
     tag = "x".join(map(str, factors))
     name = f"v2_stockham_reg_{spec.direction}_n{n}_f{tag}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
-    params = _leaf_parameters(spec, cfg, cfg.twiddle_mode == "table" and len(factors) > 1)
+    params = _leaf_parameters(spec, cfg, cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1)
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     io = _LeafIO(spec, cfg, lines)
     bound = "nbatch"
@@ -2436,6 +2437,9 @@ def _emit_transpose3d(
     """Universal 3D axis permutation kernel for arbitrary (n0, n1, n2) and perm."""
     n0, n1, n2 = spec.n0, spec.n1, spec.n2
     perm = spec.perm
+    if spec.tiled_transpose:
+        rows, cols = (n0 * n1, n2) if perm == "201" else (n0, n1 * n2)
+        return _emit_cyclic_transpose(spec, cfg, rows, cols)
     p0, p1, p2 = int(perm[0]), int(perm[1]), int(perm[2])
     dims = (n0, n1, n2)
     out_dims = (dims[p0], dims[p1], dims[p2])
@@ -2486,6 +2490,34 @@ def _emit_transpose3d(
             tmp_prefix="_out",
         )
     )
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_cyclic_transpose(spec, cfg, rows, cols):
+    tile = cfg.tile_size
+    tiles_per_row = (cols + tile - 1) // tile
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_transpose3d_{spec.perm}_{rows}x{cols}_tile{tile}_{cfg.io_mode}_{spec.dtype_suffix}"
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        "    block = tl.program_id(0).to(tl.int64)",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    row = (block // {tiles_per_row}) * {tile} + tl.arange(0, {tile})",
+        f"    col = (block % {tiles_per_row}) * {tile} + tl.arange(0, {tile})",
+        f"    src = batch * in_dist + row[:, None] * {cols} + col[None, :]",
+        f"    dst = batch * out_dist + col[:, None] * {rows} + row[None, :]",
+        f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (col[None, :] < {cols})",
+        "    dst_mask = tl.trans(src_mask)",
+    ]
+    lines.extend(emit_complex_load(
+        "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", idx_expr="src",
+        mask_expr="src_mask", r_var="xr", i_var="xi", pair_var="_in_pair",
+    ))
+    lines.extend(emit_complex_store(
+        "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr", idx_expr="dst",
+        mask_expr="dst_mask", r_expr="tl.trans(xr)", i_expr="tl.trans(xi)", tmp_prefix="_out",
+    ))
     return name, "\n".join(lines) + "\n", params, ()
 
 
