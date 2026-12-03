@@ -284,6 +284,7 @@ struct V2CompiledKernel {
   int64_t fourstep_twiddle_stride = 0;
   int64_t fourstep_twiddle_crt_step = 0;
   std::string config_summary;
+  std::string source_digest;
 
   std::string describe() const {
     return "kernel=" + kernel->kernel_name + ", " + config_summary;
@@ -441,6 +442,7 @@ V2CompiledKernel load_v2_kernel(const json &meta) {
   if (result.outer_pack > 1) summary << ",outer_pack=" << result.outer_pack;
   if (meta.value("autotune_cache_hit", false)) summary << ",autotune=cache_hit";
   result.config_summary = summary.str();
+  result.source_digest = meta.at("source_digest").get<std::string>();
   return result;
 }
 
@@ -964,6 +966,30 @@ void launch_leaf(const V2CompiledKernel &compiled,
                                ceil_div(outer_count, compiled.outer_pack), 1);
 }
 
+struct CyclicTranspose {
+  V2CompiledKernel compiled;
+  int64_t blocks;
+  int64_t in_dist;
+  int64_t out_dist;
+
+  void launch(adaptor::StreamHandle stream, adaptor::DevicePtr src, adaptor::DevicePtr dst,
+              int64_t batch) const {
+    compiled.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
+        JitKernelArg::i32(static_cast<int32_t>(batch)), JitKernelArg::i64(in_dist),
+        JitKernelArg::i64(out_dist)}, blocks, batch, 1);
+  }
+};
+
+int64_t cyclic_transpose_blocks(const json &spec, int64_t tile) {
+  const auto n0 = spec.at("n0").get<int64_t>();
+  const auto n1 = spec.at("n1").get<int64_t>();
+  const auto n2 = spec.at("n2").get<int64_t>();
+  const bool reverse = spec.at("perm") == "120";
+  const auto rows = reverse ? n0 : n0 * n1;
+  const auto cols = reverse ? n1 * n2 : n2;
+  return PlaneSide::checked_product(ceil_div(rows, tile), ceil_div(cols, tile));
+}
+
 struct TuneEndpoint {
   int64_t length;
   int64_t scalar_count;
@@ -1052,6 +1078,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   const auto layout = spec.value("io_layout", std::string("contiguous"));
   const auto boundary = spec.value("real_boundary", std::string("none"));
   const auto prime_io = spec.value("prime_io", std::string("complex"));
+  const bool cyclic_transpose = spec.value("tiled_transpose", false);
   const bool fourstep = layout != "contiguous";
   const bool row = layout.ends_with("_row");
   const bool folded = spec.value("fold_hermitian_rows", false);
@@ -1090,6 +1117,9 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   const auto out = endpoint("output_axis", out_length, real_output);
   const auto target = std::max<int64_t>(1, spec.value("batch_hint", int64_t{1}));
   auto batch = std::min(target, max_grid_blocks());
+  if (cyclic_transpose) {
+    batch = std::min({batch, kV2MaxGridYZ, max_grid_blocks() / cyclic_transpose_blocks(spec, 16)});
+  }
   if (fourstep) {
     batch = std::clamp(target / axis_lines, int64_t{1},
                        std::max<int64_t>(1, std::min(kV2MaxGridYZ, max_grid_blocks() / axis_lines)));
@@ -1102,7 +1132,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     return std::max(in.capacity(lines), out.capacity(lines)) >
            limit / static_cast<int64_t>(sizeof(Scalar));
   };
-  auto limit = std::min(kPreferredBufferBytes, hard_limit);
+  auto limit = cyclic_transpose ? hard_limit : std::min(kPreferredBufferBytes, hard_limit);
   if (exceeds_memory(1, limit) && (!in.pitch.is_null() || !out.pitch.is_null())) {
     // Reducing the number of sampled lines cannot shrink the stride within
     // one line. Keep the real pitch and time as much of one volume as fits.
@@ -1179,9 +1209,15 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
             n1, n2, compiled.fourstep_twiddle_group_size, compiled.fourstep_twiddle_stride,
             compiled.fourstep_twiddle_crt_step, direction, tables.ordered_stream())).get();
       }
+      const auto rotation = cyclic_transpose
+          ? std::optional(CyclicTranspose{compiled, cyclic_transpose_blocks(spec, compiled.tile_size),
+                                          in.distance, out.distance})
+          : std::nullopt;
       const auto launch = [&] {
         const auto stream = bench_stream->get();
-        if (prime_launch) {
+        if (rotation) {
+          rotation->launch(stream, in_buf->get(), out_buf->get(), batch);
+        } else if (prime_launch) {
           prime_launch(compiled, *bench_stream, in_buf->get(), out_buf->get(), batch, in.distance, out.distance);
         } else {
           launch_leaf(compiled, roots, stream, in_buf->get(), out_buf->get(),
@@ -1221,7 +1257,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
       if (idx == 0) reference = actual;
 
       status = "launch_error";
-      constexpr int repeats = 32;
+      const int repeats = cyclic_transpose ? 5 : 32;
       std::array<double, 3> samples {};
       adaptor::EventTimer timer;
       for (auto &sample : samples) {
@@ -3422,6 +3458,7 @@ struct Slice4Axis {
   int64_t launches;
   std::string description;
   int64_t completion_blocks = 0;
+  std::string source_digest {};
 };
 
 Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
@@ -3461,11 +3498,13 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
     const auto name = "Leaf(n=" + std::to_string(length) + ", " + kernel.describe() + ")";
     const auto blocks = signal && kernel.kernel->num_warps == 1 && lines <= limit
         ? ceil_div(lines, kernel.kernel->batch_per_block) : 0;
+    auto source_digest = kernel.source_digest + ":" + std::to_string(kernel.kernel->num_warps) +
+                         ":" + std::to_string(kernel.kernel->num_stages);
     return {[kernel = std::move(kernel), roots, signal](auto stream, auto src, auto, auto dst,
                                                        auto count, auto completion) {
               launch_leaf(kernel, *roots, stream, src, dst, count, 0, 0, 1, 0,
                           signal ? std::optional{completion} : std::nullopt);
-            }, limit, 0, 1, name, blocks};
+            }, limit, 0, 1, name, blocks, std::move(source_digest)};
   }
   const auto split = fused_fourstep_split(length, elem_bytes, lines);
   if (split.row != 0) {
@@ -3893,19 +3932,83 @@ enum class Slice4ThreeDimMode {
   StridedMidInPlace,
 };
 
-struct CyclicTranspose {
-  V2CompiledKernel compiled;
-  int64_t blocks;
-  int64_t in_dist;
-  int64_t out_dist;
-
-  void launch(adaptor::StreamHandle stream, adaptor::DevicePtr src, adaptor::DevicePtr dst,
-              int64_t batch) const {
-    compiled.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
-        JitKernelArg::i32(static_cast<int32_t>(batch)), JitKernelArg::i64(in_dist),
-        JitKernelArg::i64(out_dist)}, blocks, batch, 1);
+// The two paths use the same input/output pitches. Time the tiled path
+// with the actual in-place leaf IO on the axes that reuse the volume buffer.
+bool prefer_measured_rotation(const std::string &key, const Slice4Axis &fused,
+                              const Slice4Axis &contiguous, const CyclicTranspose &rotation,
+                              int64_t lines, int64_t batch, int64_t input_bytes,
+                              int64_t output_bytes, int64_t intermediate_bytes,
+                              bool reverse, bool inplace, adaptor::Stream &stream) {
+  const auto mode = autotune_mode_v2();
+  const auto cache = default_cache_dir() / "v2_autotune" / ("axis_" + fnv_hash_hex(key) + ".json");
+  FileLock lock(default_cache_dir() / ".locks" / (cache.stem().string() + ".lock"));
+  if (std::ifstream file(cache); file) {
+    const auto saved = json::parse(file, nullptr, false);
+    if (saved.is_object() && saved.contains("key") && saved["key"] == key &&
+        saved.contains("tiled") && saved["tiled"].is_boolean()) {
+      return saved["tiled"].get<bool>();
+    }
   }
-};
+  if (mode != "online" || batch < 1) return false;
+
+  TuneMemory buffers(stream);
+  auto &input = buffers.allocate(input_bytes);
+  auto &output = buffers.allocate(output_bytes);
+  auto &middle = buffers.allocate(intermediate_bytes);
+  // Preserve finite values in the repeated in-place passes.
+  const std::vector<char> zero(static_cast<std::size_t>(std::max(input_bytes, intermediate_bytes)), 0);
+  input.copy_from_host(zero.data(), input_bytes);
+  middle.copy_from_host(zero.data(), intermediate_bytes);
+  const auto launch_fused = [&] {
+    fused.launch(stream.get(), input.get(), 0, output.get(), lines * batch, 0);
+  };
+  const auto launch_tiled = [&] {
+    if (reverse) {
+      rotation.launch(stream.get(), input.get(), middle.get(), batch);
+      contiguous.launch(stream.get(), middle.get(), 0, inplace ? middle.get() : output.get(), lines * batch, 0);
+    } else {
+      contiguous.launch(stream.get(), inplace ? middle.get() : input.get(), 0, middle.get(), lines * batch, 0);
+      rotation.launch(stream.get(), middle.get(), output.get(), batch);
+    }
+  };
+  launch_fused();
+  launch_tiled();
+  stream.sync();
+  std::array<double, 3> fused_samples {}, tiled_samples {};
+  adaptor::EventTimer timer;
+  const auto time = [&](const auto &launch) {
+    constexpr int repeats = 5;
+    timer.start(stream.get());
+    for (int repeat = 0; repeat < repeats; ++repeat) launch();
+    timer.stop(stream.get());
+    stream.sync();
+    return timer.elapsed_ms() / repeats;
+  };
+  for (std::size_t i = 0; i < fused_samples.size(); ++i) {
+    if (i % 2 == 0) {
+      fused_samples[i] = time(launch_fused);
+      tiled_samples[i] = time(launch_tiled);
+    } else {
+      tiled_samples[i] = time(launch_tiled);
+      fused_samples[i] = time(launch_fused);
+    }
+  }
+  std::sort(fused_samples.begin(), fused_samples.end());
+  std::sort(tiled_samples.begin(), tiled_samples.end());
+  const auto fused_ms = fused_samples[1], tiled_ms = tiled_samples[1];
+  if (!std::isfinite(fused_ms) || !std::isfinite(tiled_ms) || fused_ms <= 0 || tiled_ms <= 0) return false;
+  const bool tiled = tiled_ms < fused_ms;
+  std::filesystem::create_directories(cache.parent_path());
+  const auto temp = cache.string() + ".tmp";
+  {
+    std::ofstream file(temp);
+    file << json{{"key", key}, {"fused_ms", fused_ms}, {"tiled_ms", tiled_ms}, {"tiled", tiled}} << '\n';
+    file.close();
+    if (!file) throw std::runtime_error("unable to save cyclic axis timings");
+  }
+  std::filesystem::rename(temp, cache);
+  return tiled;
+}
 
 struct Slice4ThreeDimPasses {
   using Pass = std::pair<int64_t, Slice4Axis>;
@@ -4234,28 +4337,74 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
 
   const auto wave = caps.value("warp_size", int64_t{1});
   const auto smem = caps.value("max_dynamic_shared_memory", int64_t{0});
-  const auto resident_threads = std::min(4 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-  const auto resident_registers = resident_threads * caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto threads = caps.value("max_threads_per_block", int64_t{1024});
+  const auto registers = threads * caps.value("register_file_bytes_per_thread", int64_t{128});
   const auto elem_bytes = complex_bytes_for(dtype);
-  const auto prefer_tiled = [&](int64_t length, const AxisPitch &strided) {
-    // At wide strides a short store per lane wastes memory transactions.
-    // Compare a full 128-byte group with a resident FFT tile and an exchange
-    // tile, leaving half the shared memory available for another CTA.
-    return wave >= 16 && smem >= 2 * 16 * 16 * elem_bytes &&
-           strided.row_pitch > wave * wave && strided.lines >= 4 * wave &&
-           length > std::min(resident_registers, smem) / (2 * 128);
-  };
-  const auto rotation = [&](int64_t a, int64_t b, int64_t c, bool reverse,
-                            int64_t in_dist, int64_t out_dist) {
-    auto kernel = compile_v2_kernel(
-        {{"kind", "transpose3d"}, {"length", vol}, {"n0", a}, {"n1", b}, {"n2", c},
-         {"dtype", dtype}, {"perm", reverse ? "120" : "201"}, {"tiled_transpose", true},
-         {"batch_hint", desc.batch}}, desc.device_arch, V2Mode::Slice4);
-    const auto rows = reverse ? a : a * b;
-    const auto cols = reverse ? b * c : c;
-    const auto blocks = PlaneSide::checked_product(ceil_div(rows, kernel.tile_size),
-                                                  ceil_div(cols, kernel.tile_size));
-    return CyclicTranspose{std::move(kernel), blocks, in_dist, out_dist};
+  const auto mode = autotune_mode_v2();
+
+  const auto compile_cyclic_axis = [&](
+      int64_t length, const AxisEndpoints &fused, const AxisPitch &contiguous,
+      FourStepIO io, const std::string &direction, bool signal_leaf, bool reverse,
+      bool compact, bool inplace, int64_t buffers, std::array<int64_t, 3> dims,
+      std::optional<CyclicTranspose> &selected) -> Slice4Axis {
+    const auto compile = [&](const AxisEndpoints &endpoints, bool signal_axis) {
+      return compile_slice4_axis(length, endpoints, io, direction, dtype, desc, *storage, init, signal_axis);
+    };
+    const auto &strided = reverse ? fused.input : fused.output;
+    const auto axis_length = io == FourStepIO::Complex ? length : length / 2;
+    if (!compact || wave < 16 || smem < 2 * 16 * 16 * elem_bytes ||
+        !strided.transposed || strided.row_pitch < (64 * 1024) / elem_bytes ||
+        !has_single_cta_leaf(axis_length) || (io != FourStepIO::Complex && length % 2 != 0)) {
+      return compile(fused, signal_leaf);
+    }
+
+    const auto aligned_pack = std::gcd(int64_t{32}, std::gcd(
+        std::gcd(strided.lines, strided.row_pitch),
+        std::gcd(strided.plane_pitch, std::gcd(strided.inner_lines, strided.group_pitch))));
+    const auto legal_pack = std::min(aligned_pack, registers / (2 * axis_length * elem_bytes));
+    if (mode == "off" && legal_pack * elem_bytes >= 64) return compile(fused, signal_leaf);
+
+    const auto spec = json{{"kind", "transpose3d"}, {"length", vol}, {"n0", dims[0]},
+                           {"n1", dims[1]}, {"n2", dims[2]}, {"dtype", dtype},
+                           {"perm", reverse ? "120" : "201"}, {"tiled_transpose", true},
+                           {"batch_hint", desc.batch}};
+    auto fused_axis = compile(fused, signal_leaf);
+    try {
+      auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+      const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
+      CyclicTranspose rotation{std::move(kernel), blocks,
+                              reverse || inplace ? fused.input.plane_pitch : vol,
+                              reverse ? vol : fused.output.plane_pitch};
+      const AxisEndpoints endpoints = reverse ? AxisEndpoints{contiguous, fused.output}
+                                              : AxisEndpoints{fused.input, contiguous};
+      auto plain_axis = compile(endpoints, signal_leaf && reverse);
+      const auto lines = strided.lines;
+      const auto in_len = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
+      const auto out_len = io == FourStepIO::RealForward ? length / 2 + 1 : length;
+      const TuneEndpoint input{in_len, io == FourStepIO::RealForward ? 1 : 2,
+                               in_len, fused.input.spec(), fused.input.transposed};
+      const TuneEndpoint output{out_len, io == FourStepIO::RealInverse ? 1 : 2,
+                                out_len, fused.output.spec(), fused.output.transposed};
+      const auto batch = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes),
+          max_grid_blocks() / blocks, fused_axis.line_limit / lines, plain_axis.line_limit / lines});
+      if (batch == 0) return fused_axis;
+      const auto input_bytes = input.capacity(lines * batch) * (elem_bytes / 2);
+      const auto output_bytes = output.capacity(lines * batch) * (elem_bytes / 2);
+      const auto key = json{spec, fused.input.spec(), fused.output.spec(), direction,
+          build_device_json(desc.device_arch), fused_axis.source_digest,
+          plain_axis.source_digest, rotation.compiled.source_digest,
+          rotation.compiled.kernel->num_warps, rotation.compiled.kernel->num_stages, batch, inplace}.dump();
+      if (mode == "off" ||
+          prefer_measured_rotation(key, fused_axis, plain_axis, rotation, lines, batch,
+                                   input_bytes, output_bytes, reverse || !inplace ? vol_bytes * batch : input_bytes,
+                                   reverse, inplace, init)) {
+        selected = std::move(rotation);
+        return plain_axis;
+      }
+    } catch (const std::exception &e) {
+      std::fprintf(stderr, "[flagfft-v2] cyclic axis alternative unavailable: %s\n", e.what());
+    }
+    return fused_axis;
   };
 
   const auto build_passes = [&](const VolumeLayout &sides, bool inverse, bool for_inplace) {
@@ -4270,25 +4419,18 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         AxisPitch buf_b_w {plane_20, n1, vol, false};
         AxisPitch buf_b_r {plane_01, plane_01, vol, true};
         const auto in_outer = volume_outer_axis(in, n1, w2);
-        const bool tile_first = in.row_pitch == w2 && in.slice_pitch == plane_12 &&
-                                prefer_tiled(n0, in_outer) && has_single_cta_leaf(n0);
-        const bool tile_second = prefer_tiled(n1, buf_a_r) && has_single_cta_leaf(n1);
-        const bool tile_third = prefer_tiled(n2, buf_b_r) &&
-                                n2 % 2 == 0 && has_single_cta_leaf(n2 / 2);
         const AxisPitch compact_spectrum {plane_01, w2, vol, false};
         std::array<std::optional<CyclicTranspose>, 3> transposes;
-        if (tile_first) transposes[0] = rotation(n0, n1, w2, true, in.batch_pitch, vol);
-        if (tile_second) transposes[1] = rotation(n1, w2, n0, true, vol, vol);
-        if (tile_third) transposes[2] = rotation(w2, n0, n1, true, vol, vol);
-        auto p0 = compile_slice4_axis(
-            n0, AxisEndpoints{tile_first ? buf_a_w : in_outer, buf_a_w},
-            FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
-        auto p1 = compile_slice4_axis(
-            n1, AxisEndpoints{tile_second ? buf_b_w : buf_a_r, buf_b_w},
-            FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
-        auto p2 = compile_slice4_axis(
-            n2, AxisEndpoints{tile_third ? compact_spectrum : buf_b_r, volume_inner_axis(out, n0, n1)},
-            FourStepIO::RealInverse, direction, dtype, desc, *storage, init, signal && !for_inplace);
+        auto p0 = compile_cyclic_axis(
+            n0, {in_outer, buf_a_w}, buf_a_w, FourStepIO::Complex, direction, false, true,
+            in.row_pitch == w2 && in.slice_pitch == plane_12, true, 2, {n0, n1, w2}, transposes[0]);
+        auto p1 = compile_cyclic_axis(
+            n1, {buf_a_r, buf_b_w}, buf_b_w, FourStepIO::Complex, direction, false, true,
+            true, true, 2, {n1, w2, n0}, transposes[1]);
+        auto p2 = compile_cyclic_axis(
+            n2, {buf_b_r, volume_inner_axis(out, n0, n1)}, compact_spectrum,
+            FourStepIO::RealInverse, direction, signal && !for_inplace, true,
+            true, false, 2, {w2, n0, n1}, transposes[2]);
         return Slice4ThreeDimPasses(sides, {plane_12, std::move(p0)}, {plane_20, std::move(p1)},
                                     {plane_01, std::move(p2)}, Slice4ThreeDimMode::CyclicTwoBuffers,
                                     2, vol_bytes, desc.batch, slot_budget, desc.batch, std::move(transposes));
@@ -4324,24 +4466,17 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       AxisPitch buf_a_w {plane_20, plane_20, vol, true};
       AxisPitch buf_a_r {plane_12, n0, vol, false};
       AxisPitch out_nat_w {plane_12, plane_12, out.batch_pitch, true};
-      const bool tile_first = prefer_tiled(n2, out_rot_w) &&
-          (desc.real_input ? n2 % 2 == 0 && has_single_cta_leaf(n2 / 2) : has_single_cta_leaf(n2));
-      const bool tile_second = prefer_tiled(n1, buf_a_w) && has_single_cta_leaf(n1);
-      const bool tile_third = prefer_tiled(n0, out_nat_w) && has_single_cta_leaf(n0);
       const AxisPitch compact_spectrum {plane_01, w2, vol, false};
       std::array<std::optional<CyclicTranspose>, 3> transposes;
-      if (tile_first) transposes[0] = rotation(n0, n1, w2, false, vol, out.batch_pitch);
-      if (tile_second) transposes[1] = rotation(w2, n0, n1, false, out.batch_pitch, vol);
-      if (tile_third) transposes[2] = rotation(n1, w2, n0, false, vol, out.batch_pitch);
-      auto p0 = compile_slice4_axis(
-          n2, AxisEndpoints{volume_inner_axis(in, n0, n1), tile_first ? compact_spectrum : out_rot_w},
-          inner_io, direction, dtype, desc, *storage, init, false);
-      auto p1 = compile_slice4_axis(
-          n1, AxisEndpoints{out_rot_r, tile_second ? out_rot_r : buf_a_w},
-          FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
-      auto p2 = compile_slice4_axis(
-          n0, AxisEndpoints{buf_a_r, tile_third ? buf_a_r : out_nat_w},
-          FourStepIO::Complex, direction, dtype, desc, *storage, init, signal && !tile_third);
+      auto p0 = compile_cyclic_axis(
+          n2, {volume_inner_axis(in, n0, n1), out_rot_w}, compact_spectrum, inner_io, direction,
+          false, false, true, false, 1, {n0, n1, w2}, transposes[0]);
+      auto p1 = compile_cyclic_axis(
+          n1, {out_rot_r, buf_a_w}, out_rot_r, FourStepIO::Complex, direction,
+          false, false, true, true, 1, {w2, n0, n1}, transposes[1]);
+      auto p2 = compile_cyclic_axis(
+          n0, {buf_a_r, out_nat_w}, buf_a_r, FourStepIO::Complex, direction,
+          signal, false, true, true, 1, {n1, w2, n0}, transposes[2]);
       return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(p1)},
                                   {plane_12, std::move(p2)}, Slice4ThreeDimMode::CyclicViaOutput,
                                   1, vol_bytes, desc.batch, slot_budget, desc.batch, std::move(transposes));

@@ -543,6 +543,46 @@ class _LeafIO:
         else:
             store_pair(idx, mask, r, i)
 
+    def coalesces_output(self) -> bool:
+        axis = self.spec.output_axis
+        pack = self.cfg.leaf_pack
+        return (axis is not None and axis.transposed and pack > 1
+                and self.cfg.io_layout == "contiguous" and self.cfg.real_boundary == "none"
+                and all(pitch % pack == 0 for pitch in (
+                    axis.lines, axis.row_pitch, axis.plane_pitch, axis.inner_lines, axis.group_pitch,
+                )))
+
+    def store_pitched(self, index: str, mask: str, real: str, imag: str,
+                      lanes: int, *, interleaved: bool = False) -> None:
+        """Store a codelet bank with neighboring transforms in the fast dimension."""
+        pack = self.cfg.leaf_pack
+
+        def coalesced(expr: str) -> str:
+            if interleaved:
+                return f"tl.reshape({expr}, ({lanes}, {pack}))"
+            return f"tl.trans(tl.reshape({expr}, ({pack}, {lanes})))"
+
+        lines = self.lines
+        lines.append(f"    _store_k = {index}")
+        # A full index bank preserves nontrivial frequency permutations.
+        lines.append(f"    _store_idx = {coalesced(f'tl.broadcast_to(_store_k, {real}.shape)')}")
+        lines.append(f"    _store_mask = {coalesced(f'tl.broadcast_to({mask}, {real}.shape)')}")
+        saved_base = "_store_base"
+        lines.append(f"    {saved_base} = out_base")
+        base = coalesced(f"tl.broadcast_to(out_base, {real}.shape)")
+        lines.append(f"    out_base = tl.max_contiguous(tl.multiple_of({base}, (1, {pack})), (1, {pack}))")
+        if self.cfg.io_mode == "packed_u64":
+            lines.extend([
+                f"    _lo = tl.cast(tl.cast({real}, tl.uint32, bitcast=True), tl.uint64)",
+                f"    _hi = tl.cast(tl.cast({imag}, tl.uint32, bitcast=True), tl.uint64)",
+                f"    _packed = {coalesced('_lo | (_hi << 32)')}",
+                f"    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + "
+                f"({self.output_index('_store_idx')}), _packed, mask=_store_mask)",
+            ])
+        else:
+            self.store("_store_idx", "_store_mask", coalesced(real), coalesced(imag), "_out")
+        lines.append(f"    out_base = {saved_base}")
+
     def gather_pair(
         self, r: str, i: str, index: str, shape: tuple[int, int], axis: int = 1,
     ) -> tuple[str, str]:
@@ -724,35 +764,11 @@ def _emit_wave_dif_leaf(
         lines.append(f"    _k1 = {rev_expr}")
         k1_expr = "_k1"
 
-    if (spec.output_axis and spec.output_axis.transposed and not adjacent_lines and pack > 1
-            and cfg.reorder_output_in_wave and cfg.real_boundary == "none"
-            and cfg.io_layout == "contiguous" and cfg.num_warps == pack
-            and all(value % pack == 0 for value in (
-                spec.output_axis.lines, spec.output_axis.row_pitch, spec.output_axis.plane_pitch,
-                spec.output_axis.inner_lines, spec.output_axis.group_pitch,
-            ))):
+    if io.coalesces_output() and not adjacent_lines and cfg.reorder_output_in_wave:
         for component in ("r", "i"):
             bank = _join_register_bank([f"{component}{q}" for q in range(radix)])
-            matrix = f"tl.reshape({bank}, ({pack}, {n}))"
-            values = matrix if cfg.io_mode == "packed_u64" else f"tl.trans({matrix})"
-            lines.append(f"    {component} = {values}")
-        if cfg.io_mode == "packed_u64":
-            lines.extend([
-                "    _lo = tl.cast(tl.cast(r, tl.uint32, bitcast=True), tl.uint64)",
-                "    _hi = tl.cast(tl.cast(i, tl.uint32, bitcast=True), tl.uint64)",
-                "    z = _lo | (_hi << 32)",
-                "    z = tl.trans(z)",
-            ])
-        lines.extend([
-            f"    idx = tl.arange(0, {n})[:, None]",
-            f"    out_base = tl.max_contiguous(tl.multiple_of(tl.trans(out_base), (1, {pack})), (1, {pack}))",
-            "    valid = tl.trans(valid)",
-        ])
-        if cfg.io_mode == "packed_u64":
-            lines.append(f"    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + "
-                         f"({io.output_index('idx')}), z, mask=valid)")
-        else:
-            io.store("idx", "valid", "r", "i", "_out")
+            lines.append(f"    {component} = tl.reshape({bank}, ({pack}, {n}))")
+        io.store_pitched(f"tl.arange(0, {n})[None, :]", "valid", "r", "i", n)
         return name, "\n".join(lines) + "\n", params, (radix,) if radix > 1 else ()
 
     for q in range(radix):
@@ -1053,7 +1069,10 @@ def _emit_dif_register_leaf(
             lines.append(f"    _negative_k = {peer_index}")
             peer_index = " | ".join(terms)
         peer = io.gather_pair("real", "imag", peer_index, (pack, n))
-    io.store(dst_idx_expr, "valid", "real", "imag", "_out", peer=peer)
+    if io.coalesces_output():
+        io.store_pitched(dst_idx_expr, "valid", "real", "imag", n)
+    else:
+        io.store(dst_idx_expr, "valid", "real", "imag", "_out", peer=peer)
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -1533,7 +1552,10 @@ def _emit_dit_register_power2_leaf(
     peer = None
     if cfg.real_boundary == "packed_r2c":
         peer = io.gather_pair("real", "imag", f"({n} - idx) % {n}", (pack, n))
-    io.store("idx", "valid", "real", "imag", "_out", peer=peer)
+    if io.coalesces_output():
+        io.store_pitched("idx", "valid", "real", "imag", n)
+    else:
+        io.store("idx", "valid", "real", "imag", "_out", peer=peer)
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -1958,7 +1980,11 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     def store(block, lanes, reals, imags):
         setup("slot", f" & (k < {lanes})" if block != lanes else "")
         for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
-            io.store(f"k + {digit * lanes}", "valid", r, i, f"_out_{digit}")
+            index = f"k + {digit * lanes}"
+            if io.coalesces_output():
+                io.store_pitched(index, "valid", r, i, block, interleaved=True)
+            else:
+                io.store(index, "valid", r, i, f"_out_{digit}")
 
     packed_forward = cfg.real_boundary == "packed_r2c"
     _emit_stockham_register_stages(lines, spec, cfg, caps, load=load,
@@ -2179,8 +2205,11 @@ def _emit_coop_smem_leaf(
                             f"tl.gather({c}{mirrored}, peer_lane, axis=0))"
                         )
                     peer = ("peer_r", "peer_i")
-                io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch",
-                         peer=peer, may_store_dc=(d == 0), phase_prepared=phase_prepared)
+                if io.coalesces_output():
+                    io.store_pitched(index, "mask", f"r{d}", f"i{d}", lanes, interleaved=inner_first)
+                else:
+                    io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch",
+                             peer=peer, may_store_dc=(d == 0), phase_prepared=phase_prepared)
             else:
                 dst_index = transposed_index(str(d), "k") if transpose_row else shared_index(index, span, radix)
                 for component in ("r", "i"):
@@ -2495,29 +2524,48 @@ def _emit_transpose3d(
 
 def _emit_cyclic_transpose(spec, cfg, rows, cols):
     tile = cfg.tile_size
-    tiles_per_row = (cols + tile - 1) // tile
+    row_tiles = (rows + tile - 1) // tile
+    col_tiles = (cols + tile - 1) // tile
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
-    name = f"v2_transpose3d_{spec.perm}_{rows}x{cols}_tile{tile}_{cfg.io_mode}_{spec.dtype_suffix}"
+    name = (f"v2_transpose3d_{spec.perm}_{rows}x{cols}_tile{tile}_"
+            f"{cfg.transpose_order}_{cfg.io_mode}_{spec.dtype_suffix}")
+    # CTA coordinates stay i32 when the padded plane fits. Batch distances
+    # are signed i64 regardless of the tile geometry.
+    bounded = row_tiles * col_tiles * tile * tile <= 1 << 31
+    block = "tl.program_id(0)" + ("" if bounded else ".to(tl.int64)")
+    if cfg.transpose_order == "source":
+        row_tile, col_tile = f"block // {col_tiles}", f"block % {col_tiles}"
+    else:
+        col_tile = f"block // {row_tiles}"
+        row_tile = f"block % {row_tiles}"
+        if cfg.transpose_order == "diagonal" and row_tiles > 1:
+            row_tile = f"(({row_tile}) + ({col_tile}) % {row_tiles}) % {row_tiles}"
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
-        "    block = tl.program_id(0).to(tl.int64)",
+        f"    block = {block}",
         "    batch = tl.program_id(1).to(tl.int64)",
-        f"    row = (block // {tiles_per_row}) * {tile} + tl.arange(0, {tile})",
-        f"    col = (block % {tiles_per_row}) * {tile} + tl.arange(0, {tile})",
-        f"    src = batch * in_dist + row[:, None] * {cols} + col[None, :]",
-        f"    dst = batch * out_dist + col[:, None] * {rows} + row[None, :]",
+        f"    row = ({row_tile}) * {tile} + tl.arange(0, {tile})",
+        f"    col = ({col_tile}) * {tile} + tl.arange(0, {tile})",
+        f"    src = batch * in_dist + (row[:, None] * {cols} + col[None, :])",
+        f"    dst = batch * out_dist + (col[:, None] * {rows} + row[None, :])",
         f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (col[None, :] < {cols})",
         "    dst_mask = tl.trans(src_mask)",
     ]
-    lines.extend(emit_complex_load(
-        "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", idx_expr="src",
-        mask_expr="src_mask", r_var="xr", i_var="xi", pair_var="_in_pair",
-    ))
-    lines.extend(emit_complex_store(
-        "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr", idx_expr="dst",
-        mask_expr="dst_mask", r_expr="tl.trans(xr)", i_expr="tl.trans(xi)", tmp_prefix="_out",
-    ))
+    if cfg.io_mode == "packed_u64":
+        lines.extend([
+            "    packed = tl.load(tl.cast(in_ptr, tl.pointer_type(tl.uint64)) + src, mask=src_mask, other=0)",
+            "    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + dst, tl.trans(packed), mask=dst_mask)",
+        ])
+    else:
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", idx_expr="src",
+            mask_expr="src_mask", r_var="xr", i_var="xi", pair_var="_in_pair",
+        ))
+        lines.extend(emit_complex_store(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr", idx_expr="dst",
+            mask_expr="dst_mask", r_expr="tl.trans(xr)", i_expr="tl.trans(xi)", tmp_prefix="_out",
+        ))
     return name, "\n".join(lines) + "\n", params, ()
 
 

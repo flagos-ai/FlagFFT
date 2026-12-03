@@ -103,7 +103,7 @@ def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
     eligible = spec.kind in ("leaf_c2c", "fused_tensor") or (
         spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES
     )
-    if autotune != "off" and mode != "fallback" and not merged and eligible:
+    if autotune != "off" and mode != "fallback" and not merged and (eligible or spec.tiled_transpose):
         identity = autotune_identity(caps, spec, mode)
         cached = load_autotuned_config(out_dir, caps, spec, mode, identity=identity)
         if cached is not None:

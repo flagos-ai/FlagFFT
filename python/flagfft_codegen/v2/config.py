@@ -516,6 +516,7 @@ class OptimizationConfig:
     batch_pack: int = 1
     block_size: int = 128
     tile_size: int = 16
+    transpose_order: Literal["destination", "diagonal", "source"] = "destination"
     num_warps: int = 4
     num_stages: int = 1
     reorder_output_in_wave: bool = False
@@ -703,6 +704,8 @@ def validate_config(
         raise ValueError(f"tile_size must be a positive power of two, got {cfg.tile_size}")
     if cfg.num_stages < 1:
         raise ValueError(f"num_stages must be positive, got {cfg.num_stages}")
+    if cfg.transpose_order not in ("destination", "diagonal", "source"):
+        raise ValueError("invalid cyclic transpose traversal")
     if spec.tiled_transpose and (not caps.is_simt or cfg.tile_size not in (16, 32)
                                  or 2 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
         raise ValueError("cyclic transpose tile exceeds the shared-memory budget")
@@ -1013,11 +1016,12 @@ def _validate_prime_config(
         register_bytes = threads * radix * spec.complex_bytes
         shared_bytes = cfg.smem_buffers * cfg.batch_pack * next_power_of_two(axis) * spec.complex_bytes
     else:
-        # The two fused FFTs reuse their tile, with the pointwise boundary
-        # retaining a second complex tile's worth of live intermediates.
-        live_tiles = 2 if spec.kind in ("prime_leaf", "bluestein_pointwise_col") else 1
+        # DIF and inverse butterflies reuse the FFT tile. Each chirp or
+        # spectrum multiply needs one more complex tile, consumed before
+        # the next butterfly or coefficient load.
         shared_bytes = cfg.batch_pack * axis * spec.complex_bytes
-        register_bytes = (live_tiles + 1) * shared_bytes
+        live_tiles = 3 if spec.kind == "bluestein_pointwise_col" else 2
+        register_bytes = live_tiles * shared_bytes
     register_budget = (caps.max_shared_memory_bytes if direct and not caps.is_simt and spec.prime_io == "complex"
                        else threads * caps.register_file_bytes_per_thread)
     if register_bytes > register_budget:
@@ -1105,6 +1109,11 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
                 smem_buffers=2 if use_ping_pong or not prefer_cooperative else 1,
                 swizzle_smem=prefer_cooperative,
             )
+            if (spec.kind == "prime_leaf" and cfg.algorithm == "dif_register"
+                    and 3 * spec.prime_axis * pack * spec.complex_bytes >
+                    count * caps.warp_size * caps.register_file_bytes_per_thread
+                    and count != warps[-1]):
+                continue
             try:
                 _validate_prime_config(caps, spec, cfg)
                 return cfg
@@ -1579,7 +1588,8 @@ def select_config(
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
     if spec.tiled_transpose:
-        tile = 32 if 2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
+        tile = 32 if (spec.dtype == "complex64" and
+                      2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
                       else "scalar", num_warps=_clamp_warps(caps, 4))
@@ -1943,6 +1953,21 @@ def enumerate_configs(
     candidates = [base]
     if mode == "fallback" or max_candidates == 1:
         return candidates
+    if spec.tiled_transpose:
+        # Cover each traversal and tile before filling in the warp sweep.
+        for warps, tile in ((4, 16), (4, 32), (2, 16), (8, 16), (2, 32), (8, 32)):
+            for order in ("destination", "diagonal", "source"):
+                cfg = replace(base, tile_size=tile, block_size=tile, num_warps=warps, transpose_order=order)
+                if cfg in candidates:
+                    continue
+                try:
+                    validate_config(caps, spec, cfg)
+                except ValueError:
+                    continue
+                candidates.append(cfg)
+                if len(candidates) == max_candidates:
+                    return candidates
+        return candidates
     if spec.kind == "fused_tensor" and caps.is_simt:
         # Try different tilings before sweeping the remaining warp counts.
         families = {}
@@ -2032,15 +2057,19 @@ def enumerate_configs(
                 lanes = spec.length // radix
                 if lanes != caps.warp_size:
                     continue
-                wave_packs = (8, 4, 2, 1) if packed_axis else (base.leaf_pack,)
-                for pack in wave_packs:
-                    if pack > spec.batch_hint or pack not in caps.legal_num_warps():
+                wave_tiles = ((8, 8), (16, 8), (32, 8), (8, 4), (16, 4), (4, 4), (2, 2), (1, 1)
+                              if wide_pitch else ((8, 8), (4, 4), (2, 2), (1, 1)) if packed_axis
+                              else ((base.leaf_pack, base.leaf_pack),))
+                for pack, count in wave_tiles:
+                    if (pack > spec.batch_hint or count not in caps.legal_num_warps() or
+                            2 * spec.length * pack * spec.complex_bytes >
+                            count * caps.warp_size * caps.register_file_bytes_per_thread):
                         continue
                     fields = {"batch_pack": pack} if base.io_layout == "contiguous" else {"inner_pack": pack}
                     cfg = replace(
                         common, algorithm="wave_dif", exchange="wave_gather",
                         twiddle_mode=register_mode, block_size=lanes * pack, wave_radix=radix,
-                        reorder_output_in_wave=True, num_warps=pack, **fields,
+                        reorder_output_in_wave=True, num_warps=count, **fields,
                     )
                     if packed_axis and caps.warp_size > 32:
                         phase = "fast_trig" if pack >= 8 and spec.dtype == "complex64" and caps.supports_fast_trig else "table"
@@ -2117,6 +2146,9 @@ def enumerate_configs(
     elif spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES:
         if spec.kind == "prime_leaf":
             stockham = _stockham_candidates(caps, spec, base, False)
+            if base.algorithm == "dif_register":
+                # Measure the smaller DIF CTA before register Stockham variations.
+                stockham[:0] = [replace(base, num_warps=count) for count in warps if count < base.num_warps]
         if spec.kind == "prime_direct" and vector_io_supported(caps, spec):
             engines.extend(
                 replace(base, algorithm="prefetched_direct", exchange="register_permute",
@@ -2161,11 +2193,18 @@ def enumerate_configs(
     # and for both phase forms on a contiguous cooperative leaf.
     reserved = 4 if spec.kind == "leaf_c2c" and packed_axis else 2
     early = []
-    wave.sort(key=lambda cfg: (cfg.leaf_pack not in (4, 8), cfg.twiddle_mode == "table" and cfg.leaf_pack == 8))
+    wave.sort(key=lambda cfg: (
+        cfg.leaf_pack < (8 if spec.output_axis and spec.output_axis.transposed else 4),
+        cfg.twiddle_mode == "table" and spec.dtype == "complex64" and caps.supports_fast_trig,
+    ))
     if stockham:
         if spec.kind == "leaf_c2c" and packed_axis:
-            early = [cfg for group in zip_longest(stockham[:4], cooperative[:3], wave[:3])
-                     for cfg in group if cfg is not None]
+            transposed_output = spec.output_axis is not None and spec.output_axis.transposed
+            early = [cfg for group in zip_longest(
+                wave[:3] if transposed_output else stockham[:4],
+                stockham[:4] if transposed_output else wave[:3],
+                cooperative[:3],
+            ) for cfg in group if cfg is not None]
         elif spec.kind == "prime_leaf" and caps.warp_size < 64:
             early = stockham[:1]
         elif spec.batch_hint <= 1:
