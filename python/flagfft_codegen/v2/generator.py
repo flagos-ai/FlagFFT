@@ -1145,7 +1145,7 @@ def _tensor_tile_index(shape, order):
     ) or "lane_id"
 
 
-def _emit_fused_tensor(spec, cfg, partitions):
+def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     first, *rest = tensor_axes(spec)
     width, plane = first // partitions, math.prod(rest)
     shape = (width, *rest)
@@ -1154,6 +1154,8 @@ def _emit_fused_tensor(spec, cfg, partitions):
     shared = cfg.exchange == "tle_smem"
     if shared:
         name += "_smem_swizzle" if cfg.swizzle_smem else "_smem"
+    if slabs > 1:
+        name += f"_dft{slabs}"
     params = _leaf_parameters(spec, cfg, True)
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -1176,16 +1178,34 @@ def _emit_fused_tensor(spec, cfg, partitions):
             f"    q = tl.arange(0, {width})[:, None]",
             f"    real = tl.zeros(({width}, {plane}), {spec.real_dtype_str})",
             f"    imag = tl.zeros(({width}, {plane}), {spec.real_dtype_str})",
-            f"    for slab in range(0, {partitions}):",
-            f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab * {2 * n} + lane)",
-            f"        r, i = tl.split(tl.reshape(raw, ({width}, {plane}, 2)))",
-            f"        phase = (residue * {partitions} + slab) * {2 * width} + q",
-            "        wr = tl.load(roots_ptr + phase)",
-            f"        wi = tl.load(roots_ptr + phase + {width})",
-            "        r, i = _cmul(r, i, wr, wi)",
-            "        real += r",
-            "        imag += i",
         ])
+        if slabs == 1:
+            lines.extend([
+                f"    for slab in range(0, {partitions}):",
+                f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab * {2 * n} + lane)",
+                f"        r, i = tl.split(tl.reshape(raw, ({width}, {plane}, 2)))",
+                f"        phase = (residue * {partitions} + slab) * {2 * width} + q",
+                "        wr = tl.load(roots_ptr + phase)",
+                f"        wi = tl.load(roots_ptr + phase + {width})",
+                "        r, i = _cmul(r, i, wr, wi)",
+                "        real += r",
+                "        imag += i",
+            ])
+        else:
+            # Load several slabs together so the leading-axis reduction can
+            # overlap memory accesses without keeping the entire volume live.
+            lines.extend([
+                f"    for group in range(0, {partitions // slabs}):",
+                f"        slab = group * {slabs} + tl.arange(0, {slabs})",
+                f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab[:, None] * {2 * n} + lane[None, :])",
+                f"        r, i = tl.split(tl.reshape(raw, ({slabs}, {width}, {plane}, 2)))",
+                f"        phase = (residue * {partitions} + slab[:, None]) * {2 * width} + tl.trans(q)",
+                "        wr = tl.load(roots_ptr + phase)[:, :, None]",
+                f"        wi = tl.load(roots_ptr + phase + {width})[:, :, None]",
+                "        r, i = _cmul(r, i, wr, wi)",
+                "        real += tl.sum(r, axis=0)",
+                "        imag += tl.sum(i, axis=0)",
+            ])
     order = tuple(range(len(shape)))
     if shared:
         lines.append(f"    lane_id = tl.arange(0, {n})")
@@ -2561,7 +2581,8 @@ def generate_kernel(
     partitions = 1
     if spec.kind == "fused_tensor":
         partitions = spec.length // cfg.block_size if caps.is_simt else tensor_partitions(caps, spec)
-        kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions)
+        slabs = cfg.tile_size if caps.is_simt else 1
+        kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions, slabs)
     elif spec.kind == "leaf_c2c":
         if cfg.algorithm in VECTOR_LEAVES:
             kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)

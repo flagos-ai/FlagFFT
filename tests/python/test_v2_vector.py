@@ -136,6 +136,7 @@ def test_simt_fused_tensor(shape, shared, wave, direction):
     expected = np.fft.fftn(signal) if direction == "forward" else n * np.fft.ifftn(signal)
     candidates = enumerate_configs(caps, spec)
     assert candidates[0].exchange == "register_permute"
+    assert candidates[0].tile_size == (4 if len(shape) == 3 else 1)
     if shared:
         assert any(cfg.swizzle_smem for cfg in candidates)
         assert any(cfg.exchange == "tle_smem" and not cfg.swizzle_smem for cfg in candidates)

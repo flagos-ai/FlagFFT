@@ -138,28 +138,31 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     if 1 < leading <= caps.warp_size:
         partitions.extend(1 << bit for bit in range(1, leading.bit_length()))
     partitions.sort(key=lambda count: (abs(count - useful_blocks), count))
+    registers_per_wave = caps.warp_size * caps.register_file_bytes_per_thread
     for count in partitions:
         tile = spec.length // count
         size = tile * spec.complex_bytes
-        resident_warps = [
-            warps for warps in caps.legal_num_warps()
-            if 2 * size <= warps * caps.warp_size * caps.register_file_bytes_per_thread
-        ]
-        # Prefer a full butterfly temporary tile when possible. Triton may
-        # lower register permutations to shared memory across waves.
-        resident_warps.sort(key=lambda warps: (
-            3 * size > warps * caps.warp_size * caps.register_file_bytes_per_thread, warps,
-        ))
         exchanges = ["register_permute"]
         if caps.supports_tle_smem and size <= caps.max_shared_memory_bytes:
             exchanges.append("tle_smem")
         for exchange in exchanges:
-            for warps in resident_warps:
-                yield OptimizationConfig(
-                    algorithm="fused_tensor", exchange=exchange, io_mode="scalar",
-                    twiddle_mode="table", block_size=tile, num_warps=warps,
-                    smem_buffers=1, swizzle_smem=exchange == "tle_smem" and caps.supports_smem_swizzle,
-                )
+            for slabs in (4, 2, 1):
+                if slabs > count:
+                    continue
+                live_bytes = 2 * slabs * size
+                resident_warps = [
+                    warps for warps in caps.legal_num_warps()
+                    if live_bytes <= warps * registers_per_wave
+                ]
+                # Reserve a butterfly temporary tile when possible. Triton may
+                # lower register permutations to shared memory across waves.
+                resident_warps.sort(key=lambda warps: (3 * size > warps * registers_per_wave, warps))
+                for warps in resident_warps:
+                    yield OptimizationConfig(
+                        algorithm="fused_tensor", exchange=exchange, io_mode="scalar",
+                        twiddle_mode="table", block_size=tile, tile_size=slabs, num_warps=warps,
+                        smem_buffers=1, swizzle_smem=exchange == "tle_smem" and caps.supports_smem_swizzle,
+                    )
 
 
 def is_power_of_two(value: int) -> bool:
@@ -1737,7 +1740,7 @@ def enumerate_configs(
         # the remaining warp counts on the same tile.
         families = {}
         for cfg in legal:
-            families.setdefault((cfg.block_size, cfg.exchange, cfg.swizzle_smem), []).append(cfg)
+            families.setdefault((cfg.block_size, cfg.tile_size, cfg.exchange, cfg.swizzle_smem), []).append(cfg)
         families = dict(sorted(families.items(), key=lambda item: abs(item[0][0] - base.block_size)))
         for group in zip_longest(*families.values()):
             for cfg in group:
