@@ -195,11 +195,14 @@ def _flat_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
         tile_bytes = plane * spec.complex_bytes
         if (warps in caps.legal_num_warps()
                 and 3 * tile_bytes <= warps * caps.warp_size * caps.register_file_bytes_per_thread):
-            yield OptimizationConfig(
+            flat = OptimizationConfig(
                 algorithm="fused_tensor", exchange="wave_gather", io_mode="scalar",
                 twiddle_mode="table", block_size=plane, tile_size=1, num_warps=warps,
                 smem_buffers=1,
             )
+            yield flat
+            if spec.n0 > 1 and spec.dtype == "complex64" and caps.supports_packed_u64_io:
+                yield replace(flat, io_mode="packed_u64")
 
 
 def is_power_of_two(value: int) -> bool:
@@ -517,6 +520,7 @@ class OptimizationConfig:
     block_size: int = 128
     tile_size: int = 16
     transpose_order: Literal["destination", "diagonal", "source"] = "destination"
+    prime_natural_order: bool = False
     num_warps: int = 4
     num_stages: int = 1
     reorder_output_in_wave: bool = False
@@ -704,6 +708,11 @@ def validate_config(
         raise ValueError(f"tile_size must be a positive power of two, got {cfg.tile_size}")
     if cfg.num_stages < 1:
         raise ValueError(f"num_stages must be positive, got {cfg.num_stages}")
+    if cfg.prime_natural_order and (
+        spec.kind != "prime_leaf" or cfg.algorithm != "dif_register" or cfg.batch_pack != 1
+        or spec.prime_axis > MAX_POWER2_LEAF_LENGTH
+    ):
+        raise ValueError("natural-order prime DIF requires a single register transform")
     if cfg.transpose_order not in ("destination", "diagonal", "source"):
         raise ValueError("invalid cyclic transpose traversal")
     if spec.tiled_transpose and (not caps.is_simt or cfg.tile_size not in (16, 32)
@@ -1981,7 +1990,11 @@ def enumerate_configs(
         flat = tuple(_flat_tensor_configs(caps, spec))
         whole = tuple(cfg for cfg in _simt_tensor_configs(caps, spec)
                       if cfg.block_size == spec.length and cfg != base)
-        groups = (whole[:1] if spec.n0 > 1 else (), flat[:2], *zip_longest(*families.values()))
+        flat_starters = flat[:2]
+        if any(cfg.io_mode == "packed_u64" for cfg in flat_starters):
+            flat_starters += tuple(cfg for cfg in flat[2:] if cfg.io_mode == "scalar")[:1]
+        groups = (whole[:1] if spec.n0 > 1 else (), flat_starters[:3],
+                  *zip_longest(*families.values()))
         for group in groups:
             for cfg in group:
                 if cfg is not None and cfg not in candidates:
@@ -2154,8 +2167,9 @@ def enumerate_configs(
         if spec.kind == "prime_leaf":
             stockham = _stockham_candidates(caps, spec, base, False)
             if base.algorithm == "dif_register":
-                # Measure the smaller DIF CTA before register Stockham variations.
-                stockham[:0] = [replace(base, num_warps=count) for count in warps if count < base.num_warps]
+                smaller = [replace(base, num_warps=count) for count in warps if count < base.num_warps]
+                natural = [replace(cfg, prime_natural_order=True) for cfg in (*smaller, base)]
+                stockham[:0] = [*natural, *smaller]
         if spec.kind == "prime_direct" and vector_io_supported(caps, spec):
             engines.extend(
                 replace(base, algorithm="prefetched_direct", exchange="register_permute",

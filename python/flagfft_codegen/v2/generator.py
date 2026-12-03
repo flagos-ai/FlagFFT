@@ -1258,9 +1258,13 @@ def _emit_flat_tensor(spec, cfg, partitions):
             lines.append(f"    {digit} = lane // {stride} % {length}")
             reverse_terms.append(f"{stride} * {_bit_reverse_expr(digit, length.bit_length() - 1)}")
     lines.append("    source = " + (" + ".join(reverse_terms) or "lane"))
-    lines.append("    src = 2 * (row * in_dist + source)")
+    if cfg.io_mode != "packed_u64":
+        lines.append("    src = 2 * (row * in_dist + source)")
     if partitions == 1:
-        lines.extend([
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+            idx_expr="row * in_dist + source", mask_expr=None, r_var="real", i_var="imag", pair_var="_packed",
+        ) if cfg.io_mode == "packed_u64" else [
             "    real = tl.load(in_ptr + src)",
             "    imag = tl.load(in_ptr + src + 1)",
         ])
@@ -1273,8 +1277,16 @@ def _emit_flat_tensor(spec, cfg, partitions):
             f"        phase = 2 * (residue * {partitions} + slab)",
             "        wr = tl.load(roots_ptr + phase)",
             "        wi = tl.load(roots_ptr + phase + 1)",
+        ])
+        lines.extend(emit_complex_load(
+            "        ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+            idx_expr=f"row * in_dist + source + slab * {plane}", mask_expr=None,
+            r_var="ar", i_var="ai", pair_var="_packed_slab",
+        ) if cfg.io_mode == "packed_u64" else [
             f"        ar = tl.load(in_ptr + src + slab * {2 * plane})",
             f"        ai = tl.load(in_ptr + src + slab * {2 * plane} + 1)",
+        ])
+        lines.extend([
             "        real += wr * ar - wi * ai",
             "        imag += wr * ai + wi * ar",
         ])
@@ -1321,7 +1333,10 @@ def _emit_flat_tensor(spec, cfg, partitions):
     output = "row * out_dist + lane"
     if partitions > 1:
         output += f" + residue * {plane}"
-    lines.extend([
+    lines.extend(emit_complex_store(
+        "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+        idx_expr=output, mask_expr=None, r_expr="real", i_expr="imag", tmp_prefix="_store",
+    ) if cfg.io_mode == "packed_u64" else [
         f"    dst = 2 * ({output})",
         "    tl.store(out_ptr + dst, real)",
         "    tl.store(out_ptr + dst + 1, imag)",

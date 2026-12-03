@@ -99,6 +99,14 @@ def _store_output(lines, spec, cfg, index, valid):
         _store(lines, spec, cfg, "out_ptr", dest, mask, "real", "imag")
 
 
+def _natural_register_order(lines, factors, axis):
+    order = tuple(reversed(range(len(factors))))
+    for value in ("real", "imag"):
+        lines.append(
+            f"    {value} = tl.reshape(tl.permute(tl.reshape({value}, {factors}), {order}), (1, {axis}))"
+        )
+
+
 def _inverse_stages(lines, spec, cfg, factors, split, join):
     """Apply the adjoint of the forward DIF directly in its digit order."""
     n, pack = spec.prime_axis, cfg.batch_pack
@@ -438,6 +446,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         return _emit_stockham_prime(spec, cfg, caps, name + "_stockham_" + tag, stockham_stages)
 
 
+    if cfg.prime_natural_order:
+        name += "_natural"
     leaf = spec.kind == "prime_leaf"
     prepare = spec.kind == "bluestein_prepare_row"
     pointwise = spec.kind == "bluestein_pointwise_col"
@@ -480,7 +490,11 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     if leaf or prepare or pointwise:
         butterfly_spec = replace(spec, length=axis, direction="forward", prime_io="complex")
         dif_stages(lines, butterfly_spec, cfg)
-        lines.append(f"    k = {_frequency(factors, 'j')}")
+        if cfg.prime_natural_order:
+            _natural_register_order(lines, factors, axis)
+            lines.append("    k = j")
+        else:
+            lines.append(f"    k = {_frequency(factors, 'j')}")
     if prepare:
         lines.append(f"    off = k * {spec.n2} + j2")
         _load(lines, spec, cfg, "tw_ptr", "off", None, "wr", "wi")
@@ -491,7 +505,14 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
             freq = "k" if leaf else f"k1 * {spec.n2} + k"
             _load(lines, spec, cfg, "b_ptr", freq, None, "br", "bi")
             lines.append("    real, imag = _cmul(real, imag, br, bi)")
-        _inverse_stages(lines, spec, cfg, factors, split, join)
+        if cfg.prime_natural_order:
+            # Inverse DIF uses the forward roots on conjugated data.
+            lines.append("    imag = -imag")
+            dif_stages(lines, butterfly_spec, cfg)
+            _natural_register_order(lines, factors, axis)
+            lines.append("    imag = -imag")
+        else:
+            _inverse_stages(lines, spec, cfg, factors, split, join)
         if pointwise:
             lines.append(f"    off = k1 * {spec.n2} + j")
             _load(lines, spec, cfg, "tw_ptr", "off", None, "wr", "wi")
