@@ -719,6 +719,24 @@ def _emit_wave_dif_leaf(
         lines.append(f"    _k1 = {rev_expr}")
         k1_expr = "_k1"
 
+    if (spec.output_axis and spec.output_axis.transposed and not adjacent_lines and pack > 1
+            and cfg.reorder_output_in_wave and cfg.real_boundary == "none"
+            and cfg.io_layout == "contiguous" and cfg.num_warps == pack
+            and all(value % pack == 0 for value in (
+                spec.output_axis.lines, spec.output_axis.row_pitch, spec.output_axis.plane_pitch,
+                spec.output_axis.inner_lines, spec.output_axis.group_pitch,
+            ))):
+        for component in ("r", "i"):
+            bank = _join_register_bank([f"{component}{q}" for q in range(radix)])
+            lines.append(f"    {component} = tl.trans(tl.reshape({bank}, ({pack}, {n})))")
+        lines.extend([
+            f"    idx = tl.arange(0, {n})[:, None]",
+            f"    out_base = tl.max_contiguous(tl.multiple_of(tl.trans(out_base), (1, {pack})), (1, {pack}))",
+            "    valid = tl.trans(valid)",
+        ])
+        io.store("idx", "valid", "r", "i", "_out")
+        return name, "\n".join(lines) + "\n", params, (radix,) if radix > 1 else ()
+
     for q in range(radix):
         peer = None
         if cfg.real_boundary == "packed_r2c":
@@ -1747,6 +1765,21 @@ def _split_register_bank(lines, bank, values):
         _split_register_bank(lines, hi, values[1::2])
 
 
+def _emit_padded_bank_split(lines, bank, values, *, pack, lanes, block, interleaved):
+    radix = len(values)
+    while lanes < block:
+        pad_order = (3, 0, 1, 2) if interleaved else (0, 3, 1, 2)
+        lanes *= 2
+        shape = (lanes, pack, radix) if interleaved else (pack, lanes, radix)
+        lines.append(
+            f"    {bank} = tl.reshape(tl.permute(tl.join({bank}, tl.zeros_like({bank})), "
+            f"{pad_order}), {shape})"
+        )
+    split_shape = (pack * block, *((2,) * (radix.bit_length() - 1)))
+    lines.append(f"    {bank} = tl.reshape({bank}, {split_shape})")
+    _split_register_bank(lines, bank, values)
+
+
 def _emit_stockham_register_stages(
     lines, spec, cfg, caps, *, load=None, store=None, conjugate_roots=False,
 ):
@@ -1756,10 +1789,16 @@ def _emit_stockham_register_stages(
     interleaved = cfg.io_layout != "contiguous" or any(
         axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)
     )
+
+    def lane_block(radix):
+        if caps.warp_size > 32:
+            return max(n // min(factors), 2 * caps.warp_size // pack)
+        return max(n // radix, caps.warp_size // pack)
+
     span = 1
     for stage, radix in enumerate(factors):
         lanes = n // radix
-        block = max(lanes, caps.warp_size // pack)
+        block = lane_block(radix)
         last = stage == len(factors) - 1
         reals = [f"r{digit}" for digit in range(radix)]
         imags = [f"i{digit}" for digit in range(radix)]
@@ -1769,28 +1808,17 @@ def _emit_stockham_register_stages(
         else:
             lines.extend([f"    k = lane % {block}", f"    slot = lane // {block}"])
         lines.append(f"    j = k % {span}")
-        if stage == 0 and load is not None:
-            load(lines, block, lanes, reals, imags)
-        else:
-            for bank, values in (("real", reals), ("imag", imags)):
-                # The previous stage yields a natural-index bank (pack, N).
-                # Extract the next radix digit into the trailing bit axes.
-                perm = (2, 0, 1) if interleaved else (0, 2, 1)
-                lines.append(
-                    f"    _bank = tl.permute(tl.reshape({bank}, ({pack}, {radix}, {lanes})), {perm})"
-                )
-                padded = lanes
-                while padded < block:
-                    pad_order = (3, 0, 1, 2) if interleaved else (0, 3, 1, 2)
-                    shape = (2 * padded, pack, radix) if interleaved else (pack, 2 * padded, radix)
+        if stage == 0:
+            if load is not None:
+                load(block, lanes, reals, imags)
+            else:
+                for bank, values in (("real", reals), ("imag", imags)):
+                    perm = (2, 0, 1) if interleaved else (0, 2, 1)
                     lines.append(
-                        "    _bank = tl.reshape(tl.permute(tl.join(_bank, tl.zeros_like(_bank)), "
-                        f"{pad_order}), {shape})"
+                        f"    _bank = tl.permute(tl.reshape({bank}, ({pack}, {radix}, {lanes})), {perm})"
                     )
-                    padded *= 2
-                split_shape = (pack * block, *((2,) * (radix.bit_length() - 1)))
-                lines.append(f"    _bank = tl.reshape(_bank, {split_shape})")
-                _split_register_bank(lines, "_bank", values)
+                    _emit_padded_bank_split(lines, "_bank", values, pack=pack, lanes=lanes,
+                                            block=block, interleaved=interleaved)
         if span > 1:
             for digit in range(1, radix):
                 wr, wi = f"wr{digit}", f"wi{digit}"
@@ -1816,28 +1844,42 @@ def _emit_stockham_register_stages(
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, {wr}, {wi})")
         lines.extend(emit_codelet_call("    ", radix, spec.direction, reals, imags))
         if last and store is not None:
-            store(lines, block, lanes, reals, imags)
+            store(block, lanes, reals, imags)
             break
 
+        next_radix = 1 if last else factors[stage + 1]
+        groups = lanes // (span * next_radix)
+        bit_axes = (2,) * ((block // lanes).bit_length() - 1)
+        pads = len(bit_axes)
+        # Split the most significant group digit into the next codelet axis.
+        # Move producer padding aside so it can be dropped as a whole bank.
+        if interleaved:
+            shape = (*bit_axes, next_radix, groups, span, pack, radix)
+            group, inner, slot, digit, next_digit = pads + 1, pads + 2, pads + 3, pads + 4, pads
+            padding = tuple(range(pads))
+        else:
+            shape = (pack, *bit_axes, next_radix, groups, span, radix)
+            group, inner, slot, digit, next_digit = pads + 2, pads + 3, 0, pads + 4, pads + 1
+            padding = tuple(range(1, pads + 1))
+        lane_axes = (group, digit, inner)
+        order = (*lane_axes, slot) if interleaved and not last else (slot, *lane_axes)
+        order = (*order, next_digit, *padding)
         for bank, values in (("real", reals), ("imag", imags)):
-            groups = lanes // span
-            pad_bits = (block // lanes).bit_length() - 1
-            bit_axes = (2,) * pad_bits
-            shape = (*bit_axes, groups, span, pack, radix) if interleaved else (
-                pack, *bit_axes, groups, span, radix
-            )
-            # Recombine before discarding padding so all codelet outputs
-            # traverse the permutation in the same tensor.
-            if interleaved:
-                order = (pad_bits + 2, pad_bits, pad_bits + 3, pad_bits + 1, *range(pad_bits))
-            else:
-                order = (0, pad_bits + 1, pad_bits + 3, pad_bits + 2, *range(1, pad_bits + 1))
             lines.append(
                 f"    _bank = tl.permute(tl.reshape({_join_register_bank(values)}, {shape}), {order})"
             )
             for _ in bit_axes:
                 lines.append("    _bank, _padding = tl.split(_bank)")
-            lines.append(f"    {bank} = tl.reshape(_bank, ({pack}, {n}))")
+            if last:
+                lines.append(f"    {bank} = tl.reshape(_bank, ({pack}, {n}))")
+            else:
+                next_lanes = n // next_radix
+                layout = (next_lanes, pack, next_radix) if interleaved else (pack, next_lanes, next_radix)
+                lines.append(f"    _bank = tl.reshape(_bank, {layout})")
+                prefix = "r" if bank == "real" else "i"
+                next_values = [f"{prefix}{d}" for d in range(next_radix)]
+                _emit_padded_bank_split(lines, "_bank", next_values, pack=pack, lanes=next_lanes,
+                                        block=lane_block(next_radix), interleaved=interleaved)
         span *= radix
 
 
@@ -1864,7 +1906,7 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
             *io.bases(),
         ])
 
-    def load(_, block, lanes, reals, imags):
+    def load(block, lanes, reals, imags):
         setup("slot", f" & (k < {lanes})" if block != lanes else "")
         for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
             io.load(f"k + {digit * lanes}", "valid", r, i, f"_in_{digit}")
@@ -1872,7 +1914,7 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
             lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
                           "        tl.debug_barrier()"])
 
-    def store(_, block, lanes, reals, imags):
+    def store(block, lanes, reals, imags):
         setup("slot", f" & (k < {lanes})" if block != lanes else "")
         for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
             io.store(f"k + {digit * lanes}", "valid", r, i, f"_out_{digit}")

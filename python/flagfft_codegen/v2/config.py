@@ -299,7 +299,8 @@ def _validate_stockham_register(caps, spec, cfg):
             or cfg.reuse_fourstep_table or cfg.reverse_fourstep_axis != "none"):
         raise ValueError("unsupported register Stockham factors, twiddles, or exchange")
     threads = caps.warp_size * cfg.num_warps
-    if 3 * cfg.leaf_pack * axis * spec.complex_bytes > threads * caps.register_file_bytes_per_thread:
+    live_tiles = 3 if spec.kind == "prime_leaf" else 2
+    if live_tiles * cfg.leaf_pack * axis * spec.complex_bytes > threads * caps.register_file_bytes_per_thread:
         raise ValueError("register Stockham tile exceeds the CTA register budget")
     if cfg.io_layout != "contiguous":
         lines = spec.n2 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
@@ -1838,14 +1839,22 @@ def _stockham_candidates(caps, spec, base, packed_axis):
         (pack, factors[min(i, len(factors) - 1)], phases[0], io_modes[0])
         for i, pack in enumerate(packs)
     ]
-    choices.extend((packs[0], factors[0], phases[1], io) for io in io_modes)
-    choices.extend((packs[0], order, phases[0], io_modes[0]) for order in factors[1:])
+    choices.append((packs[0], factors[0], phases[1], io_modes[0]))
+    choices.extend((packs[0], order, phases[0], io_modes[0]) for order in factors[1:2])
+    choices.extend((packs[0], factors[0], phases[1], io) for io in io_modes[1:])
+    choices.extend((packs[0], order, phases[0], io_modes[0]) for order in factors[2:])
+    if spec.io_layout != "contiguous" and caps.warp_size > 32 and not caps.supports_tle_smem:
+        narrow = [order for order in factors if max(order) <= 4]
+        if narrow:
+            choices.insert(1, (packs[0], max(narrow), phases[0], io_modes[0]))
     for pack, order, phase, io_mode in choices:
         if pack > spec.batch_hint:
             continue
         work = pack * length // min(order)
-        register_threads = math.ceil(3 * pack * length * spec.complex_bytes / caps.register_file_bytes_per_thread)
-        wanted = math.ceil(max(register_threads, min(256, work)) / caps.warp_size)
+        live_tiles = 3 if spec.kind == "prime_leaf" else 2
+        register_threads = math.ceil(live_tiles * pack * length * spec.complex_bytes / caps.register_file_bytes_per_thread)
+        compute_threads = 2 * caps.warp_size if caps.warp_size > 32 and pack == 1 else 256
+        wanted = math.ceil(max(register_threads, min(compute_threads, work)) / caps.warp_size)
         fields = {"inner_pack": pack} if spec.io_layout != "contiguous" else {"batch_pack": pack}
         variants.append(replace(
             base, algorithm="stockham_reg", exchange="register_permute", io_mode=io_mode,
@@ -2059,7 +2068,7 @@ def enumerate_configs(
     wave.sort(key=lambda cfg: (cfg.leaf_pack not in (4, 8), cfg.twiddle_mode == "table" and cfg.leaf_pack == 8))
     if stockham:
         if spec.kind == "leaf_c2c" and packed_axis:
-            early = [cfg for group in zip_longest(stockham[:3], wave[:3], cooperative[:2])
+            early = [cfg for group in zip_longest(stockham[:4], wave[:3], cooperative[:2])
                      for cfg in group if cfg is not None]
         elif spec.kind == "prime_leaf" and caps.warp_size < 64:
             early = stockham[:1]

@@ -226,14 +226,17 @@ def test_dense_prime_direct_reduction_includes_inplace_barrier(aliased):
     spec = TransformSpec("prime_direct", n, dtype="complex128", batch_hint=batch)
     kernel = artifact(spec, caps, algorithm="dense_direct", exchange="register_permute",
                       twiddle_mode="table", num_warps=4)
-    assert "tl.debug_barrier()" in kernel.source
+    assert "if non_aliasing == 0:\n        tl.debug_barrier()" in kernel.source
     assert kernel.source.index("tl.debug_barrier()") < kernel.source.index("tl.store")
     signal = np.random.default_rng(17).normal(size=(batch, n)) * (1 + 0.25j)
     src = fp64(signal)
     dst = src if aliased else fp64(np.full((batch, n), complex(np.nan, np.nan)))
-    phase = np.exp(-2j * np.pi * np.outer(np.arange(n), np.arange(n)) / n)
-    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch, 1, 1), src, dst, fp64(phase),
-                          batch, n, n)
+    width = 1 << (n - 1).bit_length()
+    phase = np.zeros((width, width), dtype=np.complex128)
+    phase[:n, :n] = np.exp(-2j * np.pi * np.outer(np.arange(n), np.arange(n)) / n)
+    coeffs = _SimPointer([*phase.real.ravel(), *phase.imag.ravel()], "f64")
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch, 1, 1), src, dst, coeffs,
+                          batch, n, n, int(not aliased))
     np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128).reshape(batch, n),
                                np.fft.fft(signal), atol=1e-12)
 

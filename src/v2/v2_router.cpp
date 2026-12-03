@@ -450,7 +450,7 @@ void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta) {
   std::vector<JitKernelArg> warmup_args;
   warmup_args.reserve(args.size());
   for (const auto &arg : args) {
-    if (arg == "nbatch") {
+    if (arg == "nbatch" || arg == "non_aliasing") {
       warmup_args.push_back(JitKernelArg::i32(0));
     } else if (arg == "in_dist" || arg == "out_dist" || arg == "expected") {
       warmup_args.push_back(JitKernelArg::i64(0));
@@ -1474,7 +1474,7 @@ PrimeTables build_rader_tables(int64_t n, const std::string &direction, adaptor:
 void launch_prime_stage(const V2CompiledKernel &compiled, const PrimeTables &tables, bool direct,
                         std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
                         adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
-                        int64_t in_dist, int64_t out_dist) {
+                        int64_t in_dist, int64_t out_dist, bool non_aliasing = false) {
   auto &kernel = *compiled.kernel;
   const auto src = JitKernelArg::device(input);
   const auto dst = JitKernelArg::device(output);
@@ -1483,7 +1483,8 @@ void launch_prime_stage(const V2CompiledKernel &compiled, const PrimeTables &tab
   const auto odist = JitKernelArg::i64(out_dist);
   if (direct) {
     if (compiled.requires_root_table) {
-      kernel.launch(stream, {src, dst, JitKernelArg::device(tables.roots_row.get()), batch, idist, odist},
+      kernel.launch(stream, {src, dst, JitKernelArg::device(tables.roots_row.get()), batch, idist, odist,
+                             JitKernelArg::i32(non_aliasing)},
                     gx, gy, 1);
     } else {
       kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
@@ -1558,15 +1559,25 @@ class V2PrimeNode final : public CompiledRawNode {
       }
 
       if (m_ == 0) {
+        const auto dense = stages_.front().requires_root_table;
+        bool non_aliasing = false;
+        if (dense && input != output) {
+          const auto read_extent = real_out ? half : n_;
+          const auto write_extent = real_in ? half : n_;
+          const PlaneLayout placement {{read_extent, read_extent, in_dist, in_bytes},
+                                       {write_extent, write_extent, out_dist, out_bytes}};
+          non_aliasing = in_dist >= read_extent && out_dist >= write_extent &&
+                         placement.accepts(input, output, ctx.batch);
+        }
         const auto submit = [&] {
           return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
                                 [&](auto src, auto dst, const auto &sub) {
             launch(0, sub.stream, src, dst, ceil_div(sub.batch, pack(0)), 1,
-                   sub.batch, in_dist, out_dist);
+                   sub.batch, in_dist, out_dist, non_aliasing);
             return FLAGFFT_SUCCESS;
           });
         };
-        if (!stages_.front().requires_root_table) return submit();
+        if (!dense) return submit();
         flagfftResult result = FLAGFFT_SUCCESS;
         workspace_.submit(ctx.stream, {0}, [&](const auto &) { result = submit(); });
         return result;
@@ -1610,9 +1621,9 @@ class V2PrimeNode final : public CompiledRawNode {
 
   void launch(std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
               adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
-              int64_t in_dist, int64_t out_dist) const {
+              int64_t in_dist, int64_t out_dist, bool non_aliasing = false) const {
     launch_prime_stage(stages_[stage], tables_, m_ == 0, stage, stream, input, output,
-                       gx, gy, count, in_dist, out_dist);
+                       gx, gy, count, in_dist, out_dist, non_aliasing);
   }
 
   int64_t n_, m_, n1_, n2_, batch_, elem_bytes_, chunk_;
@@ -1678,13 +1689,14 @@ std::shared_ptr<V2PrimeNode> compile_prime(
   const auto direct_coefficients = [&](PrimeTables &coeffs, adaptor::Stream *init) {
     if (coeffs.roots_row.size() > 0) return;
     const int64_t sign = direction == "inverse" ? 1 : -1;
+    const auto width = ceil_power_of_two(n);
     const auto values = [&]<typename Scalar>() {
-      std::vector<Scalar> host(static_cast<std::size_t>(2 * n * n));
+      std::vector<Scalar> host(static_cast<std::size_t>(2 * width * width));
       for (int64_t j = 0; j < n; ++j) {
         for (int64_t k = 0; k < n; ++k) {
           const auto phase = prime_phase(2 * ((j * k) % n), n, sign);
-          host[2 * (j * n + k)] = static_cast<Scalar>(phase.real());
-          host[2 * (j * n + k) + 1] = static_cast<Scalar>(phase.imag());
+          host[j * width + k] = static_cast<Scalar>(phase.real());
+          host[width * width + j * width + k] = static_cast<Scalar>(phase.imag());
         }
       }
       return upload_table(host, init);
@@ -1703,15 +1715,22 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     const bool direct = stage["kind"] == "prime_direct";
     const bool rader = stage["kind"] == "prime_rader";
     TuneLaunch trial;
+    std::optional<adaptor::CompletionEvent> direct_completion;
+    std::optional<bool> ordered_direct;
     if (direct || rader || stage["kind"] == "prime_leaf") {
       trial = [&](const auto &compiled, auto &stream, auto input, auto output,
                   auto count, auto in_dist, auto out_dist) {
         auto &coeffs = get_tables(direct, rader, stage.value("conv_length", int64_t{0}), &stream);
-        if (direct && compiled.requires_root_table) {
-          direct_coefficients(coeffs, adaptor::supports_ordered_memory() ? &stream : nullptr);
+        const bool dense = direct && compiled.requires_root_table;
+        if (dense) {
+          if (!ordered_direct) ordered_direct = adaptor::supports_ordered_memory();
+          direct_coefficients(coeffs, *ordered_direct ? &stream : nullptr);
+          if (*ordered_direct && !direct_completion) direct_completion.emplace();
         }
         launch_prime_stage(compiled, coeffs, direct, 0, stream.get(), input, output,
-                           ceil_div(count, compiled.kernel->batch_per_block), 1, count, in_dist, out_dist);
+                           ceil_div(count, compiled.kernel->batch_per_block), 1, count, in_dist, out_dist,
+                           true);
+        if (dense && direct_completion) direct_completion->record(stream.get());
       };
     }
     return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3, trial);

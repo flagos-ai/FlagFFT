@@ -309,7 +309,7 @@ def _emit_dense_direct(spec, cfg, name):
     width = 1 << (n - 1).bit_length()
     extent = n // 2 + 1 if spec.prime_io == "real_forward" else n
     output_width = 1 << (extent - 1).bit_length()
-    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist", "non_aliasing"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    batch = tl.program_id(0).to(tl.int64)",
@@ -319,15 +319,18 @@ def _emit_dense_direct(spec, cfg, name):
         f"    k = tl.arange(0, {output_width})",
     ]
     _load_input(lines, spec, cfg, "j", f"j < {n}")
-    _load(lines, spec, cfg, "roots_ptr", f"j * {n} + k[None, :]",
-          f"(j < {n}) & (k[None, :] < {extent})", "wr", "wi")
     lines.extend([
+        f"    coefficient = j * {width} + k[None, :]",
+        "    wr = tl.load(roots_ptr + coefficient)",
+        f"    wi = tl.load(roots_ptr + coefficient + {width * width})",
         "    xr = tl.sum(real * wr - imag * wi, axis=0)",
         "    xi = tl.sum(real * wi + imag * wr, axis=0)",
     ])
     if cfg.num_warps > 1:
-        # The same plan supports in-place execution across multiple waves.
-        lines.append(emit_smem_barrier())
+        lines.extend([
+            "    if non_aliasing == 0:",
+            "        tl.debug_barrier()",
+        ])
     lines.append("    real, imag = xr, xi")
     _store_output(lines, spec, cfg, "k", "batch < nbatch")
     return name, "\n".join(lines) + "\n", params, ()

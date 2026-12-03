@@ -315,6 +315,8 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
     tl_mod.pointer_type = lambda dt: ("ptr", dt)
 
     tl_mod.static_range = range
+    tl_mod.max_contiguous = lambda value, _: value
+    tl_mod.multiple_of = lambda value, _: value
     tl_mod.program_id = lambda axis: _SimScalar(pid_ref[0][axis])
     tl_mod.arange = lambda start, end: _SimTensor(list(range(start, end)), (end - start,), "i64")
     def _full(shape, value, dtype):
