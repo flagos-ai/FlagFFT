@@ -148,6 +148,17 @@ def test_simt_fused_tensor(shape, shared, wave, direction):
         blocks = artifact.blocks_per_transform
         if len(shape) == 2:
             assert blocks == 1
+        if cfg.io_mode == "packed_u64":
+            src = list(signal.astype(np.complex64).ravel().view(np.float32)) + [173., 173.]
+            dst = [173.] * (2 * (n + 1))
+            _run_simulated_kernel(
+                artifact.source, artifact.kernel_name, (blocks, 1, 1),
+                _SimPointer(src), _SimPointer(dst), _roots(artifact, direction), 1, n, n,
+            )
+            actual = np.asarray(dst[:-2], dtype=np.float32).view(np.complex64).reshape(shape)
+            np.testing.assert_allclose(actual, expected, atol=3e-6, rtol=3e-6)
+            assert dst[-2:] == [173., 173.]
+            continue
         dst = [173.] * (2 * (n + 2))
         src = [173., 173.] + list(signal.ravel().view(np.float64)) + [173., 173.]
         _run_simulated_kernel(
