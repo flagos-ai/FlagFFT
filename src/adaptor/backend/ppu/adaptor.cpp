@@ -79,6 +79,27 @@ namespace {
 
 }  // namespace
 
+ContextKey current_context_key() {
+  ensure_current_context();
+  HGcontext context = nullptr;
+  check(hgCtxGetCurrent(&context), "hgCtxGetCurrent");
+  return {reinterpret_cast<std::uintptr_t>(context)};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<HGcontext>(context.handle);
+  return hgCtxSetCurrent(handle) == HGGC_SUCCESS;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (hgStreamGetId(as_stream(stream), &native) != HGGC_SUCCESS) return false;
+  id = native;
+  return true;
+}
+
 bool supports_ordered_memory() {
   const auto device = ensure_current_context();
   int supported = 0;

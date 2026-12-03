@@ -85,6 +85,27 @@ namespace {
 
 }  // namespace
 
+ContextKey current_context_key() {
+  ensure_current_context();
+  MUcontext context = nullptr;
+  check(muCtxGetCurrent(&context), "muCtxGetCurrent");
+  return {reinterpret_cast<std::uintptr_t>(context)};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<MUcontext>(context.handle);
+  return muCtxSetCurrent(handle) == MUSA_SUCCESS;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (muStreamGetId(as_stream(stream), &native) != MUSA_SUCCESS) return false;
+  id = native;
+  return true;
+}
+
 bool supports_ordered_memory() {
   const auto device = ensure_current_context();
   int supported = 0;

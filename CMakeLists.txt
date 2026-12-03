@@ -153,6 +153,7 @@ set(FLAGFFT_CORE_SOURCES
     src/exec/c_api_plan.cpp
     src/exec/c_api_exec.cpp
     src/v2/v2_router.cpp
+    src/v2/constant_table_cache.cpp
 )
 
 add_library(flagfft SHARED ${FLAGFFT_CORE_SOURCES})

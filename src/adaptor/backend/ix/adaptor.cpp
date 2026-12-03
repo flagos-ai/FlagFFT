@@ -132,6 +132,22 @@ namespace {
 
 }  // namespace
 
+ContextKey current_context_key() {
+  ensure_current_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  return {reinterpret_cast<std::uintptr_t>(context)};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<CUcontext>(context.handle);
+  return cuCtxSetCurrent(handle) == CUDA_SUCCESS;
+}
+
+bool has_native_stream_id() noexcept { return false; }
+
+bool try_stream_id(StreamHandle, std::uint64_t &) noexcept { return false; }
+
 bool supports_ordered_memory() {
   const auto device = ensure_current_context();
   // CoreX exposes and implements these APIs even though CUDA_VERSION is 10020.

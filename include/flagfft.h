@@ -93,6 +93,11 @@ flagfftResult flagfftExecZ2D(flagfftHandle plan, flagfftDoubleComplex *idata, fl
 
 flagfftResult flagfftSetStream(flagfftHandle plan, flagfftStream_t stream);
 flagfftResult flagfftDestroy(flagfftHandle plan);
+
+// Make the context current, destroy its FlagFFT plans, and stop submitting
+// work there before draining. Waits for in-flight work and releases cached V2
+// constants. Call before destroying the context or finalizing the runtime.
+flagfftResult flagfftDrainConstantTables(void);
 const char *flagfftGetPlanDescription(flagfftHandle plan);
 
 #ifdef __cplusplus

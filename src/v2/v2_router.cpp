@@ -14,6 +14,7 @@
 
 #include "v2/v2_router.hpp"
 
+#include "v2/constant_table_cache.hpp"
 #include "v2/plane_layout.hpp"
 
 #include <algorithm>
@@ -525,23 +526,11 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
 }
 
 template <typename Scalar>
-DeviceAllocation upload_table(const std::vector<Scalar> &host, adaptor::Stream *init) {
-  if (init) {
-    DeviceAllocation table;
-    const auto bytes = host.size() * sizeof(Scalar);
-    table.allocate_ordered(bytes, init->get());
-    init->sync();
-    table.copy_from_host(host.data(), bytes);
-    return table;
-  }
-  if constexpr (std::is_same_v<Scalar, double>) {
-    return DeviceAllocation::from_doubles(host);
-  } else {
-    return DeviceAllocation::from_floats(host);
-  }
+ConstantTable upload_table(const std::vector<Scalar> &host, adaptor::Stream *init) {
+  return upload_constant_table(host.data(), host.size() * sizeof(Scalar), init);
 }
 
-DeviceAllocation build_root_table(int64_t length, const std::string &direction,
+ConstantTable build_root_table(int64_t length, const std::string &direction,
                                   const std::string &dtype, int64_t count = 0,
                                   adaptor::Stream *init = nullptr) {
   if (count == 0) count = length;
@@ -565,7 +554,7 @@ DeviceAllocation build_root_table(int64_t length, const std::string &direction,
 }
 
 template <typename Scalar>
-DeviceAllocation build_tensor_roots(const V2CompiledKernel &kernel, const std::string &direction,
+ConstantTable build_tensor_roots(const V2CompiledKernel &kernel, const std::string &direction,
                                     adaptor::Stream *init) {
   const double scale = (direction == "inverse" ? 2.0 : -2.0) * kPi;
   std::vector<Scalar> host;
@@ -618,7 +607,7 @@ DeviceAllocation build_tensor_roots(const V2CompiledKernel &kernel, const std::s
   return upload_table(host, init);
 }
 
-DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
+ConstantTable build_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
                                   const std::string &direction, const std::string &dtype,
                                   adaptor::Stream *init) {
   if (kernel.vector_root_axes.empty()) return build_root_table(length, direction, dtype, 0, init);
@@ -626,7 +615,7 @@ DeviceAllocation build_leaf_roots(const V2CompiledKernel &kernel, int64_t length
   return build_tensor_roots<float>(kernel, direction, init);
 }
 
-DeviceAllocation build_standalone_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
+ConstantTable build_standalone_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
                                               const std::string &direction, const std::string &dtype) {
   if (!adaptor::supports_ordered_memory()) return build_leaf_roots(kernel, length, direction, dtype, nullptr);
   adaptor::Stream init;
@@ -634,7 +623,7 @@ DeviceAllocation build_standalone_leaf_roots(const V2CompiledKernel &kernel, int
 }
 
 template <typename Scalar>
-DeviceAllocation build_fourstep_twiddles(int64_t n1, int64_t n2, int64_t group,
+ConstantTable build_fourstep_twiddles(int64_t n1, int64_t n2, int64_t group,
                                         int64_t stride, int64_t crt_step,
                                         const std::string &direction, adaptor::Stream *init = nullptr) {
   const int64_t prefix = 1 + (crt_step != 0);
@@ -692,6 +681,12 @@ inline constexpr int64_t kV2MaxGridYZ = 65535;
 // keeps the slot locked so its own kernels cannot be interleaved by another caller.
 struct EmptyWorkspaceState {};
 
+std::optional<std::uint64_t> workspace_stream_id(adaptor::StreamHandle stream) noexcept {
+  std::uint64_t id = 0;
+  if (stream && adaptor::has_native_stream_id() && adaptor::try_stream_id(stream, id)) return id;
+  return std::nullopt;
+}
+
 template <std::size_t Count, bool Ordered = false, typename State = EmptyWorkspaceState>
 class StreamWorkspace {
   struct NoCompletion {};
@@ -717,24 +712,33 @@ class StreamWorkspace {
   explicit StreamWorkspace(std::size_t max_slots = 0) : max_slots_(max_slots) {}
 
   Lease acquire(adaptor::StreamHandle stream, const std::array<std::size_t, Count> &sizes,
-                const std::optional<std::uint64_t> *stream_id = nullptr) const {
+                std::optional<std::uint64_t> stream_id = std::nullopt) const {
     Slot *slot;
     {
       std::lock_guard<std::mutex> lock(mutex_);
-      auto it = slots_.find(stream);
-      if (it == slots_.end()) {
-        it = max_slots_ && slots_.size() == max_slots_
-                 ? slots_.begin() : slots_.try_emplace(stream).first;
+      const bool can_reuse_fast_slot = !Ordered || !stream || stream_id.has_value();
+      if (can_reuse_fast_slot && fast_slot_ && stream == fast_stream_) {
+        slot = fast_slot_;
+      } else {
+        auto it = slots_.find(stream);
+        if (it == slots_.end()) {
+          it = max_slots_ && slots_.size() == max_slots_
+                   ? slots_.begin() : slots_.try_emplace(stream).first;
+        }
+        slot = &it->second;
+        if (can_reuse_fast_slot) {
+          fast_stream_ = stream;
+          fast_slot_ = slot;
+        }
       }
-      slot = &it->second;
     }
     Lease lease {std::unique_lock(slot->mutex), slot->buffers, slot->completion, slot->state};
     if constexpr (Ordered) {
       // A recyclable handle without a native ID still needs the event dependency.
-      const bool changed_id = stream && stream_id && (!*stream_id || *stream_id != slot->last_stream_id);
+      const bool changed_id = stream && (!stream_id || stream_id != slot->last_stream_id);
       if (slot->last_stream != stream || changed_id) slot->completion.wait_on(stream);
       slot->last_stream = stream;
-      if (stream_id) slot->last_stream_id = *stream_id;
+      slot->last_stream_id = stream_id;
     } else {
       bool growing = false;
       for (std::size_t i = 0; i < Count; ++i) {
@@ -771,6 +775,8 @@ class StreamWorkspace {
   std::size_t max_slots_;
   mutable std::mutex mutex_;
   mutable std::unordered_map<adaptor::StreamHandle, Slot> slots_;
+  mutable adaptor::StreamHandle fast_stream_ = nullptr;
+  mutable Slot *fast_slot_ = nullptr;
 };
 
 // Shared tables and scratch in a standalone node stay live until every
@@ -794,15 +800,7 @@ class NodeWorkspace {
       }
       return;
     }
-    std::optional<std::uint64_t> stream_id;
-    if (stream) {
-      try {
-        stream_id = adaptor::CudaGraph::stream_id(stream);
-      } catch (const std::exception &) {
-        // A recycled handle without an identity needs the event dependency.
-      }
-    }
-    auto work = ordered_.acquire(stream, sizes, &stream_id);
+    auto work = ordered_.acquire(stream, sizes, workspace_stream_id(stream));
     try {
       launch(work.buffers);
     } catch (...) {
@@ -873,7 +871,7 @@ flagfftResult execute_chunks(adaptor::DevicePtr input, adaptor::DevicePtr output
 }
 
 void launch_leaf(const V2CompiledKernel &compiled,
-                 const DeviceAllocation &roots,
+                 const ConstantTable &roots,
                  adaptor::StreamHandle stream,
                  adaptor::DevicePtr input,
                  adaptor::DevicePtr output,
@@ -942,6 +940,7 @@ class TuneMemory {
       stream_.sync();
       if (ordered_) {
         for (auto &allocation : allocations_) allocation.release_ordered(stream_.get());
+        for (auto &table : tables_) table.release_ordered(stream_.get());
         stream_.sync();
       }
     } catch (const std::exception &e) {
@@ -960,9 +959,9 @@ class TuneMemory {
     return buffer;
   }
 
-  const DeviceAllocation &keep(DeviceAllocation allocation) {
-    allocations_.push_back(std::move(allocation));
-    return allocations_.back();
+  const ConstantTable &keep(ConstantTable table) {
+    tables_.push_back(std::move(table));
+    return tables_.back();
   }
 
   adaptor::Stream *ordered_stream() { return ordered_ ? &stream_ : nullptr; }
@@ -971,6 +970,7 @@ class TuneMemory {
   adaptor::Stream &stream_;
   bool ordered_;
   std::list<DeviceAllocation> allocations_;
+  std::list<ConstantTable> tables_;
 };
 
 template <typename Scalar>
@@ -1089,7 +1089,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
         in_buf->copy_from_host(input.data(), input.size() * sizeof(Scalar));
       }
       TuneMemory tables(*bench_stream);
-      DeviceAllocation no_roots;
+      ConstantTable no_roots;
       const auto &roots = !prime_launch && compiled.requires_root_table ?
           tables.keep(build_leaf_roots(compiled, boundary == "none" ? length : std::max(in_length, out_length),
                                      direction, dtype, tables.ordered_stream())) : no_roots;
@@ -1236,13 +1236,13 @@ class V2LeafNode final : public CompiledRawNode {
   V2LeafNode(int64_t length,
              std::string dtype,
              V2CompiledKernel compiled,
-             DeviceAllocation roots,
+             ConstantTable roots,
              std::optional<PlaneLayout> tensor_layout = std::nullopt,
              std::shared_ptr<CompiledRawNode> aliased_tensor = {})
       : length_(length),
         dtype_(std::move(dtype)),
         compiled_(std::move(compiled)),
-        roots_(std::move(roots)), workspace_(roots_.get() != 0), tensor_layout_(tensor_layout),
+        roots_(std::move(roots)), workspace_(roots_.owns_uncached_buffer()), tensor_layout_(tensor_layout),
         aliased_tensor_(std::move(aliased_tensor)) {}
 
   ~V2LeafNode() override {
@@ -1296,7 +1296,7 @@ class V2LeafNode final : public CompiledRawNode {
   int64_t length_;
   std::string dtype_;
   V2CompiledKernel compiled_;
-  DeviceAllocation roots_;
+  ConstantTable roots_;
   NodeWorkspace<0> workspace_;
   std::optional<PlaneLayout> tensor_layout_;
   std::shared_ptr<CompiledRawNode> aliased_tensor_;
@@ -1313,7 +1313,7 @@ std::complex<double> prime_phase(int64_t index, int64_t length, int64_t sign) {
 }
 
 template <typename Scalar, typename Value>
-DeviceAllocation upload_prime_table(adaptor::Stream &init, int64_t count, Value value) {
+ConstantTable upload_prime_table(adaptor::Stream &init, int64_t count, Value value) {
   std::vector<Scalar> host(static_cast<std::size_t>(2 * count));
   for (int64_t i = 0; i < count; ++i) {
     const auto z = value(i);
@@ -1324,16 +1324,23 @@ DeviceAllocation upload_prime_table(adaptor::Stream &init, int64_t count, Value 
 }
 
 struct PrimeTables {
-  DeviceAllocation roots_row;
-  DeviceAllocation roots_col;
-  DeviceAllocation boundary;  // Chirp or Rader index pairs.
-  DeviceAllocation spectrum;
-  DeviceAllocation twiddle;
+  ConstantTable roots_row;
+  ConstantTable roots_col;
+  ConstantTable boundary;  // Chirp or Rader index pairs.
+  ConstantTable spectrum;
+  ConstantTable twiddle;
 
   void release(adaptor::StreamHandle stream) {
     for (auto *table : {&roots_row, &roots_col, &boundary, &spectrum, &twiddle}) {
       table->release_ordered(stream);
     }
+  }
+
+  bool owns_uncached_buffers() const {
+    for (const auto *table : {&roots_row, &roots_col, &boundary, &spectrum, &twiddle}) {
+      if (table->owns_uncached_buffer()) return true;
+    }
+    return false;
   }
 
   std::size_t bytes() const {
@@ -1509,7 +1516,8 @@ class V2PrimeNode final : public CompiledRawNode {
               std::vector<V2CompiledKernel> stages, PrimeTables tables, bool external_scratch = false)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), rader_(rader), stages_(std::move(stages)), tables_(std::move(tables)),
-        workspace_(!external_scratch && (m != 0 || tables_.roots_row.size() > 0)) {}
+        owns_uncached_buffers_(tables_.owns_uncached_buffers()),
+        workspace_(!external_scratch && (stages_.size() > 1 || owns_uncached_buffers_)) {}
 
   ~V2PrimeNode() override {
     workspace_.retire([this](auto stream) { tables_.release(stream); });
@@ -1584,22 +1592,25 @@ class V2PrimeNode final : public CompiledRawNode {
             return FLAGFFT_SUCCESS;
           });
         };
-        if (!dense) return submit();
+        if (!dense || !owns_uncached_buffers_) return submit();
         flagfftResult result = FLAGFFT_SUCCESS;
         workspace_.submit(ctx.stream, {0}, [&](const auto &) { result = submit(); });
         return result;
       }
 
-      const bool fused = stages_.size() == 1;
-      const auto bytes = static_cast<std::size_t>(fused ? 0 : chunk_ * m_ * elem_bytes_);
-      flagfftResult result = FLAGFFT_SUCCESS;
-      workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
-        const auto scratch = buffers[0].get();
-        result = execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
-                                [&](auto src, auto dst, const auto &sub) {
+      const auto submit = [&](adaptor::DevicePtr scratch) {
+        return execute_chunks(input, output, ctx, chunk_, in_dist * in_bytes, out_dist * out_bytes,
+                              [&](auto src, auto dst, const auto &sub) {
           launch_lines(sub.stream, src, scratch, dst, sub.batch, in_dist, out_dist);
           return FLAGFFT_SUCCESS;
         });
+      };
+      const bool fused = stages_.size() == 1;
+      if (fused && !owns_uncached_buffers_) return submit(0);
+      const auto bytes = static_cast<std::size_t>(fused ? 0 : chunk_ * m_ * elem_bytes_);
+      flagfftResult result = FLAGFFT_SUCCESS;
+      workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
+        result = submit(buffers[0].get());
       });
       return result;
     } catch (const std::exception &e) {
@@ -1638,6 +1649,7 @@ class V2PrimeNode final : public CompiledRawNode {
   bool rader_;
   std::vector<V2CompiledKernel> stages_;
   PrimeTables tables_;
+  bool owns_uncached_buffers_;
   NodeWorkspace<1> workspace_;
 };
 
@@ -1722,7 +1734,6 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     const bool direct = stage["kind"] == "prime_direct";
     const bool rader = stage["kind"] == "prime_rader";
     TuneLaunch trial;
-    std::optional<adaptor::CompletionEvent> direct_completion;
     std::optional<bool> ordered_direct;
     if (direct || rader || stage["kind"] == "prime_leaf") {
       trial = [&](const auto &compiled, auto &stream, auto input, auto output,
@@ -1732,12 +1743,10 @@ std::shared_ptr<V2PrimeNode> compile_prime(
         if (dense) {
           if (!ordered_direct) ordered_direct = adaptor::supports_ordered_memory();
           direct_coefficients(coeffs, *ordered_direct ? &stream : nullptr);
-          if (*ordered_direct && !direct_completion) direct_completion.emplace();
         }
         launch_prime_stage(compiled, coeffs, direct, 0, stream.get(), input, output,
                            ceil_div(count, compiled.kernel->batch_per_block), 1, count, in_dist, out_dist,
                            true);
-        if (dense && direct_completion) direct_completion->record(stream.get());
       };
     }
     return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3, trial);
@@ -1805,13 +1814,13 @@ class V2FusedFourStepNode final : public CompiledRawNode {
  public:
   struct PackedBoundary {
     V2CompiledKernel kernel;
-    DeviceAllocation roots;
+    ConstantTable roots;
   };
 
   V2FusedFourStepNode(int64_t n1, int64_t n2, int64_t batch, int64_t elem_bytes,
                       V2CompiledKernel row, V2CompiledKernel col,
-                      DeviceAllocation row_roots, DeviceAllocation col_roots,
-                      DeviceAllocation row_twiddles, FourStepIO io,
+                      ConstantTable row_roots, ConstantTable col_roots,
+                      ConstantTable row_twiddles, FourStepIO io,
                       std::optional<PackedBoundary> boundary, std::optional<V2CompiledKernel> aligned_edge,
                       bool fold_hermitian_rows, bool external_scratch = false)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
@@ -1946,9 +1955,9 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   int64_t elem_bytes_;
   V2CompiledKernel row_;
   V2CompiledKernel col_;
-  DeviceAllocation row_roots_;
-  DeviceAllocation col_roots_;
-  DeviceAllocation row_twiddles_;
+  ConstantTable row_roots_;
+  ConstantTable col_roots_;
+  ConstantTable row_twiddles_;
   FourStepIO io_;
   std::optional<PackedBoundary> boundary_;
   std::optional<V2CompiledKernel> aligned_edge_;
@@ -1960,9 +1969,9 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 class V2PackedRealLeaf final : public CompiledRawNode {
  public:
   V2PackedRealLeaf(int64_t length, int64_t batch, int64_t scalar_bytes, bool inverse,
-                   V2CompiledKernel compiled, DeviceAllocation roots)
+                   V2CompiledKernel compiled, ConstantTable roots)
       : length_(length), batch_(batch), scalar_bytes_(scalar_bytes), inverse_(inverse),
-        compiled_(std::move(compiled)), roots_(std::move(roots)), workspace_(roots_.get() != 0) {
+        compiled_(std::move(compiled)), roots_(std::move(roots)), workspace_(roots_.owns_uncached_buffer()) {
     const int64_t pack = compiled_.kernel->batch_per_block;
     const int64_t max_batch = std::numeric_limits<int32_t>::max();
     chunk_ = std::min({batch_, max_batch, std::min(max_grid_blocks(), max_batch) * pack});
@@ -2017,7 +2026,7 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   int64_t scalar_bytes_;
   bool inverse_;
   V2CompiledKernel compiled_;
-  DeviceAllocation roots_;
+  ConstantTable roots_;
   NodeWorkspace<0> workspace_;
   int64_t chunk_;
 };
@@ -2030,11 +2039,15 @@ class V2StockhamNode final : public CompiledRawNode {
     V2CompiledKernel compiled;
   };
 
-  V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, DeviceAllocation roots)
+  V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, ConstantTable roots)
       : length_(length),
         dtype_(std::move(dtype)),
         stages_(std::move(stages)),
         roots_(std::move(roots)) {}
+
+  ~V2StockhamNode() override {
+    workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
+  }
 
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
@@ -2050,10 +2063,15 @@ class V2StockhamNode final : public CompiledRawNode {
       }
       const auto chunk = fallback_chunk_limit(2 * length_ * elem_bytes, blocks_per_batch,
                                              std::numeric_limits<int32_t>::max());
-      return execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
-                            [this](auto in, auto out, const auto &sub) {
-                              return execute_chunk(in, out, sub);
-                            });
+      const auto bytes = static_cast<std::size_t>(chunk * length_ * elem_bytes);
+      flagfftResult result = FLAGFFT_SUCCESS;
+      workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes : 0}, [&](const auto &buffers) {
+        result = execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
+                                [&](auto in, auto out, const auto &sub) {
+          return execute_chunk(in, out, sub, buffers);
+        });
+      });
+      return result;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] Stockham execute failed: %s\n", e.what());
       return FLAGFFT_EXEC_FAILED;
@@ -2073,21 +2091,21 @@ class V2StockhamNode final : public CompiledRawNode {
 
  private:
   flagfftResult execute_chunk(adaptor::DevicePtr input, adaptor::DevicePtr output,
-                              const RawExecutionContext &ctx) const {
+                              const RawExecutionContext &ctx,
+                              const std::array<DeviceAllocation, 2> &scratch) const {
     const int64_t elem_bytes = complex_bytes_for(dtype_);
     const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
     const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
     const std::size_t bytes = static_cast<std::size_t>(ctx.batch * length_ * elem_bytes);
-    auto work = workspace_.acquire(ctx.stream, {bytes, stages_.size() > 1 ? bytes : 0});
     adaptor::DevicePtr cur_in = input;
     int64_t cur_in_dist = in_dist;
     for (std::size_t s = 0; s < stages_.size(); ++s) {
       const bool last = (s + 1 == stages_.size());
       adaptor::DevicePtr cur_out =
-          last ? output : ((s % 2 == 0) ? work.buffers[0].get() : work.buffers[1].get());
+          last ? output : ((s % 2 == 0) ? scratch[0].get() : scratch[1].get());
       if (last && cur_out == cur_in) {
         // Ensure out-of-place stage when single-stage in-place
-        cur_out = work.buffers[0].get();
+        cur_out = scratch[0].get();
       }
       const int64_t cur_out_dist = last && cur_out == output ? out_dist : length_;
       const auto &st = stages_[s];
@@ -2126,8 +2144,8 @@ class V2StockhamNode final : public CompiledRawNode {
   int64_t length_;
   std::string dtype_;
   std::vector<Stage> stages_;
-  DeviceAllocation roots_;
-  StreamWorkspace<2> workspace_;
+  ConstantTable roots_;
+  NodeWorkspace<2> workspace_{true};
 };
 
 class V2FourStepNode final : public CompiledRawNode {
@@ -2396,7 +2414,7 @@ class V2BluesteinNode final : public CompiledRawNode {
   V2CompiledKernel prepare_;
   V2CompiledKernel pointwise_;
   V2CompiledKernel finish_;
-  DeviceAllocation b_fft_;
+  ConstantTable b_fft_;
   mutable NodeWorkspace<1> workspace_;
 };
 
@@ -2815,7 +2833,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     owned_init.emplace();
     init = &*owned_init;
   }
-  DeviceAllocation row_roots, col_roots, row_twiddles;
+  ConstantTable row_roots, col_roots, row_twiddles;
   if (row.requires_root_table) row_roots = build_leaf_roots(row, n1, direction, dtype, init);
   if (col.requires_root_table) col_roots = build_leaf_roots(col, n2, direction, dtype, init);
   if (row.requires_fourstep_twiddles) {
@@ -2833,7 +2851,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
         {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"},
          {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch}},
         device_arch, V2Mode::Slice2);
-    DeviceAllocation roots;
+    ConstantTable roots;
     if (kernel.requires_root_table) roots = build_root_table(2 * half, direction, dtype, half, init);
     boundary.emplace(V2FusedFourStepNode::PackedBoundary {std::move(kernel), std::move(roots)});
   }
@@ -2974,7 +2992,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
        {"factors", factorize_v2(length)}, {"batch_hint", batch},
        {"real_boundary", boundary}},
       device_arch, V2Mode::Slice2);
-  DeviceAllocation roots;
+  ConstantTable roots;
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
   return std::make_shared<V2PackedRealLeaf>(n, batch, real_bytes_for(dtype), inverse,
                                             std::move(compiled), std::move(roots));
@@ -3002,7 +3020,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
         {"batch_hint", batch_hint},
     };
     auto compiled = compile_v2_kernel(spec, device_arch, mode);
-    DeviceAllocation roots;
+    ConstantTable roots;
     if (compiled.requires_root_table) {
       roots = build_standalone_leaf_roots(compiled, length, direction, dtype);
     }
@@ -3029,9 +3047,11 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
       stages.push_back({r, span, std::move(compiled)});
       span *= r;
     }
-    DeviceAllocation roots;
+    ConstantTable roots;
     if (need_roots) {
-      roots = build_root_table(length, direction, dtype);
+      std::optional<adaptor::Stream> init;
+      if (adaptor::supports_ordered_memory()) init.emplace();
+      roots = build_root_table(length, direction, dtype, 0, init ? &*init : nullptr);
     }
     return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(roots));
   }
@@ -3079,7 +3099,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
         {"batch_hint", batch_hint},
     };
     auto compiled = compile_v2_kernel(spec, device_arch, mode);
-    return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), DeviceAllocation {});
+    return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), ConstantTable {});
   }
 
   // 5. Large primes / arbitrary lengths (> 128): Universal Bluestein convolution
@@ -3333,7 +3353,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
          {"input_axis", endpoints.input.spec()}, {"output_axis", endpoints.output.spec()},
          {"completion_signal", signal}},
         desc.device_arch, V2Mode::Slice4);
-    auto roots = std::make_shared<DeviceAllocation>();
+    auto roots = std::make_shared<ConstantTable>();
     if (kernel.requires_root_table) {
       *roots = build_leaf_roots(kernel, length, direction, dtype, &init);
       storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
@@ -3433,14 +3453,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       const auto replayable = ctx.stream && input != output && batch_ == plan.chunk;
       const Slice4Replay::Key key{this, input, output};
       const auto blocks = plan.passes[1].second.completion_blocks;
-      std::optional<std::uint64_t> stream_id;
-      if (ctx.stream) {
-        try {
-          stream_id = adaptor::CudaGraph::stream_id(ctx.stream);
-        } catch (const std::exception &) {
-          // A replay lease without a native ID must wait on its previous work.
-        }
-      }
+      const auto stream_id = workspace_stream_id(ctx.stream);
       if (replayable && stream_id && blocks != 0 && storage_->submission == Slice4Submission::CounterGraph) {
         if (auto *slot = storage_->graph_slot(*stream_id)) {
           std::lock_guard lock(slot->mutex);
@@ -3457,7 +3470,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         }
       }
       auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)},
-                                               &stream_id);
+                                               stream_id);
       const auto intermediate = lease.buffers[0].get();
       const auto launch_direct = [&] { launch(intermediate); };
       try {
@@ -3873,13 +3886,7 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
       const auto replayable = ctx.stream && !aliased && batch_ == plan.chunk;
       const Slice4Replay::Key key{this, input, output};
       const auto blocks = plan.passes[2].second.completion_blocks;
-      std::optional<std::uint64_t> stream_id;
-      if (ctx.stream) {
-        try {
-          stream_id = adaptor::CudaGraph::stream_id(ctx.stream);
-        } catch (const std::exception &) {
-        }
-      }
+      const auto stream_id = workspace_stream_id(ctx.stream);
       if (replayable && stream_id && blocks != 0 && storage_->submission == Slice4Submission::CounterGraph) {
         if (auto *slot = storage_->graph_slot(*stream_id)) {
           std::lock_guard lock(slot->mutex);
@@ -3897,7 +3904,7 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
         }
       }
       auto lease = storage_->workspace.acquire(ctx.stream, {static_cast<std::size_t>(storage_->bytes)},
-                                               &stream_id);
+                                               stream_id);
       const auto intermediate = lease.buffers[0].get();
       const auto launch_direct = [&] { launch(intermediate); };
       try {
@@ -4361,7 +4368,7 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
         {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
          {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)}},
         desc.device_arch, V2Mode::Slice4);
-    auto roots = std::make_shared<DeviceAllocation>();
+    auto roots = std::make_shared<ConstantTable>();
     *roots = build_leaf_roots(kernel, plane, direction, dtype, &init);
     storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
     const auto max_lines = std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max());

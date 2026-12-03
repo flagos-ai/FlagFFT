@@ -87,6 +87,31 @@ constexpr int64_t kMacaMaxDynamicSharedMemoryBytes = 64 * 1024;
 
 }  // namespace
 
+ContextKey current_context_key() {
+  ensure_current_context();
+  mcCtx_t context = nullptr;
+  check(mcCtxGetCurrent(&context), "mcCtxGetCurrent");
+  unsigned long long id = 0;
+  check(mcCtxGetId(context, &id), "mcCtxGetId");
+  return {reinterpret_cast<std::uintptr_t>(context), id};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<mcCtx_t>(context.handle);
+  unsigned long long id = 0;
+  if (mcCtxGetId(handle, &id) != mcSuccess || id != context.generation) return false;
+  return mcCtxSetCurrent(handle) == mcSuccess;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (mcStreamGetId(as_stream(stream), &native) != mcSuccess) return false;
+  id = native;
+  return true;
+}
+
 bool supports_ordered_memory() {
   const auto device = ensure_current_context();
   int supported = 0;

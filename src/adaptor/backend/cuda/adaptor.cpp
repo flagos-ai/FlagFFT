@@ -92,6 +92,31 @@ namespace {
 
 }  // namespace
 
+ContextKey current_context_key() {
+  ensure_cuda_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  unsigned long long id = 0;
+  check(cuCtxGetId(context, &id), "cuCtxGetId");
+  return {reinterpret_cast<std::uintptr_t>(context), id};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<CUcontext>(context.handle);
+  unsigned long long id = 0;
+  if (cuCtxGetId(handle, &id) != CUDA_SUCCESS || id != context.generation) return false;
+  return cuCtxSetCurrent(handle) == CUDA_SUCCESS;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (cuStreamGetId(as_stream(stream), &native) != CUDA_SUCCESS) return false;
+  id = native;
+  return true;
+}
+
 bool supports_ordered_memory() {
   ensure_cuda_context();
   CUdevice device = 0;

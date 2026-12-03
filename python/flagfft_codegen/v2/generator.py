@@ -733,13 +733,26 @@ def _emit_wave_dif_leaf(
             ))):
         for component in ("r", "i"):
             bank = _join_register_bank([f"{component}{q}" for q in range(radix)])
-            lines.append(f"    {component} = tl.trans(tl.reshape({bank}, ({pack}, {n})))")
+            lines.append(f"    {component} = tl.reshape({bank}, ({pack}, {n}))")
+        if cfg.io_mode == "packed_u64":
+            lines.extend([
+                "    _lo = tl.cast(tl.cast(r, tl.uint32, bitcast=True), tl.uint64)",
+                "    _hi = tl.cast(tl.cast(i, tl.uint32, bitcast=True), tl.uint64)",
+                "    z = _lo | (_hi << 32)",
+                "    z = tl.trans(z)",
+            ])
+        else:
+            lines.extend(["    r = tl.trans(r)", "    i = tl.trans(i)"])
         lines.extend([
             f"    idx = tl.arange(0, {n})[:, None]",
             f"    out_base = tl.max_contiguous(tl.multiple_of(tl.trans(out_base), (1, {pack})), (1, {pack}))",
             "    valid = tl.trans(valid)",
         ])
-        io.store("idx", "valid", "r", "i", "_out")
+        if cfg.io_mode == "packed_u64":
+            lines.append(f"    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + "
+                         f"({io.output_index('idx')}), z, mask=valid)")
+        else:
+            io.store("idx", "valid", "r", "i", "_out")
         return name, "\n".join(lines) + "\n", params, (radix,) if radix > 1 else ()
 
     for q in range(radix):

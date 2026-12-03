@@ -2121,7 +2121,15 @@ def enumerate_configs(
         else:
             # Keep both factor orders and distinct phase/IO forms on the grid.
             early = [stockham[0], *[cfg for cfg in stockham if cfg.leaf_pack == 1][1:4]]
-    groups = (early, cooperative[:reserved], *zip_longest(
+    # A large FP64 leaf can spend more on register permutations than on
+    # exchanging through swizzled shared memory. Try that tiling before the
+    # alternate Stockham forms so it is measured early in a bounded search.
+    wide_fp64 = [
+        cfg for cfg in cooperative
+        if spec.dtype == "complex128" and not packed_axis and cfg.swizzle_smem
+        and cfg.twiddle_mode == "table_recurrence" and cfg.num_warps >= 8
+    ][:1]
+    groups = (wide_fp64, early, cooperative[:reserved], *zip_longest(
         engines, occupancy, packing, shared, phases, stages, stockham, wave, cooperative[reserved:],
     )) if early or caps.is_simt else (cooperative[:reserved], *zip_longest(
         occupancy, packing, engines, shared, phases, stages, cooperative[reserved:],

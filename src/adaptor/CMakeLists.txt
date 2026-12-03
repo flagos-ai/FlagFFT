@@ -12,6 +12,8 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+target_sources(flagfft PRIVATE ${CMAKE_CURRENT_LIST_DIR}/context.cpp)
+
 if(BACKEND STREQUAL "NPU")
     find_package(Threads REQUIRED)
     target_sources(flagfft PRIVATE

@@ -517,6 +517,23 @@ namespace {
 
 }  // namespace
 
+ContextKey current_context_key() {
+  ensure_current_device();
+  aclrtContext context = nullptr;
+  check(aclrtGetCurrentContext(&context), "aclrtGetCurrentContext(constants)");
+  if (!context) throw std::runtime_error("expected a current context");
+  return {reinterpret_cast<std::uintptr_t>(context)};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  return aclrtSetCurrentContext(reinterpret_cast<aclrtContext>(context.handle)) == ACL_SUCCESS;
+}
+
+// The SDK provides a stream number, with no lifetime-unique identity guarantee.
+bool has_native_stream_id() noexcept { return false; }
+
+bool try_stream_id(StreamHandle, std::uint64_t &) noexcept { return false; }
+
 bool supports_ordered_memory() { return true; }
 
 void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
@@ -921,5 +938,7 @@ extern "C" flagfftResult flagfftNpuDrainOrderedMemory() {
   if (aclrtGetCurrentContext(&context) != ACL_SUCCESS || context == nullptr) {
     return FLAGFFT_INVALID_VALUE;
   }
+  const auto constants = flagfft::adaptor::drain_current_context();
+  if (constants != FLAGFFT_SUCCESS) return constants;
   return flagfft::adaptor::ordered_pools().drain(context);
 }

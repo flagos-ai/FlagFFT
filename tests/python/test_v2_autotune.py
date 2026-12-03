@@ -19,6 +19,7 @@ from flagfft_codegen.v2 import (
     capabilities_from_device,
     emit_v2_artifact,
     enumerate_configs,
+    generate_kernel,
     generator_digest,
     load_autotuned_config,
     save_autotuned_config,
@@ -316,3 +317,35 @@ assert 'flagfft_codegen.v2.cli' not in sys.modules
 assert callable(v2.emit_v2_artifact)
 assert not any(name.startswith('flagfft_codegen.kernels_') for name in sys.modules)
 """], env=dict(os.environ, PYTHONPATH=str(ROOT / "python")), check=True)
+
+
+def test_wide_fp64_cooperative_candidate_in_default_budget():
+    caps = capabilities_from_device({
+        "backend": "cuda", "device_arch": "sm_80", "warp_size": 32,
+        "max_threads_per_block": 1024, "max_dynamic_shared_memory": 166912,
+        "shared_memory_per_block": 49152, "multiprocessor_count": 108,
+        "supports_tle_smem": True, "supports_wave_gather": True,
+    })
+    spec = TransformSpec("leaf_c2c", 2048, batch_hint=64, dtype="complex128")
+    for direction in ("forward", "inverse"):
+        configs = enumerate_configs(caps, replace(spec, direction=direction))
+        assert len(configs) == 8
+        assert any(
+            cfg.algorithm == "coop_smem" and cfg.twiddle_mode == "table_recurrence"
+            and cfg.num_warps == 8 and cfg.swizzle_smem for cfg in configs[:3]
+        )
+
+
+def test_packed_wave_transposes_complex_values_once():
+    caps = device("ix")
+    axis = AxisLayout(64, 72, 64 * 72)
+    spec = TransformSpec("leaf_c2c", 64, batch_hint=64, input_axis=axis,
+                         output_axis=replace(axis, transposed=True))
+    config = replace(select_config(caps, spec, mode="slice4"),
+                     algorithm="wave_dif", exchange="wave_gather", io_mode="packed_u64",
+                     wave_radix=1, reorder_output_in_wave=True, batch_pack=4,
+                     block_size=256, num_warps=4, twiddle_mode="table")
+    source = generate_kernel(spec, config, caps).source
+    assert source.count("tl.trans(z)") == 1
+    assert "tl.trans(r)" not in source and "tl.trans(i)" not in source
+    assert "tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + (out_base + (idx) * 72), z, mask=valid)" in source

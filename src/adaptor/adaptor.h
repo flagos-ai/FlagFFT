@@ -14,6 +14,7 @@
 
 #pragma once
 
+#include <compare>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -25,6 +26,22 @@ namespace flagfft::adaptor {
 
 using DevicePtr = std::uintptr_t;
 using StreamHandle = flagfftStream_t;
+
+struct ContextKey {
+  std::uintptr_t handle;
+  std::uint64_t generation = 0;
+  auto operator<=>(const ContextKey &) const = default;
+};
+
+ContextKey current_context_key();
+// Bind a previously observed context on the teardown thread.
+bool bind_context(ContextKey context) noexcept;
+using ContextDrainHook = flagfftResult (*)(ContextKey);
+void register_context_drain_hook(ContextDrainHook hook) noexcept;
+flagfftResult drain_current_context() noexcept;
+
+bool has_native_stream_id() noexcept;
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept;
 
 class Memory {
  public:
@@ -39,6 +56,11 @@ class Memory {
 
   void allocate(std::size_t bytes);
   void reset();
+  // The context already reclaimed this synchronous allocation.
+  void forget_context_allocation() noexcept {
+    ptr_ = 0;
+    bytes_ = 0;
+  }
   void allocate_ordered(std::size_t bytes, StreamHandle stream);
   void release_ordered(StreamHandle stream);
   void zero_ordered(StreamHandle stream);

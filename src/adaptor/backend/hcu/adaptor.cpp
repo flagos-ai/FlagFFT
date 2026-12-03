@@ -88,6 +88,23 @@ std::string architecture_from_properties(const hipDeviceProp_t &properties) {
 
 }  // namespace
 
+ContextKey current_context_key() {
+  return {static_cast<std::uintptr_t>(ensure_current_device())};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  return hipSetDevice(static_cast<int>(context.handle)) == hipSuccess;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (hipStreamGetId(as_stream(stream), &native) != hipSuccess) return false;
+  id = native;
+  return true;
+}
+
 bool supports_ordered_memory() {
   ensure_current_device();
   int device = 0;
@@ -143,7 +160,7 @@ CompletionEvent::CompletionEvent() {
 }
 
 CompletionEvent::~CompletionEvent() {
-  if (event_) hipEventDestroy(as_event(event_));
+  if (event_) (void)hipEventDestroy(as_event(event_));
 }
 
 void CompletionEvent::record(StreamHandle stream) {
@@ -195,7 +212,7 @@ void Memory::allocate(std::size_t bytes) {
 
 void Memory::reset() {
   if (ptr_ != 0) {
-    hipFree(as_device_ptr(ptr_));
+    (void)hipFree(as_device_ptr(ptr_));
     ptr_ = 0;
     bytes_ = 0;
   }
@@ -277,7 +294,7 @@ Stream::Stream() {
 
 Stream::~Stream() {
   if (stream_ != nullptr) {
-    hipStreamDestroy(as_stream(stream_));
+    (void)hipStreamDestroy(as_stream(stream_));
   }
 }
 
@@ -291,10 +308,10 @@ void Stream::sync() {
 
 CudaGraph::~CudaGraph() {
   if (exec_ != nullptr) {
-    hipGraphExecDestroy(as_graph_exec(exec_));
+    (void)hipGraphExecDestroy(as_graph_exec(exec_));
   }
   if (graph_ != nullptr) {
-    hipGraphDestroy(as_graph(graph_));
+    (void)hipGraphDestroy(as_graph(graph_));
   }
 }
 
@@ -366,7 +383,7 @@ EventTimer::EventTimer() {
   try {
     check(hipEventCreate(&stop), "hipEventCreate(stop)");
   } catch (...) {
-    hipEventDestroy(start);
+    (void)hipEventDestroy(start);
     throw;
   }
   start_ = reinterpret_cast<void *>(start);
@@ -375,10 +392,10 @@ EventTimer::EventTimer() {
 
 EventTimer::~EventTimer() {
   if (start_ != nullptr) {
-    hipEventDestroy(as_event(start_));
+    (void)hipEventDestroy(as_event(start_));
   }
   if (stop_ != nullptr) {
-    hipEventDestroy(as_event(stop_));
+    (void)hipEventDestroy(as_event(stop_));
   }
 }
 
