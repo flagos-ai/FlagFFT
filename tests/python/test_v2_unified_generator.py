@@ -1483,12 +1483,7 @@ class TestV2UniversalFallbackPipelines(unittest.TestCase):
                 "dtype": "complex64",
                 "batch_hint": 64,
             })
-            dev_json = json.dumps({
-                "backend": "ix",
-                "device_arch": "71",
-                "warp_size": 64,
-                "max_threads_per_block": 4096,
-            })
+            dev_json = json.dumps(device_fixture("ix", "71"))
             proc = subprocess.run(
                 [
                     sys.executable,

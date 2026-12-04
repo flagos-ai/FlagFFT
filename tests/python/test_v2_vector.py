@@ -237,7 +237,8 @@ def test_vector_generation_uses_standard_operations(supports_matrix_unit):
 def test_simt_source_unchanged(profile, sha256, monkeypatch):
     monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "off")
     spec = TransformSpec("leaf_c2c", 1024, batch_hint=64)
-    caps = capabilities_from_device(device_fixture(profile))
+    device = {} if profile == "generic" else device_fixture(profile)
+    caps = capabilities_from_device(device)
     artifact = generate_kernel(spec, select_config(caps, spec), caps)
     assert hashlib.sha256(artifact.source.encode()).hexdigest() == sha256
 
