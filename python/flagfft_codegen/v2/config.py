@@ -2430,7 +2430,20 @@ def enumerate_configs(
             pairs = [*stock[:1], first_pair(stock), *register[:2], first_pair(wave)]
         else:
             pairs = [first_pair(stockham), first_pair(cooperative), first_pair([base, *packing, *engines])]
-    groups = (short_pitched, wide_fp64, pairs, early, cooperative[:reserved], *zip_longest(
+    dense_inverse = []
+    if (spec.kind == "leaf_c2c" and base.algorithm == "ct2d_register" and caps.is_simt
+            and spec.real_boundary == "packed_c2r" and spec.io_layout == "contiguous"
+            and spec.input_axis and spec.output_axis and not packed_axis
+            and (inverse_split := choose_ct2d_split(spec.length)) is not None):
+        # The contiguous real stores can run several transforms per wave.
+        # Try wider register tiles before spending the bounded search on
+        # one-line Stockham variants designed for sparse launches.
+        lanes = max(map(next_power_of_two, inverse_split))
+        dense_inverse = [
+            replace(base, batch_pack=pack, num_warps=_clamp_warps(caps, math.ceil(pack * lanes / caps.warp_size)))
+            for pack in (2 * base.leaf_pack, 4 * base.leaf_pack) if pack <= spec.batch_hint
+        ]
+    groups = (short_pitched, wide_fp64, pairs, dense_inverse, early, cooperative[:reserved], *zip_longest(
         engines, occupancy, packing, shared, phases, stages, stockham, wave, cooperative[reserved:],
     )) if early or caps.is_simt else (cooperative[:reserved], *zip_longest(
         occupancy, packing, engines, shared, phases, stages, cooperative[reserved:],

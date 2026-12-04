@@ -4107,6 +4107,7 @@ enum class Slice4ThreeDimMode {
   PlaneLocalCyclic,
   PlaneLocalCyclicInverse,
   PlaneLocalCyclicOuterFirst,
+  PlaneLocalCyclicCompactOuterFirst,
   PlaneThenInPlace,
   StridedMidInPlace,
 };
@@ -4184,6 +4185,7 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
       case Slice4ThreeDimMode::PlaneLocalHybridInverse:
       case Slice4ThreeDimMode::PlaneLocalCyclicInverse:
       case Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst:
+      case Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst:
         if (t0) t0->launch(stream, src, buf_a, count);
         p0.launch(stream, t0 ? buf_a : src, scratch, buf_a, p0_lines * count, 0);
         if (t1) t1->launch(stream, buf_a, buf_b, count);
@@ -4217,11 +4219,12 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
 
 std::pair<std::size_t, json> measure_plane_local(
     const VolumeLayout &layout, int64_t batch, bool inplace,
-    const std::array<std::optional<Slice4ThreeDimPasses>, 3> &plans, adaptor::Stream &stream) {
+    const std::array<std::optional<Slice4ThreeDimPasses>, 4> &plans, adaptor::Stream &stream) {
   const auto first = std::find_if(plans.begin(), plans.end(), [](const auto &plan) { return plan.has_value(); });
   if (first == plans.end()) throw std::invalid_argument("no plane-local decomposition available");
   auto winner = static_cast<std::size_t>(first - plans.begin());
-  json timings = {nullptr, nullptr, nullptr};
+  auto timings = json::array();
+  timings[plans.size() - 1] = nullptr;
   try {
     const auto input_bytes = layout.input.span_bytes(batch);
     const auto output_bytes = layout.output.span_bytes(batch);
@@ -4241,7 +4244,7 @@ std::pair<std::size_t, json> measure_plane_local(
       if (plan) launch(*plan);
     }
     stream.sync();
-    std::array<std::array<double, 5>, 3> samples{};
+    std::array<std::array<double, 5>, 4> samples{};
     adaptor::EventTimer timer;
     for (std::size_t sample = 0; sample < samples.front().size(); ++sample) {
       for (std::size_t offset = 0; offset < plans.size(); ++offset) {
@@ -4374,6 +4377,8 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
       out << ", decomposition=PlaneLocalCyclic";
     } else if (passes_.mode == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) {
       out << ", decomposition=PlaneLocalCyclicOuterFirst";
+    } else if (passes_.mode == Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst) {
+      out << ", decomposition=PlaneLocalCyclicCompactOuterFirst";
     }
     for (const auto &rotation : passes_.transposes) {
       if (rotation) out << ", transpose=[" << rotation->compiled.describe() << "]";
@@ -4616,23 +4621,28 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const AxisPitch outer_contiguous{plane_12, n0, vol, false};
     const AxisPitch outer_grouped{plane_12, plane_01, vol, false, w2, n0};
     const AxisPitch middle_transposed{plane_20, n0, vol, true, n0, plane_01};
-    const auto compile = [&](int64_t length, AxisEndpoints ends, FourStepIO io, bool signal_leaf) {
+    const auto compile = [&](int64_t length, int64_t lines, AxisEndpoints ends, FourStepIO io, bool signal_leaf) {
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
-                                 signal_leaf, false, PlaneSide::checked_product(ends.output.lines, chunk));
+                                 signal_leaf, false, PlaneSide::checked_product(lines, chunk));
     };
     if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclic ||
         decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse ||
-        decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) {
-      const bool outer_first = decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst;
-      const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, desc.real_output,
-                                               outer_first, buffers == 1);
+        decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst ||
+        decomposition == Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst) {
+      auto order = PlaneLocalOrder::Forward;
+      if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse) order = PlaneLocalOrder::MiddleFirst;
+      if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) order = PlaneLocalOrder::OuterFirst;
+      if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst) {
+        order = PlaneLocalOrder::CompactOuterFirst;
+      }
+      const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1);
       const auto inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
       return Slice4ThreeDimPasses(sides,
-          {axes[0].endpoints.output.lines, compile(axes[0].length, axes[0].endpoints,
+          {axes[0].lines, compile(axes[0].length, axes[0].lines, axes[0].endpoints,
               desc.real_output ? FourStepIO::Complex : inner_io, false)},
-          {axes[1].endpoints.output.lines, compile(axes[1].length, axes[1].endpoints,
+          {axes[1].lines, compile(axes[1].length, axes[1].lines, axes[1].endpoints,
               FourStepIO::Complex, false)},
-          {axes[2].endpoints.output.lines, compile(axes[2].length, axes[2].endpoints,
+          {axes[2].lines, compile(axes[2].length, axes[2].lines, axes[2].endpoints,
               desc.real_output ? FourStepIO::RealInverse : FourStepIO::Complex, signal && !for_inplace)},
           decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
     }
@@ -4643,9 +4653,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
           outer_contiguous, FourStepIO::Complex, direction, false, true,
           in.row_pitch == w2 && in.slice_pitch == plane_12, true, buffers, {n0, n1, w2},
           transposes[0], true);
-      auto p1 = compile(n1, {middle_transposed, {plane_20, plane_12, vol, false, n0, n1}},
+      auto p1 = compile(n1, plane_20, {middle_transposed, {plane_20, plane_12, vol, false, n0, n1}},
                         FourStepIO::Complex, false);
-      auto p2 = compile(n2, {{plane_01, n1, vol, true, n1, plane_12}, volume_inner_axis(out, n0, n1)},
+      auto p2 = compile(n2, plane_01, {{plane_01, n1, vol, true, n1, plane_12}, volume_inner_axis(out, n0, n1)},
                         FourStepIO::RealInverse, signal && !for_inplace);
       return Slice4ThreeDimPasses(sides, {plane_12, std::move(p0)}, {plane_20, std::move(p1)},
                                   {plane_01, std::move(p2)}, Slice4ThreeDimMode::PlaneLocalHybridInverse,
@@ -4654,10 +4664,10 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
 
     // (n0,n1,n2) -> (n0,w2,n1) -> (w2,n1,n0) -> (n0,n1,w2).
     const auto first_pitch = buffers == 1 ? out.batch_pitch : vol;
-    auto p0 = compile(n2, {volume_inner_axis(in, n0, n1),
+    auto p0 = compile(n2, plane_01, {volume_inner_axis(in, n0, n1),
                           {plane_01, n1, first_pitch, true, n1, plane_12}},
                       desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex, false);
-    auto p1 = compile(n1, {{plane_20, plane_12, first_pitch, false, n0, n1}, middle_transposed},
+    auto p1 = compile(n1, plane_20, {{plane_20, plane_12, first_pitch, false, n0, n1}, middle_transposed},
                       FourStepIO::Complex, false);
     auto p2 = compile_cyclic_axis(n0, {outer_grouped, volume_outer_axis(out, n1, w2)},
         outer_contiguous, FourStepIO::Complex, direction, signal && !for_inplace, false,
@@ -4679,7 +4689,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto side_key = [](const VolumeSide &side) {
       return json::array({side.row_pitch, side.slice_pitch, side.volume_pitch, side.batch_pitch});
     };
-    const auto key = json::array({2, build_device_json(desc.device_arch), desc.n, desc.type,
+    const auto key = json::array({3, build_device_json(desc.device_arch), desc.n, desc.type,
         direction, desc.batch, slot_budget, for_inplace, buffers, signal, side_key(sides.input),
         side_key(sides.output), env_overrides_fingerprint(),
         std::getenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES")
@@ -4688,8 +4698,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     FileLock lock(default_cache_dir() / ".locks" / (cache.stem().string() + ".lock"));
     const std::array candidates{hybrid, desc.real_output ? Slice4ThreeDimMode::PlaneLocalCyclicInverse
                                                        : Slice4ThreeDimMode::PlaneLocalCyclic,
-                                Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst};
-    const auto count = desc.real_output ? candidates.size() : candidates.size() - 1;
+                                Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst,
+                                Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst};
+    const auto count = desc.real_output ? candidates.size() : 2;
     if (std::ifstream file(cache); file) {
       const auto saved = json::parse(file, nullptr, false);
       if (saved.is_object() && saved.contains("key") && saved["key"] == key && saved.contains("winner") &&
@@ -4700,7 +4711,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     }
     if (mode != "online") return build(hybrid);
 
-    std::array<std::optional<Slice4ThreeDimPasses>, 3> plans;
+    std::array<std::optional<Slice4ThreeDimPasses>, candidates.size()> plans;
     for (std::size_t i = 0; i < count; ++i) {
       try {
         plans[i].emplace(build(candidates[i]));

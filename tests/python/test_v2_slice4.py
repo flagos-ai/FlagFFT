@@ -811,9 +811,9 @@ int main(int, char **args) {
   const VolumeSide real{r, n1 * r, n0 * n1 * r, n0 * n1 * r + gap, real_bytes};
   const VolumeSide complex{w2, n1 * w2, n0 * n1 * w2, n0 * n1 * w2 + gap, 2 * real_bytes};
   const VolumeLayout layout = rev ? VolumeLayout{complex, real} : VolumeLayout{real, complex};
-  const auto axes = plane_local_cyclic_axes(layout, n0, n1, n2, w2, rev != 0, rev == 2, !rev && !alias);
+  const auto axes = plane_local_cyclic_axes(layout, n0, n1, n2, w2, static_cast<PlaneLocalOrder>(rev), !rev && !alias);
   for (const auto &axis : axes) {
-    std::cout << axis.length;
+    std::cout << axis.length << ' ' << axis.lines;
     for (const auto &edge : {axis.endpoints.input, axis.endpoints.output}) {
       std::cout << ' ' << edge.lines << ' ' << edge.row_pitch << ' ' << edge.plane_pitch
                 << ' ' << edge.transposed << ' ' << edge.inner_lines << ' ' << edge.group_pitch;
@@ -838,6 +838,8 @@ int main(int, char **args) {
     (1, True, 2, 64, "complex64", 0, 0),
     (2, False, 1, 64, "complex64", 0, 3),
     (2, True, 2, 256, "complex128", 1, 0),
+    (3, False, 1, 64, "complex64", 0, 3),
+    (3, True, 2, 256, "complex128", 1, 0),
 ])
 def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, dtype, offset, gap):
     scalar_dtype = np.float64 if dtype == "complex128" else np.float32
@@ -871,14 +873,14 @@ def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, d
 
     for index, (row, inp, out) in enumerate(zip(axes.splitlines(), (signal, intermediate, middle),
                                                 (intermediate, middle, result), strict=True)):
-        length, *args = map(int, row.split())
+        length, lines, *args = map(int, row.split())
         src_axis, dst_axis = AxisLayout(*args[:6]), AxisLayout(*args[6:])
         boundary = "none"
         if not reverse and index == 0:
             boundary, length = "packed_r2c", length // 2
         if reverse and index == 2:
             boundary, length = "packed_c2r", length // 2
-        count = batch * dst_axis.lines
+        count = batch * lines
         direction = "inverse" if reverse else "forward"
         spec = TransformSpec("leaf_c2c", length, dtype=dtype, direction=direction, batch_hint=count,
                              input_axis=src_axis, output_axis=dst_axis, real_boundary=boundary)
@@ -898,6 +900,23 @@ def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, d
     actual = rows[:, :32 * real_row].reshape(batch, 32, real_row)[:, :, :n2] if reverse else rows[:, :2 * volume]
     np.testing.assert_allclose(actual.reshape(expected.shape), expected,
                                rtol=4e-6 if itemsize == 4 else 2e-12, atol=3e-4 if itemsize == 4 else 2e-10)
+
+
+def test_dense_inverse_register_tiles_fit_default_search():
+    from flagfft_codegen.v2 import enumerate_configs
+
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=80, supports_packed_u64_io=True,
+                                supports_wave_gather=True, supports_tle_smem=True)
+    lines, n = 512, 32
+    spec = TransformSpec("leaf_c2c", n, "inverse", batch_hint=lines, real_boundary="packed_c2r",
+                         input_axis=AxisLayout(lines, n + 1, lines * (n + 1), False),
+                         output_axis=AxisLayout(lines, 2 * n, lines * 2 * n, False))
+    candidates = enumerate_configs(caps, spec, mode="slice4")
+    assert len(candidates) == 8
+    assert {(8, 1), (16, 2)} <= {
+        (candidate.leaf_pack, candidate.num_warps)
+        for candidate in candidates if candidate.algorithm == "ct2d_register"
+    }
 
 
 @pytest.mark.parametrize("real", [False, True])

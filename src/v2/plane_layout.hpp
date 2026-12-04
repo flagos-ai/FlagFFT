@@ -145,6 +145,7 @@ struct AxisEndpoints {
 
 struct VolumeAxis {
   int64_t length;
+  int64_t lines;
   AxisEndpoints endpoints;
 };
 
@@ -164,9 +165,11 @@ inline AxisPitch volume_outer_axis(const VolumeSide &side, int64_t n1, int64_t w
   return {lines, side.slice_pitch, side.batch_pitch, true, w2, side.row_pitch};
 }
 
+enum class PlaneLocalOrder { Forward, MiddleFirst, OuterFirst, CompactOuterFirst };
+
 inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
     const VolumeLayout &layout, int64_t n0, int64_t n1, int64_t n2, int64_t w2,
-    bool inverse, bool outer_first, bool via_output) {
+    PlaneLocalOrder order, bool via_output) {
   const auto plane_01 = PlaneSide::checked_product(n0, n1);
   const auto plane_12 = PlaneSide::checked_product(n1, w2);
   const auto plane_20 = PlaneSide::checked_product(w2, n0);
@@ -176,15 +179,26 @@ inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
   const AxisPitch outer_rows{plane_12, n0, vol, false};
   const AxisPitch outer_columns{plane_12, plane_12, vol, true};
   const AxisPitch middle_columns{plane_20, plane_20, vol, true};
-  if (inverse && outer_first) {
+  if (order == PlaneLocalOrder::CompactOuterFirst) {
+    // Keep the adjacent frequency bins together through both inverse
+    // complex passes, so the last pass reads normal contiguous spectra.
+    // (n0,n1,w2) -> (n1,n0,w2) -> (n0,n1,w2) -> (n0,n1,n2).
+    const AxisPitch outer_bins{w2, w2, plane_20, true};
+    const AxisPitch middle_bins{w2, w2, plane_12, true};
+    const AxisPitch inner_rows{plane_01, w2, vol, false};
+    return {{{n0, plane_12, {volume_outer_axis(in, n1, w2), outer_bins}},
+             {n1, plane_20, {middle_columns, middle_bins}},
+             {n2, plane_01, {inner_rows, volume_inner_axis(out, n0, n1)}}}};
+  }
+  if (order == PlaneLocalOrder::OuterFirst) {
     // (n0,n1,w2) -> (n1,w2,n0) -> (n0,w2,n1) -> (n0,n1,n2).
     const AxisPitch middle_rows{plane_20, plane_12, vol, false, n0, n1};
     const AxisPitch inner_columns{plane_01, n1, vol, true, n1, plane_12};
-    return {{{n0, {volume_outer_axis(in, n1, w2), outer_rows}},
-             {n1, {middle_columns, middle_rows}},
-             {n2, {inner_columns, volume_inner_axis(out, n0, n1)}}}};
+    return {{{n0, plane_12, {volume_outer_axis(in, n1, w2), outer_rows}},
+             {n1, plane_20, {middle_columns, middle_rows}},
+             {n2, plane_01, {inner_columns, volume_inner_axis(out, n0, n1)}}}};
   }
-  if (inverse) {
+  if (order == PlaneLocalOrder::MiddleFirst) {
     // Preserve adjacent frequency bins when reading the original spectrum.
     // (n0,n1,w2) -> (n1,n0,w2) -> (n0,n1,w2) -> (n0,n1,n2).
     // Dense volumes can address each frequency group as a separate plane.
@@ -194,17 +208,17 @@ inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
         : AxisPitch{plane_20, in.row_pitch, in.batch_pitch, true, w2, in.slice_pitch};
     const AxisPitch outer_input{w2, w2, plane_20, true};
     const AxisPitch inner_rows{plane_01, w2, vol, false};
-    return {{{n1, {middle_input, middle_columns}},
-             {n0, {outer_input, outer_columns}},
-             {n2, {inner_rows, volume_inner_axis(out, n0, n1)}}}};
+    return {{{n1, plane_20, {middle_input, middle_columns}},
+             {n0, plane_12, {outer_input, outer_columns}},
+             {n2, plane_01, {inner_rows, volume_inner_axis(out, n0, n1)}}}};
   }
   // (n0,n1,n2) -> (n0,w2,n1) -> (n1,w2,n0) -> (n0,n1,w2).
   const auto first_pitch = via_output ? out.batch_pitch : vol;
   const AxisPitch inner_columns{plane_01, n1, first_pitch, true, n1, plane_12};
   const AxisPitch middle_rows{plane_20, plane_12, first_pitch, false, n0, n1};
-  return {{{n2, {volume_inner_axis(in, n0, n1), inner_columns}},
-           {n1, {middle_rows, middle_columns}},
-           {n0, {outer_rows, volume_outer_axis(out, n1, w2)}}}};
+  return {{{n2, plane_01, {volume_inner_axis(in, n0, n1), inner_columns}},
+           {n1, plane_20, {middle_rows, middle_columns}},
+           {n0, plane_12, {outer_rows, volume_outer_axis(out, n1, w2)}}}};
 }
 
 }  // namespace flagfft::v2
