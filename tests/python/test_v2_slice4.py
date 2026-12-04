@@ -807,7 +807,7 @@ int main(int, char **args) {
   const bool alias = std::atoi(args[3]);
   const int64_t real_bytes = std::atoi(args[4]);
   const int64_t r = alias ? 2 * w2 : n2;
-  const auto gap = alias ? 0 : 3;
+  const int64_t gap = std::atoi(args[5]);
   const VolumeSide real{r, n1 * r, n0 * n1 * r, n0 * n1 * r + gap, real_bytes};
   const VolumeSide complex{w2, n1 * w2, n0 * n1 * w2, n0 * n1 * w2 + gap, 2 * real_bytes};
   const VolumeLayout layout = rev ? VolumeLayout{complex, real} : VolumeLayout{real, complex};
@@ -829,21 +829,22 @@ int main(int, char **args) {
     return program
 
 
-@pytest.mark.parametrize("reverse,alias,batch,n2,dtype,offset", [
-    (0, False, 1, 64, "complex64", 0),
-    (0, True, 2, 64, "complex128", 1),
-    (0, False, 2, 256, "complex128", 0),
-    (1, False, 2, 64, "complex128", 1),
-    (1, True, 2, 64, "complex64", 0),
-    (2, False, 1, 64, "complex64", 0),
-    (2, True, 2, 256, "complex128", 1),
+@pytest.mark.parametrize("reverse,alias,batch,n2,dtype,offset,gap", [
+    (0, False, 1, 64, "complex64", 0, 3),
+    (0, True, 2, 64, "complex128", 1, 0),
+    (0, False, 2, 256, "complex128", 0, 3),
+    (1, False, 2, 64, "complex128", 1, 3),
+    (1, False, 2, 64, "complex128", 0, 0),
+    (1, True, 2, 64, "complex64", 0, 0),
+    (2, False, 1, 64, "complex64", 0, 3),
+    (2, True, 2, 256, "complex128", 1, 0),
 ])
-def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, dtype, offset):
+def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, dtype, offset, gap):
     scalar_dtype = np.float64 if dtype == "complex128" else np.float32
     scalar_name = "f64" if dtype == "complex128" else "f32"
     itemsize = np.dtype(scalar_dtype).itemsize
     axes = subprocess.check_output([cyclic_axes_program, str(n2), str(reverse), str(int(alias)),
-                                    str(itemsize)], text=True)
+                                    str(itemsize), str(gap)], text=True)
     dims = (4, 8, n2)
     width = n2 // 2 + 1
     real = np.random.default_rng(24).normal(size=(batch, *dims)).astype(scalar_dtype)
@@ -854,7 +855,6 @@ def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, d
     marker = 781.0
     volume = 4 * 8 * width
     real_row = 2 * width if alias else n2
-    gap = 0 if alias else 3
     real_pitch = 32 * real_row + gap
     complex_pitch = 2 * (volume + gap)
     src_pitch, dst_pitch = (complex_pitch, real_pitch) if reverse else (real_pitch, complex_pitch)
@@ -878,7 +878,7 @@ def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, d
             boundary, length = "packed_r2c", length // 2
         if reverse and index == 2:
             boundary, length = "packed_c2r", length // 2
-        count = batch * src_axis.lines
+        count = batch * dst_axis.lines
         direction = "inverse" if reverse else "forward"
         spec = TransformSpec("leaf_c2c", length, dtype=dtype, direction=direction, batch_hint=count,
                              input_axis=src_axis, output_axis=dst_axis, real_boundary=boundary)

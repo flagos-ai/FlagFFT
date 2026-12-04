@@ -187,8 +187,12 @@ inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
   if (inverse) {
     // Preserve adjacent frequency bins when reading the original spectrum.
     // (n0,n1,w2) -> (n1,n0,w2) -> (n0,n1,w2) -> (n0,n1,n2).
-    const AxisPitch middle_input{plane_20, in.row_pitch, in.batch_pitch, true, w2, in.slice_pitch};
-    const AxisPitch outer_input{plane_12, w2, vol, true, w2, plane_20};
+    // Dense volumes can address each frequency group as a separate plane.
+    // Packs can cross the plane boundary because each line maps independently.
+    const auto middle_input = in.batch_pitch == n0 * in.slice_pitch
+        ? AxisPitch{w2, in.row_pitch, in.slice_pitch, true}
+        : AxisPitch{plane_20, in.row_pitch, in.batch_pitch, true, w2, in.slice_pitch};
+    const AxisPitch outer_input{w2, w2, plane_20, true};
     const AxisPitch inner_rows{plane_01, w2, vol, false};
     return {{{n1, {middle_input, middle_columns}},
              {n0, {outer_input, outer_columns}},

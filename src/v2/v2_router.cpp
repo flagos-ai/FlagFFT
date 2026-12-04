@@ -4618,7 +4618,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const AxisPitch middle_transposed{plane_20, n0, vol, true, n0, plane_01};
     const auto compile = [&](int64_t length, AxisEndpoints ends, FourStepIO io, bool signal_leaf) {
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
-                                 signal_leaf, false, PlaneSide::checked_product(ends.input.lines, chunk));
+                                 signal_leaf, false, PlaneSide::checked_product(ends.output.lines, chunk));
     };
     if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclic ||
         decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse ||
@@ -4628,11 +4628,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                                outer_first, buffers == 1);
       const auto inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
       return Slice4ThreeDimPasses(sides,
-          {axes[0].endpoints.input.lines, compile(axes[0].length, axes[0].endpoints,
+          {axes[0].endpoints.output.lines, compile(axes[0].length, axes[0].endpoints,
               desc.real_output ? FourStepIO::Complex : inner_io, false)},
-          {axes[1].endpoints.input.lines, compile(axes[1].length, axes[1].endpoints,
+          {axes[1].endpoints.output.lines, compile(axes[1].length, axes[1].endpoints,
               FourStepIO::Complex, false)},
-          {axes[2].endpoints.input.lines, compile(axes[2].length, axes[2].endpoints,
+          {axes[2].endpoints.output.lines, compile(axes[2].length, axes[2].endpoints,
               desc.real_output ? FourStepIO::RealInverse : FourStepIO::Complex, signal && !for_inplace)},
           decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
     }
@@ -4679,7 +4679,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto side_key = [](const VolumeSide &side) {
       return json::array({side.row_pitch, side.slice_pitch, side.volume_pitch, side.batch_pitch});
     };
-    const auto key = json::array({1, build_device_json(desc.device_arch), desc.n, desc.type,
+    const auto key = json::array({2, build_device_json(desc.device_arch), desc.n, desc.type,
         direction, desc.batch, slot_budget, for_inplace, buffers, signal, side_key(sides.input),
         side_key(sides.output), env_overrides_fingerprint(),
         std::getenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES")
