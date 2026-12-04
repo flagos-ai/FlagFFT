@@ -130,6 +130,8 @@ def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
 
 
 def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
+    if spec.tensor_real_forward:
+        return
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
     leading = min(32, tensor_axes(spec)[0])
@@ -174,6 +176,12 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
             # Reserve a butterfly temporary tile when possible. Triton may
             # lower register permutations to shared memory across waves.
             resident_warps.sort(key=lambda warps: (3 * size > warps * registers_per_wave, warps))
+            # A whole-volume CTA can trade occupancy for more live registers
+            # per lane. Offer this trial only alongside a resident candidate.
+            if (spec.n0 > 1 and count == 1 and resident_warps
+                    and 4 in caps.legal_num_warps() and 4 not in resident_warps
+                    and live_bytes <= 16 * registers_per_wave):
+                resident_warps.append(4)
             for warps in resident_warps:
                 cfg = OptimizationConfig(
                     algorithm="fused_tensor", exchange="register_permute", io_mode="scalar",
@@ -473,8 +481,12 @@ class TransformSpec:
     output_axis: AxisLayout | None = None
     completion_signal: bool = False
     tiled_transpose: bool = False
+    tensor_real_forward: bool = False
 
     def __post_init__(self) -> None:
+        if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
+                                         or self.n0 < 1 or self.n2 < 2):
+            raise ValueError("compact real output requires a forward volume tensor")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")
         if self.dtype not in ("complex64", "complex128"):

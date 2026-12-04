@@ -914,6 +914,8 @@ class NodeWorkspace {
 };
 
 constexpr int64_t kFusedFourStepWorkspaceBytes = 512 * 1024 * 1024;
+// Volume plans share this bound across their ordered workspace slots.
+constexpr int64_t kVolumeWorkspaceBytes = 1024 * 1024 * 1024;
 
 int64_t workspace_budget(int64_t default_budget = 128 * 1024 * 1024) {
   const char *raw = std::getenv("FLAGFFT_V2_WORKSPACE_BYTES");
@@ -1151,6 +1153,9 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     real_output = prime_io == "real_inverse";
     if (real_input) out_length = length / 2 + 1;
     if (real_output) in_length = length / 2 + 1;
+  } else if (spec.value("tensor_real_forward", false)) {
+    real_input = true;
+    out_length = length / n2 * (n2 / 2 + 1);
   } else if (boundary != "none") {
     real_input = boundary != "packed_c2r";
     real_output = !real_input;
@@ -1434,13 +1439,17 @@ class V2LeafNode final : public CompiledRawNode {
                         adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
+      if (input == output && aliased_tensor_) return aliased_tensor_->execute(input, output, ctx);
       if (tensor_layout_ && !tensor_layout_->accepts(input, output, ctx.batch)) {
         return FLAGFFT_INVALID_VALUE;
       }
-      if (input == output && aliased_tensor_) return aliased_tensor_->execute(input, output, ctx);
-      const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
-      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
+      const int64_t in_dist = tensor_layout_ ? tensor_layout_->input.batch_pitch
+                                            : ctx.input_distance > 0 ? ctx.input_distance : length_;
+      const int64_t out_dist = tensor_layout_ ? tensor_layout_->output.batch_pitch
+                                             : ctx.output_distance > 0 ? ctx.output_distance : length_;
       const int64_t elem_bytes = complex_bytes_for(dtype_);
+      const int64_t in_stride = in_dist * (tensor_layout_ ? tensor_layout_->input.element_bytes : elem_bytes);
+      const int64_t out_stride = out_dist * elem_bytes;
       const int64_t pack = std::max<int64_t>(1, compiled_.kernel->batch_per_block);
       const int64_t max_blocks = std::max<int64_t>(1, adaptor::max_launch_blocks());
       const int64_t batch_limit = std::max<int64_t>(1, pack * (max_blocks / compiled_.blocks_per_transform));
@@ -1448,8 +1457,8 @@ class V2LeafNode final : public CompiledRawNode {
       workspace_.submit(ctx.stream, {}, [&](const auto &) {
         for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit) {
           const int64_t chunk = std::min(batch_limit, ctx.batch - offset);
-          const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
-          const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
+          const adaptor::DevicePtr in_ptr = input + offset * in_stride;
+          const adaptor::DevicePtr out_ptr = output + offset * out_stride;
           launch_leaf(compiled_, roots_, ctx.stream, in_ptr, out_ptr, chunk, in_dist, out_dist);
         }
       });
@@ -1836,29 +1845,15 @@ class V2PrimeNode final : public CompiledRawNode {
   NodeWorkspace<1> workspace_;
 };
 
-struct AxisPitch {
-  int64_t lines;
-  int64_t row_pitch;
-  int64_t plane_pitch;
-  bool transposed;
-  int64_t inner_lines = 0;
-  int64_t group_pitch = 0;
-
-  json spec() const {
-    json out = {{"lines", lines}, {"row_pitch", row_pitch}, {"plane_pitch", plane_pitch},
-                {"transposed", transposed}};
-    if (inner_lines > 0) {
-      out["inner_lines"] = inner_lines;
-      out["group_pitch"] = group_pitch;
-    }
-    return out;
+json axis_spec(const AxisPitch &axis) {
+  json out = {{"lines", axis.lines}, {"row_pitch", axis.row_pitch},
+              {"plane_pitch", axis.plane_pitch}, {"transposed", axis.transposed}};
+  if (axis.inner_lines > 0) {
+    out["inner_lines"] = axis.inner_lines;
+    out["group_pitch"] = axis.group_pitch;
   }
-};
-
-struct AxisEndpoints {
-  AxisPitch input;
-  AxisPitch output;
-};
+  return out;
+}
 
 std::shared_ptr<V2PrimeNode> compile_prime(
     const FlagFFTPlanDesc &desc, FourStepIO io, const std::string &direction,
@@ -1910,9 +1905,9 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     auto stage = spec;
     if (endpoints) {
       if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_finish_row")
-        stage["input_axis"] = endpoints->input.spec();
+        stage["input_axis"] = axis_spec(endpoints->input);
       if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_prepare_row")
-        stage["output_axis"] = endpoints->output.spec();
+        stage["output_axis"] = axis_spec(endpoints->output);
     }
     const bool direct = stage["kind"] == "prime_direct";
     const bool rader = stage["kind"] == "prime_rader";
@@ -2998,9 +2993,9 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                               {"cooperative_register_budget", budget}};
     if (endpoints) {
       if (length == n1 && std::string_view(layout).ends_with("_row")) {
-        spec["input_axis"] = endpoints->input.spec();
+        spec["input_axis"] = axis_spec(endpoints->input);
       } else {
-        spec["output_axis"] = endpoints->output.spec();
+        spec["output_axis"] = axis_spec(endpoints->output);
       }
     }
     return compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2);
@@ -3548,7 +3543,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
     auto kernel = compile_v2_kernel(
         {{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction}, {"dtype", dtype},
          {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines}, {"real_boundary", boundary},
-         {"input_axis", endpoints.input.spec()}, {"output_axis", endpoints.output.spec()},
+         {"input_axis", axis_spec(endpoints.input)}, {"output_axis", axis_spec(endpoints.output)},
          {"completion_signal", signal}},
         desc.device_arch, V2Mode::Slice4);
     auto roots = std::make_shared<ConstantTable>();
@@ -3988,9 +3983,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                                      grid_batch, fused.line_limit / lines, plain.line_limit / lines});
         if (batch < 1) return fused;
         const auto extent = [&](const AxisPitch &axis) {
-          return TuneEndpoint(length, 2, length, axis.spec()).capacity(lines * batch) * (elem_bytes / 2);
+          return TuneEndpoint(length, 2, length, axis_spec(axis)).capacity(lines * batch) * (elem_bytes / 2);
         };
-        const auto key = json{spec, ends.input.spec(), ends.output.spec(), direction,
+        const auto key = json{spec, axis_spec(ends.input), axis_spec(ends.output), direction,
             build_device_json(desc.device_arch), fused.source_digest, plain.source_digest,
             transpose.compiled.source_digest, transpose.compiled.kernel->num_warps,
             transpose.compiled.kernel->num_stages, batch}.dump();
@@ -4083,22 +4078,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   }
   result.summary = "V2Router(mode=slice4)";
   return result;
-}
-
-AxisPitch volume_inner_axis(const VolumeSide &side, int64_t n0, int64_t n1) {
-  const auto lines = PlaneSide::checked_product(n0, n1);
-  if (side.slice_pitch == PlaneSide::checked_product(n1, side.row_pitch)) {
-    return {lines, side.row_pitch, side.batch_pitch, false};
-  }
-  return {lines, side.row_pitch, side.batch_pitch, false, n1, side.slice_pitch};
-}
-
-AxisPitch volume_outer_axis(const VolumeSide &side, int64_t n1, int64_t w2) {
-  const auto lines = PlaneSide::checked_product(n1, w2);
-  if (side.row_pitch == w2 && side.slice_pitch == lines) {
-    return {lines, side.slice_pitch, side.batch_pitch, true};
-  }
-  return {lines, side.slice_pitch, side.batch_pitch, true, w2, side.row_pitch};
 }
 
 VolumeLayout volume_layout(const FlagFFTPlanDesc &desc, const std::string &dtype) {
@@ -4451,12 +4430,13 @@ Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, i
       submit();
       init.sync();
       adaptor::EventTimer timer;
-      std::array<float, 11> times;
+      std::array<float, 9> times;
+      constexpr int repeats = 32;
       for (auto &sample : times) {
         timer.start(init.get());
-        submit();
+        for (int repeat = 0; repeat < repeats; ++repeat) submit();
         timer.stop(init.get());
-        sample = timer.elapsed_ms();
+        sample = timer.elapsed_ms() / repeats;
       }
       std::sort(times.begin(), times.end());
       return times[times.size() / 2];
@@ -4595,15 +4575,15 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       const auto in_len = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
       const auto out_len = io == FourStepIO::RealForward ? length / 2 + 1 : length;
       const TuneEndpoint input{in_len, io == FourStepIO::RealForward ? 1 : 2,
-                               in_len, fused.input.spec()};
+                               in_len, axis_spec(fused.input)};
       const TuneEndpoint output{out_len, io == FourStepIO::RealInverse ? 1 : 2,
-                                out_len, fused.output.spec()};
+                                out_len, axis_spec(fused.output)};
       const auto batch = std::min({chunk, rotation.batch_limit(), max_grid_blocks() / blocks,
           fused_axis.line_limit / lines, plain_axis.line_limit / lines});
       if (batch == 0) return fused_axis;
       const auto input_bytes = input.capacity(lines * batch) * (elem_bytes / 2);
       const auto output_bytes = output.capacity(lines * batch) * (elem_bytes / 2);
-      const auto key = json{spec, fused.input.spec(), fused.output.spec(), direction,
+      const auto key = json{spec, axis_spec(fused.input), axis_spec(fused.output), direction,
           build_device_json(desc.device_arch), fused_axis.source_digest,
           plain_axis.source_digest, rotation.compiled.source_digest,
           rotation.compiled.kernel->num_warps, rotation.compiled.kernel->num_stages, batch, inplace}.dump();
@@ -4640,45 +4620,20 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
                                  signal_leaf, false, PlaneSide::checked_product(ends.input.lines, chunk));
     };
-    if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse) {
-      // Preserve the contiguous frequency bins as adjacent lines in the first
-      // pass. The middle scratch volume then holds (n1,n0,w2).
-      const auto p0 = AxisEndpoints{{plane_20, in.row_pitch, in.batch_pitch, true, w2, in.slice_pitch},
-                                    {plane_20, plane_20, vol, true}};
-      const auto p1 = AxisEndpoints{{plane_12, w2, vol, true, w2, n0 * w2},
-                                    {plane_12, plane_12, vol, true}};
-      const auto p2 = AxisEndpoints{{plane_01, w2, vol, false}, volume_inner_axis(out, n0, n1)};
+    if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclic ||
+        decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse ||
+        decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) {
+      const bool outer_first = decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst;
+      const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, desc.real_output,
+                                               outer_first, buffers == 1);
+      const auto inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
       return Slice4ThreeDimPasses(sides,
-          {plane_20, compile(n1, p0, FourStepIO::Complex, false)},
-          {plane_12, compile(n0, p1, FourStepIO::Complex, false)},
-          {plane_01, compile(n2, p2, FourStepIO::RealInverse, signal && !for_inplace)},
-          decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
-    }
-    if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) {
-      // (n0,n1,w2) -> (n1,w2,n0) -> (n0,w2,n1) -> (n0,n1,n2).
-      const auto p0 = AxisEndpoints{volume_outer_axis(in, n1, w2), outer_contiguous};
-      const auto p1 = AxisEndpoints{{plane_20, plane_20, vol, true},
-                                    {plane_20, plane_12, vol, false, n0, n1}};
-      const auto p2 = AxisEndpoints{{plane_01, n1, vol, true, n1, plane_12},
-                                    volume_inner_axis(out, n0, n1)};
-      return Slice4ThreeDimPasses(sides,
-          {plane_12, compile(n0, p0, FourStepIO::Complex, false)},
-          {plane_20, compile(n1, p1, FourStepIO::Complex, false)},
-          {plane_01, compile(n2, p2, FourStepIO::RealInverse, signal && !for_inplace)},
-          decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
-    }
-    if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclic) {
-      // (n0,n1,n2) -> (n0,w2,n1) -> (n1,w2,n0) -> (n0,n1,w2).
-      const auto first_pitch = buffers == 1 ? out.batch_pitch : vol;
-      const auto p0 = AxisEndpoints{volume_inner_axis(in, n0, n1),
-                                    {plane_01, n1, first_pitch, true, n1, plane_12}};
-      const auto p1 = AxisEndpoints{{plane_20, plane_12, first_pitch, false, n0, n1},
-                                    {plane_20, plane_20, vol, true}};
-      const auto p2 = AxisEndpoints{outer_contiguous, volume_outer_axis(out, n1, w2)};
-      return Slice4ThreeDimPasses(sides,
-          {plane_01, compile(n2, p0, desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex, false)},
-          {plane_20, compile(n1, p1, FourStepIO::Complex, false)},
-          {plane_12, compile(n0, p2, FourStepIO::Complex, signal && !for_inplace)},
+          {axes[0].endpoints.input.lines, compile(axes[0].length, axes[0].endpoints,
+              desc.real_output ? FourStepIO::Complex : inner_io, false)},
+          {axes[1].endpoints.input.lines, compile(axes[1].length, axes[1].endpoints,
+              FourStepIO::Complex, false)},
+          {axes[2].endpoints.input.lines, compile(axes[2].length, axes[2].endpoints,
+              desc.real_output ? FourStepIO::RealInverse : FourStepIO::Complex, signal && !for_inplace)},
           decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
     }
     std::array<std::optional<CyclicTranspose>, 3> transposes;
@@ -4753,17 +4708,18 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         std::fprintf(stderr, "[flagfft-v2] volume candidate %zu unavailable: %s\n", i, e.what());
       }
     }
-    auto winner = measure_plane_local(sides, desc.batch, for_inplace, plans, init);
+    auto [winner, timings] = measure_plane_local(sides, desc.batch, for_inplace, plans, init);
+    if (timings[winner].is_null()) return std::move(*plans[winner]);
     std::filesystem::create_directories(cache.parent_path());
     const auto temp = cache.string() + ".tmp";
     {
       std::ofstream file(temp);
-      file << json{{"key", key}, {"winner", winner.first}, {"timings_ms", winner.second}} << '\n';
+      file << json{{"key", key}, {"winner", winner}, {"timings_ms", timings}} << '\n';
       file.close();
       if (!file) throw std::runtime_error("unable to save volume timings");
     }
     std::filesystem::rename(temp, cache);
-    return std::move(*plans[winner.first]);
+    return std::move(*plans[winner]);
   };
 
   const auto build_passes = [&](const VolumeLayout &sides, bool inverse, bool for_inplace) {
@@ -5086,14 +5042,18 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
 
 std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                                   bool planes_only) {
-  if (desc.real_input || desc.real_output ||
-      desc.inembed != desc.n || desc.onembed != desc.n ||
+  auto output_embed = desc.n;
+  if (desc.real_input) output_embed.back() = desc.n.back() / 2 + 1;
+  const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
+  if (desc.real_output || (desc.real_input && (desc.rank != 3 || planes_only ||
+       (replay && std::string_view(replay) == "1"))) ||
+      desc.inembed != desc.n || desc.onembed != output_embed ||
       !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto warp = caps.value("warp_size", int64_t{32});
   const bool simt = warp >= 16;
   if (!simt && (warp != 1 || caps.value("supports_packed_u64_io", true) ||
-                dtype != "complex64" || planes_only)) {
+                dtype != "complex64" || planes_only || desc.real_input)) {
     return std::nullopt;
   }
   // Match the generator's reserve for live FFT, permutation and I/O tiles.
@@ -5136,11 +5096,13 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
         length > (budget / 2) / (leading / partitions)) return std::nullopt;
     length = PlaneSide::checked_product(length, leading);
   }
-  if (desc.idist < length || desc.odist < length) {
+  if (desc.real_input && length > budget) return std::nullopt;
+  const auto out_length = length / desc.n.back() * output_embed.back();
+  if (desc.idist < length || desc.odist < out_length) {
     throw std::invalid_argument("tensor batch pitch overlaps transforms");
   }
-  const PlaneLayout layout {{length, length, desc.idist, elem_bytes},
-                            {length, length, desc.odist, elem_bytes}};
+  const PlaneLayout layout {{length, length, desc.idist, desc.real_input ? elem_bytes / 2 : elem_bytes},
+                            {out_length, out_length, desc.odist, elem_bytes}};
   layout.input.span_bytes(desc.batch);
   layout.output.span_bytes(desc.batch);
   if (simt) {
@@ -5155,14 +5117,23 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     return compile_v2_kernel(
         {{"kind", "fused_tensor"}, {"length", length}, {"dtype", dtype}, {"direction", direction},
          {"n0", desc.rank == 3 ? desc.n[0] : 0}, {"n1", desc.n[desc.rank - 2]},
-         {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch}}, desc.device_arch, V2Mode::Slice4);
+         {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch},
+         {"tensor_real_forward", desc.real_input}}, desc.device_arch, V2Mode::Slice4);
   };
   auto forward = compile("forward");
+  if (desc.real_input) {
+    auto placement = compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));
+    auto roots = build_standalone_leaf_roots(forward, length, "forward", dtype);
+    placement.forward = std::make_shared<V2LeafNode>(length, dtype, std::move(forward), std::move(roots),
+                                                     layout, std::move(placement.forward));
+    return placement;
+  }
   auto inverse = compile("inverse");
   V2CompiledPlan aliased;
   if (forward.blocks_per_transform > 1 || inverse.blocks_per_transform > 1) {
-    const auto scratch = workspace_budget(kFusedFourStepWorkspaceBytes);
-    aliased = desc.rank == 2 ? compile_slice4_2d(desc, dtype, scratch) : compile_slice4_3d(desc, dtype, scratch);
+    aliased = desc.rank == 2
+        ? compile_slice4_2d(desc, dtype, workspace_budget(kFusedFourStepWorkspaceBytes))
+        : compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));
   }
   const auto make_node = [&](V2CompiledKernel kernel, const char *direction, std::shared_ptr<CompiledRawNode> placed) {
     auto roots = build_standalone_leaf_roots(kernel, length, direction, dtype);
@@ -5227,7 +5198,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
     }
     const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (desc.rank == 2) return compile_slice4_2d(desc, dtype, budget);
-    if (desc.rank == 3) return compile_slice4_3d(desc, dtype, workspace_budget(1024 * 1024 * 1024));
+    if (desc.rank == 3) return compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));
     if (desc.rank != 1) return std::nullopt;
     auto inherited = compile_v2_plan(desc, V2Mode::Slice3);
     if (inherited) inherited->summary = out.summary;

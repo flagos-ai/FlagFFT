@@ -781,3 +781,156 @@ def test_grouped_leaf_reorders_complete_batches_and_keeps_partial_rows():
     launch(spec, source, result, count, overrides={"algorithm": "dit_register", "exchange": "register_permute",
                                                  "batch_pack": 4, "twiddle_mode": "table"})
     np.testing.assert_allclose(np.asarray(result).view(np.complex128), expected, atol=1e-12)
+
+
+@pytest.fixture(scope="module")
+def cyclic_axes_program(tmp_path_factory):
+    directory = tmp_path_factory.mktemp("cyclic_axes")
+    source, program = directory / "axes.cpp", directory / "axes"
+    source.write_text("""
+#include <cstdlib>
+#include <iostream>
+#include "v2/plane_layout.hpp"
+
+using namespace flagfft::v2;
+static_assert(balanced_volume_chunk(4, 3) == 2);
+static_assert(balanced_volume_chunk(7, 3) == 3);
+static_assert(balanced_volume_chunk(4, 8) == 4);
+static_assert(needs_single_volume_slot(4, 12, 50));
+static_assert(needs_single_volume_slot(4, 13, 50));
+static_assert(!needs_single_volume_slot(4, 5, 50));
+static_assert(needs_single_volume_slot(1, 27, 50));
+
+int main(int, char **args) {
+  const int64_t n0 = 4, n1 = 8, n2 = std::atoi(args[1]), w2 = n2 / 2 + 1;
+  const auto rev = std::atoi(args[2]);
+  const bool alias = std::atoi(args[3]);
+  const int64_t real_bytes = std::atoi(args[4]);
+  const int64_t r = alias ? 2 * w2 : n2;
+  const auto gap = alias ? 0 : 3;
+  const VolumeSide real{r, n1 * r, n0 * n1 * r, n0 * n1 * r + gap, real_bytes};
+  const VolumeSide complex{w2, n1 * w2, n0 * n1 * w2, n0 * n1 * w2 + gap, 2 * real_bytes};
+  const VolumeLayout layout = rev ? VolumeLayout{complex, real} : VolumeLayout{real, complex};
+  const auto axes = plane_local_cyclic_axes(layout, n0, n1, n2, w2, rev != 0, rev == 2, !rev && !alias);
+  for (const auto &axis : axes) {
+    std::cout << axis.length;
+    for (const auto &edge : {axis.endpoints.input, axis.endpoints.output}) {
+      std::cout << ' ' << edge.lines << ' ' << edge.row_pitch << ' ' << edge.plane_pitch
+                << ' ' << edge.transposed << ' ' << edge.inner_lines << ' ' << edge.group_pitch;
+    }
+    std::cout << '\\n';
+  }
+}
+""")
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(root / "src"),
+                    str(source), "-o", str(program)], check=True)
+    return program
+
+
+@pytest.mark.parametrize("reverse,alias,batch,n2,dtype,offset", [
+    (0, False, 1, 64, "complex64", 0),
+    (0, True, 2, 64, "complex128", 1),
+    (0, False, 2, 256, "complex128", 0),
+    (1, False, 2, 64, "complex128", 1),
+    (1, True, 2, 64, "complex64", 0),
+    (2, False, 1, 64, "complex64", 0),
+    (2, True, 2, 256, "complex128", 1),
+])
+def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, dtype, offset):
+    scalar_dtype = np.float64 if dtype == "complex128" else np.float32
+    scalar_name = "f64" if dtype == "complex128" else "f32"
+    itemsize = np.dtype(scalar_dtype).itemsize
+    axes = subprocess.check_output([cyclic_axes_program, str(n2), str(reverse), str(int(alias)),
+                                    str(itemsize)], text=True)
+    dims = (4, 8, n2)
+    width = n2 // 2 + 1
+    real = np.random.default_rng(24).normal(size=(batch, *dims)).astype(scalar_dtype)
+    spectrum = np.fft.rfftn(real, axes=(1, 2, 3))
+    spectrum = spectrum.astype(np.complex128 if dtype == "complex128" else np.complex64)
+    expected = real * math.prod(dims) if reverse else spectrum.view(scalar_dtype)
+    caps = HardwareCapabilities(warp_size=32, supports_packed_u64_io=True, supports_fp64=True)
+    marker = 781.0
+    volume = 4 * 8 * width
+    real_row = 2 * width if alias else n2
+    gap = 0 if alias else 3
+    real_pitch = 32 * real_row + gap
+    complex_pitch = 2 * (volume + gap)
+    src_pitch, dst_pitch = (complex_pitch, real_pitch) if reverse else (real_pitch, complex_pitch)
+    src = np.full((batch, max(real_pitch, complex_pitch) if alias else src_pitch), marker, dtype=scalar_dtype)
+    if reverse:
+        src[:, :2 * volume] = spectrum.view(scalar_dtype).reshape(batch, -1)
+    else:
+        src[:, :32 * real_row].reshape(batch, 32, real_row)[:, :, :n2] = real.reshape(batch, 32, n2)
+    signal = _SimPointer([marker] * offset + src.ravel().tolist(), scalar_name)
+    result = signal if alias else _SimPointer([marker] * (offset + batch * dst_pitch), scalar_name)
+    scratch = [_SimPointer([marker] * (2 * volume * batch), scalar_name) for _ in range(2)]
+    intermediate = result if not alias and not reverse else scratch[0]
+    middle = scratch[0] if intermediate is result else scratch[1]
+
+    for index, (row, inp, out) in enumerate(zip(axes.splitlines(), (signal, intermediate, middle),
+                                                (intermediate, middle, result), strict=True)):
+        length, *args = map(int, row.split())
+        src_axis, dst_axis = AxisLayout(*args[:6]), AxisLayout(*args[6:])
+        boundary = "none"
+        if not reverse and index == 0:
+            boundary, length = "packed_r2c", length // 2
+        if reverse and index == 2:
+            boundary, length = "packed_c2r", length // 2
+        count = batch * src_axis.lines
+        direction = "inverse" if reverse else "forward"
+        spec = TransformSpec("leaf_c2c", length, dtype=dtype, direction=direction, batch_hint=count,
+                             input_axis=src_axis, output_axis=dst_axis, real_boundary=boundary)
+        cfg = select_config(caps, spec, mode="slice4")
+        artifact = generate_kernel(spec, cfg, caps)
+        params = [inp + offset if offset and (inp is signal or inp is result) else inp,
+                  out + offset if offset and out is result else out]
+        if artifact.requires_root_table:
+            root_length = length if boundary == "none" else length * 2
+            params.append(_SimPointer(_build_roots_flat(root_length, direction), scalar_name))
+        _run_simulated_kernel(artifact.source, artifact.kernel_name, (math.ceil(count / artifact.batch_per_block), 1, 1),
+                              *params, count, 0, 0)
+
+    assert result.buf[:offset] == [marker] * offset
+    rows = np.asarray(result.buf[offset:], dtype=scalar_dtype).reshape(batch, dst_pitch)
+    assert np.all(rows[:, (32 * real_row if reverse else 2 * volume):] == marker)
+    actual = rows[:, :32 * real_row].reshape(batch, 32, real_row)[:, :, :n2] if reverse else rows[:, :2 * volume]
+    np.testing.assert_allclose(actual.reshape(expected.shape), expected,
+                               rtol=4e-6 if itemsize == 4 else 2e-12, atol=3e-4 if itemsize == 4 else 2e-10)
+
+
+@pytest.mark.parametrize("real", [False, True])
+def test_pair_io_tensor_volume(real):
+    from flagfft_codegen.v2 import enumerate_configs
+
+    shape = (8, 4, 8)
+    n0, n1, n2 = shape
+    length = math.prod(shape)
+    width = n2 // 2 + 1
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True, supports_fp64=True)
+    spec = TransformSpec("fused_tensor", length, n0=n0, n1=n1, n2=n2, dtype="complex128",
+                         tensor_real_forward=real)
+    candidates = enumerate_configs(caps, spec)
+    cfg = next(cfg for cfg in candidates if cfg.exchange == "wave_gather" and cfg.io_mode == "interleaved_pair")
+    art = generate_kernel(spec, cfg, caps)
+    assert "*fp64:16" in art.signature
+    assert "tl.join" in art.source
+    if not real:
+        assert "tl.split" in art.source
+    data = np.random.default_rng(30).normal(size=shape)
+    if real:
+        output = np.fft.rfftn(data)
+    else:
+        data = data + 1j * np.random.default_rng(31).normal(size=shape)
+        output = np.fft.fftn(data)
+    phase = np.exp(-2j * np.pi * np.outer(np.arange(n0), np.arange(n0)) / n0)
+    table = phase.ravel().view(np.float64).tolist() + _build_roots_flat(max(n1, n2), "forward")
+    size = n0 * n1 * width if real else length
+    dst = _SimPointer([71.0] * (2 * size + 2), "f64")
+    _run_simulated_kernel(art.source, art.kernel_name, (n0, 1, 1),
+                          _SimPointer(data.ravel().view(np.float64).tolist(), "f64"), dst,
+                          _SimPointer(table, "f64"), 1, length, size)
+    np.testing.assert_allclose(np.asarray(dst.buf[:-2]).view(np.complex128).reshape(output.shape), output,
+                               rtol=2e-12, atol=2e-12)
+    assert dst.buf[-2:] == [71.0, 71.0]
