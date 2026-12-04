@@ -4125,6 +4125,9 @@ enum class Slice4ThreeDimMode {
   CyclicTwoBuffers,
   PlaneLocalHybrid,
   PlaneLocalHybridInverse,
+  PlaneLocalCyclic,
+  PlaneLocalCyclicInverse,
+  PlaneLocalCyclicOuterFirst,
   PlaneThenInPlace,
   StridedMidInPlace,
 };
@@ -4162,11 +4165,13 @@ struct Slice4ThreeDimPasses {
     bytes_per_batch += scratch;
     chunk = std::min(chunk, budget / bytes_per_batch);
     if (chunk < 1) throw std::invalid_argument("3D volume exceeds the workspace or grid budget");
+    chunk = balanced_volume_chunk(batch, chunk);
   }
 
   bool uses_output_as_intermediate() const {
     return mode == Slice4ThreeDimMode::CyclicViaOutput ||
-           (mode == Slice4ThreeDimMode::PlaneLocalHybrid && num_buffers == 1);
+           ((mode == Slice4ThreeDimMode::PlaneLocalHybrid || mode == Slice4ThreeDimMode::PlaneLocalCyclic) &&
+            num_buffers == 1);
   }
 };
 
@@ -4198,6 +4203,8 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
         break;
       case Slice4ThreeDimMode::CyclicTwoBuffers:
       case Slice4ThreeDimMode::PlaneLocalHybridInverse:
+      case Slice4ThreeDimMode::PlaneLocalCyclicInverse:
+      case Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst:
         if (t0) t0->launch(stream, src, buf_a, count);
         p0.launch(stream, t0 ? buf_a : src, scratch, buf_a, p0_lines * count, 0);
         if (t1) t1->launch(stream, buf_a, buf_b, count);
@@ -4205,6 +4212,7 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
         if (t2) t2->launch(stream, buf_b, buf_a, count);
         p2.launch(stream, t2 ? buf_a : buf_b, scratch, dst, p2_lines * count, completion);
         break;
+      case Slice4ThreeDimMode::PlaneLocalCyclic:
       case Slice4ThreeDimMode::PlaneLocalHybrid: {
         const auto first = plan.num_buffers == 1 ? dst : buf_a;
         const auto second = plan.num_buffers == 1 ? buf_a : buf_b;
@@ -4226,6 +4234,63 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
         break;
     }
   }
+}
+
+std::pair<std::size_t, json> measure_plane_local(
+    const VolumeLayout &layout, int64_t batch, bool inplace,
+    const std::array<std::optional<Slice4ThreeDimPasses>, 3> &plans, adaptor::Stream &stream) {
+  const auto first = std::find_if(plans.begin(), plans.end(), [](const auto &plan) { return plan.has_value(); });
+  if (first == plans.end()) throw std::invalid_argument("no plane-local decomposition available");
+  auto winner = static_cast<std::size_t>(first - plans.begin());
+  json timings = {nullptr, nullptr, nullptr};
+  try {
+    const auto input_bytes = layout.input.span_bytes(batch);
+    const auto output_bytes = layout.output.span_bytes(batch);
+    int64_t workspace = 0;
+    for (const auto &plan : plans) {
+      if (plan) workspace = std::max(workspace, plan->bytes_per_batch * plan->chunk);
+    }
+    TuneMemory memory(stream);
+    auto &input = memory.allocate(inplace ? std::max(input_bytes, output_bytes) : input_bytes);
+    const auto output = inplace ? input.get() : memory.allocate(output_bytes).get();
+    const auto scratch = memory.allocate(workspace).get();
+    input.zero_ordered(stream.get());
+    const auto launch = [&](const Slice4ThreeDimPasses &plan) {
+      launch_slice4_3d(plan, batch, stream.get(), input.get(), scratch, output);
+    };
+    for (const auto &plan : plans) {
+      if (plan) launch(*plan);
+    }
+    stream.sync();
+    std::array<std::array<double, 5>, 3> samples{};
+    adaptor::EventTimer timer;
+    for (std::size_t sample = 0; sample < samples.front().size(); ++sample) {
+      for (std::size_t offset = 0; offset < plans.size(); ++offset) {
+        const auto i = (sample + offset) % plans.size();
+        if (!plans[i]) continue;
+        timer.start(stream.get());
+        launch(*plans[i]);
+        timer.stop(stream.get());
+        samples[i][sample] = timer.elapsed_ms();
+      }
+    }
+    double best = std::numeric_limits<double>::infinity();
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+      if (!plans[i]) continue;
+      auto &values = samples[i];
+      std::sort(values.begin(), values.end());
+      const auto ms = values[values.size() / 2];
+      if (!std::isfinite(ms) || ms <= 0) continue;
+      timings[i] = ms;
+      if (ms < best) {
+        best = ms;
+        winner = i;
+      }
+    }
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[flagfft-v2] volume timings unavailable: %s\n", e.what());
+  }
+  return {winner, timings};
 }
 
 class Slice4ThreeDimNode final : public CompiledRawNode {
@@ -4325,6 +4390,11 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
     if (passes_.mode == Slice4ThreeDimMode::PlaneLocalHybrid ||
         passes_.mode == Slice4ThreeDimMode::PlaneLocalHybridInverse) {
       out << ", decomposition=PlaneLocalHybrid";
+    } else if (passes_.mode == Slice4ThreeDimMode::PlaneLocalCyclic ||
+               passes_.mode == Slice4ThreeDimMode::PlaneLocalCyclicInverse) {
+      out << ", decomposition=PlaneLocalCyclic";
+    } else if (passes_.mode == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) {
+      out << ", decomposition=PlaneLocalCyclicOuterFirst";
     }
     for (const auto &rotation : passes_.transposes) {
       if (rotation) out << ", transpose=[" << rotation->compiled.describe() << "]";
@@ -4455,10 +4525,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const auto two_vol = vol_bytes <= budget / 2 ? 2 * vol_bytes : std::numeric_limits<int64_t>::max();
   const bool compact_out = !desc.real_output && layout.output.row_pitch == w2 &&
                            layout.output.slice_pitch == plane_12;
-  const bool need_single_slot = desc.real_output
-      ? (two_vol <= budget && two_vol > budget / 2) || (vol_bytes > budget / 2)
-      : (compact_out ? vol_bytes > budget / 2
-                     : (two_vol <= budget && two_vol > budget / 2) || (vol_bytes > budget / 2));
+  const auto bytes_per_volume = !compact_out && two_vol <= budget ? two_vol : vol_bytes;
+  const auto need_single_slot = needs_single_volume_slot(desc.batch, bytes_per_volume, budget);
   const std::size_t slots = need_single_slot ? 1 : Slice4Storage::kSlots;
   const int64_t slot_budget = budget / static_cast<int64_t>(slots);
 
@@ -4486,7 +4554,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       bool compact, bool inplace, int64_t buffers, std::array<int64_t, 3> dims,
       std::optional<CyclicTranspose> &selected, bool plane_local = false) -> Slice4Axis {
     const auto &strided = reverse ? fused.input : fused.output;
-    const auto chunk = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes)});
+    const auto max_chunk = std::min(kV2MaxGridYZ, slot_budget / (buffers * vol_bytes));
+    const auto chunk = balanced_volume_chunk(desc.batch, std::max<int64_t>(1, max_chunk));
     const auto tune_lines = PlaneSide::checked_product(strided.lines, std::max<int64_t>(1, chunk));
     const auto compile = [&](const AxisEndpoints &endpoints, bool signal_axis) {
       return compile_slice4_axis(length, endpoints, io, direction, dtype, desc, *storage, init,
@@ -4559,10 +4628,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       (real ? n2 % 2 == 0 && has_single_cta_leaf(n2 / 2) : has_single_cta_leaf(n2));
 
   const auto build_plane_local = [&](const VolumeLayout &sides, const std::string &direction,
-                                     bool for_inplace, int64_t buffers) {
+                                     bool for_inplace, int64_t buffers, Slice4ThreeDimMode decomposition) {
     const auto &in = sides.input;
     const auto &out = sides.output;
-    const auto chunk = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (buffers * vol_bytes)});
+    const auto chunk = balanced_volume_chunk(desc.batch,
+        std::min(kV2MaxGridYZ, slot_budget / (buffers * vol_bytes)));
     const AxisPitch outer_contiguous{plane_12, n0, vol, false};
     const AxisPitch outer_grouped{plane_12, plane_01, vol, false, w2, n0};
     const AxisPitch middle_transposed{plane_20, n0, vol, true, n0, plane_01};
@@ -4570,6 +4640,47 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
                                  signal_leaf, false, PlaneSide::checked_product(ends.input.lines, chunk));
     };
+    if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse) {
+      // Preserve the contiguous frequency bins as adjacent lines in the first
+      // pass. The middle scratch volume then holds (n1,n0,w2).
+      const auto p0 = AxisEndpoints{{plane_20, in.row_pitch, in.batch_pitch, true, w2, in.slice_pitch},
+                                    {plane_20, plane_20, vol, true}};
+      const auto p1 = AxisEndpoints{{plane_12, w2, vol, true, w2, n0 * w2},
+                                    {plane_12, plane_12, vol, true}};
+      const auto p2 = AxisEndpoints{{plane_01, w2, vol, false}, volume_inner_axis(out, n0, n1)};
+      return Slice4ThreeDimPasses(sides,
+          {plane_20, compile(n1, p0, FourStepIO::Complex, false)},
+          {plane_12, compile(n0, p1, FourStepIO::Complex, false)},
+          {plane_01, compile(n2, p2, FourStepIO::RealInverse, signal && !for_inplace)},
+          decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
+    }
+    if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) {
+      // (n0,n1,w2) -> (n1,w2,n0) -> (n0,w2,n1) -> (n0,n1,n2).
+      const auto p0 = AxisEndpoints{volume_outer_axis(in, n1, w2), outer_contiguous};
+      const auto p1 = AxisEndpoints{{plane_20, plane_20, vol, true},
+                                    {plane_20, plane_12, vol, false, n0, n1}};
+      const auto p2 = AxisEndpoints{{plane_01, n1, vol, true, n1, plane_12},
+                                    volume_inner_axis(out, n0, n1)};
+      return Slice4ThreeDimPasses(sides,
+          {plane_12, compile(n0, p0, FourStepIO::Complex, false)},
+          {plane_20, compile(n1, p1, FourStepIO::Complex, false)},
+          {plane_01, compile(n2, p2, FourStepIO::RealInverse, signal && !for_inplace)},
+          decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
+    }
+    if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclic) {
+      // (n0,n1,n2) -> (n0,w2,n1) -> (n1,w2,n0) -> (n0,n1,w2).
+      const auto first_pitch = buffers == 1 ? out.batch_pitch : vol;
+      const auto p0 = AxisEndpoints{volume_inner_axis(in, n0, n1),
+                                    {plane_01, n1, first_pitch, true, n1, plane_12}};
+      const auto p1 = AxisEndpoints{{plane_20, plane_12, first_pitch, false, n0, n1},
+                                    {plane_20, plane_20, vol, true}};
+      const auto p2 = AxisEndpoints{outer_contiguous, volume_outer_axis(out, n1, w2)};
+      return Slice4ThreeDimPasses(sides,
+          {plane_01, compile(n2, p0, desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex, false)},
+          {plane_20, compile(n1, p1, FourStepIO::Complex, false)},
+          {plane_12, compile(n0, p2, FourStepIO::Complex, signal && !for_inplace)},
+          decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
+    }
     std::array<std::optional<CyclicTranspose>, 3> transposes;
     if (desc.real_output) {
       // (n0,n1,w2) -> (w2,n1,n0) -> (n0,w2,n1) -> (n0,n1,n2).
@@ -4602,6 +4713,59 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                 buffers, vol_bytes, desc.batch, slot_budget, chunk, std::move(transposes));
   };
 
+  const auto select_plane_local = [&](const VolumeLayout &sides, const std::string &direction,
+                                      bool for_inplace, int64_t buffers) {
+    const auto hybrid = desc.real_output ? Slice4ThreeDimMode::PlaneLocalHybridInverse
+                                         : Slice4ThreeDimMode::PlaneLocalHybrid;
+    const auto build = [&](Slice4ThreeDimMode decomposition) {
+      return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
+    };
+    if (mode == "off") return build(hybrid);
+    const auto side_key = [](const VolumeSide &side) {
+      return json::array({side.row_pitch, side.slice_pitch, side.volume_pitch, side.batch_pitch});
+    };
+    const auto key = json::array({1, build_device_json(desc.device_arch), desc.n, desc.type,
+        direction, desc.batch, slot_budget, for_inplace, buffers, signal, side_key(sides.input),
+        side_key(sides.output), env_overrides_fingerprint(),
+        std::getenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES")
+            ? std::getenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES") : "8"}).dump();
+    const auto cache = default_cache_dir() / "v2_autotune" / ("volume_" + fnv_hash_hex(key) + ".json");
+    FileLock lock(default_cache_dir() / ".locks" / (cache.stem().string() + ".lock"));
+    const std::array candidates{hybrid, desc.real_output ? Slice4ThreeDimMode::PlaneLocalCyclicInverse
+                                                       : Slice4ThreeDimMode::PlaneLocalCyclic,
+                                Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst};
+    const auto count = desc.real_output ? candidates.size() : candidates.size() - 1;
+    if (std::ifstream file(cache); file) {
+      const auto saved = json::parse(file, nullptr, false);
+      if (saved.is_object() && saved.contains("key") && saved["key"] == key && saved.contains("winner") &&
+          saved["winner"].is_number_unsigned()) {
+        const auto index = saved["winner"].get<std::size_t>();
+        if (index < count) return build(candidates[index]);
+      }
+    }
+    if (mode != "online") return build(hybrid);
+
+    std::array<std::optional<Slice4ThreeDimPasses>, 3> plans;
+    for (std::size_t i = 0; i < count; ++i) {
+      try {
+        plans[i].emplace(build(candidates[i]));
+      } catch (const std::exception &e) {
+        std::fprintf(stderr, "[flagfft-v2] volume candidate %zu unavailable: %s\n", i, e.what());
+      }
+    }
+    auto winner = measure_plane_local(sides, desc.batch, for_inplace, plans, init);
+    std::filesystem::create_directories(cache.parent_path());
+    const auto temp = cache.string() + ".tmp";
+    {
+      std::ofstream file(temp);
+      file << json{{"key", key}, {"winner", winner.first}, {"timings_ms", winner.second}} << '\n';
+      file.close();
+      if (!file) throw std::runtime_error("unable to save volume timings");
+    }
+    std::filesystem::rename(temp, cache);
+    return std::move(*plans[winner.first]);
+  };
+
   const auto build_passes = [&](const VolumeLayout &sides, bool inverse, bool for_inplace) {
     const std::string direction = inverse ? "inverse" : "forward";
     const auto &in = sides.input;
@@ -4611,7 +4775,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       const auto buffers = !desc.real_output && !for_inplace && out_is_compact ? 1 : 2;
       if (vol_bytes <= slot_budget / buffers) {
         try {
-          return build_plane_local(sides, direction, for_inplace, buffers);
+          return select_plane_local(sides, direction, for_inplace, buffers);
         } catch (const std::invalid_argument &e) {
           std::fprintf(stderr, "[flagfft-v2] plane-local decomposition unavailable: %s\n", e.what());
         }
@@ -5063,7 +5227,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
     }
     const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
     if (desc.rank == 2) return compile_slice4_2d(desc, dtype, budget);
-    if (desc.rank == 3) return compile_slice4_3d(desc, dtype, budget);
+    if (desc.rank == 3) return compile_slice4_3d(desc, dtype, workspace_budget(1024 * 1024 * 1024));
     if (desc.rank != 1) return std::nullopt;
     auto inherited = compile_v2_plan(desc, V2Mode::Slice3);
     if (inherited) inherited->summary = out.summary;

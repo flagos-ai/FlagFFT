@@ -175,11 +175,14 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
             # lower register permutations to shared memory across waves.
             resident_warps.sort(key=lambda warps: (3 * size > warps * registers_per_wave, warps))
             for warps in resident_warps:
-                yield OptimizationConfig(
+                cfg = OptimizationConfig(
                     algorithm="fused_tensor", exchange="register_permute", io_mode="scalar",
                     twiddle_mode="table", block_size=tile, tile_size=slabs, num_warps=warps,
                     smem_buffers=1,
                 )
+                yield cfg
+                if caps.supports_fp64 and spec.dtype == "complex128":
+                    yield replace(cfg, io_mode="interleaved_pair")
 
 
 def _flat_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
@@ -201,6 +204,14 @@ def _flat_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
                 smem_buffers=1,
             )
             yield flat
+            if caps.supports_fp64 and spec.dtype == "complex128":
+                pair = replace(flat, io_mode="interleaved_pair")
+                yield pair
+                for slabs in (2, 4):
+                    if slabs <= outer and (2 * slabs + 1) * tile_bytes <= (
+                        warps * caps.warp_size * caps.register_file_bytes_per_thread
+                    ):
+                        yield replace(pair, tile_size=slabs)
             if spec.n0 > 1 and spec.dtype == "complex64" and caps.supports_packed_u64_io:
                 packed = replace(flat, io_mode="packed_u64")
                 yield packed
@@ -736,7 +747,7 @@ def validate_config(
     if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved", "interleaved_pair"):
         raise ValueError(f"invalid IO mode: {cfg.io_mode}")
     if cfg.io_mode == "interleaved_pair" and not _interleaved_pair_supported(caps, spec, cfg):
-        raise ValueError("interleaved_pair requires SIMT FP64 tiled or pitched IO")
+        raise ValueError("interleaved_pair requires a supported SIMT FP64 kernel")
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
@@ -1916,12 +1927,11 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
 def _interleaved_pair_supported(caps, spec, cfg):
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
-    if spec.tiled_transpose:
+    if spec.tiled_transpose or spec.kind == "fused_tensor":
         return True
     return (spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
             and cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
-            and cfg.leaf_pack > 1
-            and any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)))
+            and bool(spec.input_axis or spec.output_axis))
 
 
 def _wide_pitched_axis(caps, spec):
@@ -2075,11 +2085,12 @@ def enumerate_configs(
         single_slab = tuple(cfg for cfg in flat if cfg.tile_size == 1)
         wide_slabs = tuple(cfg for cfg in flat if cfg.tile_size > 1)
         flat_starters = single_slab[:2]
-        if any(cfg.io_mode == "packed_u64" for cfg in flat_starters):
+        if any(cfg.io_mode != "scalar" for cfg in flat_starters):
             flat_starters += tuple(cfg for cfg in single_slab[2:] if cfg.io_mode == "scalar")[:1]
         narrow_tile = tuple(cfg for cfg in _simt_tensor_configs(caps, spec)
                             if cfg.tile_size == 1 and cfg.block_size * spec.n0 == spec.length)
-        groups = (whole[:1] if spec.n0 > 1 else (), flat_starters[:2], wide_slabs[:2],
+        compact_whole = tuple(cfg for cfg in whole if cfg.num_warps <= 4 and cfg.io_mode == "scalar")
+        groups = (compact_whole[:1] or whole[:1] if spec.n0 > 1 else (), flat_starters[:2], wide_slabs[:2],
                   narrow_tile[:1] if wide_slabs else (), flat_starters[2:3],
                   *zip_longest(*families.values()))
         for group in groups:
@@ -2377,7 +2388,8 @@ def enumerate_configs(
         else:
             short_pitched += [replace(cfg, twiddle_mode="table", num_warps=1)
                               for cfg in cooperative if cfg.leaf_pack in (1, 4)]
-    if spec.kind == "leaf_c2c" and packed_axis and spec.dtype == "complex128":
+    if (spec.kind == "leaf_c2c" and spec.dtype == "complex128"
+            and (spec.input_axis or spec.output_axis)):
         def first_pair(family):
             for cfg in family:
                 if not _interleaved_pair_supported(caps, spec, cfg):
@@ -2390,7 +2402,12 @@ def enumerate_configs(
                 return candidate
             return None
 
-        if wide_pitch:
+        if spec.real_boundary != "none":
+            pairs = [first_pair([base, *packing]), first_pair(cooperative), first_pair(stockham),
+                     first_pair(engines)]
+        elif not packed_axis:
+            pairs = [first_pair([base]), first_pair(stockham), first_pair(cooperative)]
+        elif wide_pitch:
             pairs = [first_pair(wave[:1]), first_pair(wave[1:]), first_pair(stockham),
                      first_pair(cooperative), first_pair([base, *packing, *engines])]
         elif spec.length <= 2 * caps.warp_size and spec.real_boundary == "none":
@@ -2400,7 +2417,7 @@ def enumerate_configs(
             stock = [cfg for cfg in stockham if cfg.algorithm == "stockham_reg"]
             pairs = [*stock[:1], first_pair(stock), *register[:2], first_pair(wave)]
         else:
-            pairs = [first_pair(stockham), first_pair(cooperative)]
+            pairs = [first_pair(stockham), first_pair(cooperative), first_pair([base, *packing, *engines])]
     groups = (short_pitched, wide_fp64, pairs, early, cooperative[:reserved], *zip_longest(
         engines, occupancy, packing, shared, phases, stages, stockham, wave, cooperative[reserved:],
     )) if early or caps.is_simt else (cooperative[:reserved], *zip_longest(

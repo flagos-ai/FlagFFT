@@ -1291,13 +1291,13 @@ def _emit_flat_tensor(spec, cfg, partitions):
             lines.append(f"    {digit} = lane // {stride} % {length}")
             reverse_terms.append(f"{stride} * {_bit_reverse_expr(digit, length.bit_length() - 1)}")
     lines.append("    source = " + (" + ".join(reverse_terms) or "lane"))
-    if cfg.io_mode != "packed_u64":
+    if cfg.io_mode == "scalar":
         lines.append("    src = 2 * (row * in_dist + source)")
     if partitions == 1:
         lines.extend(emit_complex_load(
             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
             idx_expr="row * in_dist + source", mask_expr=None, r_var="real", i_var="imag", pair_var="_packed",
-        ) if cfg.io_mode == "packed_u64" else [
+        ) if cfg.io_mode != "scalar" else [
             "    real = tl.load(in_ptr + src)",
             "    imag = tl.load(in_ptr + src + 1)",
         ])
@@ -1340,7 +1340,7 @@ def _emit_flat_tensor(spec, cfg, partitions):
             "        ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
             idx_expr=f"row * in_dist + source + slab * {plane}", mask_expr=None,
             r_var="ar", i_var="ai", pair_var="_packed_slab",
-        ) if cfg.io_mode == "packed_u64" else [
+        ) if cfg.io_mode != "scalar" else [
             f"        ar = tl.load(in_ptr + src + slab * {2 * plane})",
             f"        ai = tl.load(in_ptr + src + slab * {2 * plane} + 1)",
         ])
@@ -1394,7 +1394,7 @@ def _emit_flat_tensor(spec, cfg, partitions):
     lines.extend(emit_complex_store(
         "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
         idx_expr=output, mask_expr=None, r_expr="real", i_expr="imag", tmp_prefix="_store",
-    ) if cfg.io_mode == "packed_u64" else [
+    ) if cfg.io_mode != "scalar" else [
         f"    dst = 2 * ({output})",
         "    tl.store(out_ptr + dst, real)",
         "    tl.store(out_ptr + dst + 1, imag)",
@@ -3198,6 +3198,7 @@ def generate_kernel(
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
         spec.input_axis or spec.output_axis
+        or (spec.kind == "fused_tensor" and spec.dtype == "complex128")
         or (spec.tiled_transpose and spec.dtype == "complex128")
         or spec.packed_fourstep_axis
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES

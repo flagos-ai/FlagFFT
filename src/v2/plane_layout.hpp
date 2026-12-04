@@ -34,6 +34,19 @@ constexpr bool prefer_split_simt_volume(int64_t length, int64_t outer, int64_t b
   return length > budget && outer > std::min<int64_t>(16, warp / 2);
 }
 
+constexpr int64_t balanced_volume_chunk(int64_t batch, int64_t capacity) {
+  const auto chunks = 1 + (batch - 1) / capacity;
+  return 1 + (batch - 1) / chunks;
+}
+
+constexpr bool needs_single_volume_slot(int64_t batch, int64_t volume_bytes, int64_t budget) {
+  const auto max_per_slot = budget / 2 / volume_bytes;
+  const auto max_in_budget = budget / volume_bytes;
+  // Use the full budget if it reduces the number of sequential chunks.
+  return max_per_slot == 0 ||
+      (batch > max_per_slot && 1 + (batch - 1) / max_in_budget < 1 + (batch - 1) / max_per_slot);
+}
+
 struct PlaneSide {
   int64_t row_pitch;
   int64_t plane_pitch;
