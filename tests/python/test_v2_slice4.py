@@ -944,6 +944,23 @@ def test_dense_inverse_register_tiles_fit_default_search():
     }
 
 
+@pytest.mark.parametrize("warp_size", [32, 64])
+def test_wide_pitched_fp64_leaf_uses_paired_io_by_default(warp_size):
+    from flagfft_codegen.v2 import enumerate_configs
+
+    caps = HardwareCapabilities(warp_size=warp_size, supports_tle_smem=True)
+    n, lines = 256, 4096
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", batch_hint=lines,
+                         input_axis=AxisLayout(lines, lines, lines * n, True),
+                         output_axis=AxisLayout(lines, n, lines * n))
+    paired = select_config(caps, spec, mode="slice4")
+    scalar = select_config(caps, spec, mode="slice4", overrides={"io_mode": "scalar"})
+    assert paired.io_mode == "interleaved_pair"
+    assert generate_kernel(spec, paired, caps).signature.split(",")[:2] == ["*fp64:16"] * 2
+    assert generate_kernel(spec, scalar, caps).signature.split(",")[:2] == ["*fp64"] * 2
+    assert enumerate_configs(caps, spec, mode="slice4")[0] == scalar
+
+
 @pytest.mark.parametrize("real", [False, True])
 def test_pair_io_tensor_volume(real):
     from flagfft_codegen.v2 import enumerate_configs

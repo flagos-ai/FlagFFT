@@ -1630,6 +1630,7 @@ def select_config(
     *,
     mode: Literal["fallback", "slice1", "slice2", "slice3", "slice4", "auto"] = "auto",
     overrides: Mapping[str, Any] | None = None,
+    prefer_paired_io: bool = True,
 ) -> OptimizationConfig:
     """Capability- and problem-feature-driven optimization selector.
 
@@ -1689,6 +1690,13 @@ def select_config(
             elif cfg.algorithm in ("thread_local", "coop_smem"):
                 cfg = replace(cfg, block_size=cfg.block_size // cfg.leaf_pack * pack)
             cfg = replace(cfg, batch_pack=pack)
+    if (prefer_paired_io and mode != "fallback" and spec.kind == "leaf_c2c"
+            and _interleaved_pair_supported(caps, spec, cfg)
+            and any(axis and axis.lines >= 4 * caps.warp_size
+                    and axis.plane_pitch * spec.complex_bytes > caps.max_shared_memory_bytes
+                    for axis in (spec.input_axis, spec.output_axis))):
+        # Pair adjacent FP64 components when the pitched plane fills many waves.
+        cfg = replace(cfg, io_mode="interleaved_pair")
     if mode != "fallback" and spec.kind != "completion_wait" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
@@ -2049,10 +2057,11 @@ def enumerate_configs(
     mode: Literal["fallback", "slice1", "slice2", "slice3", "slice4", "auto"] = "auto",
     max_candidates: int = 8,
 ) -> list[OptimizationConfig]:
-    """List legal candidates, starting with the deterministic analytical default."""
+    """List legal candidates in a deterministic order for bounded measurement."""
     if not 1 <= max_candidates <= 32:
         raise ValueError("max_candidates must be in [1, 32]")
-    base = select_config(caps, spec, mode=mode)
+    # Keep the scalar seed and the existing IO alternatives in the bounded search.
+    base = select_config(caps, spec, mode=mode, prefer_paired_io=False)
     candidates = [base]
     if mode == "fallback" or max_candidates == 1:
         return candidates
