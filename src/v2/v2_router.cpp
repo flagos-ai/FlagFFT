@@ -3823,7 +3823,8 @@ bool prefer_measured_rotation(const std::string &key, const Slice4Axis &fused,
                               const Slice4Axis &contiguous, const CyclicTranspose &rotation,
                               int64_t lines, int64_t batch, int64_t input_bytes,
                               int64_t output_bytes, int64_t intermediate_bytes,
-                              bool reverse, bool inplace, adaptor::Stream &stream) {
+                              bool reverse, bool inplace, adaptor::Stream &stream,
+                              bool cache_miss_tiled = false) {
   const auto mode = autotune_mode_v2();
   const auto cache = default_cache_dir() / "v2_autotune" / ("axis_" + fnv_hash_hex(key) + ".json");
   FileLock lock(default_cache_dir() / ".locks" / (cache.stem().string() + ".lock"));
@@ -3834,7 +3835,8 @@ bool prefer_measured_rotation(const std::string &key, const Slice4Axis &fused,
       return saved["tiled"].get<bool>();
     }
   }
-  if (mode != "online" || batch < 1) return false;
+  if (mode != "online") return cache_miss_tiled;
+  if (batch < 1) return false;
 
   TuneMemory buffers(stream);
   auto &input = buffers.allocate(input_bytes);
@@ -4098,19 +4100,6 @@ VolumeLayout volume_layout(const FlagFFTPlanDesc &desc, const std::string &dtype
   return {side(desc.inembed, desc.idist, desc.real_output ? n2 / 2 + 1 : n2, desc.real_input),
           side(desc.onembed, desc.odist, desc.real_input ? n2 / 2 + 1 : n2, desc.real_output)};
 }
-
-enum class Slice4ThreeDimMode {
-  CyclicViaOutput,
-  CyclicTwoBuffers,
-  PlaneLocalHybrid,
-  PlaneLocalHybridInverse,
-  PlaneLocalCyclic,
-  PlaneLocalCyclicInverse,
-  PlaneLocalCyclicOuterFirst,
-  PlaneLocalCyclicCompactOuterFirst,
-  PlaneThenInPlace,
-  StridedMidInPlace,
-};
 
 struct Slice4ThreeDimPasses {
   using Pass = std::pair<int64_t, Slice4Axis>;
@@ -4560,7 +4549,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       aligned_pack = std::gcd(aligned_pack, std::gcd(fused.input.inner_lines, fused.output.inner_lines));
     }
     const auto legal_pack = std::min(aligned_pack, registers / (2 * axis_length * elem_bytes));
-    if (mode == "off" && legal_pack * elem_bytes >= 64) return compile(fused, signal_leaf);
+    if (mode == "off" && !analytic_cyclic_uses_tiled_transpose(plane_local, legal_pack * elem_bytes)) {
+      return compile(fused, signal_leaf);
+    }
 
     const auto spec = json{{"kind", "transpose3d"}, {"length", vol}, {"n0", dims[0]},
                            {"n1", dims[1]}, {"n2", dims[2]}, {"dtype", dtype},
@@ -4595,7 +4586,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       if (mode == "off" ||
           prefer_measured_rotation(key, fused_axis, plain_axis, rotation, lines, batch,
                                    input_bytes, output_bytes, reverse || !inplace ? vol_bytes * batch : input_bytes,
-                                   reverse, inplace, init)) {
+                                   reverse, inplace, init, plane_local)) {
         selected = std::move(rotation);
         return plain_axis;
       }
@@ -4682,10 +4673,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                       bool for_inplace, int64_t buffers) {
     const auto hybrid = desc.real_output ? Slice4ThreeDimMode::PlaneLocalHybridInverse
                                          : Slice4ThreeDimMode::PlaneLocalHybrid;
+    const auto analytic_default = analytic_plane_local_mode(desc.real_input, desc.real_output);
     const auto build = [&](Slice4ThreeDimMode decomposition) {
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
     };
-    if (mode == "off") return build(hybrid);
+    if (mode == "off") return build(analytic_default);
     const auto side_key = [](const VolumeSide &side) {
       return json::array({side.row_pitch, side.slice_pitch, side.volume_pitch, side.batch_pitch});
     };
@@ -4709,7 +4701,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         if (index < count) return build(candidates[index]);
       }
     }
-    if (mode != "online") return build(hybrid);
+    if (mode != "online") return build(analytic_default);
 
     std::array<std::optional<Slice4ThreeDimPasses>, candidates.size()> plans;
     for (std::size_t i = 0; i < count; ++i) {

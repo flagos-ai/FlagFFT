@@ -316,6 +316,31 @@ static_assert(allows_simt_plane_fusion(4096, 8, 64, 256, true, true));
                     "-I", str(root / "src"), str(source)], check=True)
 
 
+def test_large_3d_analytic_defaults(tmp_path):
+    source = tmp_path / "analytic_defaults.cpp"
+    source.write_text("""
+#include "v2/plane_layout.hpp"
+using namespace flagfft::v2;
+
+// C2C and Z2Z use the hybrid decomposition. Packed complex axes at or
+// above 64 bytes still take the single tiled transpose on that route.
+static_assert(analytic_plane_local_mode(false, false) == Slice4ThreeDimMode::PlaneLocalHybrid);
+static_assert(analytic_cyclic_uses_tiled_transpose(true, 64));
+static_assert(analytic_cyclic_uses_tiled_transpose(true, 128));
+static_assert(!analytic_cyclic_uses_tiled_transpose(false, 64));
+static_assert(analytic_cyclic_uses_tiled_transpose(false, 32));
+
+// R2C/D2Z and C2R/Z2D use the three cyclic passes without a transpose.
+static_assert(analytic_plane_local_mode(true, false) == Slice4ThreeDimMode::PlaneLocalCyclic);
+static_assert(analytic_plane_local_mode(false, true) ==
+              Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst);
+""")
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-fsyntax-only",
+                    "-I", str(root / "src"), str(source)], check=True)
+
+
 def test_plane_layout_checks_byte_ranges_and_overflow(tmp_path):
     source = tmp_path / "placement.cpp"
     binary = tmp_path / "placement"

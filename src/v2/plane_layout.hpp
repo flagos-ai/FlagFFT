@@ -165,6 +165,29 @@ inline AxisPitch volume_outer_axis(const VolumeSide &side, int64_t n1, int64_t w
   return {lines, side.slice_pitch, side.batch_pitch, true, w2, side.row_pitch};
 }
 
+enum class Slice4ThreeDimMode {
+  CyclicViaOutput,
+  CyclicTwoBuffers,
+  PlaneLocalHybrid,
+  PlaneLocalHybridInverse,
+  PlaneLocalCyclic,
+  PlaneLocalCyclicInverse,
+  PlaneLocalCyclicOuterFirst,
+  PlaneLocalCyclicCompactOuterFirst,
+  PlaneThenInPlace,
+  StridedMidInPlace,
+};
+
+constexpr Slice4ThreeDimMode analytic_plane_local_mode(bool real_input, bool real_output) {
+  return real_output ? Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst
+       : real_input ? Slice4ThreeDimMode::PlaneLocalCyclic
+                    : Slice4ThreeDimMode::PlaneLocalHybrid;
+}
+
+constexpr bool analytic_cyclic_uses_tiled_transpose(bool plane_local, int64_t legal_pack_bytes) {
+  return plane_local || legal_pack_bytes < 64;
+}
+
 enum class PlaneLocalOrder { Forward, MiddleFirst, OuterFirst, CompactOuterFirst };
 
 inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
