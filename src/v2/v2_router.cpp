@@ -1422,6 +1422,12 @@ class PlanGraphReplay {
  public:
   using Key = Binding;
 
+  bool launch_bound(const Key &key, adaptor::StreamHandle stream) const {
+    if (!graph_ || *key_ != key) return false;
+    graph_->launch(stream);
+    return true;
+  }
+
   template <typename Launch>
   bool try_replay(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent *completion,
                   Launch &&launch) {
@@ -1473,18 +1479,22 @@ class PlanGraphReplay {
   bool disabled_ = false;
 };
 
-// A single binding caps graph resources per leaf. The native stream ID
-// prevents a recycled stream handle from inheriting a previous capture.
+// The single captured kernel uses fixed addresses and owns no stream-local
+// scratch or completion state. Calls sharing a destination must be ordered by
+// the caller, including when a stream handle or an allocation is recycled.
 struct LeafGraphReplay {
-  using Key = std::tuple<std::uint64_t, adaptor::DevicePtr, adaptor::DevicePtr>;
+  using Key = std::tuple<adaptor::StreamHandle, adaptor::DevicePtr, adaptor::DevicePtr>;
+
+  bool launch(adaptor::StreamHandle stream, adaptor::DevicePtr input, adaptor::DevicePtr output) {
+    std::lock_guard lock(mutex);
+    return graph.launch_bound(Key{stream, input, output}, stream);
+  }
 
   template <typename Launch>
   bool submit(adaptor::StreamHandle stream, adaptor::DevicePtr input, adaptor::DevicePtr output,
               Launch &&launch) {
-    const auto id = workspace_stream_id(stream);
-    if (!id) return false;
     std::lock_guard lock(mutex);
-    return graph.try_replay(Key{*id, input, output}, stream, nullptr, launch);
+    return graph.try_replay(Key{stream, input, output}, stream, nullptr, launch);
   }
 
   std::mutex mutex;
@@ -1512,14 +1522,37 @@ class V2LeafNode final : public CompiledRawNode {
     workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
   }
 
-  void select_tensor_replay(int64_t batch, int64_t budget, bool forced) {
+  bool select_tensor_replay(int64_t batch, int64_t budget, bool forced, const json &device) {
     const auto &layout = *tensor_layout_;
     const auto in_bytes = layout.input.span_bytes(batch);
     const auto out_bytes = layout.output.span_bytes(batch);
     if (batch > batch_limit_ || roots_.owns_uncached_buffer() ||
-        in_bytes > budget || out_bytes > budget - in_bytes) return;
+        in_bytes > budget || out_bytes > budget - in_bytes) return false;
 
     try {
+      const auto enable = [&] {
+        replay_ = std::make_unique<LeafGraphReplay>();
+        replay_batch_ = batch;
+        return true;
+      };
+      if (forced) return enable();
+
+      // Use the same decision for equivalent plans in every autotune mode.
+      // A different kernel or launch configuration gets its own measurement.
+      const auto key = json::array({1, device, compiled_.source_digest, compiled_.kernel->num_warps,
+          compiled_.kernel->num_stages, compiled_.kernel->batch_per_block,
+          compiled_.blocks_per_transform, batch, layout.input.batch_pitch, layout.output.batch_pitch}).dump();
+      const auto root = default_cache_dir();
+      const auto cache = root / "v2_autotune" / ("leaf_submission_" + fnv_hash_hex(key) + ".json");
+      FileLock lock(root / ".locks" / (cache.stem().string() + ".lock"));
+      if (std::ifstream file(cache); file) {
+        const auto saved = json::parse(file, nullptr, false);
+        if (saved.is_object() && saved.contains("key") && saved["key"] == key &&
+            saved.contains("graph") && saved["graph"].is_boolean()) {
+          return saved["graph"].get<bool>() && enable();
+        }
+      }
+
       adaptor::Stream stream;
       TuneMemory buffers(stream);
       auto &input = buffers.allocate(in_bytes);
@@ -1531,46 +1564,58 @@ class V2LeafNode final : public CompiledRawNode {
                     layout.input.batch_pitch, layout.output.batch_pitch);
       };
       LeafGraphReplay probe;
-      if (!workspace_stream_id(stream.get())) return;
       direct();
       stream.sync();
-      const auto graph = [&] {
-        return probe.submit(stream.get(), input.get(), output.get(), direct);
-      };
-      // The first submission registers the binding. The second captures it.
-      graph();
-      if (!graph()) return;
-      stream.sync();
+      probe.submit(stream.get(), input.get(), output.get(), direct);
+      if (!probe.submit(stream.get(), input.get(), output.get(), direct)) return false;
 
-      if (!forced) {
-        for (int i = 0; i < 10; ++i) {
-          direct();
-          graph();
-        }
-        stream.sync();
-        adaptor::EventTimer timer;
-        const auto measure = [&](const auto &submit) {
-          timer.start(stream.get());
-          submit();
-          timer.stop(stream.get());
-          return timer.elapsed_ms();
-        };
-        std::array<float, 21> direct_ms, graph_ms;
-        for (std::size_t i = 0; i < direct_ms.size(); ++i) {
-          // Reading the stop event isolates each submission. Alternate order
-          // to balance frequency and host wake-up effects.
-          if (i % 2 == 0) direct_ms[i] = measure(direct);
-          graph_ms[i] = measure(graph);
-          if (i % 2 != 0) direct_ms[i] = measure(direct);
-        }
-        std::sort(direct_ms.begin(), direct_ms.end());
-        std::sort(graph_ms.begin(), graph_ms.end());
-        if (!(graph_ms[graph_ms.size() / 2] < 0.95f * direct_ms[direct_ms.size() / 2])) return;
+      const auto graph = [&] { probe.launch(stream.get(), input.get(), output.get()); };
+      for (int i = 0; i < 10; ++i) {
+        direct();
+        graph();
       }
-      replay_ = std::make_unique<LeafGraphReplay>();
-      replay_batch_ = batch;
+      stream.sync();
+      adaptor::EventTimer timer;
+      const auto measure = [&](const auto &submit) {
+        timer.start(stream.get());
+        submit();
+        timer.stop(stream.get());
+        return timer.elapsed_ms();
+      };
+      std::array<float, 31> direct_ms, graph_ms;
+      for (std::size_t i = 0; i < direct_ms.size(); ++i) {
+        // Reading the stop event isolates each launch. Alternate order to
+        // balance frequency and host wake-up effects.
+        if (i % 2 == 0) direct_ms[i] = measure(direct);
+        graph_ms[i] = measure(graph);
+        if (i % 2 != 0) direct_ms[i] = measure(direct);
+      }
+      std::sort(direct_ms.begin(), direct_ms.end());
+      std::sort(graph_ms.begin(), graph_ms.end());
+      const auto direct_median = direct_ms[direct_ms.size() / 2];
+      const auto graph_median = graph_ms[graph_ms.size() / 2];
+      if (!std::isfinite(direct_median) || !std::isfinite(graph_median) ||
+          direct_median <= 0 || graph_median <= 0) return false;
+      // Require a win in the faster samples as well, to rule out selecting
+      // replay just because the direct samples entered a slower timer mode.
+      const auto lower_quartile = direct_ms.size() / 4;
+      const bool use_graph = graph_median < 0.95f * direct_median &&
+          graph_ms[lower_quartile] < 0.95f * direct_ms[lower_quartile];
+      std::filesystem::create_directories(cache.parent_path());
+      const auto temp = cache.string() + ".tmp";
+      {
+        std::ofstream file(temp);
+        file << json{{"key", key}, {"direct_ms", direct_median}, {"graph_ms", graph_median},
+            {"direct_lower_quartile_ms", direct_ms[lower_quartile]},
+            {"graph_lower_quartile_ms", graph_ms[lower_quartile]}, {"graph", use_graph}} << '\n';
+        file.close();
+        if (!file) throw std::runtime_error("unable to save leaf submission timings");
+      }
+      std::filesystem::rename(temp, cache);
+      return use_graph && enable();
     } catch (const std::exception &) {
-      // Capture and timing are optional on the probe stream.
+      // Keep direct launch available if probing or caching fails.
+      return false;
     }
   }
 
@@ -1579,6 +1624,8 @@ class V2LeafNode final : public CompiledRawNode {
                         const RawExecutionContext &ctx) const override {
     try {
       if (input == output && aliased_tensor_) return aliased_tensor_->execute(input, output, ctx);
+      const bool can_replay = replay_ && ctx.stream && input != output && ctx.batch == replay_batch_;
+      if (can_replay && replay_->launch(ctx.stream, input, output)) return FLAGFFT_SUCCESS;
       if (tensor_layout_ && !tensor_layout_->accepts(input, output, ctx.batch)) {
         return FLAGFFT_INVALID_VALUE;
       }
@@ -1586,8 +1633,7 @@ class V2LeafNode final : public CompiledRawNode {
                                             : ctx.input_distance > 0 ? ctx.input_distance : length_;
       const int64_t out_dist = tensor_layout_ ? tensor_layout_->output.batch_pitch
                                              : ctx.output_distance > 0 ? ctx.output_distance : length_;
-      if (replay_ && input != output && ctx.batch == replay_batch_ && ctx.stream &&
-          replay_->submit(ctx.stream, input, output, [&] {
+      if (can_replay && replay_->submit(ctx.stream, input, output, [&] {
             launch_leaf(compiled_, roots_, ctx.stream, input, output, ctx.batch, in_dist, out_dist);
           })) return FLAGFFT_SUCCESS;
 
@@ -5201,7 +5247,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   const auto dispatch_bound = 64 * warp * caps.value("multiprocessor_count", int64_t{1});
   const bool probe_replay = (!replay || std::string_view(replay) == "1") &&
       (forced || desc.batch <= dispatch_bound / length) && adaptor::supports_graph_replay() &&
-      adaptor::CudaGraph::can_probe_ordered_replay() && adaptor::has_native_stream_id();
+      adaptor::CudaGraph::can_probe_ordered_replay();
   if (forced && !probe_replay) return std::nullopt;
   if (simt) {
     const auto outer = length / plane;
@@ -5223,7 +5269,9 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     auto roots = build_standalone_leaf_roots(kernel, length, direction, dtype);
     auto node = std::make_shared<V2LeafNode>(length, dtype, std::move(kernel), std::move(roots),
                                             layout, std::move(placed));
-    if (probe_replay) node->select_tensor_replay(desc.batch, workspace_budget(), forced);
+    if (probe_replay && !node->select_tensor_replay(desc.batch, workspace_budget(), forced, caps) && forced) {
+      return std::shared_ptr<V2LeafNode>{};
+    }
     return node;
   };
   auto forward = compile("forward");
@@ -5243,6 +5291,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   V2CompiledPlan result;
   result.forward = make_node(std::move(forward), "forward", std::move(aliased.forward));
   result.inverse = make_node(std::move(inverse), "inverse", std::move(aliased.inverse));
+  if (!result.forward || !result.inverse) return std::nullopt;
   result.summary = "V2Router(mode=slice4)";
   return result;
 }
