@@ -1417,6 +1417,80 @@ class V2IdentityNode final : public CompiledRawNode {
   int64_t elem_bytes_;
 };
 
+template <typename Binding>
+class PlanGraphReplay {
+ public:
+  using Key = Binding;
+
+  template <typename Launch>
+  bool try_replay(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent *completion,
+                  Launch &&launch) {
+    const auto submit_graph = [&](auto &graph) {
+      if (completion) graph.launch(stream, *completion);
+      else graph.launch(stream);
+    };
+    if (disabled_ || (key_ && *key_ != key)) return false;
+    if (!key_) {
+      key_ = key;
+      return false;
+    }
+    if (graph_) {
+      submit_graph(*graph_);
+      return true;
+    }
+
+    auto graph = std::make_unique<adaptor::CudaGraph>();
+    try {
+      graph->begin_capture(stream);
+    } catch (const std::exception &) {
+      disabled_ = true;
+      return false;
+    }
+    try {
+      launch();
+    } catch (...) {
+      try {
+        graph->end_capture(stream);
+      } catch (const std::exception &) {
+      }
+      throw;
+    }
+    try {
+      if (completion) graph->end_capture(stream, *completion);
+      else graph->end_capture(stream);
+    } catch (const std::exception &) {
+      disabled_ = true;
+      return false;
+    }
+    submit_graph(*graph);
+    graph_ = std::move(graph);
+    return true;
+  }
+
+ private:
+  std::optional<Key> key_;
+  std::unique_ptr<adaptor::CudaGraph> graph_;
+  bool disabled_ = false;
+};
+
+// A single binding caps graph resources per leaf. The native stream ID
+// prevents a recycled stream handle from inheriting a previous capture.
+struct LeafGraphReplay {
+  using Key = std::tuple<std::uint64_t, adaptor::DevicePtr, adaptor::DevicePtr>;
+
+  template <typename Launch>
+  bool submit(adaptor::StreamHandle stream, adaptor::DevicePtr input, adaptor::DevicePtr output,
+              Launch &&launch) {
+    const auto id = workspace_stream_id(stream);
+    if (!id) return false;
+    std::lock_guard lock(mutex);
+    return graph.try_replay(Key{*id, input, output}, stream, nullptr, launch);
+  }
+
+  std::mutex mutex;
+  PlanGraphReplay<Key> graph;
+};
+
 class V2LeafNode final : public CompiledRawNode {
  public:
   V2LeafNode(int64_t length,
@@ -1426,13 +1500,78 @@ class V2LeafNode final : public CompiledRawNode {
              std::optional<PlaneLayout> tensor_layout = std::nullopt,
              std::shared_ptr<CompiledRawNode> aliased_tensor = {})
       : length_(length),
-        dtype_(std::move(dtype)),
+        elem_bytes_(complex_bytes_for(dtype)),
         compiled_(std::move(compiled)),
         roots_(std::move(roots)), workspace_(roots_.owns_uncached_buffer()), tensor_layout_(tensor_layout),
-        aliased_tensor_(std::move(aliased_tensor)) {}
+        aliased_tensor_(std::move(aliased_tensor)),
+        batch_limit_(std::max<int64_t>(1, std::max<int64_t>(1, compiled_.kernel->batch_per_block) *
+                                           (max_grid_blocks() / compiled_.blocks_per_transform))) {}
 
   ~V2LeafNode() override {
+    replay_.reset();
     workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
+  }
+
+  void select_tensor_replay(int64_t batch, int64_t budget, bool forced) {
+    const auto &layout = *tensor_layout_;
+    const auto in_bytes = layout.input.span_bytes(batch);
+    const auto out_bytes = layout.output.span_bytes(batch);
+    if (batch > batch_limit_ || roots_.owns_uncached_buffer() ||
+        in_bytes > budget || out_bytes > budget - in_bytes) return;
+
+    try {
+      adaptor::Stream stream;
+      TuneMemory buffers(stream);
+      auto &input = buffers.allocate(in_bytes);
+      auto &output = buffers.allocate(out_bytes);
+      input.zero_ordered(stream.get());
+      stream.sync();
+      const auto direct = [&] {
+        launch_leaf(compiled_, roots_, stream.get(), input.get(), output.get(), batch,
+                    layout.input.batch_pitch, layout.output.batch_pitch);
+      };
+      LeafGraphReplay probe;
+      if (!workspace_stream_id(stream.get())) return;
+      direct();
+      stream.sync();
+      const auto graph = [&] {
+        return probe.submit(stream.get(), input.get(), output.get(), direct);
+      };
+      // The first submission registers the binding. The second captures it.
+      graph();
+      if (!graph()) return;
+      stream.sync();
+
+      if (!forced) {
+        for (int i = 0; i < 10; ++i) {
+          direct();
+          graph();
+        }
+        stream.sync();
+        adaptor::EventTimer timer;
+        const auto measure = [&](const auto &submit) {
+          timer.start(stream.get());
+          submit();
+          timer.stop(stream.get());
+          return timer.elapsed_ms();
+        };
+        std::array<float, 21> direct_ms, graph_ms;
+        for (std::size_t i = 0; i < direct_ms.size(); ++i) {
+          // Reading the stop event isolates each submission. Alternate order
+          // to balance frequency and host wake-up effects.
+          if (i % 2 == 0) direct_ms[i] = measure(direct);
+          graph_ms[i] = measure(graph);
+          if (i % 2 != 0) direct_ms[i] = measure(direct);
+        }
+        std::sort(direct_ms.begin(), direct_ms.end());
+        std::sort(graph_ms.begin(), graph_ms.end());
+        if (!(graph_ms[graph_ms.size() / 2] < 0.95f * direct_ms[direct_ms.size() / 2])) return;
+      }
+      replay_ = std::make_unique<LeafGraphReplay>();
+      replay_batch_ = batch;
+    } catch (const std::exception &) {
+      // Capture and timing are optional on the probe stream.
+    }
   }
 
   flagfftResult execute(adaptor::DevicePtr input,
@@ -1447,16 +1586,16 @@ class V2LeafNode final : public CompiledRawNode {
                                             : ctx.input_distance > 0 ? ctx.input_distance : length_;
       const int64_t out_dist = tensor_layout_ ? tensor_layout_->output.batch_pitch
                                              : ctx.output_distance > 0 ? ctx.output_distance : length_;
-      const int64_t elem_bytes = complex_bytes_for(dtype_);
-      const int64_t in_stride = in_dist * (tensor_layout_ ? tensor_layout_->input.element_bytes : elem_bytes);
-      const int64_t out_stride = out_dist * elem_bytes;
-      const int64_t pack = std::max<int64_t>(1, compiled_.kernel->batch_per_block);
-      const int64_t max_blocks = std::max<int64_t>(1, adaptor::max_launch_blocks());
-      const int64_t batch_limit = std::max<int64_t>(1, pack * (max_blocks / compiled_.blocks_per_transform));
+      if (replay_ && input != output && ctx.batch == replay_batch_ && ctx.stream &&
+          replay_->submit(ctx.stream, input, output, [&] {
+            launch_leaf(compiled_, roots_, ctx.stream, input, output, ctx.batch, in_dist, out_dist);
+          })) return FLAGFFT_SUCCESS;
 
+      const int64_t in_stride = in_dist * (tensor_layout_ ? tensor_layout_->input.element_bytes : elem_bytes_);
+      const int64_t out_stride = out_dist * elem_bytes_;
       workspace_.submit(ctx.stream, {}, [&](const auto &) {
-        for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit) {
-          const int64_t chunk = std::min(batch_limit, ctx.batch - offset);
+        for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit_) {
+          const int64_t chunk = std::min(batch_limit_, ctx.batch - offset);
           const adaptor::DevicePtr in_ptr = input + offset * in_stride;
           const adaptor::DevicePtr out_ptr = output + offset * out_stride;
           launch_leaf(compiled_, roots_, ctx.stream, in_ptr, out_ptr, chunk, in_dist, out_dist);
@@ -1473,7 +1612,8 @@ class V2LeafNode final : public CompiledRawNode {
     std::ostringstream oss;
     if (tensor_layout_) {
       oss << "V2FusedTensor(n=" << length_ << ", workspace=0B, blocks_per_transform="
-          << compiled_.blocks_per_transform << ", " << compiled_.describe() << ")";
+          << compiled_.blocks_per_transform << ", submission=" << (replay_ ? "graph" : "direct")
+          << ", " << compiled_.describe() << ")";
     } else {
       oss << "V2Leaf(n=" << length_ << ", " << compiled_.describe() << ")";
     }
@@ -1484,12 +1624,15 @@ class V2LeafNode final : public CompiledRawNode {
 
  private:
   int64_t length_;
-  std::string dtype_;
+  int64_t elem_bytes_;
   V2CompiledKernel compiled_;
   ConstantTable roots_;
   NodeWorkspace<0> workspace_;
   std::optional<PlaneLayout> tensor_layout_;
   std::shared_ptr<CompiledRawNode> aliased_tensor_;
+  const int64_t batch_limit_;
+  std::unique_ptr<LeafGraphReplay> replay_;
+  int64_t replay_batch_ = 0;
 };
 
 enum class FourStepIO { Complex, RealForward, RealInverse };
@@ -3385,60 +3528,7 @@ PlaneLayout plane_layout(const FlagFFTPlanDesc &desc, const std::string &dtype) 
           side(desc.onembed, desc.odist, desc.real_input ? length / 2 + 1 : length, desc.real_output)};
 }
 
-class Slice4Replay {
- public:
-  using Key = std::tuple<const void *, adaptor::DevicePtr, adaptor::DevicePtr>;
-
-  template <typename Launch>
-  bool try_replay(Key key, adaptor::StreamHandle stream, adaptor::CompletionEvent *completion,
-                  Launch &&launch) {
-    const auto submit_graph = [&](auto &graph) {
-      if (completion) graph.launch(stream, *completion);
-      else graph.launch(stream);
-    };
-    if (disabled_ || (key_ && *key_ != key)) return false;
-    if (!key_) {
-      key_ = key;
-      return false;
-    }
-    if (graph_) {
-      submit_graph(*graph_);
-      return true;
-    }
-
-    auto graph = std::make_unique<adaptor::CudaGraph>();
-    try {
-      graph->begin_capture(stream);
-    } catch (const std::exception &) {
-      disabled_ = true;
-      return false;
-    }
-    try {
-      launch();
-    } catch (...) {
-      try {
-        graph->end_capture(stream);
-      } catch (const std::exception &) {
-      }
-      throw;
-    }
-    try {
-      if (completion) graph->end_capture(stream, *completion);
-      else graph->end_capture(stream);
-    } catch (const std::exception &) {
-      disabled_ = true;
-      return false;
-    }
-    submit_graph(*graph);
-    graph_ = std::move(graph);
-    return true;
-  }
-
- private:
-  std::optional<Key> key_;
-  std::unique_ptr<adaptor::CudaGraph> graph_;
-  bool disabled_ = false;
-};
+using Slice4Replay = PlanGraphReplay<std::tuple<const void *, adaptor::DevicePtr, adaptor::DevicePtr>>;
 
 enum class Slice4Submission { Direct, EventGraph, CounterGraph };
 
@@ -5044,12 +5134,12 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
 }
 
 std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
-                                                  bool planes_only) {
+                                                  bool planes_only, bool forced) {
   auto output_embed = desc.n;
   if (desc.real_input) output_embed.back() = desc.n.back() / 2 + 1;
   const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
   if (desc.real_output || (desc.real_input && (desc.rank != 3 || planes_only ||
-       (replay && std::string_view(replay) == "1"))) ||
+       (replay && std::string_view(replay) == "1") || forced)) ||
       desc.inembed != desc.n || desc.onembed != output_embed ||
       !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -5108,11 +5198,17 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
                             {out_length, out_length, desc.odist, elem_bytes}};
   layout.input.span_bytes(desc.batch);
   layout.output.span_bytes(desc.batch);
+  const auto dispatch_bound = 64 * warp * caps.value("multiprocessor_count", int64_t{1});
+  const bool probe_replay = (!replay || std::string_view(replay) == "1") &&
+      (forced || desc.batch <= dispatch_bound / length) && adaptor::supports_graph_replay() &&
+      adaptor::CudaGraph::can_probe_ordered_replay() && adaptor::has_native_stream_id();
+  if (forced && !probe_replay) return std::nullopt;
   if (simt) {
     const auto outer = length / plane;
     // A wide leading-axis DFT would reread a large volume in each CTA.
     if (planes_only || outer > max_grid_blocks() ||
         prefer_split_simt_volume(length, outer, budget, warp)) {
+      if (forced) return std::nullopt;
       return compile_fused_planes(desc, dtype, layout);
     }
   }
@@ -5123,25 +5219,27 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
          {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch},
          {"tensor_real_forward", desc.real_input}}, desc.device_arch, V2Mode::Slice4);
   };
+  const auto make_node = [&](V2CompiledKernel kernel, const char *direction, std::shared_ptr<CompiledRawNode> placed) {
+    auto roots = build_standalone_leaf_roots(kernel, length, direction, dtype);
+    auto node = std::make_shared<V2LeafNode>(length, dtype, std::move(kernel), std::move(roots),
+                                            layout, std::move(placed));
+    if (probe_replay) node->select_tensor_replay(desc.batch, workspace_budget(), forced);
+    return node;
+  };
   auto forward = compile("forward");
   if (desc.real_input) {
     auto placement = compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));
-    auto roots = build_standalone_leaf_roots(forward, length, "forward", dtype);
-    placement.forward = std::make_shared<V2LeafNode>(length, dtype, std::move(forward), std::move(roots),
-                                                     layout, std::move(placement.forward));
+    placement.forward = make_node(std::move(forward), "forward", std::move(placement.forward));
     return placement;
   }
   auto inverse = compile("inverse");
   V2CompiledPlan aliased;
   if (forward.blocks_per_transform > 1 || inverse.blocks_per_transform > 1) {
+    if (forced) return std::nullopt;
     aliased = desc.rank == 2
         ? compile_slice4_2d(desc, dtype, workspace_budget(kFusedFourStepWorkspaceBytes))
         : compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));
   }
-  const auto make_node = [&](V2CompiledKernel kernel, const char *direction, std::shared_ptr<CompiledRawNode> placed) {
-    auto roots = build_standalone_leaf_roots(kernel, length, direction, dtype);
-    return std::make_shared<V2LeafNode>(length, dtype, std::move(kernel), std::move(roots), layout, std::move(placed));
-  };
   V2CompiledPlan result;
   result.forward = make_node(std::move(forward), "forward", std::move(aliased.forward));
   result.inverse = make_node(std::move(inverse), "inverse", std::move(aliased.inverse));
@@ -5181,7 +5279,8 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
   out.summary = "V2Router(mode=" + v2_mode_name(mode) + ")";
   if (mode == V2Mode::Slice4) {
     const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
-    if ((desc.rank == 2 || desc.rank == 3) && !(force_graph && std::string_view(force_graph) == "1")) {
+    const bool forced = force_graph && std::string_view(force_graph) == "1";
+    if (desc.rank == 2 || desc.rank == 3) {
       const char *tensor = std::getenv("FLAGFFT_V2_OPT_FUSED_TENSOR");
       const std::string_view tensor_setting = tensor ? tensor : "1";
       if (tensor_setting != "0" && tensor_setting != "1" && tensor_setting != "plane") {
@@ -5193,7 +5292,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       }
       if (tensor_setting != "0") {
         try {
-          if (auto fused = compile_fused_tensor(desc, dtype, tensor_setting == "plane")) return fused;
+          if (auto fused = compile_fused_tensor(desc, dtype, tensor_setting == "plane", forced)) return fused;
         } catch (const std::runtime_error &error) {
           std::fprintf(stderr, "[flagfft-v2] fused tensor preparation failed: %s\n", error.what());
         }
