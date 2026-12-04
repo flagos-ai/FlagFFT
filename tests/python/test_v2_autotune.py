@@ -11,6 +11,8 @@ import sys
 
 import pytest
 
+from v2_device_fixtures import device_fixture
+
 from flagfft_codegen.v2 import (
     TransformSpec,
     autotune_cache_path,
@@ -35,7 +37,7 @@ BACKENDS = {*PROFILES, "ascend", "metax", "hygon"}
 
 
 def device(profile="maca"):
-    return capabilities_from_device({"backend": profile, "device_arch": "80"})
+    return capabilities_from_device(device_fixture(profile, "80"))
 
 
 @pytest.mark.parametrize("profile", PROFILES)
@@ -320,12 +322,9 @@ assert not any(name.startswith('flagfft_codegen.kernels_') for name in sys.modul
 
 
 def test_wide_fp64_cooperative_candidate_in_default_budget():
-    caps = capabilities_from_device({
-        "backend": "cuda", "device_arch": "sm_80", "warp_size": 32,
-        "max_threads_per_block": 1024, "max_dynamic_shared_memory": 166912,
-        "shared_memory_per_block": 49152, "multiprocessor_count": 108,
-        "supports_tle_smem": True, "supports_wave_gather": True,
-    })
+    caps = capabilities_from_device(device_fixture(
+        "cuda", "sm_80", max_dynamic_shared_memory=166912, shared_memory_per_block=49152,
+    ))
     spec = TransformSpec("leaf_c2c", 2048, batch_hint=64, dtype="complex128")
     for direction in ("forward", "inverse"):
         configs = enumerate_configs(caps, replace(spec, direction=direction))

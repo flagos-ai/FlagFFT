@@ -478,25 +478,34 @@ std::string device_capabilities_json() {
   if (ensure_device(index, arch) != FLAGFFT_SUCCESS) throw std::runtime_error("cannot query current device");
   MUdevice device = 0;
   check(muDeviceGet(&device, index), "device capabilities");
-  auto attribute = [&](MUdevice_attribute key) -> nlohmann::json {
+  const auto attribute = [&](MUdevice_attribute key, int fallback) {
     int value = 0;
-    if (muDeviceGetAttribute(&value, key, device) != MUSA_SUCCESS) return nullptr;
-    return value;
+    return muDeviceGetAttribute(&value, key, device) == MUSA_SUCCESS && value > 0 ? value : fallback;
   };
   char name[256] = {};
   check(muDeviceGetName(name, sizeof(name), device), "device name");
+  const int shared_memory = attribute(MU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, 49152);
   nlohmann::json result = {
-      {           "schema_version",                                                                1},
-      {                   "source",                                                   "driver_query"},
-      {                  "backend",                                                   backend_name()},
-      {             "device_index",                                                            index},
-      {              "device_name",                                                             name},
-      {              "device_arch",                                                             arch},
-      {                "warp_size",                         attribute(MU_DEVICE_ATTRIBUTE_WARP_SIZE)},
-      {    "max_threads_per_block",             attribute(MU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)},
-      {  "shared_memory_per_block",       attribute(MU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)},
-      {"max_dynamic_shared_memory", attribute(MU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)},
-      {     "multiprocessor_count",              attribute(MU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)}
+      {"schema_version", 1},
+      {"source", "driver_query"},
+      {"backend", backend_name()},
+      {"device_index", index},
+      {"device_name", name},
+      {"device_arch", arch},
+      {"warp_size", attribute(MU_DEVICE_ATTRIBUTE_WARP_SIZE, 32)},
+      {"max_threads_per_block", attribute(MU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 1024)},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", attribute(MU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, shared_memory)},
+      {"multiprocessor_count", attribute(MU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 64)},
+      {"register_file_bytes_per_thread", 128},
+      {"supports_fp64", true},
+      {"supports_wave_gather", false},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", false},
+      {"supports_tle_smem", false},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 1},
   };
   return result.dump();
 }

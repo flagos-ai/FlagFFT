@@ -144,8 +144,8 @@ def emit_v2_artifact(
         compile_backend = caps.standalone_compile_backend
         if compile_backend:
             os.environ["TRITON_JIT_BACKEND"] = compile_backend
-        # Support offline standalone compilation for targets that require
-        # compiling inside the codegen process rather than in-process Torch.
+        # The adaptor supplies the standalone compiler selector. The target
+        # triple is forwarded independently to the compiler.
         compile_spec = importlib.util.spec_from_file_location("standalone_compile", compile_script)
         if compile_spec is None or compile_spec.loader is None:
             raise RuntimeError(f"cannot load standalone compile script: {compile_script}")

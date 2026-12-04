@@ -48,6 +48,8 @@ from unittest.mock import patch
 REPO_ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(REPO_ROOT / "python"))
 
+from v2_device_fixtures import device_fixture
+
 from flagfft_codegen.v2 import (  # noqa: E402
     HardwareCapabilities,
     OptimizationConfig,
@@ -624,13 +626,16 @@ def _build_roots_flat(n: int, direction: str) -> list[float]:
 class TestV2ArchitectureGates(unittest.TestCase):
     """Enforce Red Line #3 (zero vendor branches) and Triton dialect hygiene."""
 
-    FORBIDDEN_VENDOR_LITERALS = {"cuda", "maca", "ix", "hcu", "musa", "npu", "ppu", "ascend", "metax", "hygon"}
+    FORBIDDEN_VENDOR_LITERALS = {"cuda", "maca", "ix", "hcu", "musa", "npu", "ppu", "ascend", "metax", "hygon", "corex", "iluvatar"}
 
     def test_zero_vendor_branches_in_generator_and_config(self) -> None:
         v2_dir = REPO_ROOT / "python" / "flagfft_codegen" / "v2"
+        cpp_dir = REPO_ROOT / "src" / "v2"
+        vendors = "|".join(sorted(self.FORBIDDEN_VENDOR_LITERALS))
+        for source_file in sorted((*v2_dir.glob("*.py"), *cpp_dir.glob("*.cpp"), *cpp_dir.glob("*.hpp"))):
+            self.assertNotRegex(source_file.read_text(), rf"(?i)\b(?:{vendors})\b|\bal\s*\.",
+                                str(source_file))
         for py_file in sorted(v2_dir.glob("*.py")):
-            if py_file.name == "capabilities.py":
-                continue
             tree = ast.parse(py_file.read_text(), filename=str(py_file))
             for node in ast.walk(tree):
                 if isinstance(node, ast.Constant) and isinstance(node.value, str):
@@ -677,13 +682,13 @@ class TestV2ArchitectureGates(unittest.TestCase):
 
     def test_all_seven_backends_and_future_backend_select_legal_configs(self) -> None:
         devices = [
-            {"backend": "cuda", "device_arch": "80", "warp_size": 32, "max_threads_per_block": 1024},
-            {"backend": "ix", "device_arch": "71", "warp_size": 64, "max_threads_per_block": 4096},
-            {"backend": "hcu", "device_arch": "936", "warp_size": 64, "max_threads_per_block": 1024},
-            {"backend": "maca", "device_arch": "102", "warp_size": 64, "max_threads_per_block": 1024},
-            {"backend": "musa", "device_arch": "31", "warp_size": 32, "max_threads_per_block": 1024},
-            {"backend": "ppu", "device_arch": "1", "warp_size": 32, "max_threads_per_block": 1024},
-            {"backend": "npu", "device_arch": "910b", "warp_size": 1, "max_threads_per_block": 65535},
+            device_fixture("cuda", "80"),
+            device_fixture("ix", "71"),
+            device_fixture("hcu", "936"),
+            device_fixture("maca", "102"),
+            device_fixture("musa", "31"),
+            device_fixture("ppu", "1"),
+            device_fixture("npu", "910b"),
             # Brand-new unseen backend: inherits full wave_dif + packed_u64 with ZERO code changes!
             {
                 "backend": "future_gpu_x",
@@ -748,17 +753,17 @@ class TestV2ArchitectureGates(unittest.TestCase):
         from flagfft_codegen.v2 import cli
 
         with tempfile.TemporaryDirectory() as tmp:
-            for backend, explicit, expected in (
-                ("future_gpu", "", None),
-                ("maca", "", "/bundled/compiler.py"),
-                ("maca", "/chosen/compiler.py", "/chosen/compiler.py"),
+            for device, explicit, expected in (
+                ({"backend": "maca"}, "", None),
+                ({"standalone_compile_backend": "COMPILER"}, "", "/bundled/compiler.py"),
+                ({"standalone_compile_backend": "COMPILER"}, "/chosen/compiler.py", "/chosen/compiler.py"),
             ):
-                with self.subTest(backend=backend, explicit=explicit), patch.object(
+                with self.subTest(device=device, explicit=explicit), patch.object(
                     cli, "_bundled_compile_script", return_value="/bundled/compiler.py"
                 ) as bundled, patch.object(cli, "emit_v2_artifact", return_value={}) as emit:
                     cli.main([
                         "--spec-json", json.dumps({"kind": "leaf_c2c", "length": 16}),
-                        "--device-json", json.dumps({"backend": backend}),
+                        "--device-json", json.dumps(device),
                         "--out-dir", tmp,
                         "--compile-script", explicit,
                     ])
@@ -887,11 +892,11 @@ class TestV2ArchitectureGates(unittest.TestCase):
         self.assertEqual(select_config(roomy, short_batched).algorithm, "dif_register")
 
     def test_legality_negative_cases_rejected(self) -> None:
-        npu_caps = capabilities_from_device({"backend": "npu", "device_arch": "910b"})
+        npu_caps = capabilities_from_device(device_fixture("npu", "910b"))
         with self.assertRaises(ValueError):
             select_config(npu_caps, TransformSpec(kind="leaf_c2c", length=64, dtype="complex128"))
 
-        cuda_caps = capabilities_from_device({"backend": "cuda", "device_arch": "80"})
+        cuda_caps = capabilities_from_device(device_fixture("cuda", "80"))
         # packed_u64 illegal on complex128
         with self.assertRaises(ValueError):
             select_config(
@@ -913,7 +918,7 @@ class TestV2ArchitectureGates(unittest.TestCase):
                 overrides={"algorithm": "dit_register", "exchange": "register_permute", "twiddle_mode": "table"},
             )
         # wave_dif illegal when supports_wave_gather=False
-        maca_caps = capabilities_from_device({"backend": "maca", "device_arch": "102"})
+        maca_caps = capabilities_from_device(device_fixture("maca", "102"))
         with self.assertRaises(ValueError):
             select_config(
                 maca_caps,

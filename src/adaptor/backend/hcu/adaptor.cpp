@@ -483,6 +483,8 @@ std::string device_capabilities_json() {
     throw std::runtime_error("cannot query current device");
   }
   const hipDeviceProp_t properties = device_properties(index);
+  const auto shared_memory = properties.sharedMemPerBlock > 0
+      ? static_cast<int64_t>(properties.sharedMemPerBlock) : 65536;
   nlohmann::json result = {
       {"schema_version", 1},
       {"source", "driver_query"},
@@ -490,13 +492,20 @@ std::string device_capabilities_json() {
       {"device_index", index},
       {"device_name", properties.name},
       {"device_arch", arch},
-      {"warp_size", properties.warpSize},
-      {"max_threads_per_block", properties.maxThreadsPerBlock},
-      {"shared_memory_per_block", static_cast<int64_t>(properties.sharedMemPerBlock)},
-      {"max_dynamic_shared_memory", max_dynamic_smem_bytes(index)},
-      {"multiprocessor_count", properties.multiProcessorCount},
+      {"warp_size", properties.warpSize > 0 ? properties.warpSize : 64},
+      {"max_threads_per_block", properties.maxThreadsPerBlock > 0 ? properties.maxThreadsPerBlock : 1024},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", shared_memory},
+      {"multiprocessor_count", properties.multiProcessorCount > 0 ? properties.multiProcessorCount : 60},
       {"supports_wave_gather", true},
-      {"supports_tle_smem", true}
+      {"supports_tle_smem", true},
+      {"register_file_bytes_per_thread", 128},
+      {"supports_fp64", true},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", false},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 1},
   };
   return result.dump();
 }

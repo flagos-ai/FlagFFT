@@ -904,20 +904,26 @@ std::string device_capabilities_json() {
     vector_cores = 1;
   }
   nlohmann::json result = {
-      {           "schema_version",                             1},
-      {                   "source",             "backend_default"},
-      {                  "backend",                backend_name()},
-      {             "device_index",                         index},
-      {              "device_name",                  "Ascend NPU"},
-      {              "device_arch",                          arch},
-      {                "warp_size",                             1},
-      {    "max_threads_per_block",           kMaxThreadsPerBlock},
-      {       "supports_wave_gather",                         false},
-      {     "supports_packed_u64_io",                         false},
-      {          "supports_tle_smem",                         false},
-      {  "shared_memory_per_block", max_dynamic_smem_bytes(index)},
+      {"schema_version", 1},
+      {"source", "backend_default"},
+      {"backend", backend_name()},
+      {"device_index", index},
+      {"device_name", "Ascend NPU"},
+      {"device_arch", arch},
+      {"warp_size", 1},
+      {"max_threads_per_block", kMaxThreadsPerBlock},
+      {"supports_wave_gather", false},
+      {"supports_packed_u64_io", false},
+      {"supports_tle_smem", false},
+      {"shared_memory_per_block", max_dynamic_smem_bytes(index)},
       {"max_dynamic_shared_memory", max_dynamic_smem_bytes(index)},
-      {     "multiprocessor_count",                  vector_cores}
+      {"multiprocessor_count", vector_cores},
+      {"register_file_bytes_per_thread", 256},
+      {"supports_fp64", false},
+      {"supports_fast_trig", false},
+      {"supports_smem_swizzle", false},
+      {"supports_matrix_unit", true},
+      {"preferred_num_stages", 1},
   };
   return result.dump();
 }

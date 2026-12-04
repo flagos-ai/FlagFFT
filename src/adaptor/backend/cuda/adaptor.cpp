@@ -488,27 +488,34 @@ std::string device_capabilities_json() {
   if (ensure_device(index, arch) != FLAGFFT_SUCCESS) throw std::runtime_error("cannot query current device");
   CUdevice device = 0;
   check(cuDeviceGet(&device, index), "device capabilities");
-  auto attribute = [&](CUdevice_attribute key) -> nlohmann::json {
+  const auto attribute = [&](CUdevice_attribute key, int fallback) {
     int value = 0;
-    if (cuDeviceGetAttribute(&value, key, device) != CUDA_SUCCESS) return nullptr;
-    return value;
+    return cuDeviceGetAttribute(&value, key, device) == CUDA_SUCCESS && value > 0 ? value : fallback;
   };
   char name[256] = {};
   check(cuDeviceGetName(name, sizeof(name), device), "device name");
+  const int shared_memory = attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, 98304);
   nlohmann::json result = {
-      {           "schema_version",                                                                1},
-      {                   "source",                                                   "driver_query"},
-      {                  "backend",                                                   backend_name()},
-      {             "device_index",                                                            index},
-      {              "device_name",                                                             name},
-      {              "device_arch",                                                             arch},
-      {                "warp_size",                         attribute(CU_DEVICE_ATTRIBUTE_WARP_SIZE)},
-      {    "max_threads_per_block",             attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)},
-      {  "shared_memory_per_block",       attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)},
-      {"max_dynamic_shared_memory", attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)},
-      {     "multiprocessor_count",              attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)},
-      {      "supports_wave_gather",                                                             true},
-      {         "supports_tle_smem",                                                             true}
+      {"schema_version", 1},
+      {"source", "driver_query"},
+      {"backend", backend_name()},
+      {"device_index", index},
+      {"device_name", name},
+      {"device_arch", arch},
+      {"warp_size", attribute(CU_DEVICE_ATTRIBUTE_WARP_SIZE, 32)},
+      {"max_threads_per_block", attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 1024)},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, shared_memory)},
+      {"multiprocessor_count", attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 108)},
+      {"supports_wave_gather", true},
+      {"supports_tle_smem", true},
+      {"register_file_bytes_per_thread", 256},
+      {"supports_fp64", true},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", true},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 2},
   };
   return result.dump();
 }

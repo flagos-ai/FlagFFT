@@ -16,9 +16,8 @@
 
 All optimization eligibility and code generation decisions consume numeric and
 boolean fields on ``HardwareCapabilities`` rather than branching on vendor or
-backend names.  Only the thin ``capabilities_from_device`` adapter maps probed
-device JSON (whose optional driver fields may be null) onto default hardware
-facts.
+backend names. Device JSON supplies the hardware facts and any standalone
+compiler selector.
 """
 
 from __future__ import annotations
@@ -56,6 +55,7 @@ class HardwareCapabilities:
     # Opaque identity forwarded only to compiler / cache keys (never branched on)
     target_triple: str = "generic:0:32"
     facts_source: str = "driver_query"
+    standalone_compile_backend: str | None = None
 
     def __post_init__(self) -> None:
         if self.warp_size not in (1, 16, 32, 64):
@@ -98,126 +98,9 @@ class HardwareCapabilities:
         payload = json.dumps(asdict(self), sort_keys=True).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:20]
 
-    @property
-    def standalone_compile_backend(self) -> str | None:
-        backend = self.target_triple.partition(":")[0]
-        return _STANDALONE_COMPILE_BACKENDS.get(backend)
-
     def to_dict(self) -> dict[str, Any]:
         return asdict(self)
 
-
-# Hardware capability defaults used ONLY when driver attributes are unavailable.
-# Keeping these isolated in one table means adding a new backend requires at
-# most one capability entry (or none if the driver reports all attributes).
-_DEFAULT_CAPABILITY_TABLE: dict[str, dict[str, Any]] = {
-    "cuda": {
-        "warp_size": 32,
-        "max_threads_per_block": 1024,
-        "max_shared_memory_bytes": 98304,
-        "register_file_bytes_per_thread": 256,
-        "multiprocessor_count": 108,
-        "supports_fp64": True,
-        "supports_wave_gather": True,
-        "supports_packed_u64_io": True,
-        "supports_fast_trig": True,
-        "supports_tle_smem": True,
-        "supports_smem_swizzle": True,
-        "supports_matrix_unit": False,
-        "preferred_num_stages": 2,
-    },
-    "ix": {
-        "warp_size": 64,
-        "max_threads_per_block": 4096,
-        "max_shared_memory_bytes": 65536,
-        "register_file_bytes_per_thread": 256,
-        "multiprocessor_count": 64,
-        # The CoreX Triton path has no qualified FP64 arithmetic.
-        "supports_fp64": False,
-        "supports_wave_gather": True,
-        "supports_packed_u64_io": True,
-        "supports_fast_trig": True,
-        "supports_tle_smem": True,
-        "supports_smem_swizzle": True,
-        "supports_matrix_unit": False,
-        "preferred_num_stages": 1,
-    },
-    "hcu": {
-        "warp_size": 64,
-        "max_threads_per_block": 1024,
-        "max_shared_memory_bytes": 65536,
-        "register_file_bytes_per_thread": 128,
-        "multiprocessor_count": 60,
-        "supports_fp64": True,
-        "supports_wave_gather": True,
-        "supports_packed_u64_io": True,
-        "supports_fast_trig": False,
-        "supports_tle_smem": True,
-        "supports_smem_swizzle": True,
-        "supports_matrix_unit": False,
-        "preferred_num_stages": 1,
-    },
-    "maca": {
-        "warp_size": 64,
-        "max_threads_per_block": 1024,
-        "max_shared_memory_bytes": 65536,
-        "register_file_bytes_per_thread": 256,
-        "multiprocessor_count": 104,
-        "supports_fp64": True,
-        "supports_wave_gather": False,
-        "supports_packed_u64_io": True,
-        "supports_fast_trig": False,
-        "supports_tle_smem": False,
-        "supports_smem_swizzle": True,
-        "supports_matrix_unit": False,
-        "preferred_num_stages": 1,
-    },
-    "musa": {
-        "warp_size": 32,
-        "max_threads_per_block": 1024,
-        "max_shared_memory_bytes": 49152,
-        "register_file_bytes_per_thread": 128,
-        "multiprocessor_count": 64,
-        "supports_fp64": True,
-        "supports_wave_gather": False,
-        "supports_packed_u64_io": True,
-        "supports_fast_trig": False,
-        "supports_tle_smem": False,
-        "supports_smem_swizzle": True,
-        "supports_matrix_unit": False,
-        "preferred_num_stages": 1,
-    },
-    "ppu": {
-        "warp_size": 32,
-        "max_threads_per_block": 1024,
-        "max_shared_memory_bytes": 49152,
-        "register_file_bytes_per_thread": 128,
-        "multiprocessor_count": 64,
-        "supports_fp64": True,
-        "supports_wave_gather": False,
-        "supports_packed_u64_io": True,
-        "supports_fast_trig": False,
-        "supports_tle_smem": True,
-        "supports_smem_swizzle": True,
-        "supports_matrix_unit": False,
-        "preferred_num_stages": 1,
-    },
-    "npu": {
-        "warp_size": 1,
-        "max_threads_per_block": 65535,
-        "max_shared_memory_bytes": 196608,
-        "register_file_bytes_per_thread": 256,
-        "multiprocessor_count": 40,
-        "supports_fp64": False,
-        "supports_wave_gather": False,
-        "supports_packed_u64_io": False,
-        "supports_fast_trig": False,
-        "supports_tle_smem": False,
-        "supports_smem_swizzle": False,
-        "supports_matrix_unit": True,
-        "preferred_num_stages": 1,
-    },
-}
 
 _GENERIC_DEFAULTS: dict[str, Any] = {
     "warp_size": 32,
@@ -235,11 +118,6 @@ _GENERIC_DEFAULTS: dict[str, Any] = {
     "preferred_num_stages": 1,
 }
 
-_STANDALONE_COMPILE_BACKENDS = {"maca": "MACA"}
-
-_BACKEND_ALIASES = {"corex": "ix", "iluvatar": "ix", "metax": "maca", "hygon": "hcu"}
-
-
 def _positive_int(value: Any) -> int | None:
     if isinstance(value, bool) or not isinstance(value, int) or value <= 0:
         return None
@@ -253,12 +131,10 @@ def capabilities_from_device(
 ) -> HardwareCapabilities:
     """Build ``HardwareCapabilities`` from driver-queried device JSON.
 
-    Unknown backends fall back to conservative ``_GENERIC_DEFAULTS`` while still
-    honoring every numeric attribute reported by the driver.
+    Missing fields use conservative generic defaults.
     """
     raw_backend = str(device.get("backend") or "generic").lower()
-    canonical = _BACKEND_ALIASES.get(raw_backend, raw_backend)
-    defaults = dict(_DEFAULT_CAPABILITY_TABLE.get(canonical, _GENERIC_DEFAULTS))
+    defaults = dict(_GENERIC_DEFAULTS)
     facts_source = str(device.get("source") or "driver_query")
 
     warp = _positive_int(device.get("warp_size"))
@@ -304,6 +180,7 @@ def capabilities_from_device(
         if key in device and device[key] is not None:
             defaults[key] = device[key]
 
+    defaults["standalone_compile_backend"] = device.get("standalone_compile_backend")
     if overrides:
         for key, value in overrides.items():
             if value is not None:
@@ -311,7 +188,7 @@ def capabilities_from_device(
 
     arch = str(device.get("device_arch") or "0")
     target_triple = str(
-        device.get("target_triple") or f"{canonical}:{arch}:{defaults['warp_size']}"
+        device.get("target_triple") or f"{raw_backend}:{arch}:{defaults['warp_size']}"
     )
     defaults["target_triple"] = target_triple
     defaults["facts_source"] = facts_source

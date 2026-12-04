@@ -468,20 +468,29 @@ std::string device_capabilities_json() {
   // The MACA compiler target pins the warp size (64) and the runtime accepts
   // at most 1024 threads per block; the shared-memory limit is clamped to the
   // amount that mcModuleLaunchKernel actually accepts.
+  const auto shared_memory = max_dynamic_smem_bytes(index);
   nlohmann::json result = {
-      {           "schema_version",                                                   1},
-      {                   "source",                                   "backend_default"},
-      {                  "backend",                                      backend_name()},
-      {             "device_index",                                               index},
-      {              "device_name",                                         "MetaX GPU"},
-      {              "device_arch",                                                arch},
-      {                "warp_size",                                                  64},
-      {    "max_threads_per_block",                                                1024},
-      {  "shared_memory_per_block", static_cast<int64_t>(max_dynamic_smem_bytes(index))},
-      {"max_dynamic_shared_memory", static_cast<int64_t>(max_dynamic_smem_bytes(index))},
-      {     "multiprocessor_count",                       props.multiProcessorCount},
-      {      "supports_wave_gather",                                             false},
-      {         "supports_tle_smem",                                             false}
+      {"schema_version", 1},
+      {"source", "backend_default"},
+      {"backend", backend_name()},
+      {"device_index", index},
+      {"device_name", "MetaX GPU"},
+      {"device_arch", arch},
+      {"warp_size", 64},
+      {"max_threads_per_block", 1024},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", shared_memory},
+      {"multiprocessor_count", props.multiProcessorCount > 0 ? props.multiProcessorCount : 104},
+      {"supports_wave_gather", false},
+      {"supports_tle_smem", false},
+      {"register_file_bytes_per_thread", 256},
+      {"supports_fp64", true},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", false},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 1},
+      {"standalone_compile_backend", "MACA"},
   };
   return result.dump();
 }
