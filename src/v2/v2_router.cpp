@@ -1182,7 +1182,10 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     return std::max(in.capacity(lines), out.capacity(lines)) >
            limit / static_cast<int64_t>(sizeof(Scalar));
   };
-  auto limit = cyclic_transpose ? hard_limit : std::min(kPreferredBufferBytes, hard_limit);
+  // A short prefix of a grouped axis may touch only the first group. Give
+  // these samples room to include the changes in stride between groups.
+  const bool grouped = in.group_pitch > 0 || out.group_pitch > 0;
+  auto limit = cyclic_transpose || grouped ? hard_limit : std::min(kPreferredBufferBytes, hard_limit);
   if (exceeds_memory(1, limit) && (in.plane_lines != 0 || out.plane_lines != 0)) {
     // Reducing the number of sampled lines cannot shrink the stride within
     // one line. Keep the real pitch and time as much of one volume as fits.
@@ -4496,9 +4499,12 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       return compile(fused, signal_leaf);
     }
 
-    const auto aligned_pack = std::gcd(int64_t{32}, std::gcd(
+    auto aligned_pack = std::gcd(int64_t{32}, std::gcd(
         std::gcd(strided.lines, strided.row_pitch),
         std::gcd(strided.plane_pitch, std::gcd(strided.inner_lines, strided.group_pitch))));
+    if (plane_local) {
+      aligned_pack = std::gcd(aligned_pack, std::gcd(fused.input.inner_lines, fused.output.inner_lines));
+    }
     const auto legal_pack = std::min(aligned_pack, registers / (2 * axis_length * elem_bytes));
     if (mode == "off" && legal_pack * elem_bytes >= 64) return compile(fused, signal_leaf);
 

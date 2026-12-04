@@ -2590,14 +2590,21 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None):
     src = f"(row[:, None] * {cols} + col[None, :])"
     dst = f"(col[:, None] * {rows} + row[None, :])"
     if slices is not None:
+        tiles = row_tiles * col_tiles
         if slices <= 65535:
+            # Make neighboring CTAs visit neighboring slices of the same
+            # outer tile, so they reuse the same range of memory pages.
+            index_type = "tl.int32" if tiles * slices <= 1 << 31 else "tl.int64"
             batch = ["    slice_id = tl.program_id(1)",
                      f"    batch = tl.cast(slice_id // {slices}, tl.int64)",
-                     f"    middle = tl.cast(slice_id % {slices}, tl.int64)"]
+                     f"    linear = tl.cast(slice_id % {slices}, {index_type}) * {tiles} + tl.program_id(0)",
+                     f"    middle = tl.cast(linear % {slices}, tl.int64)"]
+            block = f"linear // {slices}"
         else:
-            tiles = row_tiles * col_tiles
-            batch.append(f"    middle = tl.cast(tl.program_id(0) // {tiles}, tl.int64)")
-            block = f"({block}) % {tiles}"
+            batch.append(f"    middle = tl.cast(tl.program_id(0) % {slices}, tl.int64)")
+            block = f"tl.program_id(0) // {slices}"
+        if not bounded:
+            block = f"tl.cast({block}, tl.int64)"
         src = f"(row[:, None].to(tl.int64) * {slices} + middle) * {cols} + col[None, :]"
         dst = f"(col[:, None].to(tl.int64) * {slices} + middle) * {rows} + row[None, :]"
     if cfg.transpose_order == "source":
@@ -2610,15 +2617,33 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None):
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
-        f"    block = {block}",
-        *batch,
+        *([f"    block = {block}", *batch] if slices is None else [*batch, f"    block = {block}"]),
         f"    row = ({row_tile}) * {tile} + tl.arange(0, {tile})",
         f"    col = ({col_tile}) * {tile} + tl.arange(0, {tile})",
+    ]
+    if slices is not None and cfg.io_mode == "interleaved_pair":
+        # Keep both components in one contiguous lane dimension through the
+        # exchange to preserve aligned vector loads and stores.
+        lines.extend([
+            f"    lane = tl.arange(0, {2 * tile})[None, :]",
+            f"    in_lane = ({col_tile}) * {2 * tile} + lane",
+            f"    out_lane = ({row_tile}) * {2 * tile} + lane",
+            f"    src_base = (batch * in_dist + (row[:, None].to(tl.int64) * {slices} + middle) * {cols}) * 2",
+            f"    dst_base = (batch * out_dist + (col[:, None].to(tl.int64) * {slices} + middle) * {rows}) * 2",
+            f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (in_lane < {2 * cols})",
+            f"    dst_mask = (batch < nbatch) & (col[:, None] < {cols}) & (out_lane < {2 * rows})",
+            "    values = tl.load(in_ptr + src_base + in_lane, mask=src_mask, other=0.0)",
+            f"    pairs = tl.reshape(values, ({tile}, {tile}, 2))",
+            f"    exchanged = tl.reshape(tl.permute(pairs, (1, 0, 2)), ({tile}, {2 * tile}))",
+            "    tl.store(out_ptr + dst_base + out_lane, exchanged, mask=dst_mask)",
+        ])
+        return name, "\n".join(lines) + "\n", params, ()
+    lines.extend([
         f"    src = batch * in_dist + {src}",
         f"    dst = batch * out_dist + {dst}",
         f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (col[None, :] < {cols})",
         "    dst_mask = tl.trans(src_mask)",
-    ]
+    ])
     if cfg.io_mode == "packed_u64":
         lines.extend([
             "    packed = tl.load(tl.cast(in_ptr, tl.pointer_type(tl.uint64)) + src, mask=src_mask, other=0)",
