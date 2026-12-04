@@ -54,6 +54,7 @@ from .config import (
     cooperative_radices,
     cooperative_smem_pitch,
     factorize_radices,
+    grouped_pitched_axis,
     is_power_of_two,
     next_power_of_two,
     tensor_axes,
@@ -248,7 +249,25 @@ class _LeafIO:
         if cfg.io_layout == "contiguous":
             in_base = spec.input_axis.base(row) if spec.input_axis else f"{row} * in_dist"
             out_base = spec.output_axis.base(row) if spec.output_axis else f"{row} * out_dist"
-            return [f"    in_base = {in_base}", f"    out_base = {out_base}"]
+            axis = grouped_pitched_axis(spec)
+            order = []
+            if axis:
+                groups = axis.lines // axis.inner_lines
+                pack = cfg.leaf_pack
+                # Within a batch, distribute consecutive CTAs across nearby
+                # groups while keeping neighboring lines together in each tile.
+                # A partial batch in autotune retains its original line order.
+                order = [
+                    f"    _row_index = {row}.to(tl.int32)",
+                    f"    _row_batch = _row_index // {axis.lines}",
+                    f"    _row_local = _row_index % {axis.lines}",
+                    f"    _row_block = _row_local // {pack}",
+                    f"    _ordered = (_row_block % {groups}) * {axis.inner_lines}"
+                    f" + (_row_block // {groups}) * {pack} + _row_local % {pack}",
+                    f"    {row} = tl.where(_row_batch < nbatch // {axis.lines},"
+                    f" _row_batch * {axis.lines} + _ordered, _row_index)",
+                ]
+            return [*order, f"    in_base = {in_base}", f"    out_base = {out_base}"]
         input_pitch = spec.n2 // 2 + 1 if spec.fold_hermitian_rows else spec.n2
         if spec.single_outer_batch:
             # The caller offsets the pointers before launching this tile.
@@ -1281,6 +1300,31 @@ def _emit_flat_tensor(spec, cfg, partitions):
         ) if cfg.io_mode == "packed_u64" else [
             "    real = tl.load(in_ptr + src)",
             "    imag = tl.load(in_ptr + src + 1)",
+        ])
+    elif cfg.tile_size > 1:
+        slabs = cfg.tile_size
+        name += f"_slabs{slabs}"
+        lines[1] = f"def {name}({', '.join(params)}):"
+        lines.extend([
+            f"    residue = tl.program_id(0) % {partitions}",
+            f"    slab_lane = tl.arange(0, {slabs})",
+            f"    real = tl.full(({plane},), 0.0, {spec.real_dtype_str})",
+            f"    imag = tl.full(({plane},), 0.0, {spec.real_dtype_str})",
+            f"    for first_slab in tl.static_range(0, {partitions}, {slabs}):",
+            "        slab = first_slab + slab_lane",
+            f"        phase = 2 * (residue * {partitions} + slab)",
+            "        wr = tl.load(roots_ptr + phase)[:, None]",
+            "        wi = tl.load(roots_ptr + phase + 1)[:, None]",
+        ])
+        lines.extend(emit_complex_load(
+            "        ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+            idx_expr=f"row * in_dist + source[None, :] + slab[:, None] * {plane}",
+            mask_expr=None, r_var="ar", i_var="ai", pair_var="_slabs",
+        ))
+        lines.extend([
+            "        pr, pi = _cmul(wr, wi, ar, ai)",
+            "        real += tl.sum(pr, axis=0)",
+            "        imag += tl.sum(pi, axis=0)",
         ])
     else:
         lines.extend([

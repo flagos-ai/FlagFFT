@@ -597,18 +597,21 @@ def test_stockham_register_permutation_on_padded_planes(order, mode, io):
     assert dest.buf[-2:] == [353.0, 353.0]
 
 
-def test_flat_tensor_wave_gather_matches_fft():
+@pytest.mark.parametrize("slabs", [1, 2, 4])
+def test_flat_tensor_wave_gather_matches_fft(slabs):
     from flagfft_codegen.v2 import enumerate_configs
 
     shape = (16, 4, 8)
     outer, *inner = shape
     caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
     spec = TransformSpec("fused_tensor", math.prod(shape), n0=outer, n1=inner[0], n2=inner[1])
-    cfg = next(cfg for cfg in enumerate_configs(caps, spec) if cfg.exchange == "wave_gather")
+    cfg = next(cfg for cfg in enumerate_configs(caps, spec)
+               if cfg.exchange == "wave_gather" and cfg.tile_size == slabs)
     kernel = generate_kernel(spec, cfg, caps)
     assert cfg.num_warps == 4 and kernel.blocks_per_transform == outer
     assert "tl.gather(real, partner, 0)" in kernel.source
-    assert "tl.static_range(16)" in kernel.source
+    slab_range = "tl.static_range(16)" if slabs == 1 else f"tl.static_range(0, 16, {slabs})"
+    assert slab_range in kernel.source
     signal = np.random.default_rng(9).normal(size=(*shape, 2))
     src = _SimPointer(signal.ravel().tolist())
     dst = _SimPointer([float("nan")] * (2 * spec.length))
@@ -754,3 +757,27 @@ def test_grouped_leaf_rejects_crossing_pack_boundaries():
     assert select_config(caps, spec).leaf_pack == 1
     with pytest.raises(ValueError, match="axis group"):
         select_config(caps, spec, overrides={"batch_pack": 2})
+
+
+def test_grouped_leaf_reorders_complete_batches_and_keeps_partial_rows():
+    n, group, groups, count = 16, 4, 8, 41
+    lines = group * groups
+    vol = n * lines
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", batch_hint=count,
+                         input_axis=AxisLayout(lines, n * groups, vol, False, group, n),
+                         output_axis=AxisLayout(lines, group, vol, True, group, n * group))
+    values = np.asarray(_random_complex_batch(count, n))
+    line, point = np.arange(count)[:, None], np.arange(n)
+    base = line // lines * vol
+    outer = line % lines // group
+    inner = line % group
+    src = np.full(2 * vol, 17 + 17j)
+    dst = np.full_like(src, 29 + 29j)
+    expected = dst.copy()
+    src[base + inner * n * groups + outer * n + point] = values
+    expected[base + outer * n * group + point * group + inner] = np.fft.fft(values, axis=1)
+    source = src.view(np.float64).tolist()
+    result = dst.view(np.float64).tolist()
+    launch(spec, source, result, count, overrides={"algorithm": "dit_register", "exchange": "register_permute",
+                                                 "batch_pack": 4, "twiddle_mode": "table"})
+    np.testing.assert_allclose(np.asarray(result).view(np.complex128), expected, atol=1e-12)

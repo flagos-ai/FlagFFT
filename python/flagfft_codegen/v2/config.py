@@ -202,7 +202,13 @@ def _flat_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
             )
             yield flat
             if spec.n0 > 1 and spec.dtype == "complex64" and caps.supports_packed_u64_io:
-                yield replace(flat, io_mode="packed_u64")
+                packed = replace(flat, io_mode="packed_u64")
+                yield packed
+                for slabs in (2, 4):
+                    if slabs <= outer and (2 * slabs + 1) * tile_bytes <= (
+                        warps * caps.warp_size * caps.register_file_bytes_per_thread
+                    ):
+                        yield replace(packed, tile_size=slabs)
 
 
 def is_power_of_two(value: int) -> bool:
@@ -1923,6 +1929,19 @@ def _wide_pitched_axis(caps, spec):
                and axis.lines >= 4 * caps.warp_size for axis in (spec.input_axis, spec.output_axis))
 
 
+def grouped_pitched_axis(spec):
+    """Continuous transform rows that can reuse pages across adjacent groups."""
+    src, dst = spec.input_axis, spec.output_axis
+    if (spec.kind != "leaf_c2c" or spec.io_layout != "contiguous" or not src or not dst
+            or not src.inner_lines or src.inner_lines != dst.inner_lines or src.lines != dst.lines
+            or src.transposed == dst.transposed):
+        return None
+    contiguous = dst if src.transposed else src
+    if contiguous.row_pitch >= 4 * contiguous.group_pitch and contiguous.lines > contiguous.inner_lines:
+        return contiguous
+    return None
+
+
 def _stockham_candidates(caps, spec, base, packed_axis):
     if not caps.is_simt:
         return []
@@ -2053,10 +2072,15 @@ def enumerate_configs(
         flat = tuple(_flat_tensor_configs(caps, spec))
         whole = tuple(cfg for cfg in _simt_tensor_configs(caps, spec)
                       if cfg.block_size == spec.length and cfg != base)
-        flat_starters = flat[:2]
+        single_slab = tuple(cfg for cfg in flat if cfg.tile_size == 1)
+        wide_slabs = tuple(cfg for cfg in flat if cfg.tile_size > 1)
+        flat_starters = single_slab[:2]
         if any(cfg.io_mode == "packed_u64" for cfg in flat_starters):
-            flat_starters += tuple(cfg for cfg in flat[2:] if cfg.io_mode == "scalar")[:1]
-        groups = (whole[:1] if spec.n0 > 1 else (), flat_starters[:3],
+            flat_starters += tuple(cfg for cfg in single_slab[2:] if cfg.io_mode == "scalar")[:1]
+        narrow_tile = tuple(cfg for cfg in _simt_tensor_configs(caps, spec)
+                            if cfg.tile_size == 1 and cfg.block_size * spec.n0 == spec.length)
+        groups = (whole[:1] if spec.n0 > 1 else (), flat_starters[:2], wide_slabs[:2],
+                  narrow_tile[:1] if wide_slabs else (), flat_starters[2:3],
                   *zip_longest(*families.values()))
         for group in groups:
             for cfg in group:
@@ -2086,7 +2110,8 @@ def enumerate_configs(
     if spec.kind == "leaf_c2c":
         strided = any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis))
         packed_axis = base.io_layout != "contiguous" or strided
-        wide_pitch = _wide_pitched_axis(caps, spec)
+        grouped_pitch = grouped_pitched_axis(spec)
+        wide_pitch = grouped_pitch is not None or _wide_pitched_axis(caps, spec)
         stockham = _stockham_candidates(caps, spec, base, packed_axis)
         packs = (4, 8, 2, 1) if caps.is_simt and packed_axis else (
             max(1, base.leaf_pack // 2), base.leaf_pack * 2, 1, 2, 4, 8
@@ -2286,7 +2311,9 @@ def enumerate_configs(
         cfg.leaf_pack < (8 if spec.output_axis and spec.output_axis.transposed else 4),
         cfg.twiddle_mode == "table" and spec.dtype == "complex64" and caps.supports_fast_trig,
     ))
-    if spec.kind == "leaf_c2c" and wide_pitch:
+    if spec.kind == "leaf_c2c" and grouped_pitch is not None:
+        wave.sort(key=lambda cfg: spec.length // cfg.wave_radix == caps.warp_size)
+    elif spec.kind == "leaf_c2c" and wide_pitch:
         # Keep a high-pack subwave and a full-wave tile before sweeping
         # either width. Each also represents a different memory traversal.
         first_subwave = next((cfg for cfg in wave if spec.length // cfg.wave_radix < caps.warp_size), None)
