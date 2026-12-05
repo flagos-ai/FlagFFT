@@ -1543,7 +1543,7 @@ class V2LeafNode final : public CompiledRawNode {
 
       // Use the same decision for equivalent plans in every autotune mode.
       // A different kernel or launch configuration gets its own measurement.
-      const auto key = json::array({1, device, compiled_.source_digest, compiled_.kernel->num_warps,
+      const auto key = json::array({2, device, compiled_.source_digest, compiled_.kernel->num_warps,
           compiled_.kernel->num_stages, compiled_.kernel->batch_per_block,
           compiled_.blocks_per_transform, batch, layout.input.batch_pitch, layout.output.batch_pitch}).dump();
       const auto root = default_cache_dir();
@@ -1586,7 +1586,7 @@ class V2LeafNode final : public CompiledRawNode {
         timer.stop(stream.get());
         return timer.elapsed_ms();
       };
-      std::array<float, 31> direct_ms, graph_ms;
+      std::array<float, 191> direct_ms, graph_ms;
       for (std::size_t i = 0; i < direct_ms.size(); ++i) {
         // Reading the stop event isolates each launch. Alternate order to
         // balance frequency and host wake-up effects.
@@ -1594,24 +1594,32 @@ class V2LeafNode final : public CompiledRawNode {
         graph_ms[i] = measure(graph);
         if (i % 2 != 0) direct_ms[i] = measure(direct);
       }
+      const auto valid = [](const auto &samples) {
+        return std::all_of(samples.begin(), samples.end(),
+                           [](float ms) { return std::isfinite(ms) && ms > 0; });
+      };
+      if (!valid(direct_ms) || !valid(graph_ms)) return false;
       std::sort(direct_ms.begin(), direct_ms.end());
       std::sort(graph_ms.begin(), graph_ms.end());
       const auto direct_median = direct_ms[direct_ms.size() / 2];
       const auto graph_median = graph_ms[graph_ms.size() / 2];
-      if (!std::isfinite(direct_median) || !std::isfinite(graph_median) ||
-          direct_median <= 0 || graph_median <= 0) return false;
       // Require a win in the faster samples as well, to rule out selecting
       // replay just because the direct samples entered a slower timer mode.
+      // The upper quartile also catches replay entering that mode more often.
       const auto lower_quartile = direct_ms.size() / 4;
+      const auto upper_quartile = 3 * direct_ms.size() / 4;
       const bool use_graph = graph_median < 0.95f * direct_median &&
-          graph_ms[lower_quartile] < 0.95f * direct_ms[lower_quartile];
+          graph_ms[lower_quartile] < 0.95f * direct_ms[lower_quartile] &&
+          graph_ms[upper_quartile] <= direct_ms[upper_quartile];
       std::filesystem::create_directories(cache.parent_path());
       const auto temp = cache.string() + ".tmp";
       {
         std::ofstream file(temp);
         file << json{{"key", key}, {"direct_ms", direct_median}, {"graph_ms", graph_median},
             {"direct_lower_quartile_ms", direct_ms[lower_quartile]},
-            {"graph_lower_quartile_ms", graph_ms[lower_quartile]}, {"graph", use_graph}} << '\n';
+            {"graph_lower_quartile_ms", graph_ms[lower_quartile]},
+            {"direct_upper_quartile_ms", direct_ms[upper_quartile]},
+            {"graph_upper_quartile_ms", graph_ms[upper_quartile]}, {"graph", use_graph}} << '\n';
         file.close();
         if (!file) throw std::runtime_error("unable to save leaf submission timings");
       }
