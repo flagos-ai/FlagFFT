@@ -189,12 +189,13 @@ def emit_complex_load(
     r_var: str,
     i_var: str,
     pair_var: str = "_pair",
+    packed_ptr_expr: str | None = None,
 ) -> list[str]:
     """Emit a complex element load (interleaved float32/float64 or packed uint64)."""
     if io_mode == "packed_u64":
         if dtype != "complex64":
             raise ValueError("packed_u64 complex load requires complex64")
-        u64_ptr = f"tl.cast({ptr_expr}, tl.pointer_type(tl.uint64))"
+        u64_ptr = packed_ptr_expr or f"tl.cast({ptr_expr}, tl.pointer_type(tl.uint64))"
         if mask_expr is None:
             load_stmt = f"{indent}{pair_var} = tl.load({u64_ptr} + ({idx_expr}))"
         else:

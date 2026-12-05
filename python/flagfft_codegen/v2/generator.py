@@ -1284,6 +1284,8 @@ def _emit_tensor_spectrum_store(lines, spec, cfg, index):
 
 
 def _emit_folded_tensor_outer(lines, spec, cfg, partitions, plane):
+    packed_input = cfg.io_mode == "packed_u64" and not spec.tensor_real_forward
+
     def load_slab(indent, slab, real, imag):
         index = "base_idx" if slab == 0 else f"base_idx + {slab} * {plane}"
         if spec.tensor_real_forward:
@@ -1292,12 +1294,17 @@ def _emit_folded_tensor_outer(lines, spec, cfg, partitions, plane):
             lines.extend(emit_complex_load(
                 indent, io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
                 idx_expr=index, mask_expr=None, r_var=real, i_var=imag, pair_var=f"_{real}_packed",
+                packed_ptr_expr="_input_row" if packed_input else None,
             ))
 
-    lines.extend([
-        f"    residue = tl.program_id(0) % {partitions}",
-        "    base_idx = row * in_dist + source",
-    ])
+    lines.append(f"    residue = tl.program_id(0) % {partitions}")
+    if packed_input:
+        lines.extend([
+            "    _input_row = tl.cast(in_ptr, tl.pointer_type(tl.uint64)) + row * in_dist",
+            "    base_idx = lane",
+        ])
+    else:
+        lines.append("    base_idx = row * in_dist + lane")
     load_slab("    ", 0, "real", "imag")
     if spec.tensor_real_forward:
         lines.append("    imag = tl.full(real.shape, 0.0, real.dtype)")
@@ -1369,13 +1376,18 @@ def _emit_flat_tensor(spec, cfg, partitions):
     plane = math.prod(shape)
     root_period = max(shape)
     offset = 2 * partitions * partitions if partitions > 1 else 0
+    folded = partitions > 1 and cfg.tile_size == 1
+    packed_exchange = folded and cfg.io_mode == "packed_u64"
     name = f"v2_flat_tensor_{spec.direction}_" + "x".join(map(str, spec.tensor_shape))
     if spec.tensor_real_forward:
         name += "_r2c"
     params = _leaf_parameters(spec, cfg, True)
+    row = f"tl.program_id(0).to(tl.int64) // {partitions}"
+    if packed_exchange and not spec.tensor_real_forward:
+        row = f"tl.cast(tl.program_id(0) // {partitions}, tl.int64)"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
-        f"    row = tl.program_id(0).to(tl.int64) // {partitions}",
+        f"    row = {row}",
         "    if row >= nbatch:",
         "        return",
         f"    lane = tl.arange(0, {plane})",
@@ -1388,8 +1400,12 @@ def _emit_flat_tensor(spec, cfg, partitions):
             digit = f"axis{axis}"
             lines.append(f"    {digit} = lane // {stride} % {length}")
             reverse_terms.append(f"{stride} * {_bit_reverse_expr(digit, length.bit_length() - 1)}")
-    lines.append("    source = " + (" + ".join(reverse_terms) or "lane"))
-    if cfg.io_mode == "scalar" and not spec.tensor_real_forward and (partitions == 1 or cfg.tile_size > 1):
+    # The folded path uses DIF to load every slab in natural order and pays
+    # for the permutation once at the output.
+    reversed_lane = " + ".join(reverse_terms) or "lane"
+    if not folded:
+        lines.append(f"    source = {reversed_lane}")
+    if cfg.io_mode == "scalar" and not spec.tensor_real_forward and not folded:
         lines.append("    src = 2 * (row * in_dist + source)")
     if partitions == 1 and spec.tensor_real_forward:
         _emit_tensor_real_load(lines, "    ", "row * in_dist + source", "real", "imag")
@@ -1439,43 +1455,75 @@ def _emit_flat_tensor(spec, cfg, partitions):
     for axis in reversed(range(len(shape))):
         length = shape[axis]
         if length > 1:
+            stages = length.bit_length() - 1
+            step = f"{length // 2} >> stage" if folded else "1 << stage"
+            unity_stage = stages - 1 if folded else 0
+            quarter_stage = stages - 2 if folded else 1
             lines.extend([
-                f"    for stage in tl.static_range({length.bit_length() - 1}):",
-                "        step = 1 << stage",
+                f"    for stage in tl.static_range({stages}):",
+                f"        step = {step}",
                 f"        partner = lane ^ ({stride} * step)",
+            ])
+            lines.extend([
+                "        packed = tl.cast(tl.cast(real, tl.uint32, bitcast=True), tl.uint64)",
+                "        packed |= tl.cast(tl.cast(imag, tl.uint32, bitcast=True), tl.uint64) << 32",
+                "        peer = tl.gather(packed, partner, 0)",
+                "        pr = tl.cast(tl.cast(peer, tl.uint32), tl.float32, bitcast=True)",
+                "        pi = tl.cast(tl.cast(peer >> 32, tl.uint32), tl.float32, bitcast=True)",
+            ] if packed_exchange else [
                 "        pr = tl.gather(real, partner, 0)",
                 "        pi = tl.gather(imag, partner, 0)",
+            ])
+            lines.extend([
                 f"        digit = axis{axis}",
                 "        upper = (digit & step) != 0",
+            ])
+            lines.extend([
+                "        br, bi = pr - real, pi - imag",
+            ] if folded else [
                 "        ar = tl.where(upper, pr, real)",
                 "        ai = tl.where(upper, pi, imag)",
                 "        br = tl.where(upper, real, pr)",
                 "        bi = tl.where(upper, imag, pi)",
-                "        if stage == 0:",
+            ])
+            lines.extend([
+                f"        if stage == {unity_stage}:",
                 "            tr, ti = br, bi",
             ])
             if length >= 4:
                 quarter_r, quarter_i = ("bi", "-br") if spec.direction == "forward" else ("-bi", "br")
                 lines.extend([
-                    "        elif stage == 1:",
+                    f"        elif stage == {quarter_stage}:",
                     f"            tr = tl.where((digit & 1) != 0, {quarter_r}, br)",
                     f"            ti = tl.where((digit & 1) != 0, {quarter_i}, bi)",
                 ])
             if length >= 8:
+                root_step = (f"({root_period // length} << stage)" if folded
+                             else f"({root_period} >> (stage + 1))")
                 lines.extend([
                     "        else:",
-                    f"            phase = {offset} + 2 * (digit & (step - 1)) * ({root_period} >> (stage + 1))",
+                    f"            phase = {offset} + 2 * (digit & (step - 1)) * {root_step}",
                     "            wr = tl.load(roots_ptr + phase)",
                     "            wi = tl.load(roots_ptr + phase + 1)",
                     "            tr, ti = _cmul(br, bi, wr, wi)",
                 ])
-            lines.extend(["        real = tl.where(upper, ar - tr, ar + tr)",
-                          "        imag = tl.where(upper, ai - ti, ai + ti)"])
+            lines.extend([
+                "        real = tl.where(upper, tr, real + pr)",
+                "        imag = tl.where(upper, ti, imag + pi)",
+            ] if folded else [
+                "        real = tl.where(upper, ar - tr, ar + tr)",
+                "        imag = tl.where(upper, ai - ti, ai + ti)",
+            ])
         stride *= length
+    output_lane = "lane"
+    if folded:
+        lines.append(f"    output_lane = {reversed_lane}")
+        output_lane = "output_lane"
     if spec.tensor_real_forward:
-        _emit_tensor_spectrum_store(lines, spec, cfg, f"lane + residue * {plane}" if partitions > 1 else "lane")
+        index = f"{output_lane} + residue * {plane}" if partitions > 1 else output_lane
+        _emit_tensor_spectrum_store(lines, spec, cfg, index)
         return name, "\n".join(lines) + "\n", params, ()
-    output = "row * out_dist + lane"
+    output = f"row * out_dist + {output_lane}"
     if partitions > 1:
         output += f" + residue * {plane}"
     lines.extend(emit_complex_store(
