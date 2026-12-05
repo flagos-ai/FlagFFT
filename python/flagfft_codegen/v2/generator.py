@@ -1283,6 +1283,85 @@ def _emit_tensor_spectrum_store(lines, spec, cfg, index):
     ))
 
 
+def _emit_folded_tensor_outer(lines, spec, cfg, partitions, plane):
+    def load_slab(indent, slab, real, imag):
+        index = "base_idx" if slab == 0 else f"base_idx + {slab} * {plane}"
+        if spec.tensor_real_forward:
+            lines.append(f"{indent}{real} = tl.load(in_ptr + ({index}))")
+        else:
+            lines.extend(emit_complex_load(
+                indent, io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+                idx_expr=index, mask_expr=None, r_var=real, i_var=imag, pair_var=f"_{real}_packed",
+            ))
+
+    lines.extend([
+        f"    residue = tl.program_id(0) % {partitions}",
+        "    base_idx = row * in_dist + source",
+    ])
+    load_slab("    ", 0, "real", "imag")
+    if spec.tensor_real_forward:
+        lines.append("    imag = tl.full(real.shape, 0.0, real.dtype)")
+
+    half = partitions // 2
+    if partitions % 2 == 0:
+        load_slab("    ", half, "ar", "ai")
+        lines.extend([
+            "    odd = (residue & 1) != 0",
+            "    real += tl.where(odd, -ar, ar)",
+        ])
+        if not spec.tensor_real_forward:
+            lines.append("    imag += tl.where(odd, -ai, ai)")
+
+    quarter = partitions // 4 if partitions % 4 == 0 else 0
+    if quarter:
+        load_slab("    ", quarter, "ar", "ai")
+        load_slab("    ", 3 * quarter, "br", "bi")
+        quarter_imag = "br - ar" if spec.direction == "forward" else "ar - br"
+        lines.append("    negate = (residue & 2) != 0")
+        if spec.tensor_real_forward:
+            lines.extend([
+                "    qr = tl.where(odd, 0.0, ar + br)",
+                f"    qi = tl.where(odd, {quarter_imag}, 0.0)",
+            ])
+        else:
+            quarter_real = "ai - bi" if spec.direction == "forward" else "bi - ai"
+            lines.extend([
+                f"    qr = tl.where(odd, {quarter_real}, ar + br)",
+                f"    qi = tl.where(odd, {quarter_imag}, ai + bi)",
+            ])
+        lines.extend([
+            "    real += tl.where(negate, -qr, qr)",
+            "    imag += tl.where(negate, -qi, qi)",
+        ])
+
+    pair_stop = (partitions + 1) // 2
+    if pair_stop > 1 + bool(quarter):
+        lines.append(f"    root_row = 2 * residue * {partitions}")
+        lines.append(f"    for slab in tl.static_range(1, {pair_stop}):")
+        indent = "        "
+        if quarter:
+            lines.append(f"{indent}if slab != {quarter}:")
+            indent += "    "
+        load_slab(indent, "slab", "ar", "ai")
+        load_slab(indent, f"({partitions} - slab)", "br", "bi")
+        lines.extend([
+            f"{indent}phase = root_row + 2 * slab",
+            f"{indent}wr = tl.load(roots_ptr + phase)",
+            f"{indent}wi = tl.load(roots_ptr + phase + 1)",
+        ])
+        # The two twiddles are conjugates, so each pair shares wr and wi.
+        if spec.tensor_real_forward:
+            lines.extend([
+                f"{indent}real += wr * (ar + br)",
+                f"{indent}imag += wi * (ar - br)",
+            ])
+        else:
+            lines.extend([
+                f"{indent}real += wr * (ar + br) - wi * (ai - bi)",
+                f"{indent}imag += wr * (ai + bi) + wi * (ar - br)",
+            ])
+
+
 def _emit_flat_tensor(spec, cfg, partitions):
     shape = tensor_axes(spec)
     if partitions > 1:
@@ -1310,7 +1389,7 @@ def _emit_flat_tensor(spec, cfg, partitions):
             lines.append(f"    {digit} = lane // {stride} % {length}")
             reverse_terms.append(f"{stride} * {_bit_reverse_expr(digit, length.bit_length() - 1)}")
     lines.append("    source = " + (" + ".join(reverse_terms) or "lane"))
-    if cfg.io_mode == "scalar" and not spec.tensor_real_forward:
+    if cfg.io_mode == "scalar" and not spec.tensor_real_forward and (partitions == 1 or cfg.tile_size > 1):
         lines.append("    src = 2 * (row * in_dist + source)")
     if partitions == 1 and spec.tensor_real_forward:
         _emit_tensor_real_load(lines, "    ", "row * in_dist + source", "real", "imag")
@@ -1352,30 +1431,7 @@ def _emit_flat_tensor(spec, cfg, partitions):
             "        imag += tl.sum(pi, axis=0)",
         ])
     else:
-        lines.extend([
-            f"    residue = tl.program_id(0) % {partitions}",
-            f"    real = tl.full(({plane},), 0.0, {spec.real_dtype_str})",
-            f"    imag = tl.full(({plane},), 0.0, {spec.real_dtype_str})",
-            f"    for slab in tl.static_range({partitions}):",
-            f"        phase = 2 * (residue * {partitions} + slab)",
-            "        wr = tl.load(roots_ptr + phase)",
-            "        wi = tl.load(roots_ptr + phase + 1)",
-        ])
-        if spec.tensor_real_forward:
-            _emit_tensor_real_load(lines, "        ", f"row * in_dist + source + slab * {plane}", "ar", "ai")
-        else:
-            lines.extend(emit_complex_load(
-                "        ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
-                idx_expr=f"row * in_dist + source + slab * {plane}", mask_expr=None,
-                r_var="ar", i_var="ai", pair_var="_packed_slab",
-            ) if cfg.io_mode != "scalar" else [
-                f"        ar = tl.load(in_ptr + src + slab * {2 * plane})",
-                f"        ai = tl.load(in_ptr + src + slab * {2 * plane} + 1)",
-            ])
-        lines.extend([
-            "        real += wr * ar - wi * ai",
-            "        imag += wr * ai + wi * ar",
-        ])
+        _emit_folded_tensor_outer(lines, spec, cfg, partitions, plane)
     if partitions == 1 and cfg.num_warps > 1:
         lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
                       "        tl.debug_barrier()"])

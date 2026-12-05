@@ -624,7 +624,7 @@ def test_stockham_register_permutation_on_padded_planes(order, mode, io):
     assert dest.buf[-2:] == [353.0, 353.0]
 
 
-@pytest.mark.parametrize("slabs", [1, 2, 4])
+@pytest.mark.parametrize("slabs", [2, 4])
 def test_flat_tensor_wave_gather_matches_fft(slabs):
     from flagfft_codegen.v2 import enumerate_configs
 
@@ -637,8 +637,7 @@ def test_flat_tensor_wave_gather_matches_fft(slabs):
     kernel = generate_kernel(spec, cfg, caps)
     assert cfg.num_warps == 4 and kernel.blocks_per_transform == outer
     assert "tl.gather(real, partner, 0)" in kernel.source
-    slab_range = "tl.static_range(16)" if slabs == 1 else f"tl.static_range(0, 16, {slabs})"
-    assert slab_range in kernel.source
+    assert f"tl.static_range(0, 16, {slabs})" in kernel.source
     signal = np.random.default_rng(9).normal(size=(*shape, 2))
     src = _SimPointer(signal.ravel().tolist())
     dst = _SimPointer([float("nan")] * (2 * spec.length))
@@ -649,6 +648,70 @@ def test_flat_tensor_wave_gather_matches_fft(slabs):
     expected = np.fft.fftn(signal[..., 0] + 1j * signal[..., 1])
     np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128).reshape(shape),
                                expected, rtol=2e-6, atol=3e-6)
+
+
+@pytest.mark.parametrize("partitions", [2, 4, 8, 16])
+@pytest.mark.parametrize("direction,real_forward", [
+    ("forward", False), ("inverse", False), ("forward", True),
+])
+@pytest.mark.parametrize("dtype,io_mode", [
+    ("complex64", "scalar"), ("complex64", "packed_u64"),
+    ("complex128", "scalar"), ("complex128", "interleaved_pair"),
+])
+def test_flat_tensor_folded_outer_matches_numpy(partitions, direction, real_forward, dtype, io_mode):
+    from flagfft_codegen.v2 import enumerate_configs
+
+    shape = (partitions, 4, 8)
+    output_shape = (*shape[:-1], shape[-1] // 2 + 1) if real_forward else shape
+    count = 2
+    in_dist = math.prod(shape) + 2
+    out_dist = math.prod(output_shape) + 2
+    complex_dtype = np.dtype(dtype)
+    real_dtype = np.empty(0, dtype=complex_dtype).real.dtype
+    scalar = "f32" if dtype == "complex64" else "f64"
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True, supports_packed_u64_io=True)
+    spec = TransformSpec("fused_tensor", math.prod(shape), n0=shape[0], n1=shape[1], n2=shape[2],
+                         dtype=dtype, direction=direction, tensor_real_forward=real_forward)
+    cfg = next(cfg for cfg in enumerate_configs(caps, spec)
+               if cfg.exchange == "wave_gather" and cfg.tile_size == 1 and cfg.io_mode == io_mode)
+    kernel = generate_kernel(spec, cfg, caps)
+    assert kernel.blocks_per_transform == partitions
+    assert kernel.source.count("row * in_dist") == 1
+
+    rng = np.random.default_rng(43)
+    signal = rng.normal(size=(count, *shape))
+    if not real_forward:
+        signal = signal + 1j * rng.normal(size=signal.shape)
+    input_dtype = real_dtype if real_forward else complex_dtype
+    src = np.full((count, in_dist), np.nan, dtype=input_dtype)
+    src[:, :spec.length] = signal.reshape(count, -1)
+    sentinel = -103.0
+    dst = _SimPointer([sentinel] * (2 * count * out_dist), scalar)
+
+    sign = 1 if direction == "inverse" else -1
+    residues = np.arange(partitions)
+    phases = np.exp(sign * 2j * np.pi * np.outer(residues, residues) / partitions)
+    # Poison every slab entry whose twiddle the fold derives directly.
+    phases[:, 0] = np.nan
+    phases[:, partitions // 2:] = np.nan
+    if partitions % 4 == 0:
+        phases[:, partitions // 4] = np.nan
+    roots = phases.ravel().view(np.float64).tolist() + _build_roots_flat(max(shape[1:]), direction)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (count * partitions, 1, 1),
+                          _SimPointer(src.ravel().view(real_dtype).tolist(), scalar), dst,
+                          _SimPointer(roots, scalar), count, in_dist, out_dist)
+    actual = np.asarray(dst.buf, dtype=real_dtype).view(complex_dtype).reshape(count, out_dist)
+    logical = src[:, :spec.length].reshape(count, *shape)
+    if real_forward:
+        expected = np.fft.rfftn(logical, axes=(1, 2, 3))
+    elif direction == "inverse":
+        expected = np.fft.ifftn(logical, axes=(1, 2, 3), norm="forward")
+    else:
+        expected = np.fft.fftn(logical, axes=(1, 2, 3))
+    rtol, atol = (3e-6, 2e-5) if dtype == "complex64" else (1e-13, 1e-12)
+    np.testing.assert_allclose(actual[:, :math.prod(output_shape)].reshape(count, *output_shape),
+                               expected, rtol=rtol, atol=atol)
+    assert np.all(actual[:, math.prod(output_shape):] == complex(sentinel, sentinel))
 
 
 @pytest.mark.parametrize("pack", [4, 8])
