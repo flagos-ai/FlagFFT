@@ -305,9 +305,11 @@ static_assert(allows_simt_plane_fusion(4096, 8, 32, 128, false, false));
 static_assert(!allows_simt_plane_fusion(4096, 8, 32, 128, true, false));
 static_assert(!allows_simt_plane_fusion(4096, 8, 32, 128, false, true));
 static_assert(!allows_simt_plane_fusion(2048, 8, 32, 128, true, true));
-static_assert(allows_simt_plane_fusion(1024, 8, 32, 128, true, true));
-static_assert(!allows_simt_plane_fusion(1024, 16, 32, 128, true, true));
-static_assert(allows_simt_plane_fusion(4096, 8, 64, 256, true, true));
+static_assert(allows_simt_plane_fusion(512, 8, 32, 128, true, true));
+static_assert(!allows_simt_plane_fusion(4096, 8, 64, 256, true, true));
+static_assert(allows_simt_plane_fusion(2048, 8, 64, 256, true, true));
+static_assert(allows_simt_plane_fusion(1024, 8, 32, 256, true, true));
+static_assert(!allows_simt_plane_fusion(1024, 16, 32, 256, true, true));
 """)
     root = Path(__file__).resolve().parents[2]
     compiler = shutil.which("c++") or shutil.which("g++")
