@@ -1543,7 +1543,7 @@ class V2LeafNode final : public CompiledRawNode {
 
       // Use the same decision for equivalent plans in every autotune mode.
       // A different kernel or launch configuration gets its own measurement.
-      const auto key = json::array({2, device, compiled_.source_digest, compiled_.kernel->num_warps,
+      const auto key = json::array({3, device, compiled_.source_digest, compiled_.kernel->num_warps,
           compiled_.kernel->num_stages, compiled_.kernel->batch_per_block,
           compiled_.blocks_per_transform, batch, layout.input.batch_pitch, layout.output.batch_pitch}).dump();
       const auto root = default_cache_dir();
@@ -1603,13 +1603,14 @@ class V2LeafNode final : public CompiledRawNode {
       std::sort(graph_ms.begin(), graph_ms.end());
       const auto direct_median = direct_ms[direct_ms.size() / 2];
       const auto graph_median = graph_ms[graph_ms.size() / 2];
-      // Require a win in the faster samples as well, to rule out selecting
-      // replay just because the direct samples entered a slower timer mode.
+      // Require enough improvement in both the typical and faster samples
+      // to absorb replay's more variable submission latency.
       // The upper quartile also catches replay entering that mode more often.
       const auto lower_quartile = direct_ms.size() / 4;
       const auto upper_quartile = 3 * direct_ms.size() / 4;
-      const bool use_graph = graph_median < 0.95f * direct_median &&
-          graph_ms[lower_quartile] < 0.95f * direct_ms[lower_quartile] &&
+      constexpr float replay_ratio_limit = 0.93f;
+      const bool use_graph = graph_median < replay_ratio_limit * direct_median &&
+          graph_ms[lower_quartile] < replay_ratio_limit * direct_ms[lower_quartile] &&
           graph_ms[upper_quartile] <= direct_ms[upper_quartile];
       std::filesystem::create_directories(cache.parent_path());
       const auto temp = cache.string() + ".tmp";
@@ -3716,7 +3717,11 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
     const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
                                          max_grid_blocks() * kernel.kernel->batch_per_block);
     const auto name = "Leaf(n=" + std::to_string(length) + ", " + kernel.describe() + ")";
-    const auto blocks = signal && kernel.kernel->num_warps == 1 && lines <= limit
+    // The terminal leaf barriers before releasing one completion per block,
+    // including when several waves share a 2D block.
+    const bool block_completion = desc.n.size() == 2 || kernel.kernel->num_warps == 1;
+    const auto blocks = signal && block_completion && kernel.outer_pack == 1 &&
+        kernel.blocks_per_transform == 1 && lines <= limit
         ? ceil_div(lines, kernel.kernel->batch_per_block) : 0;
     auto source_digest = kernel.source_digest + ":" + std::to_string(kernel.kernel->num_warps) +
                          ":" + std::to_string(kernel.kernel->num_stages);
