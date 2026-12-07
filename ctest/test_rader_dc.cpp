@@ -12,11 +12,12 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "flagfft_test.h"
+#include "host_fft_reference.h"
 
 using namespace flagfft_test;
 
 TEST(RaderDC, InPlaceAndSeparateBuffersMatchReference) {
+  if (!device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
   const int n = g_test_params.nx > 0 ? g_test_params.nx : 16381;
   const int batch = g_test_params.batch > 0 ? g_test_params.batch : 4;
   const std::size_t count = static_cast<std::size_t>(n) * batch;
@@ -33,6 +34,13 @@ TEST(RaderDC, InPlaceAndSeparateBuffersMatchReference) {
   flagfftHandle plan = nullptr;
   ASSERT_EQ(flagfftPlan1d(&plan, n, FLAGFFT_Z2Z, batch), FLAGFFT_SUCCESS);
   ASSERT_NE(std::string(flagfftGetPlanDescription(plan)).find("V2Router("), std::string::npos);
+  std::vector<std::complex<long double>> dc(batch);
+  for (int b = 0; b < batch; ++b) {
+    for (int j = 0; j < n; ++j) {
+      const auto value = input[b * n + j];
+      dc[b] += std::complex<long double>{value.x, value.y};
+    }
+  }
   for (int direction : {FLAGFFT_FORWARD, FLAGFFT_INVERSE}) {
     ref_in.copy_from_host(input.data(), count * sizeof(input[0]));
     ref_exec_z2z(ref,
@@ -48,14 +56,11 @@ TEST(RaderDC, InPlaceAndSeparateBuffersMatchReference) {
       ASSERT_EQ(flagfftExecZ2Z(plan, static_cast<flagfftDoubleComplex *>(in.data()), result, direction),
                 FLAGFFT_SUCCESS);
       (in_place ? in : out).copy_to_host(actual.data(), count * sizeof(input[0]));
-      expect_reference_accuracy(error_stats(actual.data(), expected.data(), n, batch),
-                                FLAGFFT_Z2Z,
-                                n,
-                                batch,
-                                "Rader DC reuse");
+      expect_transform_reference(actual, expected, input, {n}, direction, FLAGFFT_Z2Z, n, batch,
+                               "Rader DC reuse");
       for (int b = 0; b < batch; ++b) {
-        EXPECT_NEAR(actual[b * n].x, expected[b * n].x, 1e-10 * n);
-        EXPECT_NEAR(actual[b * n].y, expected[b * n].y, 1e-10 * n);
+        EXPECT_NEAR(actual[b * n].x, dc[b].real(), 1e-10 * n);
+        EXPECT_NEAR(actual[b * n].y, dc[b].imag(), 1e-10 * n);
       }
     }
   }

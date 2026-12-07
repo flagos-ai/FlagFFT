@@ -134,6 +134,15 @@ add_library(flagfft SHARED ${FLAGFFT_CORE_SOURCES})
 target_link_options(flagfft PRIVATE -Wl,--no-undefined)
 add_subdirectory(src/adaptor)
 
+if(BACKEND STREQUAL "IX")
+    # The bundled IX Torch import exposes libtorch alone. Its inline headers
+    # reference c10 directly in the JIT and its consumers.
+    get_filename_component(FLAGFFT_IX_TORCH_LIBDIR "${TORCH_LIB}" DIRECTORY)
+    find_library(FLAGFFT_IX_C10_LIBRARY NAMES c10
+        PATHS "${FLAGFFT_IX_TORCH_LIBDIR}" NO_DEFAULT_PATH REQUIRED)
+    target_link_libraries(triton_jit PUBLIC "${FLAGFFT_IX_C10_LIBRARY}")
+endif()
+
 if(BACKEND STREQUAL "HCU")
     # The header-defined HCU launcher is instantiated in FlagFFT as well as
     # libtriton_jit. Strip its INFO logging from both translation units.

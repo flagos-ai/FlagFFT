@@ -61,7 +61,7 @@ from .config import (
     validate_config,
     vector_ct_factors,
 )
-from .prime import emit_prime
+from .prime import _axis_address, emit_prime
 from .primitives import (
     arg_signature,
     emit_codelet_call,
@@ -3162,6 +3162,26 @@ def _emit_real_boundary(
     block = cfg.block_size
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     name = f"v2_{spec.kind}_n{n}_b{block}_{spec.dtype_suffix}"
+
+    if n == 1 and (spec.input_axis or spec.output_axis) and spec.kind in ("real_to_complex", "complex_to_real"):
+        forward = spec.kind == "real_to_complex"
+        source = _axis_address(spec.input_axis, "0", "in_dist")
+        dest = _axis_address(spec.output_axis, "0", "out_dist")
+        if not forward:
+            source = f"2 * ({source})"
+        if forward:
+            dest = f"2 * ({dest})"
+        lines = [
+            "@triton.jit",
+            f"def {name}({', '.join(params)}):",
+            f"    batch = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
+            "    mask = batch < nbatch",
+            f"    val = tl.load(in_ptr + {source}, mask=mask, other=0.0)",
+            f"    tl.store(out_ptr + {dest}, val, mask=mask)",
+        ]
+        if forward:
+            lines.append(f"    tl.store(out_ptr + {dest} + 1, 0.0, mask=mask)")
+        return name, "\n".join(lines) + "\n", params, ()
 
     if spec.kind == "real_to_complex":
         lines = [

@@ -3359,6 +3359,18 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io);
 }
 
+bool valid_1d_embed(const std::vector<int64_t> &embed, int64_t distance, int64_t extent) {
+  return embed.size() == 1 && embed[0] >= extent && embed[0] <= distance;
+}
+
+bool supports_small_packed_real(int64_t length, const std::string &dtype) {
+  constexpr int64_t vector_block_bytes = 32;
+  // A packed radix-4 stage can load one quarter of the half-length tile.
+  if (length / 8 * complex_bytes_for(dtype) >= vector_block_bytes) return true;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  return caps.value("warp_size", int64_t{32}) > 1;
+}
+
 bool use_full_real_forward(int64_t length, const std::string &dtype, bool contiguous = false) {
   if (length % 2 != 0 || !has_single_cta_leaf(length)) return false;
   const auto device = json::parse(adaptor::device_capabilities_json());
@@ -3697,6 +3709,24 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       : PlaneSide::checked_product(endpoints.input.lines, desc.batch);
   const auto elem_bytes = complex_bytes_for(dtype);
   const auto dir = io == FourStepIO::RealInverse;
+  if (length == 1 && io != FourStepIO::Complex) {
+    const auto kind = dir ? "complex_to_real" : "real_to_complex";
+    auto kernel = compile_v2_kernel(
+        {{"kind", kind}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+         {"batch_hint", lines}, {"input_axis", axis_spec(endpoints.input)},
+         {"output_axis", axis_spec(endpoints.output)}},
+        desc.device_arch, V2Mode::Slice4);
+    const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
+                                         max_grid_blocks() * kernel.block_size);
+    const auto name = kernel.describe();
+    auto digest = kernel.launch_fingerprint().dump();
+    return {[kernel = std::move(kernel)](auto stream, auto src, auto, auto dst, auto count, auto) {
+              std::vector<JitKernelArg> args {JitKernelArg::device(src), JitKernelArg::device(dst),
+                                            JitKernelArg::i32(static_cast<int32_t>(count)),
+                                            JitKernelArg::i64(0), JitKernelArg::i64(0)};
+              kernel.kernel->launch(stream, args, ceil_div(count, kernel.block_size), 1, 1);
+            }, limit, 0, 1, name, 0, std::move(digest)};
+  }
   const char *boundary = "none";
   int64_t leaf_length = length;
   if (io != FourStepIO::Complex && length % 2 == 0 && has_single_cta_leaf(length / 2)) {
@@ -5230,11 +5260,8 @@ bool is_slice2_large_real_eligible(const FlagFFTPlanDesc &desc) {
       desc.real_input == desc.real_output) return false;
   const int64_t n = desc.n[0];
   const int64_t half = n / 2 + 1;
-  const auto valid_side = [](const std::vector<int64_t> &embed, int64_t distance, int64_t extent) {
-    return embed.size() == 1 && embed[0] >= extent && embed[0] <= distance;
-  };
-  return valid_side(desc.inembed, desc.idist, desc.real_input ? n : half) &&
-         valid_side(desc.onembed, desc.odist, desc.real_output ? n : half);
+  return valid_1d_embed(desc.inembed, desc.idist, desc.real_input ? n : half) &&
+         valid_1d_embed(desc.onembed, desc.odist, desc.real_output ? n : half);
 }
 
 bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
@@ -5242,11 +5269,8 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
       desc.batch <= 0 || desc.istride != 1 || desc.ostride != 1) return false;
   const auto n = desc.n[0];
   const auto half = n / 2 + 1;
-  const auto valid_side = [](const std::vector<int64_t> &embed, int64_t distance, int64_t extent) {
-    return embed.size() == 1 && embed[0] >= extent && embed[0] <= distance;
-  };
-  if (!valid_side(desc.inembed, desc.idist, desc.real_output ? half : n) ||
-      !valid_side(desc.onembed, desc.odist, desc.real_input ? half : n)) return false;
+  if (!valid_1d_embed(desc.inembed, desc.idist, desc.real_output ? half : n) ||
+      !valid_1d_embed(desc.onembed, desc.odist, desc.real_input ? half : n)) return false;
   if (factorize_v2(n).empty()) return true;
   return n <= kPrimeDirectLimit && is_prime_length(n);
 }
@@ -5300,7 +5324,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   auto output_embed = desc.n;
   if (desc.real_input) output_embed.back() = desc.n.back() / 2 + 1;
   const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
-  if (desc.real_output || (desc.real_input && (desc.rank != 3 || planes_only ||
+  if (desc.real_output || (desc.real_input && (desc.rank != 3 || planes_only || desc.n.back() < 2 ||
        (replay && std::string_view(replay) == "1") || forced)) ||
       desc.inembed != desc.n || desc.onembed != output_embed ||
       !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
@@ -5502,8 +5526,15 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         node = compile_large_real_fourstep(desc, real_inv, dtype);
         if (!node) return std::nullopt;
       } else {
-        if (n % 2 != 0 || !has_single_cta_leaf(n / 2)) return std::nullopt;
-        node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
+        const auto half = n / 2 + 1;
+        if (!valid_1d_embed(desc.inembed, desc.idist, real_fwd ? n : half) ||
+            !valid_1d_embed(desc.onembed, desc.odist, real_inv ? n : half)) return std::nullopt;
+        if (n == 1 || n % 2 != 0 || !has_single_cta_leaf(n / 2) ||
+            !supports_small_packed_real(n, dtype)) {
+          node = compile_v2_1d_real(n, real_inv, dtype, desc.device_arch, desc.batch, mode);
+        } else {
+          node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
+        }
       }
     } else {
       const auto elem_bytes = complex_bytes_for(dtype);

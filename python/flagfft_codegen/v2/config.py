@@ -975,6 +975,10 @@ def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -
     return cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
 
 
+def _prime_direct_needs_gather_free(caps: HardwareCapabilities) -> bool:
+    return caps.is_simt and caps.warp_size >= 64 and not caps.supports_wave_gather
+
+
 def _validate_prime_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> None:
@@ -1025,9 +1029,11 @@ def _validate_prime_config(
         return
     if cfg.algorithm == "dense_direct":
         if (not caps.is_simt or cfg.batch_pack != 1 or cfg.twiddle_mode != "table"
-                or spec.input_axis is not None or spec.output_axis is not None):
+                or ((spec.input_axis or spec.output_axis) and not _prime_direct_needs_gather_free(caps))):
             raise ValueError("dense DirectDFT requires one complete SIMT transform per CTA")
         choices.add(("dense_direct", "register_permute"))
+    if direct and _prime_direct_needs_gather_free(caps) and cfg.algorithm == "direct" and cfg.twiddle_mode == "table":
+        raise ValueError("table-based paired DirectDFT requires wave gather")
     if cfg.algorithm == "stockham_reg":
         _validate_stockham_register(caps, spec, cfg)
         choices.add(("stockham_reg", "register_permute"))
@@ -1093,6 +1099,17 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
 
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
     direct = spec.kind == "prime_direct"
+    if direct and _prime_direct_needs_gather_free(caps):
+        io_mode = "packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar"
+        for count in caps.legal_num_warps():
+            cfg = OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
+                                     io_mode=io_mode, twiddle_mode="table", num_warps=count, batch_pack=1)
+            try:
+                _validate_prime_config(caps, spec, cfg)
+                return cfg
+            except PrimeCapacityError:
+                continue
+        raise PrimeCapacityError("the gather-free DirectDFT exceeds the CTA register budget")
     packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
         direct and caps.is_simt and spec.batch_hint >= 4 * caps.multiprocessor_count
     )
@@ -2302,6 +2319,8 @@ def enumerate_configs(
                 for pack in (8, 4, 2, 1) if pack == 1 or pack <= next_power_of_two(spec.batch_hint)
             )
         if spec.kind == "prime_direct" and caps.is_simt:
+            if _prime_direct_needs_gather_free(caps) and spec.dtype == "complex64":
+                engines.append(replace(base, algorithm="direct", twiddle_mode="compute"))
             engines.extend(
                 replace(base, algorithm="dense_direct", exchange="register_permute",
                         twiddle_mode="table", batch_pack=1, io_mode=io_mode, num_warps=count)

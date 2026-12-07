@@ -40,7 +40,13 @@ TEST(Plan1D, CreateDestroyAllTypes) {
   flagfftType types[] = {FLAGFFT_C2C, FLAGFFT_Z2Z, FLAGFFT_R2C, FLAGFFT_D2Z, FLAGFFT_C2R, FLAGFFT_Z2D};
   for (auto type : types) {
     flagfftHandle plan = nullptr;
-    EXPECT_EQ(flagfftPlan1d(&plan, 256, type, 1), FLAGFFT_SUCCESS);
+    if (flagfft_test::is_double_precision(type) && !flagfft_test::device_supports_fp64()) {
+      plan = reinterpret_cast<flagfftHandle>(1);
+      EXPECT_EQ(flagfftPlan1d(&plan, 256, type, 1), FLAGFFT_NOT_SUPPORTED);
+      EXPECT_EQ(plan, nullptr);
+      continue;
+    }
+    ASSERT_EQ(flagfftPlan1d(&plan, 256, type, 1), FLAGFFT_SUCCESS);
     EXPECT_NE(plan, nullptr);
     EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
   }
@@ -98,7 +104,13 @@ TEST(Plan2D, CreateDestroyAllTypes) {
   flagfftType types[] = {FLAGFFT_C2C, FLAGFFT_Z2Z};
   for (auto type : types) {
     flagfftHandle plan = nullptr;
-    EXPECT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_SUCCESS);
+    if (flagfft_test::is_double_precision(type) && !flagfft_test::device_supports_fp64()) {
+      plan = reinterpret_cast<flagfftHandle>(1);
+      EXPECT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_NOT_SUPPORTED);
+      EXPECT_EQ(plan, nullptr);
+      continue;
+    }
+    ASSERT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_SUCCESS);
     EXPECT_NE(plan, nullptr);
     EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
   }
@@ -119,14 +131,26 @@ TEST(Plan2D, RealTypesSupported) {
   flagfftType forward_types[] = {FLAGFFT_R2C, FLAGFFT_D2Z};
   for (auto type : forward_types) {
     flagfftHandle plan = nullptr;
-    EXPECT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_SUCCESS);
+    if (flagfft_test::is_double_precision(type) && !flagfft_test::device_supports_fp64()) {
+      plan = reinterpret_cast<flagfftHandle>(1);
+      EXPECT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_NOT_SUPPORTED);
+      EXPECT_EQ(plan, nullptr);
+      continue;
+    }
+    ASSERT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_SUCCESS);
     EXPECT_NE(plan, nullptr);
     EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
   }
   flagfftType inverse_types[] = {FLAGFFT_C2R, FLAGFFT_Z2D};
   for (auto type : inverse_types) {
     flagfftHandle plan = nullptr;
-    EXPECT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_SUCCESS);
+    if (flagfft_test::is_double_precision(type) && !flagfft_test::device_supports_fp64()) {
+      plan = reinterpret_cast<flagfftHandle>(1);
+      EXPECT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_NOT_SUPPORTED);
+      EXPECT_EQ(plan, nullptr);
+      continue;
+    }
+    ASSERT_EQ(flagfftPlan2d(&plan, 64, 32, type), FLAGFFT_SUCCESS);
     EXPECT_NE(plan, nullptr);
     EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
   }
@@ -185,6 +209,12 @@ TEST(Plan3D, CreateDestroyAllTypes) {
   flagfftType types[] = {FLAGFFT_C2C, FLAGFFT_Z2Z, FLAGFFT_R2C, FLAGFFT_D2Z, FLAGFFT_C2R, FLAGFFT_Z2D};
   for (auto type : types) {
     flagfftHandle plan = nullptr;
+    if (flagfft_test::is_double_precision(type) && !flagfft_test::device_supports_fp64()) {
+      plan = reinterpret_cast<flagfftHandle>(1);
+      EXPECT_EQ(flagfftPlan3d(&plan, 32, 16, 8, type), FLAGFFT_NOT_SUPPORTED);
+      EXPECT_EQ(plan, nullptr);
+      continue;
+    }
     ASSERT_EQ(flagfftPlan3d(&plan, 32, 16, 8, type), FLAGFFT_SUCCESS);
     ASSERT_NE(plan, nullptr);
     const char* desc = flagfftGetPlanDescription(plan);

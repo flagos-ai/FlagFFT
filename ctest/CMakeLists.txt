@@ -81,7 +81,7 @@ endif()
 
 foreach(test_name ${TEST_TARGETS})
     add_executable(${test_name} ${test_name}.cpp main.cpp)
-    target_link_libraries(${test_name} PRIVATE flagfft flagfft_test_adaptor gtest)
+    target_link_libraries(${test_name} PRIVATE flagfft flagfft_test_adaptor gtest nlohmann_json::nlohmann_json)
     if(test_name STREQUAL "test_hcu_prepared_launch")
         target_link_libraries(${test_name} PRIVATE TritonJIT::triton_jit)
     endif()

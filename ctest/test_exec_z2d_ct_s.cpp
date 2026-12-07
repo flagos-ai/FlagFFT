@@ -19,6 +19,7 @@ using namespace flagfft_test;
 class Z2DCTSingle_Test : public ::testing::TestWithParam<Test1DParam> {
  protected:
   void SetUp() override {
+    if (!device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
     auto p = GetParam();
     N = p.N;
     batch = p.batch;
@@ -88,6 +89,7 @@ TEST_P(Z2DCTSingle_Test, InverseVsReference) {
 }
 
 TEST(SmokeZ2DAccuracy, ZeroInputIsExact) {
+  if (!device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
   constexpr int kN = 256;
   constexpr int kInputCount = kN / 2 + 1;
   flagfftHandle plan = nullptr;

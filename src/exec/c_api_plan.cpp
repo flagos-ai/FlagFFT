@@ -182,6 +182,14 @@ extern "C" flagfftResult flagfftPlanMany(flagfftHandle *plan,
       return type_result;
     }
 
+    if (rank == 1 && (desc.real_input || desc.real_output)) {
+      const int half = n[0] / 2 + 1;
+      if (idist < (desc.real_input ? n[0] : half) ||
+          odist < (desc.real_output ? n[0] : half)) {
+        return FLAGFFT_INVALID_VALUE;
+      }
+    }
+
     if (inembed != nullptr) {
       desc.inembed = flagfft::copy_dims(inembed, rank);
     } else if ((type == FLAGFFT_C2R || type == FLAGFFT_Z2D) && rank == 1) {

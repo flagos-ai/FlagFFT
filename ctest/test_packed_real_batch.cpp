@@ -36,6 +36,7 @@ struct PackedSetting {
 // Different data in every batch detects accidental batch-0 reuse. Compare
 // each layout with a dense platform transform, including Nyquist padding.
 TEST(PackedRealBatch, DensePaddedAndInPlaceMatchReference) {
+  if (!device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
   PackedSetting setting;
   const int n = g_test_params.nx > 0 ? g_test_params.nx : 65536;
   const int batch = g_test_params.batch > 0 ? g_test_params.batch : 4;
@@ -59,32 +60,22 @@ TEST(PackedRealBatch, DensePaddedAndInPlaceMatchReference) {
   std::vector<double> inverse_reference(n * batch);
   dense_inverse.copy_to_host(inverse_reference.data(), inverse_reference.size() * sizeof(double));
 
-  flagfftHandle unsupported = nullptr;
-  int shape_for_rejection = n;
-  EXPECT_EQ(flagfftPlanMany(&unsupported,
-                            1,
-                            &shape_for_rejection,
-                            nullptr,
-                            1,
-                            n + 6,
-                            nullptr,
-                            1,
-                            half + 3,
-                            FLAGFFT_D2Z,
-                            batch),
-            FLAGFFT_NOT_SUPPORTED);
-  EXPECT_EQ(unsupported, nullptr);
-
-  for (int layout = 0; layout < 3; ++layout) {
-    SCOPED_TRACE(layout);
-    const bool in_place = layout == 2;
-    const int real_distance = layout == 0 ? n : 2 * half;
-    const int complex_distance = half;
-    std::vector<double> real_host(real_distance * batch, -123.0);
-    std::vector<flagfftDoubleComplex> complex_host(complex_distance * batch);
+  constexpr double real_sentinel = -123.0;
+  constexpr flagfftDoubleComplex complex_sentinel {-123.0, -37.0};
+  struct Layout {
+    int real_distance;
+    int complex_distance;
+    bool in_place;
+  };
+  for (const auto [real_distance, complex_distance, in_place] :
+       {Layout{n, half, false}, Layout{2 * half, half, false},
+        Layout{n + 6, half + 3, false}, Layout{2 * half, half, true}}) {
+    SCOPED_TRACE(::testing::Message() << real_distance << " / " << complex_distance
+                                      << " in_place=" << in_place);
+    std::vector<double> real_host(real_distance * batch, real_sentinel);
+    std::vector<flagfftDoubleComplex> complex_host(complex_distance * batch, complex_sentinel);
     for (int b = 0; b < batch; ++b) {
       std::copy_n(input.data() + b * n, n, real_host.data() + b * real_distance);
-      std::copy_n(reference.data() + b * half, half, complex_host.data() + b * complex_distance);
     }
     flagfft::adaptor::Memory real(real_host.size() * sizeof(double));
     flagfft::adaptor::Memory spectrum(complex_host.size() * sizeof(complex_host[0]));
@@ -107,10 +98,15 @@ TEST(PackedRealBatch, DensePaddedAndInPlaceMatchReference) {
               FLAGFFT_SUCCESS);
     EXPECT_NE(std::string(flagfftGetPlanDescription(plan)).find("V2Router("), std::string::npos);
     real.copy_from_host(real_host.data(), real_host.size() * sizeof(double));
+    if (!in_place) spectrum.copy_from_host(complex_host.data(), complex_host.size() * sizeof(complex_host[0]));
     ASSERT_EQ(flagfftExecD2Z(plan, real_ptr, complex_ptr), FLAGFFT_SUCCESS);
     (in_place ? real : spectrum)
         .copy_to_host(complex_host.data(), complex_host.size() * sizeof(complex_host[0]));
     for (int b = 0; b < batch; ++b) {
+      for (int i = half; i < complex_distance; ++i) {
+        EXPECT_EQ(complex_host[b * complex_distance + i].x, complex_sentinel.x);
+        EXPECT_EQ(complex_host[b * complex_distance + i].y, complex_sentinel.y);
+      }
       expect_reference_accuracy(
           error_stats(complex_host.data() + b * complex_distance, reference.data() + b * half, half, 1),
           FLAGFFT_D2Z,
@@ -140,6 +136,11 @@ TEST(PackedRealBatch, DensePaddedAndInPlaceMatchReference) {
     ASSERT_EQ(flagfftExecZ2D(plan, complex_ptr, real_ptr), FLAGFFT_SUCCESS);
     real.copy_to_host(real_host.data(), real_host.size() * sizeof(double));
     for (int b = 0; b < batch; ++b) {
+      if (!in_place) {
+        for (int i = n; i < real_distance; ++i) {
+          EXPECT_EQ(real_host[b * real_distance + i], real_sentinel);
+        }
+      }
       expect_reference_accuracy(
           error_stats(real_host.data() + b * real_distance, inverse_reference.data() + b * n, n, 1),
           FLAGFFT_Z2D,
@@ -149,4 +150,22 @@ TEST(PackedRealBatch, DensePaddedAndInPlaceMatchReference) {
     }
     ASSERT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
   }
+}
+
+TEST(PackedRealBatch, RejectsShortDistancesAndUnsupportedRank) {
+  int n = 65536;
+  const int half = n / 2 + 1;
+  auto plan = reinterpret_cast<flagfftHandle>(1);
+  EXPECT_EQ(flagfftPlanMany(&plan, 1, &n, nullptr, 1, n - 1, nullptr, 1, half, FLAGFFT_D2Z, 4),
+            FLAGFFT_INVALID_VALUE);
+  EXPECT_EQ(plan, nullptr);
+  plan = reinterpret_cast<flagfftHandle>(1);
+  EXPECT_EQ(flagfftPlanMany(&plan, 1, &n, nullptr, 1, n, nullptr, 1, half - 1, FLAGFFT_D2Z, 4),
+            FLAGFFT_INVALID_VALUE);
+  EXPECT_EQ(plan, nullptr);
+  int rank4[] = {2, 2, 2, 4};
+  plan = reinterpret_cast<flagfftHandle>(1);
+  EXPECT_EQ(flagfftPlanMany(&plan, 4, rank4, nullptr, 1, 32, nullptr, 1, 24, FLAGFFT_D2Z, 1),
+            FLAGFFT_NOT_SUPPORTED);
+  EXPECT_EQ(plan, nullptr);
 }

@@ -12,7 +12,7 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "flagfft_test.h"
+#include "host_fft_reference.h"
 
 #include <algorithm>
 #include <cstring>
@@ -230,12 +230,9 @@ TEST_P(C2C3D, ForwardReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total, total * sizeof(flagfftComplex));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_C2C,
-                                            total,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_FORWARD,
+        FLAGFFT_C2C, total, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -268,12 +265,9 @@ TEST_P(C2C3D, InverseReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total, total * sizeof(flagfftComplex));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_C2C,
-                                            total,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_INVERSE,
+        FLAGFFT_C2C, total, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -286,6 +280,7 @@ INSTANTIATE_TEST_SUITE_P(All, C2C3D, ::testing::ValuesIn(Filter3DParams(All3DPar
 class Z2Z3D : public ::testing::TestWithParam<Test3DParam> {
  protected:
   void SetUp() override {
+    if (!flagfft_test::device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
     if (flagfft_test::should_skip_api("z2z")) GTEST_SKIP() << "filtered by --api";
     if (!HasUsableDevice()) return;
     n0 = GetParam().n0;
@@ -379,12 +374,9 @@ TEST_P(Z2Z3D, ForwardReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total, total * sizeof(flagfftDoubleComplex));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_Z2Z,
-                                            total,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_FORWARD,
+        FLAGFFT_Z2Z, total, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -417,12 +409,9 @@ TEST_P(Z2Z3D, InverseReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total, total * sizeof(flagfftDoubleComplex));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_Z2Z,
-                                            total,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_INVERSE,
+        FLAGFFT_Z2Z, total, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -499,12 +488,9 @@ TEST_P(R2C3D, ForwardReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total_out, total_out * sizeof(flagfftComplex));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total_out, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_R2C,
-                                            total_in,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_FORWARD,
+        FLAGFFT_R2C, total_in, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -517,6 +503,7 @@ INSTANTIATE_TEST_SUITE_P(All, R2C3D, ::testing::ValuesIn(Filter3DParams(All3DPar
 class D2Z3D : public ::testing::TestWithParam<Test3DParam> {
  protected:
   void SetUp() override {
+    if (!flagfft_test::device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
     if (flagfft_test::should_skip_api("d2z")) GTEST_SKIP() << "filtered by --api";
     if (!HasUsableDevice()) return;
     n0 = GetParam().n0;
@@ -581,12 +568,9 @@ TEST_P(D2Z3D, ForwardReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total_out, total_out * sizeof(flagfftDoubleComplex));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total_out, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_D2Z,
-                                            total_in,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_FORWARD,
+        FLAGFFT_D2Z, total_in, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -663,12 +647,9 @@ TEST_P(C2R3D, InverseReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total_out, total_out * sizeof(flagfftReal));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total_out, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_C2R,
-                                            total_out,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_INVERSE,
+        FLAGFFT_C2R, total_out, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -681,6 +662,7 @@ INSTANTIATE_TEST_SUITE_P(All, C2R3D, ::testing::ValuesIn(Filter3DParams(All3DPar
 class Z2D3D : public ::testing::TestWithParam<Test3DParam> {
  protected:
   void SetUp() override {
+    if (!flagfft_test::device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
     if (flagfft_test::should_skip_api("z2d")) GTEST_SKIP() << "filtered by --api";
     if (!HasUsableDevice()) return;
     n0 = GetParam().n0;
@@ -745,12 +727,9 @@ TEST_P(Z2D3D, InverseReference) {
       ref_out_mem.copy_to_host(h_ref.data() + b * total_out, total_out * sizeof(flagfftDoubleReal));
     }
 
-    flagfft_test::ErrorStats stats = flagfft_test::error_stats(h_out.data(), h_ref.data(), total_out, batch);
-    flagfft_test::expect_reference_accuracy(stats,
-                                            FLAGFFT_Z2D,
-                                            total_out,
-                                            batch,
-                                            flagfft_test::input_scale_name(scale));
+    flagfft_test::expect_transform_reference(
+        h_out, h_ref, input, {n0, n1, n2}, FLAGFFT_INVERSE,
+        FLAGFFT_Z2D, total_out, batch, flagfft_test::input_scale_name(scale));
   }
 }
 
@@ -836,6 +815,7 @@ INSTANTIATE_TEST_SUITE_P(All, R2CC2RRoundtrip3D, ::testing::ValuesIn(Filter3DPar
 class D2ZZ2DRoundtrip3D : public ::testing::TestWithParam<Test3DParam> {
  protected:
   void SetUp() override {
+    if (!flagfft_test::device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
     if (flagfft_test::should_skip_api("d2z")) GTEST_SKIP() << "filtered by --api";
     if (!HasUsableDevice()) return;
     n0 = GetParam().n0;
