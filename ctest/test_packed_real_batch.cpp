@@ -105,7 +105,7 @@ TEST(PackedRealBatch, DensePaddedAndInPlaceMatchReference) {
                               FLAGFFT_D2Z,
                               batch),
               FLAGFFT_SUCCESS);
-    EXPECT_NE(std::string(flagfftGetPlanDescription(plan)).find("CompiledRawPackedR2C"), std::string::npos);
+    EXPECT_NE(std::string(flagfftGetPlanDescription(plan)).find("V2Router("), std::string::npos);
     real.copy_from_host(real_host.data(), real_host.size() * sizeof(double));
     ASSERT_EQ(flagfftExecD2Z(plan, real_ptr, complex_ptr), FLAGFFT_SUCCESS);
     (in_place ? real : spectrum)
@@ -136,7 +136,7 @@ TEST(PackedRealBatch, DensePaddedAndInPlaceMatchReference) {
                               FLAGFFT_Z2D,
                               batch),
               FLAGFFT_SUCCESS);
-    EXPECT_NE(std::string(flagfftGetPlanDescription(plan)).find("CompiledRawPackedC2R"), std::string::npos);
+    EXPECT_NE(std::string(flagfftGetPlanDescription(plan)).find("V2Router("), std::string::npos);
     ASSERT_EQ(flagfftExecZ2D(plan, complex_ptr, real_ptr), FLAGFFT_SUCCESS);
     real.copy_to_host(real_host.data(), real_host.size() * sizeof(double));
     for (int b = 0; b < batch; ++b) {

@@ -14,4 +14,7 @@
 
 #pragma once
 
+#include "flagfft/base.hpp"
+#include "flagfft/codegen.hpp"
 #include "flagfft/exec.hpp"
+#include "flagfft/keys.hpp"

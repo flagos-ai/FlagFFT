@@ -1,8 +1,14 @@
-"""Execute generated pair boundaries on NumPy buffers, including masked padding."""
+"""Execute portable real boundary sources on NumPy buffers with padded batch distances."""
 from types import SimpleNamespace
 import numpy as np
 import pytest
-from flagfft_codegen.kernels_real import _build_real_pair_kernel_source
+from flagfft_codegen import (
+    _build_compact_to_hermitian_full_kernel_source,
+    _build_complex_to_real_kernel_source,
+    _build_r2c_half_pack_kernel_source,
+    _build_real_to_complex_kernel_source,
+)
+
 
 
 class Pointer:
@@ -13,7 +19,7 @@ class Pointer:
         return Pointer(self.data, self.offset + offset)
 
 
-def run_boundary(n, dtype, mode, source, output, input_distance, output_distance, batch):
+def run_boundary(n, dtype, builder, extent, source, output, distance, batch):
     ids = [0, 0]
 
     def load(pointer, mask, other):
@@ -30,16 +36,15 @@ def run_boundary(n, dtype, mode, source, output, input_distance, output_distance
         pointer.data[offset[mask]] = values[mask]
 
     tl = SimpleNamespace(program_id=lambda axis: ids[axis], arange=np.arange,
-                         where=np.where, minimum=np.minimum, load=load, store=store)
-    name, generated, _, _ = _build_real_pair_kernel_source(n, dtype, mode)
-    scope = {'triton': SimpleNamespace(jit=lambda fn: fn), 'tl': tl}
+                         where=np.where, minimum=np.minimum, maximum=np.maximum, load=load, store=store)
+    name, generated, _, rows = builder(n, dtype)
+    scope = {"triton": SimpleNamespace(jit=lambda fn: fn), "tl": tl}
     exec(generated, scope)
-    extent = n // 2 + 1 if mode == 'r2c_pair_unpack' else n
-    for pair in range((batch + 1) // 2):
-        for block in range((extent + 255) // 256):
-            ids[:] = [block, pair]
-            scope[name](Pointer(source), Pointer(output), input_distance, output_distance, batch)
-
+    cols = 256 // rows
+    for row in range((batch + rows - 1) // rows):
+        for block in range((extent + cols - 1) // cols):
+            ids[:] = [block, row]
+            scope[name](Pointer(source), Pointer(output), distance, batch)
 
 @pytest.mark.parametrize('n', [23, 76, 997])
 @pytest.mark.parametrize('batch', [3, 8])
@@ -51,24 +56,23 @@ def test_real_pair_generated_boundaries_match_numpy(n, batch, precision, inverse
     dtype = 'complex64' if precision == 32 else 'complex128'
     rng = np.random.default_rng(27)
     original = rng.standard_normal((batch, n)).astype(real_dtype)
-    half, pairs = n // 2 + 1, (batch + 1) // 2
+    half = n // 2 + 1
     values = np.fft.rfft(original).astype(complex_dtype) if inverse else original
     input_distance = values.shape[1] + 3
     output_distance = (n if inverse else half) + 5
     input_values = np.zeros((batch, input_distance), dtype=complex_dtype if inverse else real_dtype)
     input_values[:, :values.shape[1]] = values
-    packed = np.zeros(pairs * n * 2, dtype=real_dtype)
-    mode = 'c2r' if inverse else 'r2c'
-    run_boundary(n, dtype, mode + '_pair_pack', input_values.view(real_dtype).ravel(), packed,
-                 input_distance, output_distance, batch)
-    spectrum = packed.view(complex_dtype).reshape(pairs, n)
-    transformed = (np.fft.ifft(spectrum) * n if inverse else np.fft.fft(spectrum)).astype(complex_dtype)
-    output = np.full((batch, output_distance), 123456,
-                     dtype=real_dtype if inverse else complex_dtype)
-    run_boundary(n, dtype, mode + '_pair_unpack', transformed.view(real_dtype).ravel(),
-                 output.view(real_dtype).ravel(), input_distance, output_distance, batch)
+    dense = np.zeros((batch, n), dtype=complex_dtype)
+    prepare = _build_compact_to_hermitian_full_kernel_source if inverse else _build_real_to_complex_kernel_source
+    finish = _build_complex_to_real_kernel_source if inverse else _build_r2c_half_pack_kernel_source
+    run_boundary(n, dtype, prepare, n, input_values.view(real_dtype).ravel(), dense.view(real_dtype).ravel(),
+                 input_distance, batch)
+    transformed = (np.fft.ifft(dense) * n if inverse else np.fft.fft(dense)).astype(complex_dtype)
+    output = np.full((batch, output_distance), 123456, dtype=real_dtype if inverse else complex_dtype)
+    extent = n if inverse else half
+    run_boundary(n, dtype, finish, extent, transformed.view(real_dtype).ravel(),
+                 output.view(real_dtype).ravel(), output_distance, batch)
     expected = np.fft.irfft(values, n=n) * n if inverse else np.fft.rfft(values)
     tolerance = 3e-6 if precision == 32 else 3e-13
-    np.testing.assert_allclose(output[:, :expected.shape[1]], expected,
-                               rtol=tolerance, atol=tolerance * n)
-    assert np.all(output[:, expected.shape[1]:] == 123456)
+    np.testing.assert_allclose(output[:, :extent], expected, rtol=tolerance, atol=tolerance * n)
+    assert np.all(output[:, extent:] == 123456)

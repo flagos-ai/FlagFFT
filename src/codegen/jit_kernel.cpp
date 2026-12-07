@@ -17,7 +17,8 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
-#include "flagfft/core.hpp"
+#include "flagfft/base.hpp"
+#include "flagfft/codegen.hpp"
 
 #include "triton_jit/triton_jit_function.h"
 

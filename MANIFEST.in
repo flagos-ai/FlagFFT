@@ -1,0 +1,2 @@
+include deps/libtriton_jit/scripts/standalone_compile.py
+include deps/libtriton_jit/scripts/gen_ssig.py

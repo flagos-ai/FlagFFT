@@ -187,6 +187,9 @@ def _bundled_compile_script() -> str:
     installed = importlib.util.find_spec("standalone_compile")
     if installed is not None and installed.origin is not None:
         return installed.origin
+    wheel_script = Path(__file__).resolve().parents[1] / "_jit" / "standalone_compile.py"
+    if wheel_script.is_file():
+        return str(wheel_script)
     raise RuntimeError("the target requires the bundled standalone compiler")
 
 

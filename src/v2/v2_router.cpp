@@ -14,6 +14,8 @@
 
 #include "v2/v2_router.hpp"
 
+#include "flagfft/base.hpp"
+
 #include "v2/constant_table_cache.hpp"
 #include "v2/plane_layout.hpp"
 
@@ -51,6 +53,9 @@ namespace flagfft::v2 {
 namespace {
 
 using json = nlohmann::json;
+
+constexpr int64_t kDirectDftMaxN = 128;
+constexpr int64_t kBluesteinMaxBatchChunk = 32;
 
 bool is_pow2(int64_t n) {
   return n > 0 && (n & (n - 1)) == 0;
@@ -5179,7 +5184,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
 V2Mode current_v2_mode() {
   const char *raw = std::getenv("FLAGFFT_V2_MODE");
   if (raw == nullptr || std::strlen(raw) == 0) {
-    return V2Mode::Off;
+    return V2Mode::Slice4;
   }
   const std::string value(raw);
   if (value == "off" || value == "0") return V2Mode::Off;

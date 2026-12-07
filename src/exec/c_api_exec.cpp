@@ -14,8 +14,43 @@
 
 #include "c_api_internal.hpp"
 
+#include <limits>
 #include <sstream>
 
+
+namespace {
+
+flagfftResult execute(flagfft::FlagFFTPlan& plan, const void* input, void* output, bool inverse,
+                      std::size_t input_element_bytes, std::size_t output_element_bytes) {
+  const auto& desc = plan.desc;
+  const auto src = reinterpret_cast<flagfft::adaptor::DevicePtr>(input);
+  const auto dst = reinterpret_cast<flagfft::adaptor::DevicePtr>(output);
+  const auto span = [&](const std::vector<int64_t>& embed, int64_t distance, std::size_t element_bytes) {
+    // Distances and batch originate in the public int ABI. Promote before
+    // multiplying, and saturate spans outside the addressable range.
+    uint64_t elements = 1;
+    for (const auto extent : embed) elements *= static_cast<uint64_t>(extent);
+    elements += static_cast<uint64_t>(desc.batch - 1) * distance;
+    const auto max = std::numeric_limits<std::uintptr_t>::max();
+    return elements > max / element_bytes ? max : elements * element_bytes;
+  };
+  if (src != dst) {
+    const bool overlaps = src < dst ? dst - src < span(desc.inembed, desc.idist, input_element_bytes)
+                                   : src - dst < span(desc.onembed, desc.odist, output_element_bytes);
+    if (overlaps) return FLAGFFT_INVALID_VALUE;
+  } else if (desc.batch > 1 && static_cast<uint64_t>(desc.idist) * input_element_bytes !=
+                               static_cast<uint64_t>(desc.odist) * output_element_bytes) {
+    return FLAGFFT_INVALID_VALUE;
+  }
+
+  std::lock_guard<std::mutex> lock(plan.mutex);
+  const auto& request = inverse ? plan.executable.inverse_request : plan.executable.forward_request;
+  const auto& compiled = inverse ? plan.executable.inverse : plan.executable.forward;
+  const flagfft::RawExecutionContext context {request, plan.state.stream, desc.batch, desc.idist, desc.odist};
+  return compiled->execute(src, dst, context);
+}
+
+}  // namespace
 
 extern "C" flagfftResult flagfftExecC2C(flagfftHandle handle,
                                         flagfftComplex *idata,
@@ -35,20 +70,7 @@ extern "C" flagfftResult flagfftExecC2C(flagfftHandle handle,
     return FLAGFFT_INVALID_VALUE;
   }
 
-  std::lock_guard<std::mutex> lock(plan->mutex);
-  const bool inverse = direction == FLAGFFT_INVERSE;
-  const flagfft::FFTRequest &request =
-      inverse ? plan->executable.inverse_request : plan->executable.forward_request;
-  const std::shared_ptr<flagfft::CompiledRawNode> &compiled =
-      inverse ? plan->executable.inverse : plan->executable.forward;
-  flagfft::RawExecutionContext context {request,
-                                        plan->state.stream,
-                                        plan->desc.batch,
-                                        plan->desc.idist,
-                                        plan->desc.odist};
-  return compiled->execute(reinterpret_cast<flagfft::adaptor::DevicePtr>(idata),
-                           reinterpret_cast<flagfft::adaptor::DevicePtr>(odata),
-                           context);
+  return execute(*plan, idata, odata, direction == FLAGFFT_INVERSE, sizeof(*idata), sizeof(*odata));
 }
 
 extern "C" flagfftResult flagfftExecZ2Z(flagfftHandle handle,
@@ -69,20 +91,7 @@ extern "C" flagfftResult flagfftExecZ2Z(flagfftHandle handle,
     return FLAGFFT_INVALID_VALUE;
   }
 
-  std::lock_guard<std::mutex> lock(plan->mutex);
-  const bool inverse = direction == FLAGFFT_INVERSE;
-  const flagfft::FFTRequest &request =
-      inverse ? plan->executable.inverse_request : plan->executable.forward_request;
-  const std::shared_ptr<flagfft::CompiledRawNode> &compiled =
-      inverse ? plan->executable.inverse : plan->executable.forward;
-  flagfft::RawExecutionContext context {request,
-                                        plan->state.stream,
-                                        plan->desc.batch,
-                                        plan->desc.idist,
-                                        plan->desc.odist};
-  return compiled->execute(reinterpret_cast<flagfft::adaptor::DevicePtr>(idata),
-                           reinterpret_cast<flagfft::adaptor::DevicePtr>(odata),
-                           context);
+  return execute(*plan, idata, odata, direction == FLAGFFT_INVERSE, sizeof(*idata), sizeof(*odata));
 }
 
 extern "C" flagfftResult flagfftExecR2C(flagfftHandle handle, flagfftReal *idata, flagfftComplex *odata) {
@@ -97,15 +106,7 @@ extern "C" flagfftResult flagfftExecR2C(flagfftHandle handle, flagfftReal *idata
     return FLAGFFT_INVALID_TYPE;
   }
 
-  std::lock_guard<std::mutex> lock(plan->mutex);
-  flagfft::RawExecutionContext context {plan->executable.forward_request,
-                                        plan->state.stream,
-                                        plan->desc.batch,
-                                        plan->desc.idist,
-                                        plan->desc.odist};
-  return plan->executable.forward->execute(reinterpret_cast<flagfft::adaptor::DevicePtr>(idata),
-                                           reinterpret_cast<flagfft::adaptor::DevicePtr>(odata),
-                                           context);
+  return execute(*plan, idata, odata, false, sizeof(*idata), sizeof(*odata));
 }
 
 extern "C" flagfftResult flagfftExecD2Z(flagfftHandle handle,
@@ -122,15 +123,7 @@ extern "C" flagfftResult flagfftExecD2Z(flagfftHandle handle,
     return FLAGFFT_INVALID_TYPE;
   }
 
-  std::lock_guard<std::mutex> lock(plan->mutex);
-  flagfft::RawExecutionContext context {plan->executable.forward_request,
-                                        plan->state.stream,
-                                        plan->desc.batch,
-                                        plan->desc.idist,
-                                        plan->desc.odist};
-  return plan->executable.forward->execute(reinterpret_cast<flagfft::adaptor::DevicePtr>(idata),
-                                           reinterpret_cast<flagfft::adaptor::DevicePtr>(odata),
-                                           context);
+  return execute(*plan, idata, odata, false, sizeof(*idata), sizeof(*odata));
 }
 
 extern "C" flagfftResult flagfftExecC2R(flagfftHandle handle, flagfftComplex *idata, flagfftReal *odata) {
@@ -145,15 +138,7 @@ extern "C" flagfftResult flagfftExecC2R(flagfftHandle handle, flagfftComplex *id
     return FLAGFFT_INVALID_TYPE;
   }
 
-  std::lock_guard<std::mutex> lock(plan->mutex);
-  flagfft::RawExecutionContext context {plan->executable.inverse_request,
-                                        plan->state.stream,
-                                        plan->desc.batch,
-                                        plan->desc.idist,
-                                        plan->desc.odist};
-  return plan->executable.inverse->execute(reinterpret_cast<flagfft::adaptor::DevicePtr>(idata),
-                                           reinterpret_cast<flagfft::adaptor::DevicePtr>(odata),
-                                           context);
+  return execute(*plan, idata, odata, true, sizeof(*idata), sizeof(*odata));
 }
 
 extern "C" flagfftResult flagfftExecZ2D(flagfftHandle handle,
@@ -170,15 +155,7 @@ extern "C" flagfftResult flagfftExecZ2D(flagfftHandle handle,
     return FLAGFFT_INVALID_TYPE;
   }
 
-  std::lock_guard<std::mutex> lock(plan->mutex);
-  flagfft::RawExecutionContext context {plan->executable.inverse_request,
-                                        plan->state.stream,
-                                        plan->desc.batch,
-                                        plan->desc.idist,
-                                        plan->desc.odist};
-  return plan->executable.inverse->execute(reinterpret_cast<flagfft::adaptor::DevicePtr>(idata),
-                                           reinterpret_cast<flagfft::adaptor::DevicePtr>(odata),
-                                           context);
+  return execute(*plan, idata, odata, true, sizeof(*idata), sizeof(*odata));
 }
 
 extern "C" flagfftResult flagfftSetStream(flagfftHandle handle, flagfftStream_t stream) {
@@ -228,15 +205,7 @@ extern "C" const char *flagfftGetPlanDescription(flagfftHandle handle) {
   oss << "] batch=" << plan->desc.batch << " type=" << static_cast<int>(plan->desc.type) << "\n";
 
 
-  oss << "\n-- Plan tree --\n";
-  if (!plan->executable.v2_description.empty()) {
-    oss << plan->executable.v2_description << "\n";
-  } else if (plan->executable.root) {
-    oss << plan->executable.root->describe() << "\n";
-  } else {
-    oss << "(no plan tree)\n";
-  }
-
+  oss << "\n-- Plan tree --\n" << plan->executable.v2_description << "\n";
   oss << "\n-- Forward execution --\n";
   if (plan->executable.forward) {
     oss << plan->executable.forward->describe() << "\n";

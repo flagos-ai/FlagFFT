@@ -19,14 +19,16 @@
 #include <stdexcept>
 #include <string>
 
-#include "exec/c_api_internal.hpp"
+#include "exec/plan_desc.hpp"
+#include "flagfft/codegen.hpp"
+#include "flagfft/exec.hpp"
 
 namespace flagfft::v2 {
 
 enum class V2Mode {
-  Off,       // Bypass V2 completely (pure dev baseline for A/B comparison)
-  Auto,      // Route qualified strangler slices (currently Slice 1) to V2; rest -> dev
-  Slice1,    // Explicit Slice 1 (1D C2C/Z2Z Leaf) -> V2; rest -> dev
+  Off,       // Retired execution path; rejected by the public API
+  Auto,      // Use the qualified Slice 1 route
+  Slice1,    // Explicit 1D C2C/Z2Z single-CTA leaf route
   Slice2,    // Slice 1 plus fused 1D FourStep and real boundary transforms
   Slice3,    // Slice 2 plus fused 1D Prime transforms
   Slice4,    // Slice 3 plus 2D complex and real transforms

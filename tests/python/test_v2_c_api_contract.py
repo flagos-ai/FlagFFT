@@ -88,36 +88,43 @@ def test_invalid_mode_is_setup_failed_at_each_entry(lib, monkeypatch):
     plan(lib.flagfftPlanMany, many_args((16, 16, 16)), SETUP_FAILED)
 
 
-@pytest.mark.parametrize("mode", [None, "", "0", "off"])
-def test_off_takes_precedence_over_require(lib, monkeypatch, mode):
+@pytest.mark.parametrize("require", [None, "1"])
+@pytest.mark.parametrize("mode", [None, "", "slice4", "0", "off"])
+def test_default_slice4_and_retired_off_modes(lib, monkeypatch, mode, require):
     if mode is None:
         monkeypatch.delenv("FLAGFFT_V2_MODE", raising=False)
     else:
         monkeypatch.setenv("FLAGFFT_V2_MODE", mode)
-    monkeypatch.setenv("FLAGFFT_V2_REQUIRE", "1")
+    if require is None:
+        monkeypatch.delenv("FLAGFFT_V2_REQUIRE", raising=False)
+    else:
+        monkeypatch.setenv("FLAGFFT_V2_REQUIRE", require)
     for function, args in [
         (lib.flagfftPlan1d, (16, C2C, 1)),
         (lib.flagfftPlan2d, (16, 16, C2C)),
         (lib.flagfftPlan3d, (16, 16, 16, C2C)),
         (lib.flagfftPlanMany, many_args((16, 16, 16))),
     ]:
-        handle = plan(function, args, 0)
-        try:
-            assert b"V2Router" not in lib.flagfftGetPlanDescription(handle)
-        finally:
-            assert lib.flagfftDestroy(handle) == 0
+        if mode in {"0", "off"}:
+            plan(function, args, NOT_SUPPORTED)
+        else:
+            handle = plan(function, args, 0)
+            try:
+                assert b"V2Router(mode=slice4)" in lib.flagfftGetPlanDescription(handle)
+            finally:
+                assert lib.flagfftDestroy(handle) == 0
 
 
 def test_strict_rejects_valid_unsupported_rank_and_layout(lib, monkeypatch):
     monkeypatch.setenv("FLAGFFT_V2_MODE", "slice4")
-    monkeypatch.setenv("FLAGFFT_V2_REQUIRE", "1")
+    monkeypatch.delenv("FLAGFFT_V2_REQUIRE", raising=False)
     plan(lib.flagfftPlanMany, many_args((2, 2, 2, 2)), NOT_SUPPORTED)
     args = many_args((16, 16))
     plan(lib.flagfftPlanMany, (*args[:3], 2, 512, *args[5:]), NOT_SUPPORTED)
     plan(lib.flagfftPlanMany, many_args((46341, 46341)), NOT_SUPPORTED)
 
 
-@pytest.mark.parametrize("mode", ["slice4", "off"])
+@pytest.mark.parametrize("mode", ["slice4", "fallback"])
 @pytest.mark.parametrize("api", APIS)
 def test_plan3d_matches_plan_many(lib, monkeypatch, mode, api):
     monkeypatch.setenv("FLAGFFT_V2_MODE", mode)
@@ -144,3 +151,19 @@ def test_plan3d_matches_plan_many(lib, monkeypatch, mode, api):
 def test_plan3d_rejects_product_larger_than_int64(lib):
     limit = (1 << (ct.sizeof(ct.c_int) * 8 - 1)) - 1
     plan(lib.flagfftPlan3d, (limit, limit, limit, C2C), NOT_SUPPORTED)
+
+
+@pytest.mark.parametrize("api", APIS)
+def test_partial_overlap_rejected_for_all_exec_apis(lib, monkeypatch, api):
+    monkeypatch.delenv("FLAGFFT_V2_MODE", raising=False)
+    handle = plan(lib.flagfftPlan1d, (16, APIS[api], 1), 0)
+    function = getattr(lib, "flagfftExec" + api.upper())
+    direction = (-1,) if api in {"c2c", "z2z"} else ()
+    buffer = (ct.c_double * 64)()
+    pointer = ct.cast(buffer, ct.c_void_p)
+    shifted = ct.c_void_p(pointer.value + ct.sizeof(ct.c_double))
+    try:
+        assert function(handle, pointer, shifted, *direction) == INVALID_VALUE
+        assert function(handle, shifted, pointer, *direction) == INVALID_VALUE
+    finally:
+        assert lib.flagfftDestroy(handle) == 0

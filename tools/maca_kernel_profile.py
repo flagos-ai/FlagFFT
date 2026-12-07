@@ -38,76 +38,31 @@ def parse_factors(raw: str) -> tuple[int, ...]:
 
 
 def build(args):
-    from flagfft_codegen.backend_profile import BackendProfile, set_profile
-    from flagfft_codegen.kernels_common import (
-        LeafPlan,
-        codelet_radices_for,
-        emitted_leaf_factors,
-        four_step_col_inner_pack_for,
-        four_step_row_inner_pack_for,
-        lane_block_for,
-    )
-    from flagfft_codegen.kernels_leaf import (
-        _build_four_step_col_kernel_source,
-        _build_four_step_row_kernel_source,
-    )
-    from flagfft_codegen.metadata import _metadata, _module_source
-    from flagfft_codegen.target import set_codegen_target
-
-    set_codegen_target("maca:80:64")
-    set_profile(BackendProfile.from_device(DEVICE, args.policy))
-    factors = parse_factors(args.factors)
-    length = args.n1 if args.kernel == "four_step_row" else args.n2
-    plan = LeafPlan(
-        length=length,
-        factors=factors,
-        remainder=1,
-        lanes=args.lanes,
-        num_warps=args.num_warps,
-        generic_radices=(),
-        smem_size=lane_block_for(length),
-        direction=args.direction,
-        dtype=args.dtype,
-    )
-    if args.kernel == "four_step_row":
-        name, source = _build_four_step_row_kernel_source(plan, args.n1, args.n2)
-        inner_count = args.n2
-    else:
-        name, source = _build_four_step_col_kernel_source(plan, args.n1, args.n2)
-        inner_count = args.n1
-    # Read the launch shape off the same metadata the real codegen uses, so the
-    # probe runs the kernel the planner would actually launch.  Launching with
-    # the requested --num-warps understates the MACA cooperative leaves, which
-    # derive their warp count from the lane block and the pack rather than from
-    # the planner hint.
-    meta = _metadata(
-        module_path=Path("<maca_prof>"),
-        kernel_name=name,
-        arg_names=("in_ptr",),
-        plan=plan,
-        kernel_type=args.kernel,
-        n1=args.n1,
-        n2=args.n2,
-        dtype=args.dtype,
-    )
-    inner_pack = meta["inner_pack"]
-    num_warps = meta["num_warps"]
-    radices = codelet_radices_for(factors) | codelet_radices_for(
-        emitted_leaf_factors(plan)
-    )
-    module = _module_source(source, tuple(sorted(radices)))
-    filename = f"<maca_prof_{name}>"
     import linecache
 
-    linecache.cache[filename] = (len(module), None, module.splitlines(True), filename)
+    from flagfft_codegen.v2.capabilities import capabilities_from_device
+    from flagfft_codegen.v2.config import TransformSpec, select_config
+    from flagfft_codegen.v2.generator import generate_kernel
+
+    row = args.kernel == "four_step_row"
+    length, inner_count = (args.n1, args.n2) if row else (args.n2, args.n1)
+    if math.prod(parse_factors(args.factors)) != length:
+        raise ValueError("--factors must multiply to the profiled axis length")
+    caps = capabilities_from_device(DEVICE)
+    spec = TransformSpec(
+        kind="leaf_c2c", length=length, dtype=args.dtype, direction=args.direction,
+        n1=args.n1, n2=args.n2, io_layout="fourstep_row" if row else "fourstep_col",
+        batch_hint=inner_count * args.batch, single_outer_batch=args.batch == 1,
+    )
+    config = select_config(caps, spec, mode="slice4")
+    generated = generate_kernel(spec, config, caps)
+    filename = f"<maca_prof_{generated.kernel_name}>"
+    source = generated.source
+    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
     scope = {"__name__": "maca_kernel_profile"}
-    exec(compile(module, filename, "exec"), scope)
-    # The twiddle/table argument count varies by kernel family, so read it off
-    # the generated signature instead of assuming a fixed list.
-    signature = source.split(f"def {name}(", 1)[1].split(")", 1)[0]
-    params = [p.strip() for p in signature.replace("\n", " ").split(",") if p.strip()]
-    grid = (math.ceil(inner_count / inner_pack), args.batch)
-    return scope[name], grid, inner_pack, num_warps, params
+    exec(compile(source, filename, "exec"), scope)
+    grid = (math.ceil(inner_count / config.inner_pack), args.batch)
+    return scope[generated.kernel_name], grid, config.inner_pack, generated.num_warps, generated.arg_names
 
 
 def main():
@@ -116,12 +71,12 @@ def main():
     parser.add_argument("--n1", type=int, required=True)
     parser.add_argument("--n2", type=int, required=True)
     parser.add_argument("--factors", required=True)
-    parser.add_argument("--lanes", type=int, default=1)
-    parser.add_argument("--num-warps", type=int, default=2)
+    parser.add_argument("--lanes", type=int, help="accepted for compatibility; V2 derives lane usage")
+    parser.add_argument("--num-warps", type=int, help="accepted for compatibility; V2 derives warp count")
     parser.add_argument("--dtype", default="complex64")
     parser.add_argument("--direction", default="forward")
     parser.add_argument("--batch", type=int, default=1)
-    parser.add_argument("--policy", default="legacy")
+    parser.add_argument("--policy", help="accepted for compatibility; uses Slice4")
     parser.add_argument("--warmup", type=int, default=5)
     parser.add_argument("--iters", type=int, default=30)
     parser.add_argument("--json", action="store_true")
@@ -145,13 +100,17 @@ def main():
     x = torch.zeros(total * 2, dtype=real_dtype, device=dev)
     y = torch.zeros(total * 2, dtype=real_dtype, device=dev)
     tensors = [torch.zeros(table_elems, dtype=real_dtype, device=dev) for _ in params]
-    scalars = [args.batch for _ in params]
+    scalars = {
+        "nbatch": args.batch,
+        "in_dist": n,
+        "out_dist": n,
+    }
 
     argv = [
         x if name.endswith("in_ptr") else
         y if name.endswith("out_ptr") else
         tensors[i] if name.endswith("_ptr") else
-        scalars[i]
+        scalars[name]
         for i, name in enumerate(params)
     ]
     compiled = kernel.warmup(*argv, grid=grid, num_warps=num_warps)

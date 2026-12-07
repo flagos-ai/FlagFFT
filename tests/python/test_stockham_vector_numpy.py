@@ -1,7 +1,7 @@
 """Execute the emitted vector stage using NumPy primitives against FFT.
 
 This checks signs, mirrored outputs, batch boundaries and masked tails without
-requiring an NPU. CANN lowering is covered by ascend_stockham_probe.py.
+requiring a device.
 """
 
 from pathlib import Path
@@ -13,45 +13,12 @@ import pytest
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "python"))
 
 
-class Tensor(np.ndarray):
-    def to(self, dtype):
-        return self.astype(dtype).view(Tensor)
+from dataclasses import replace
 
-
-class Pointer:
-    def __init__(self, values, offset=0):
-        self.values, self.offset = values, offset
-
-    def __add__(self, offset):
-        return Pointer(self.values, self.offset + offset)
-
-
-class NumpyLanguage:
-    float32 = np.float32
-    int64 = np.int64
-    static_range = staticmethod(range)
-    pid = 0
-
-    def program_id(self, axis):
-        assert axis == 0
-        return np.asarray(self.pid).view(Tensor)
-
-    @staticmethod
-    def arange(start, end):
-        return np.arange(start, end).view(Tensor)
-
-    @staticmethod
-    def full(shape, value, dtype):
-        return np.full(shape, value, dtype).view(Tensor)
-
-    @staticmethod
-    def load(pointer, mask=True, other=0):
-        safe = np.where(mask, pointer.offset, 0)
-        return np.where(mask, pointer.values[safe], other).view(Tensor)
-
-    @staticmethod
-    def store(pointer, values, mask):
-        pointer.values[np.asarray(pointer.offset)[mask]] = np.asarray(values)[mask]
+from flagfft_codegen.v2.capabilities import HardwareCapabilities
+from flagfft_codegen.v2.config import TransformSpec, fallback_config
+from flagfft_codegen.v2.generator import generate_kernel
+from test_v2_unified_generator import _run_simulated_kernel, _SimPointer
 
 
 @pytest.mark.parametrize("radix", [13, 17, 19])
@@ -59,24 +26,23 @@ class NumpyLanguage:
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("block,batch", [(16, 1), (128, 3)])
 def test_emitted_vector_stage_matches_numpy(radix, span, direction, block, batch):
-    from flagfft_codegen.kernels_stockham import build_stockham_stage
-
-    n = radix * 35  # Deliberately leave a masked tail for both tile sizes.
-    name, source = build_stockham_stage(n, radix, direction, "complex64", span, block)
-    language = NumpyLanguage()
-    namespace = {"tl": language,
-        "_cmul": lambda xr, xi, wr, wi: (xr * wr - xi * wi, xr * wi + xi * wr)}
-    exec(source.replace("@triton.jit\n", ""), namespace)
+    n = radix * 35  # Leave a masked tail for both tile sizes.
+    caps = HardwareCapabilities(warp_size=1)
+    spec = TransformSpec(kind="stockham_stage", length=n, stage_radix=radix,
+                         stage_span=span, direction=direction)
+    cfg = replace(fallback_config(caps, spec), block_size=block)
+    artifact = generate_kernel(spec, cfg, caps)
     rng = np.random.default_rng(20260921)
     host = (rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))).astype(np.complex64)
     sign = 1 if direction == "inverse" else -1
     table = np.exp(sign * 2j * np.pi * np.arange(n) / n).astype(np.complex64)
-    output = np.full(batch * n, np.nan + 1j * np.nan, dtype=np.complex64)
-    for pid in range((batch * (n // radix) + block - 1) // block):
-        language.pid = pid
-        namespace[name](Pointer(host.reshape(-1).view(np.float32)),
-            Pointer(output.view(np.float32)), Pointer(table.view(np.float32)),
-            span, np.asarray(batch).view(Tensor))
+    output = [float("nan")] * (batch * n * 2)
+    _run_simulated_kernel(
+        artifact.source, artifact.kernel_name, ((batch * (n // radix) + block - 1) // block, 1, 1),
+        _SimPointer(host.reshape(-1).view(np.float32).tolist(), "f32"), _SimPointer(output, "f32"),
+        batch, n, n,
+    )
+    output = np.asarray(output, dtype=np.float32).view(np.complex64)
 
     k = np.arange(n // radix)
     j = k % span

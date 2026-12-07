@@ -81,7 +81,6 @@ and should be configured with `-DBACKEND=MUSA`, `-DBACKEND=PPU`,
 | C++ compiler | C++20 support | GCC 11+, Clang 14+ |
 | Python | 3.10 | JIT codegen + test runner; the provided CUDA Docker/CI environments use 3.12 |
 | flagtree | 0.5.0 | triton TLE support |
-| SQLite3 | — | Tuning database |
 | Backend SDK | — | CUDA Toolkit, MUSA SDK, PPU SDK, CoreX CUDA-compatible SDK for IX, MACA SDK, CANN/Ascend runtime for NPU, or DTK 26.04/HIP + hipFFT for HCU |
 | libtriton_jit | submodule | Triton JIT compiler (`deps/libtriton_jit`) |
 | PyYAML | — | Test runner (`pip install pyyaml`) |
@@ -240,11 +239,22 @@ revisions, the passing canonical suite and the remaining expanded-suite gaps.
 | Variable | Description |
 |---|---|
 | `FLAGFFT_PYTHON` | Path to the Python interpreter used by JIT codegen (default: `python3` from PATH); keep its Python minor version aligned with the CMake build interpreter |
-| `FLAGFFT_TUNE_DB` | Path to the SQLite tuning database (default: `.flagfft/tuned_plans.sqlite` beside the executable) |
-| `FLAGFFT_TUNE_DISABLE` | Set to `1` to disable tuned plan lookup and always use auto-selected plans |
-| `FLAGFFT_EXECUTION_POLICY` | Hardware execution policy: `balanced` (IX default), `native` (HCU default; device warp with queried resource caps), `legacy` (other backends' default/comparison), or `packed` (experimental wider leaf packing) |
+| `FLAGFFT_V2_MODE` | Unset, empty, and `slice4` use Slice4. Diagnostic modes are `auto`, `slice1`, `slice2`, `slice3`, and `fallback`. |
+| `FLAGFFT_V2_AUTOTUNE` | `off` selects analytically, `online` measures and persists supported candidates, and `cache` reuses measurements when present. |
+| `FLAGFFT_V2_CACHE_DIR` | V2 artifact and tuning cache root. Uses `.flagfft` beside the executable when writable, otherwise the user cache directory. |
 | `FLAGFFT_HCU_PREPARED_LAUNCH` | HCU reuses prepared native kernel handles for explicit streams by default; set `0` to use generic dispatch. Default streams and installed launch hooks use the generic path. |
-| `FLAGFFT_HCU_OPTIMIZED_DEFAULTS` | BW1000/gfx936 FP32/FP64 runtime defaults: `1` (default) or `0` (rollback). Explicit per-setting overrides always take precedence; clear a manually sourced profile before comparing with legacy settings. |
+
+
+R5.3 returns `FLAGFFT_NOT_SUPPORTED` (14) with a null output handle when a
+descriptor has no V2 plan, including when `FLAGFFT_V2_REQUIRE` is unset.
+Explicit `FLAGFFT_V2_MODE=off` and `0` return the same status and null handle.
+An invalid mode name returns `FLAGFFT_SETUP_FAILED` (7). Partial input/output
+overlap returns `FLAGFFT_INVALID_VALUE` (4). Supported exact in-place layouts
+use the same handle and stream APIs as out-of-place layouts.
+`flagfftPlanMany` returns `FLAGFFT_ALLOC_FAILED` (2) with a null handle after
+allocation failure.
+
+The hardware-specific experiments below describe releases prior to R5.3.
 
 ### Hardware profiles and IX experiments
 
@@ -534,31 +544,29 @@ flagfft-cli bench --api r2c --shape 1024,2048,4096,8192 --json
 flagfft-cli bench --api c2c --shape 997 --print-path --json
 ```
 
-#### `tune` — Decomposition auto-tuning
+#### `verify`
+
+`flagfft-cli verify` takes the same case options as `bench` and compares a
+single execution with the platform's reference FFT. Its JSON report includes
+relative L2 error for each case. An unavailable reference returns exit 77,
+and a failed comparison returns exit 1.
+
+#### `tune`
 
 ```bash
-flagfft-cli tune --api c2c --shape 1048576 --batch 256 --db .flagfft/tuned_plans.sqlite
+flagfft-cli tune --api c2c --shape 1048576 --batch 256
 ```
 
-`tune` builds the rank-1 decomposition candidates for one length, screens
-`--max-candidates` of them, re-times the best `--finalists`, validates each
-candidate's output against the reference, and persists one validated winner
-per request (device architecture, length, batch bucket, dtype and direction)
-into the SQLite tuning database. `--api` accepts `c2c` or `z2z` today, and
-`--no-save` runs the same search without writing to the database.
+`tune` uses V2 online selection and then recreates the plan in cache mode.
+It verifies both directions against the reference FFT and reports timings
+for the selected plans. `--max-candidates` controls the V2 search limit.
+The screen and final warmup/iteration options control the online and cache
+report measurements. `--finalists` remains accepted for existing invocations.
 
-| Option | Default | Description |
-|---|---|---|
-| `--shape` | `1048576` | Single 1D FFT length |
-| `--batch` | `1` | Batch size |
-| `--api` | `c2c` | Complex precision: `c2c` or `z2z` |
-| `--max-candidates` | `5` | Candidate plans to screen |
-| `--finalists` | `2` | Candidates that get the long benchmark |
-| `--screen-warmup` / `--screen-iters` | `10` / `50` | Screening timings |
-| `--final-warmup` / `--final-iters` | `50` / `1000` | Finalist timings |
-| `--db` | `.flagfft/tuned_plans.sqlite` beside the executable | Tuning database |
-| `--no-save` | — | Do not persist trials or the winning plan |
-| `--json` | — | Output results as JSON |
+`--db PATH` selects `PATH.v2` as the cache root. The original SQLite file can
+stay in place. Use `FLAGFFT_V2_CACHE_DIR=PATH.v2` with
+`FLAGFFT_V2_AUTOTUNE=cache` to reuse results in other commands.
+`--no-save` uses a temporary cache and removes it when the command exits.
 
 ### Exit Codes
 
@@ -760,7 +768,7 @@ error and 130 is interruption. Platform correctness is reported independently.
 
 Use a vendor runtime with PyTorch, FlagTree/Triton, and the SDK and reference
 FFT library for the device under test. The build needs CMake, Ninja, a C++
-toolchain and the SQLite development files. Install FlagFFT and
+toolchain. Install FlagFFT and
 [OpTest](https://github.com/flagos-ai/optest) with FlagFFT support in the same
 Python environment. From the FlagFFT checkout, run:
 

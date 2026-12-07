@@ -12,7 +12,6 @@
 // See the License for the specific language governing permissions and
 // limitations under the License.
 
-#include "flagfft/core.hpp"
 #include "flagfft_test.h"
 
 #include <complex>
@@ -35,22 +34,15 @@ void check_prime_algorithms() {
   flagfft::adaptor::Memory in(input.size() * sizeof(Complex));
   flagfft::adaptor::Memory out(output.size() * sizeof(Complex));
   flagfft::adaptor::Stream stream;
-  flagfft::TritonCompiler compiler;
+  struct Plan {
+    flagfftHandle handle = nullptr;
+    ~Plan() { if (handle) flagfftDestroy(handle); }
+  } plan;
+  ASSERT_EQ(flagfftPlan1d(&plan.handle, n, is_double ? FLAGFFT_Z2Z : FLAGFFT_C2C, batch),
+            FLAGFFT_SUCCESS);
+  ASSERT_EQ(flagfftSetStream(plan.handle, stream.get()), FLAGFFT_SUCCESS);
   for (int direction : {FLAGFFT_FORWARD, FLAGFFT_INVERSE}) {
-    flagfft::FFTRequest request;
-    request.fft_length = request.requested_n = n;
-    request.input_dtype = request.output_dtype = is_double ? "complex128" : "complex64";
-    request.device_type = flagfft::adaptor::backend_name();
-    int device = 0;
-    ASSERT_EQ(flagfft::adaptor::ensure_device(device, request.device_arch), FLAGFFT_SUCCESS);
-    request.device_index = device;
-    request.direction = direction == FLAGFFT_FORWARD ? "forward" : "inverse";
-    request.batch = batch;
-    flagfft::PlanBuilder builder;
-    auto candidates = builder.build_decomposition_tune_candidates(n, request, 3);
-    ASSERT_EQ(candidates.size(), 2U);
-
-    // A direct CPU DFT checks forced algorithms independently of mcFFT.
+    // A direct CPU DFT checks V2 results independently of mcFFT.
     std::vector<std::complex<double>> expected(n * batch);
     for (int b = 0; b < batch; ++b) {
       for (int k = 0; k < n; ++k) {
@@ -61,48 +53,49 @@ void check_prime_algorithms() {
         }
       }
     }
-    for (const auto &candidate : candidates) {
-      SCOPED_TRACE(candidate.node->describe());
-      auto compiled = compiler.compile_raw_node(candidate.node, request, batch);
-      if (candidate.node->kind == flagfft::PlanNodeKind::Bluestein) {
-        ASSERT_NE(std::dynamic_pointer_cast<flagfft::CompiledRawBluesteinNode>(compiled), nullptr);
+    auto execute = [&](flagfft::adaptor::Memory& destination) {
+      if constexpr (is_double) {
+        return flagfftExecZ2Z(plan.handle, static_cast<Complex*>(in.data()),
+                              static_cast<Complex*>(destination.data()), direction);
       } else {
-        ASSERT_EQ(candidate.node->kind, flagfft::PlanNodeKind::Rader);
+        return flagfftExecC2C(plan.handle, static_cast<Complex*>(in.data()),
+                              static_cast<Complex*>(destination.data()), direction);
       }
-      const flagfft::RawExecutionContext context {request, stream.get(), batch};
-      auto verify = [&](flagfft::adaptor::Memory &result) {
-        stream.sync();
-        result.copy_to_host(output.data(), output.size() * sizeof(Complex));
-        double error = 0.0, norm = 0.0;
-        for (int i = 0; i < n * batch; ++i) {
-          error += std::norm(std::complex<double>(output[i].x, output[i].y) - expected[i]);
-          norm += std::norm(expected[i]);
-        }
-        EXPECT_LT(std::sqrt(error / norm), is_double ? 2e-12 : 2e-6);
-      };
-      in.copy_from_host(input.data(), input.size() * sizeof(Complex));
-      // Warm execution also completes the convolution precomputation before capture.
-      ASSERT_EQ(compiled->execute(in.get(), out.get(), context), FLAGFFT_SUCCESS);
-      verify(out);
+    };
+    auto verify = [&](flagfft::adaptor::Memory &result) {
+      stream.sync();
+      result.copy_to_host(output.data(), output.size() * sizeof(Complex));
+      double error = 0.0, norm = 0.0;
+      for (int i = 0; i < n * batch; ++i) {
+        error += std::norm(std::complex<double>(output[i].x, output[i].y) - expected[i]);
+        norm += std::norm(expected[i]);
+      }
+      EXPECT_LT(std::sqrt(error / norm), is_double ? 2e-12 : 2e-6);
+    };
+    in.copy_from_host(input.data(), input.size() * sizeof(Complex));
+    // Warm execution also completes the convolution precomputation before capture.
+    ASSERT_EQ(execute(out), FLAGFFT_SUCCESS);
+    verify(out);
+    if (flagfft::adaptor::supports_graph_replay()) {
       flagfft::adaptor::CudaGraph graph;
       graph.begin_capture(stream.get());
-      ASSERT_EQ(compiled->execute(in.get(), out.get(), context), FLAGFFT_SUCCESS);
+      ASSERT_EQ(execute(out), FLAGFFT_SUCCESS);
       graph.end_capture(stream.get());
       ASSERT_TRUE(graph.valid());
       for (int replay = 0; replay < 3; ++replay) {
         graph.launch(stream.get());
       }
       verify(out);
-      in.copy_from_host(input.data(), input.size() * sizeof(Complex));
-      ASSERT_EQ(compiled->execute(in.get(), in.get(), context), FLAGFFT_SUCCESS);
-      verify(in);
     }
+    in.copy_from_host(input.data(), input.size() * sizeof(Complex));
+    ASSERT_EQ(execute(in), FLAGFFT_SUCCESS);
+    verify(in);
   }
 }
 
 }  // namespace
 
-TEST(MacaRuntime, ForcedRaderAndBluesteinSupportStreamsGraphsAndInPlace) {
+TEST(MacaRuntime, V2PrimeSupportsStreamsGraphsAndInPlace) {
   ASSERT_EQ(flagfft::adaptor::device_count(), 1) << "Select one physical card before starting this test";
   check_prime_algorithms<flagfftComplex>();
   check_prime_algorithms<flagfftDoubleComplex>();

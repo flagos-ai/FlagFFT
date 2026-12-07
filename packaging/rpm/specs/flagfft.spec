@@ -20,7 +20,6 @@ BuildRequires:  python3-devel
 BuildRequires:  python3-pip
 BuildRequires:  python3-setuptools >= 68
 BuildRequires:  fmt-devel >= 8.1.1
-BuildRequires:  sqlite-devel
 BuildRequires:  nlohmann-json-devel >= 3.10.5
 
 Recommends:     python3-flagtree-nvidia
@@ -67,7 +66,7 @@ NVIDIA_PY_ROOT=$(python3 -c "import nvidia; print(next(iter(nvidia.__path__)))")
 %install
 DESTDIR=%{buildroot} %{__cmake} --install .
 # flagfft_codegen: pure-Python codegen package invoked by libflagfft at
-# plan creation time (python3 -m flagfft_codegen.jit_source).
+# plan creation time (python3 -m flagfft_codegen.v2.cli).
 # /usr/local is not on this python's default sys.path (same reason as the
 # %build export); put it first so the pip-installed setuptools (with
 # bdist_wheel) wins over the older distro one.
@@ -82,8 +81,11 @@ install -Dm0644 packaging/common/flagfft-triton-jit.pth \
 %check
 test -f %{buildroot}%{_libdir}/libflagfft.so
 test -f %{buildroot}%{_libdir}/libflagfft_triton_jit.so
-test -f %{buildroot}%{python3_sitelib}/flagfft_codegen/jit_source.py
+test -f %{buildroot}%{python3_sitelib}/flagfft_codegen/v2/cli.py
+test -f %{buildroot}%{python3_sitelib}/flagfft_codegen/codelet/radix3.py
+test -f %{buildroot}%{python3_sitelib}/flagfft_codegen/codelet/utils.py
 test -f %{buildroot}%{_datadir}/flagfft/triton_jit/scripts/standalone_compile.py
+test -f %{buildroot}%{_datadir}/flagfft/triton_jit/scripts/gen_ssig.py
 test -f %{buildroot}%{python3_sitelib}/flagfft-triton-jit.pth
 readelf -d %{buildroot}%{_libdir}/libflagfft.so | grep -q '\[libflagfft_triton_jit.so\]'
 ! readelf -d %{buildroot}%{_libdir}/libflagfft.so | grep -q '\[libtriton_jit.so\]'

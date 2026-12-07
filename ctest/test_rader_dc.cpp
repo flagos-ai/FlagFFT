@@ -32,7 +32,7 @@ TEST(RaderDC, InPlaceAndSeparateBuffersMatchReference) {
   ref_plan_1d(ref, n, FLAGFFT_Z2Z, batch);
   flagfftHandle plan = nullptr;
   ASSERT_EQ(flagfftPlan1d(&plan, n, FLAGFFT_Z2Z, batch), FLAGFFT_SUCCESS);
-  ASSERT_NE(std::string(flagfftGetPlanDescription(plan)).find("CompiledRawRader"), std::string::npos);
+  ASSERT_NE(std::string(flagfftGetPlanDescription(plan)).find("V2Router("), std::string::npos);
   for (int direction : {FLAGFFT_FORWARD, FLAGFFT_INVERSE}) {
     ref_in.copy_from_host(input.data(), count * sizeof(input[0]));
     ref_exec_z2z(ref,

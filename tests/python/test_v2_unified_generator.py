@@ -15,7 +15,7 @@
 """Comprehensive host verification suite for the FlagFFT V2 unified Triton generator.
 
 Includes:
-  1. Static architecture gates (zero vendor branches outside capabilities.py,
+  1. Static architecture gates (zero vendor branches across all V2 sources,
      strict Triton AST & dialect hygiene, power-of-two tl.arange enforcement).
   2. Pure-Python Triton-subset numerical simulator that executes the ACTUAL
      emitted @triton.jit kernel sources and verifies exact numerical agreement

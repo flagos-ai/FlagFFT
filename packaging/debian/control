@@ -10,7 +10,6 @@ Build-Depends: debhelper-compat (= 13),
                python3-pip,
                python3-setuptools (>= 68),
                libfmt-dev (>= 8.1.1),
-               libsqlite3-dev,
                nlohmann-json3-dev (>= 3.10.5)
 Standards-Version: 4.6.2
 Homepage: https://github.com/flagos-ai/FlagFFT
@@ -25,7 +24,7 @@ X-Build-Environment: This package is designed to be built in a CUDA container
  - Python 3.12 (deadsnakes) with PyTorch 2.10.0+cu128, Triton 3.6.0 and
    pybind11 3.0.3 via pip (pinned in
    packaging/debian/build-helpers/python-build-requirements.txt)
- - fmt (>= 8.1.1), SQLite3 via system packages; nlohmann-json 3.11.3 (the
+ - fmt (>= 8.1.1) via system packages; nlohmann-json 3.11.3 (the
    pinned libtriton_jit revision requires >= 3.11.3, Ubuntu 22.04 ships 3.10.5)
    installed from the Ubuntu 24.04 header-only package at image build time
  .

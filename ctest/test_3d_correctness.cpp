@@ -13,7 +13,6 @@
 // limitations under the License.
 
 #include "flagfft_test.h"
-#include "exec/c_api_internal.hpp"
 
 #include <algorithm>
 #include <cstring>
@@ -918,7 +917,7 @@ void CheckCudaExecutionGraphReplay(bool rank_one, bool rank_two = false) {
       if (existed) setenv(name, previous.c_str(), 1);
       else unsetenv(name);
     }
-  } setting(rank_one ? "FLAGFFT_CUDA_1D_GRAPH" : "FLAGFFT_CUDA_MULTID_GRAPH");
+  } setting("FLAGFFT_V2_FORCE_GRAPH");
   constexpr int n = 16;
   const int total = rank_two ? n * n : n * n * n;
   constexpr int batch = 2;
@@ -939,12 +938,10 @@ void CheckCudaExecutionGraphReplay(bool rank_one, bool rank_two = false) {
     ASSERT_NE(plan.handle, nullptr);
     flagfft::adaptor::Stream stream;
     ASSERT_EQ(flagfftSetStream(plan.handle, stream.get()), FLAGFFT_SUCCESS);
-    // The route is qualified for sm_80. Other CUDA architectures keep their
-    // existing dispatch and do not participate in this replay regression.
-    auto *implementation = static_cast<flagfft::FlagFFTPlan *>(plan.handle->impl);
-    auto graph = std::dynamic_pointer_cast<flagfft::CompiledRawGraphNode>(
-        implementation->executable.forward);
-    if (!graph) GTEST_SKIP() << "graph route not selected on this device";
+    const char* description = flagfftGetPlanDescription(plan.handle);
+    ASSERT_NE(description, nullptr);
+    if (std::string(description).find(rank_one ? "submission=graph" : "replay_available=1") ==
+        std::string::npos) GTEST_SKIP() << "graph route unavailable on this device";
     flagfft::adaptor::Memory inputs[2] = {
         flagfft::adaptor::Memory(bytes), flagfft::adaptor::Memory(bytes)};
     flagfft::adaptor::Memory outputs[2] = {
@@ -970,8 +967,6 @@ void CheckCudaExecutionGraphReplay(bool rank_one, bool rank_two = false) {
       else execute();
       ASSERT_EQ(status,FLAGFFT_SUCCESS);
       stream.sync();
-      EXPECT_NE(graph->graph, nullptr);
-      EXPECT_FALSE(graph->graph_failed);
       destination.copy_to_host(output.data(), bytes);
       for (int b = 0; b < batch; ++b) {
         for (int i = 0; i < total; ++i) {

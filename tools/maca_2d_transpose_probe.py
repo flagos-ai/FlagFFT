@@ -23,7 +23,7 @@ def main():
     parser.add_argument("--shapes", default="2048x2048,2048x1025,1025x2048")
     parser.add_argument("--tiles", default="32")
     parser.add_argument("--warps", default="4")
-    parser.add_argument("--variants", default="legacy,register,packed")
+    parser.add_argument("--variants", default="scalar,packed")
     parser.add_argument("--batch", type=int, default=1)
     parser.add_argument("--warmup", type=int, default=200)
     parser.add_argument("--iters", type=int, default=100)
@@ -31,11 +31,14 @@ def main():
 
     import torch
     import triton
-    from flagfft_codegen.kernels_layout import (
-        _build_packed_transpose_kernel_source,
-        _build_tiled_transpose_kernel_source,
-    )
-    from flagfft_codegen.metadata import _module_source
+    from dataclasses import replace
+
+    from flagfft_codegen.v2.capabilities import capabilities_from_device
+    from flagfft_codegen.v2.config import TransformSpec, select_config
+    from flagfft_codegen.v2.generator import generate_kernel
+    from maca_kernel_profile import DEVICE
+
+    caps = capabilities_from_device({**DEVICE, "supports_packed_u64_io": True})
 
     assert torch.cuda.device_count() == 1
     assert triton.runtime.driver.active.get_current_target().backend == "maca"
@@ -56,38 +59,25 @@ def main():
         expected = x.permute(0, 2, 1, 3).contiguous()
         for tile in map(int, args.tiles.split(",")):
             for variant in args.variants.split(","):
-                if variant == "packed":
-                    name, source, _ = _build_packed_transpose_kernel_source(
-                        n0, n1, tile
-                    )
-                else:
-                    assert variant in {"legacy", "register"}
-                    name, source, _ = _build_tiled_transpose_kernel_source(
-                        n0,
-                        n1,
-                        "complex64",
-                        tile,
-                        register_transpose=True if variant == "register" else None,
-                    )
-                module = _module_source(source)
-                filename = f"<transpose_{shape}_{tile}_{variant}>"
-                linecache.cache[filename] = (
-                    len(module),
-                    None,
-                    module.splitlines(True),
-                    filename,
-                )
-                scope = {"__name__": "maca_2d_transpose_probe"}
-                exec(compile(module, filename, "exec"), scope)
-                grid = (math.ceil(n1 / tile), math.ceil(n0 / tile), args.batch)
+                if variant not in {"scalar", "legacy", "register", "packed"}:
+                    parser.error(f"unknown transpose variant: {variant}")
+                spec = TransformSpec(kind="transpose2d", length=n0 * n1, n1=n0, n2=n1)
+                config = select_config(caps, spec, mode="slice4")
+                grid = (math.ceil(n0 / tile), math.ceil(n1 / tile), args.batch)
                 for warps in map(int, args.warps.split(",")):
+                    kernel_config = replace(config, tile_size=tile, num_warps=warps,
+                        io_mode="packed_u64" if variant == "packed" else "scalar")
+                    generated = generate_kernel(spec, kernel_config, caps)
+                    filename = f"<transpose_{shape}_{tile}_{variant}_{warps}>"
+                    source = generated.source
+                    linecache.cache[filename] = (len(source), None, source.splitlines(True), filename)
+                    scope = {"__name__": "maca_2d_transpose_probe"}
+                    exec(compile(source, filename, "exec"), scope)
 
                     def launch():
-                        return scope[name][grid](
-                            x.view(torch.float32),
-                            y.view(torch.float32),
-                            args.batch,
-                            num_warps=warps,
+                        return scope[generated.kernel_name][grid](
+                            x.view(torch.float32), y.view(torch.float32),
+                            args.batch, n0 * n1, n0 * n1, num_warps=warps,
                         )
 
                     kernel = launch()
