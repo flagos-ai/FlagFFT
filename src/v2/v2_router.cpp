@@ -90,19 +90,28 @@ constexpr int64_t kMaxPower2LeafLength = 4096;
 constexpr int64_t kMaxCt2dElements = 1024;
 constexpr int64_t kMaxThreadLocalMixedLength = 64;
 
-bool has_single_cta_leaf(int64_t length) {
-  if (is_pow2(length)) return length <= kMaxPower2LeafLength;
-  if (length > kMaxCt2dElements) return false;
-  if (length <= kMaxThreadLocalMixedLength && !factorize_v2(length).empty()) return true;
+std::pair<int64_t, int64_t> register_ct_split(int64_t length) {
+  std::tuple<int64_t, bool, int64_t> best{kMaxCt2dElements + 1, true, length};
+  std::pair<int64_t, int64_t> split{};
+  if (length > kMaxCt2dElements) return split;
   for (int64_t a = 2; a <= length / a; ++a) {
     if (length % a != 0) continue;
     const int64_t b = length / a;
-    if (ceil_power_of_two(a) * ceil_power_of_two(b) <= kMaxCt2dElements &&
-        !factorize_v2(a).empty() && !factorize_v2(b).empty()) {
-      return true;
+    const auto padded = ceil_power_of_two(a) * ceil_power_of_two(b);
+    if (padded > kMaxCt2dElements || factorize_v2(a).empty() || factorize_v2(b).empty()) continue;
+    const auto cost = std::tuple{padded, std::gcd(a, b) != 1, b - a};
+    if (cost < best) {
+      best = cost;
+      split = {a, b};
     }
   }
-  return false;
+  return split;
+}
+
+bool has_single_cta_leaf(int64_t length) {
+  if (is_pow2(length)) return length <= kMaxPower2LeafLength;
+  if (length <= kMaxThreadLocalMixedLength && !factorize_v2(length).empty()) return true;
+  return register_ct_split(length).first != 0;
 }
 
 struct AxisCost {
@@ -142,12 +151,13 @@ AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radi
 
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(
     int64_t n, bool fused = false, int64_t elem_bytes = 8, int64_t radix_limit = 32,
-    bool prefer_balanced_grid = false) {
+    bool prefer_balanced_grid = false, const json *caps = nullptr) {
   int64_t best_n1 = 0;
   int64_t best_n2 = 0;
   using SplitCost = std::tuple<int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, int64_t>;
   SplitCost best {n, n, n, n, true, n, 0, n};
-  for (int64_t d = 2; d <= n / d; ++d) {
+  const auto first = fused ? std::max(int64_t{2}, (n - 1) / kMaxPower2LeafLength + 1) : 2;
+  for (int64_t d = first; d <= n / d; ++d) {
     if (n % d != 0) continue;
     int64_t q = n / d;
     if (fused ? (!has_single_cta_leaf(d) || !has_single_cta_leaf(q))
@@ -157,6 +167,33 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
       const auto row = cooperative_axis_cost(d, d, radix_limit);
       const auto col = cooperative_axis_cost(q, q, radix_limit);
       if (std::max(row.stages, col.stages) >= kMaxPower2LeafLength) continue;
+      if (caps) {
+        const auto wave = caps->value("warp_size", int64_t{32});
+        const auto threads = std::min(caps->value("max_threads_per_block", int64_t{1024}), 16 * wave);
+        const auto registers = caps->value("register_file_bytes_per_thread", int64_t{128});
+        const auto smem = caps->value("max_dynamic_shared_memory", int64_t{49152});
+        const bool shared = caps->value("supports_tle_smem", false);
+        // A register CT axis expands the two local transforms and keeps
+        // padded input, output and phase tiles live through the exchange.
+        const auto fits = [&](int64_t length, const AxisCost &axis) {
+          const auto padded = ceil_power_of_two(length) * elem_bytes;
+          if (shared && padded <= smem && 3 * axis.lanes * axis.largest_radix * elem_bytes <= threads * registers) {
+            return true;
+          }
+          if (wave == 1) return is_pow2(length) && 12 * padded <= smem;
+          if (is_pow2(length)) return 2 * padded <= threads * registers;
+          const auto [a, b] = register_ct_split(length);
+          if (a == 0) return length <= kMaxThreadLocalMixedLength;
+          // The CT register emitter expands the long subaxis as scalar
+          // codelet calls. Its live values and generated IR grow with b.
+          if (b * elem_bytes > 4 * registers) return false;
+          const auto ct_tile = ceil_power_of_two(a) * ceil_power_of_two(b) * elem_bytes;
+          const bool expensive_codelet = axis.nested_prime_work > 0 || axis.largest_radix * elem_bytes > registers;
+          const auto tile_budget = threads * registers / (expensive_codelet ? 12 : 4);
+          return ct_tile <= tile_budget;
+        };
+        if (!fits(d, row) || !fits(q, col)) continue;
+      }
       // The final stores cover adjacent frequencies along n1. If the
       // output pitch breaks the alignment of a 32-byte sector, some stores
       // touch a second sector. Account for that alongside padded lane work.
@@ -164,10 +201,11 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
       const int64_t extra_stores = n * (sector_elements - std::gcd(d, sector_elements)) /
                                    sector_elements;
       const int64_t imbalance = n * (q - d) / d;
+      const auto padded_work = q * row.elements + d * col.elements + extra_stores / 4;
       cost = {std::max(row.stages, col.stages), std::max(row.lanes, col.lanes),
               row.stages + col.stages, radix_limit < 32 ? row.lanes : 0,
               2 * q > 3 * d, prefer_balanced_grid ? 0 : std::max(row.common_factor, col.common_factor),
-              q * row.elements + d * col.elements + imbalance + extra_stores / 4, q - d};
+              prefer_balanced_grid ? imbalance + padded_work / 16 : padded_work + imbalance, q - d};
     }
     if (cost < best) {
       best = cost;
@@ -499,7 +537,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    const std::string &device_arch,
                                    V2Mode mode, const TuneLaunch &prime_launch = {}) {
   const auto autotune = autotune_mode_v2();
-  const bool analytic = autotune == "off";
+  const bool analytic = autotune == "off" || spec_json.at("kind") == "stockham_stage";
   const std::string mode_str =
       mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3 ||
       mode == V2Mode::Slice4
@@ -547,7 +585,9 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   }
   auto result = load_v2_kernel(meta);
   prepare_unaligned_io(result, meta.at("config"), command);
-  if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4) warmup_v2_kernel(result, meta);
+  if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
+    warmup_v2_kernel(result, meta);
+  }
   if (!analytic) return result;
 
   std::lock_guard<std::mutex> lock(cache.mutex);
@@ -1139,6 +1179,11 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   const auto layout = spec.value("io_layout", std::string("contiguous"));
   const auto boundary = spec.value("real_boundary", std::string("none"));
   const auto prime_io = spec.value("prime_io", std::string("complex"));
+  const auto kind = spec.at("kind").get<std::string>();
+  const bool prime_prepare = kind == "bluestein_prepare_row";
+  const bool prime_pointwise = kind == "bluestein_pointwise_col";
+  const bool prime_finish = kind == "bluestein_finish_row";
+  const bool prime_axis = prime_prepare || prime_pointwise || prime_finish;
   const bool cyclic_transpose = spec.value("tiled_transpose", false);
   const bool fourstep = layout != "contiguous";
   const bool row = layout.ends_with("_row");
@@ -1162,6 +1207,15 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     real_output = prime_io == "real_inverse";
     if (real_input) out_length = length / 2 + 1;
     if (real_output) in_length = length / 2 + 1;
+    const auto conv = spec.value("conv_length", int64_t{0});
+    if (prime_pointwise || prime_finish) {
+      real_input = false;
+      in_length = conv;
+    }
+    if (prime_prepare || prime_pointwise) {
+      real_output = false;
+      out_length = conv;
+    }
   } else if (spec.value("tensor_real_forward", false)) {
     real_input = true;
     out_length = length / n2 * (n2 / 2 + 1);
@@ -1180,6 +1234,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   const auto out = endpoint("output_axis", out_length, real_output);
   const auto target = std::max<int64_t>(1, spec.value("batch_hint", int64_t{1}));
   auto batch = std::min(target, max_grid_blocks());
+  if (prime_axis) batch = std::min({batch, kV2MaxGridYZ, max_grid_blocks() / std::max(n1, n2)});
   if (cyclic_transpose) {
     batch = std::min({batch, kV2MaxGridYZ / transpose_slices_per_batch(spec),
                       max_grid_blocks() / cyclic_transpose_blocks(spec, 16)});
@@ -1210,24 +1265,31 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
 
   json evaluations = json::array();
   json winner = nullptr;
-  std::optional<V2CompiledKernel> best;
-  double best_ms = std::numeric_limits<double>::infinity();
+  std::optional<V2CompiledKernel> best, analytic_fallback;
+  double best_ratio = 1.0;
   std::string baseline_failure;
   std::optional<adaptor::Stream> bench_stream;
   std::optional<TuneMemory> buffers;
   DeviceAllocation *in_buf = nullptr, *out_buf = nullptr;
   std::vector<Scalar> poison, reference, actual;
+  const ConstantTable no_roots;
+  std::unique_ptr<TuneMemory> baseline_tables;
+  std::function<void()> baseline_launch;
   for (const auto &config : search.at("candidates")) {
     const auto idx = evaluations.size();
     json entry = {{"index", idx}, {"config", config}, {"batch", batch}};
     std::string_view status = "compile_error";
     try {
-      if (expired()) {
+      if (idx != 0 && expired()) {
         status = "budget_exceeded";
         throw std::runtime_error("wall-clock budget exhausted before candidate compilation");
       }
-      const auto meta = json::parse(run_capture_stdout(
-          command + " --overrides-json " + shell_quote(config.dump())));
+      auto candidate_command = command + " --overrides-json " + shell_quote(config.dump());
+      if (idx != 0 && !budget.is_null()) {
+        const auto remaining = std::max(0.001, (budget.get<double>() - elapsed()) / 1000.0);
+        candidate_command = "timeout --kill-after=1s " + std::to_string(remaining) + "s " + candidate_command;
+      }
+      const auto meta = json::parse(run_capture_stdout(candidate_command));
       auto compiled = load_v2_kernel(meta);
       const auto &kernel = *compiled.kernel;
       entry["resources"] = {{"threads", kernel.num_warps * kernel.warp_size},
@@ -1239,7 +1301,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
           if (resources.is_object() && resources.contains(name)) entry["resources"][name] = resources[name];
         }
       }
-      if (expired()) {
+      if (idx != 0 && expired()) {
         status = "budget_exceeded";
         throw std::runtime_error("wall-clock budget exhausted after candidate compilation");
       }
@@ -1247,7 +1309,9 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
       status = "launch_error";
       if (!bench_stream) {
         if (exceeds_memory(batch, limit)) {
-          throw std::runtime_error("one transform exceeds the autotune buffer limit");
+          prepare_unaligned_io(compiled, config, command);
+          warmup_v2_kernel(compiled, meta);
+          return compiled;
         }
         bench_stream.emplace();
         buffers.emplace(*bench_stream);
@@ -1262,29 +1326,28 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
         out_buf = &buffers->allocate(poison.size() * sizeof(Scalar));
         in_buf->copy_from_host(input.data(), input.size() * sizeof(Scalar));
       }
-      TuneMemory tables(*bench_stream);
-      ConstantTable no_roots;
-      const auto &roots = !prime_launch && compiled.requires_root_table ?
-          tables.keep(build_leaf_roots(compiled, boundary == "none" ? length : std::max(in_length, out_length),
-                                     direction, dtype, tables.ordered_stream())) : no_roots;
+      auto tables = std::make_unique<TuneMemory>(*bench_stream);
+      const auto *roots = !prime_launch && compiled.requires_root_table ?
+          &tables->keep(build_leaf_roots(compiled, boundary == "none" ? length : std::max(in_length, out_length),
+                                      direction, dtype, tables->ordered_stream())) : &no_roots;
       adaptor::DevicePtr twiddles = 0;
       if (compiled.requires_fourstep_twiddles) {
-        twiddles = tables.keep(build_fourstep_twiddles<Scalar>(
+        twiddles = tables->keep(build_fourstep_twiddles<Scalar>(
             n1, n2, compiled.fourstep_twiddle_group_size, compiled.fourstep_twiddle_stride,
-            compiled.fourstep_twiddle_crt_step, direction, tables.ordered_stream())).get();
+            compiled.fourstep_twiddle_crt_step, direction, tables->ordered_stream())).get();
       }
       const auto rotation = cyclic_transpose
           ? std::optional(CyclicTranspose{compiled, cyclic_transpose_blocks(spec, compiled.tile_size),
                                           in.distance, out.distance, transpose_slices_per_batch(spec)})
           : std::nullopt;
-      const auto launch = [&] {
+      const auto launch = [&, rotation, compiled, roots, twiddles] {
         const auto stream = bench_stream->get();
         if (rotation) {
           rotation->launch(stream, in_buf->get(), out_buf->get(), batch);
         } else if (prime_launch) {
           prime_launch(compiled, *bench_stream, in_buf->get(), out_buf->get(), batch, in.distance, out.distance);
         } else {
-          launch_leaf(compiled, roots, stream, in_buf->get(), out_buf->get(),
+          launch_leaf(compiled, *roots, stream, in_buf->get(), out_buf->get(),
                       fourstep ? axis_lines : batch, in.distance, out.distance, fourstep ? batch : 1,
                       twiddles, spec.value("completion_signal", false)
                                     ? std::optional<adaptor::DevicePtr>(0) : std::nullopt);
@@ -1319,51 +1382,54 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
       if (!std::isfinite(error) || error > tolerance) {
         throw std::runtime_error("relative L2 error exceeds the precision threshold");
       }
-      if (idx == 0) reference = actual;
+      if (idx == 0) {
+        reference = actual;
+        analytic_fallback = compiled;
+      }
 
       status = "launch_error";
       adaptor::EventTimer timer;
-      const auto sample_ms = [&](int repeats) {
-        if (expired()) {
+      const auto sample_ms = [&](const auto &submit) {
+        if (idx != 0 && expired()) {
           status = "budget_exceeded";
           throw std::runtime_error("wall-clock budget exhausted before timing");
         }
         timer.start(bench_stream->get());
-        for (int repeat = 0; repeat < repeats; ++repeat) launch();
+        submit();
         timer.stop(bench_stream->get());
-        bench_stream->sync();
-        const auto sample = timer.elapsed_ms() / repeats;
+        const auto sample = timer.elapsed_ms();
         if (!std::isfinite(sample) || sample <= 0) throw std::runtime_error("invalid event latency");
         return static_cast<double>(sample);
       };
-      launch();
-      const int repeats = cyclic_transpose ? 5 : 32;
-      const auto first = sample_ms(repeats);
-      double ms;
-      if (first < 0.1) {
-        std::array<double, 5> samples;
-        for (auto &sample : samples) sample = sample_ms(64);
-        std::sort(samples.begin(), samples.end());
-        ms = samples[2];
-        entry["timing_repeats"] = 64;
-      } else {
-        std::array<double, 3> samples{first, sample_ms(repeats), sample_ms(repeats)};
-        std::sort(samples.begin(), samples.end());
-        ms = samples[1];
-        entry["timing_repeats"] = repeats;
+      if (idx == 0) {
+        baseline_tables = std::move(tables);
+        baseline_launch = launch;
       }
-      if (expired()) {
-        status = "budget_exceeded";
-        throw std::runtime_error("wall-clock budget exhausted during timing");
+      std::array<double, 9> samples, baselines, ratios;
+      for (std::size_t i = 0; i < samples.size(); ++i) {
+        if (idx != 0 && i % 2 == 0) baselines[i] = sample_ms(baseline_launch);
+        samples[i] = sample_ms(launch);
+        if (idx != 0 && i % 2 != 0) baselines[i] = sample_ms(baseline_launch);
+        if (idx == 0) baselines[i] = samples[i];
+        ratios[i] = samples[i] / baselines[i];
       }
-      entry["ms"] = ms;
+      std::sort(samples.begin(), samples.end());
+      std::sort(baselines.begin(), baselines.end());
+      std::sort(ratios.begin(), ratios.end());
+      const auto mid = samples.size() / 2;
+      entry["ms"] = samples[mid];
+      entry["baseline_ms"] = baselines[mid];
+      entry["timing_repeats"] = 1;
+      entry["paired_ratio"] = ratios[mid];
       entry["status"] = "ok";
-      if (ms < best_ms) {
-        best_ms = ms;
+      // Require both a measurable typical gain and a stable paired improvement.
+      if (idx == 0 || (ratios[mid] < best_ratio && ratios[mid] < 0.97 && ratios[6] <= 1.0)) {
+        best_ratio = ratios[mid];
         winner = config;
         best.emplace(std::move(compiled));
       }
     } catch (const std::exception &e) {
+      if (idx != 0 && expired()) status = "budget_exceeded";
       entry["status"] = status;
       entry["message"] = e.what();
       if (idx == 0) baseline_failure = e.what();
@@ -1372,12 +1438,24 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     evaluations.push_back(std::move(entry));
     if (!baseline_failure.empty() || status == "budget_exceeded") break;
   }
+  baseline_tables.reset();
   buffers.reset();
+  if (best) {
+    try {
+      prepare_unaligned_io(*best, winner, command);
+    } catch (const std::runtime_error &) {
+      best.reset();
+      winner = nullptr;
+    }
+  }
   const auto result = json{{"identity", search.at("identity")}, {"config", winner},
                            {"evaluations", evaluations}};
   run_capture_stdout(command + " --save-autotune-json " + shell_quote(result.dump(-1, ' ', false, json::error_handler_t::replace)));
-  if (!best) throw PlanRejected("V2 autotune baseline failed: " + baseline_failure);
-  prepare_unaligned_io(*best, winner, command);
+  if (!best) {
+    if (!analytic_fallback) throw PlanRejected("V2 autotune baseline failed: " + baseline_failure);
+    prepare_unaligned_io(*analytic_fallback, search.at("candidates").front(), command);
+    return std::move(*analytic_fallback);
+  }
   best->config_summary += ",autotune=online";
   return std::move(*best);
 }
@@ -2123,22 +2201,24 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     }
     const bool direct = stage["kind"] == "prime_direct";
     const bool rader = stage["kind"] == "prime_rader";
-    TuneLaunch trial;
     std::optional<bool> ordered_direct;
-    if (direct || rader || stage["kind"] == "prime_leaf") {
-      trial = [&](const auto &compiled, auto &stream, auto input, auto output,
+    const bool prepare = stage["kind"] == "bluestein_prepare_row";
+    const bool pointwise = stage["kind"] == "bluestein_pointwise_col";
+    const bool finish = stage["kind"] == "bluestein_finish_row";
+    const TuneLaunch trial = [&](const auto &compiled, auto &stream, auto input, auto output,
                   auto count, auto in_dist, auto out_dist) {
-        auto &coeffs = get_tables(direct, rader, stage.value("conv_length", int64_t{0}), &stream);
-        const bool dense = direct && compiled.requires_root_table;
-        if (dense) {
-          if (!ordered_direct) ordered_direct = adaptor::supports_ordered_memory();
-          direct_coefficients(coeffs, *ordered_direct ? &stream : nullptr);
-        }
-        launch_prime_stage(compiled, coeffs, direct, 0, stream.get(), input, output,
-                           ceil_div(count, compiled.kernel->batch_per_block), 1, count, in_dist, out_dist,
-                           true);
-      };
-    }
+      auto &coeffs = get_tables(direct, rader, stage.value("conv_length", int64_t{0}), &stream);
+      const bool dense = direct && compiled.requires_root_table;
+      if (dense) {
+        if (!ordered_direct) ordered_direct = adaptor::supports_ordered_memory();
+        direct_coefficients(coeffs, *ordered_direct ? &stream : nullptr);
+      }
+      const bool axis = prepare || pointwise || finish;
+      const auto grid_x = pointwise ? n1 : ceil_div(axis ? n2 : count, compiled.kernel->batch_per_block);
+      launch_prime_stage(compiled, coeffs, direct, pointwise ? 1 : finish ? 2 : 0,
+                         stream.get(), input, output, grid_x, axis ? count : 1, count,
+                         in_dist, out_dist, true);
+    };
     return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3, trial);
   };
   std::vector<V2CompiledKernel> stages;
@@ -3194,6 +3274,9 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const std::string &device_arch, int64_t batch, FourStepIO io = FourStepIO::Complex,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr) {
   const auto [n1, n2, row_budget, col_budget] = split;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const bool preflight = !caps.value("supports_tle_smem", false) &&
+                         caps.value("warp_size", int64_t{32}) > 1;
   const bool single_outer_batch = !endpoints && batch == 1 && dtype == "complex128";
   const bool direct = io != FourStepIO::Complex && !packed;
   const bool inverse = io == FourStepIO::RealInverse;
@@ -3210,6 +3293,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                               {"packed_fourstep_axis", packed}, {"aligned_complex_edge", aligned},
                               {"fold_hermitian_rows", fold_hermitian_rows},
                               {"cooperative_register_budget", budget}};
+    if (preflight) spec["preflight_launch"] = true;
     if (endpoints) {
       if (length == n1 && std::string_view(layout).ends_with("_row")) {
         spec["input_axis"] = axis_spec(endpoints->input);
@@ -3264,11 +3348,13 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
 }
 
 FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
-  auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes);
+  if (factorize_v2(n).empty()) return {};
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes, 32, false, &caps);
   const auto budget = sparse_fourstep_register_budget(col, elem_bytes, batch);
   if (budget != 0) {
     const auto limit = std::clamp(4 * budget / elem_bytes, int64_t{2}, int64_t{32});
-    const auto [low_row, low_col] = choose_balanced_four_step_split(n, true, elem_bytes, limit);
+    const auto [low_row, low_col] = choose_balanced_four_step_split(n, true, elem_bytes, limit, false, &caps);
     if (low_row != 0) return {low_row, low_col, budget, budget};
   }
   return {row, col, 0, 0};
@@ -3298,10 +3384,10 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
   if (wave_width < 64) {
     // With few CTAs on both axes, reduce uneven final waves and favor
     // balanced padded work even when an axis needs a radix phase.
-    if (!binary && split.col < 5 * compute_units &&
-        std::min(row.largest_radix, col.largest_radix) * elem_bytes > 3 * register_bytes) {
+    if (!binary && split.col < 5 * compute_units && row.stages == col.stages &&
+        2 * std::min(row.largest_radix, col.largest_radix) * elem_bytes > register_bytes) {
       const auto [balanced_row, balanced_col] =
-          choose_balanced_four_step_split(n, true, elem_bytes, 32, true);
+          choose_balanced_four_step_split(n, true, elem_bytes, 32, true, &device);
       if (balanced_row != 0) return {balanced_row, balanced_col, 0, 0};
     }
     return split;
@@ -3327,6 +3413,23 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
   return split;
 }
 
+std::shared_ptr<CompiledRawNode> compile_packed_real(int64_t n, bool inverse,
+    const std::string &dtype, const std::string &device_arch, int64_t batch);
+
+std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length, bool inverse,
+    const std::string &dtype, const std::string &device_arch, int64_t batch_hint, V2Mode mode);
+
+bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps) {
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto warps = std::bit_floor(static_cast<uint64_t>(
+      std::clamp(caps.value("max_threads_per_block", int64_t{1024}) / wave, int64_t{1}, int64_t{16})));
+  const auto threads = static_cast<int64_t>(warps) * wave;
+  const auto registers = threads * caps.value("register_file_bytes_per_thread", int64_t{128});
+  return wave >= 16 && caps.value("supports_wave_gather", false) && is_pow2(length) &&
+      length > kMaxPower2LeafLength && length <= registers / (2 * elem_bytes) &&
+      batch >= ceil_div(caps.value("multiprocessor_count", int64_t{64}), 2);
+}
+
 std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     const FlagFFTPlanDesc &desc, bool inverse, const std::string &dtype) {
   if (!is_slice2_large_real_eligible(desc)) return {};
@@ -3343,20 +3446,35 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   const int64_t launch_latency_elements =
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
-  const bool launch_bound = desc.batch <= launch_latency_elements / n;
-  if (launch_bound) {
-    const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
-    if (split.row != 0) return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io);
-  }
-  if (n % 2 == 0 && real_dist % 2 == 0) {
-    const auto split = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
-    if (split.row != 0) {
-      return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io, true);
+  if (n % 2 == 0 && wide_cta_leaf(n / 2, elem_bytes, desc.batch, device)) {
+    try {
+      return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
+    } catch (const std::runtime_error &error) {
+      std::fprintf(stderr, "[flagfft-v2] wide real leaf unavailable: %s\n", error.what());
     }
   }
+  const bool launch_bound = desc.batch <= launch_latency_elements / n;
+  const auto compile = [&](FourStepSplit split, bool packed = false) -> std::shared_ptr<CompiledRawNode> {
+    if (split.row == 0) return {};
+    try {
+      return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io, packed);
+    } catch (const std::runtime_error &error) {
+      std::fprintf(stderr, "[flagfft-v2] fused real axis unavailable: %s\n", error.what());
+      return {};
+    }
+  };
   const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
-  if (split.row == 0) return {};
-  return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io);
+  if (launch_bound) {
+    if (auto node = compile(split)) return node;
+  }
+  if (n % 2 == 0 && real_dist % 2 == 0) {
+    if (auto node = compile(packed_fourstep_split(n / 2, elem_bytes, desc.batch), true)) return node;
+  }
+  if (!launch_bound) {
+    if (auto node = compile(split)) return node;
+  }
+  return factorize_v2(n).empty() ? nullptr :
+      compile_v2_1d_real(n, inverse, dtype, desc.device_arch, desc.batch, V2Mode::Slice2);
 }
 
 bool valid_1d_embed(const std::vector<int64_t> &embed, int64_t distance, int64_t extent) {
@@ -3404,12 +3522,40 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   auto compiled = compile_v2_kernel(
       {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
        {"factors", factorize_v2(length)}, {"batch_hint", batch},
-       {"real_boundary", boundary}},
+       {"real_boundary", boundary}, {"preflight_launch", length > kMaxPower2LeafLength}},
       device_arch, V2Mode::Slice2);
   ConstantTable roots;
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
   return std::make_shared<V2PackedRealLeaf>(n, batch, real_bytes_for(dtype), inverse,
                                             std::move(compiled), std::move(roots));
+}
+
+std::shared_ptr<CompiledRawNode> compile_stockham_1d(int64_t length, const std::string &direction,
+    const std::string &dtype, const std::string &device_arch, V2Mode mode) {
+  std::vector<V2StockhamNode::Stage> stages;
+  int64_t span = 1;
+  bool need_roots = false;
+  for (int64_t r : factorize_v2(length)) {
+    json spec = {
+        {"kind", "stockham_stage"},
+        {"length", length},
+        {"direction", direction},
+        {"dtype", dtype},
+        {"stage_radix", r},
+        {"stage_span", span},
+    };
+    auto compiled = compile_v2_kernel(spec, device_arch, mode);
+    need_roots = need_roots || compiled.requires_root_table;
+    stages.push_back({r, span, std::move(compiled)});
+    span *= r;
+  }
+  ConstantTable roots;
+  if (need_roots) {
+    std::optional<adaptor::Stream> init;
+    if (adaptor::supports_ordered_memory()) init.emplace();
+    roots = build_root_table(length, direction, dtype, 0, init ? &*init : nullptr);
+  }
+  return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(roots));
 }
 
 std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
@@ -3441,33 +3587,24 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
     return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots));
   }
 
-  // 2. Multi-stage Stockham for moderate factorized lengths (<= 4096)
-  if (!factors.empty() && length <= 4096) {
-    std::vector<V2StockhamNode::Stage> stages;
-    int64_t span = 1;
-    bool need_roots = false;
-    for (int64_t r : factors) {
-      json spec = {
-          {"kind", "stockham_stage"},
-          {"length", length},
-          {"direction", direction},
-          {"dtype", dtype},
-          {"stage_radix", r},
-          {"stage_span", span},
-          {"batch_hint", batch_hint},
-      };
-      auto compiled = compile_v2_kernel(spec, device_arch, mode);
-      need_roots = need_roots || compiled.requires_root_table;
-      stages.push_back({r, span, std::move(compiled)});
-      span *= r;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto split = fused_fourstep_split(length, complex_bytes_for(dtype), batch_hint);
+  if (mode != V2Mode::Fallback && wide_cta_leaf(length, complex_bytes_for(dtype), batch_hint, caps)) {
+    try {
+      auto compiled = compile_v2_kernel(
+          {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction},
+           {"dtype", dtype}, {"batch_hint", batch_hint}, {"preflight_launch", true}}, device_arch, mode);
+      auto roots = build_standalone_leaf_roots(compiled, length, direction, dtype);
+      return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots));
+    } catch (const std::runtime_error &error) {
+      std::fprintf(stderr, "[flagfft-v2] wide complex leaf unavailable: %s\n", error.what());
+      if (split.row != 0) return compile_fused_four_step(split, direction, dtype, device_arch, batch_hint);
     }
-    ConstantTable roots;
-    if (need_roots) {
-      std::optional<adaptor::Stream> init;
-      if (adaptor::supports_ordered_memory()) init.emplace();
-      roots = build_root_table(length, direction, dtype, 0, init ? &*init : nullptr);
-    }
-    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(roots));
+  }
+
+  // Global stages keep live state independent of the FFT extent.
+  if (!factors.empty() && (length <= kMaxPower2LeafLength || split.row == 0)) {
+    return compile_stockham_1d(length, direction, dtype, device_arch, mode);
   }
 
   // 3. Large factorized lengths (> 4096): balanced FourStep decomposition
@@ -3518,7 +3655,6 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
 
   // 5. Large primes / arbitrary lengths (> 128): Universal Bluestein convolution
   const int64_t conv_length = ceil_power_of_two(2 * length - 1);
-  const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto elem_bytes = complex_bytes_for(dtype);
   const auto compile_convolution_fft = [&](const char *dir) -> std::shared_ptr<CompiledRawNode> {
     if (mode != V2Mode::Fallback && caps.value("warp_size", int64_t{32}) == 1) {
@@ -3699,6 +3835,55 @@ struct Slice4Axis {
   std::string source_digest {};
 };
 
+Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
+                               const std::string &direction, const std::string &dtype,
+                               const std::string &device_arch, Slice4Storage &storage, adaptor::Stream &init) {
+  std::vector<V2StockhamNode::Stage> stages;
+  auto line_limit = int64_t{std::numeric_limits<int32_t>::max()};
+  auto digest = json::array();
+  int64_t span = 1;
+  bool needs_roots = false;
+  for (const auto radix : factorize_v2(length)) {
+    const bool last = span * radix == length;
+    json spec = {{"kind", "stockham_stage"}, {"length", length}, {"dtype", dtype},
+                 {"direction", direction}, {"stage_span", span}, {"stage_radix", radix}};
+    if (span == 1) spec["input_axis"] = axis_spec(endpoints.input);
+    if (last) spec["output_axis"] = axis_spec(endpoints.output);
+    if ((span == 1 || last) && io != FourStepIO::Complex) spec["stockham_real"] = true;
+    auto compiled = compile_v2_kernel(spec, device_arch, V2Mode::Slice4);
+    const auto blocks = ceil_div(length / radix, compiled.block_size);
+    line_limit = std::min(line_limit, max_grid_blocks() / blocks);
+    needs_roots |= compiled.requires_root_table;
+    digest.push_back(compiled.launch_fingerprint());
+    stages.push_back({radix, span, std::move(compiled)});
+    span *= radix;
+  }
+  auto roots = std::make_shared<ConstantTable>();
+  if (needs_roots) {
+    *roots = build_root_table(length, direction, dtype, 0, &init);
+    if (roots->owns_uncached_buffer())
+      storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+  }
+  const auto bytes = length * complex_bytes_for(dtype);
+  const auto count = static_cast<int64_t>(stages.size());
+  const auto scratch = std::min(int64_t{2}, count - 1) * bytes;
+  return {[stages = std::move(stages), roots, length, bytes](
+              auto stream, auto src, auto tmp, auto dst, auto lines, auto) {
+            for (std::size_t i = 0; i < stages.size(); ++i) {
+              const auto &stage = stages[i];
+              const auto out = i + 1 == stages.size() ? dst : tmp + (i % 2) * lines * bytes;
+              std::vector<JitKernelArg> args{JitKernelArg::device(src), JitKernelArg::device(out)};
+              if (stage.compiled.requires_root_table) args.push_back(JitKernelArg::device(roots->get()));
+              args.push_back(JitKernelArg::i32(static_cast<int32_t>(lines)));
+              args.push_back(JitKernelArg::i64(length));
+              args.push_back(JitKernelArg::i64(length));
+              stage.compiled.kernel->launch(stream, args,
+                  ceil_div(lines * (length / stage.radix), stage.compiled.block_size), 1, 1);
+              src = out;
+            }
+          }, line_limit, scratch, count, "Stockham(n=" + std::to_string(length) + ")", 0, digest.dump()};
+}
+
 Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
                               const std::string &direction, const std::string &dtype,
                               const FlagFFTPlanDesc &desc, Slice4Storage &storage,
@@ -3734,8 +3919,14 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
     leaf_length = direct ? length : length / 2;
     boundary = dir ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
   }
-  if ((io == FourStepIO::Complex && (length == 1 || has_single_cta_leaf(length))) ||
-      std::string_view(boundary) != "none") {
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{49152});
+  const auto vector_limit = local_bytes / (16 * elem_bytes);
+  const bool budgeted = caps.value("warp_size", int64_t{32}) > 1 ||
+      (is_pow2(leaf_length) ? leaf_length <= vector_limit :
+       leaf_length <= vector_limit / 4);
+  if (budgeted && ((io == FourStepIO::Complex && (length == 1 || has_single_cta_leaf(length))) ||
+      std::string_view(boundary) != "none")) {
     auto kernel = compile_v2_kernel(
         {{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction}, {"dtype", dtype},
          {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines}, {"real_boundary", boundary},
@@ -3768,8 +3959,14 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   }
   const auto split = fused_fourstep_split(length, elem_bytes, lines);
   if (split.row != 0) {
-    auto node = compile_fused_four_step(split, direction, dtype, desc.device_arch, lines, io,
-                                       false, &endpoints, &init);
+    std::shared_ptr<V2FusedFourStepNode> node;
+    try {
+      node = compile_fused_four_step(split, direction, dtype, desc.device_arch, lines, io,
+                                     false, &endpoints, &init);
+    } catch (const std::runtime_error &error) {
+      std::fprintf(stderr, "[flagfft-v2] fused pitched axis unavailable: %s\n", error.what());
+      return compile_staged_axis(length, endpoints, io, direction, dtype, desc.device_arch, storage, init);
+    }
     if (node->owns_uncached_tables()) {
       storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
     }
@@ -3778,6 +3975,9 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
     return {[node](auto stream, auto src, auto scratch, auto dst, auto count, auto) {
               node->launch_axes(stream, src, scratch, dst, 0, 0, count);
             }, node->line_limit(), node->scratch_per_line(), 2, name, 0, node->axis_source_digest()};
+  }
+  if (!factorize_v2(length).empty()) {
+    return compile_staged_axis(length, endpoints, io, direction, dtype, desc.device_arch, storage, init);
   }
   FlagFFTPlanDesc axis = desc;
   axis.n = {length};
@@ -4117,7 +4317,7 @@ bool prefer_measured_rotation(const std::string &key, const Slice4Axis &fused,
     }
   }
   if (mode != "online") return cache_miss_tiled;
-  if (batch < 1) return false;
+  if (batch < 1) return cache_miss_tiled;
 
   TuneMemory buffers(stream);
   auto &input = buffers.allocate(input_bytes);
@@ -4164,8 +4364,9 @@ bool prefer_measured_rotation(const std::string &key, const Slice4Axis &fused,
   std::sort(fused_samples.begin(), fused_samples.end());
   std::sort(tiled_samples.begin(), tiled_samples.end());
   const auto fused_ms = fused_samples[1], tiled_ms = tiled_samples[1];
-  if (!std::isfinite(fused_ms) || !std::isfinite(tiled_ms) || fused_ms <= 0 || tiled_ms <= 0) return false;
-  const bool tiled = tiled_ms < fused_ms;
+  if (!std::isfinite(fused_ms) || !std::isfinite(tiled_ms) || fused_ms <= 0 || tiled_ms <= 0)
+    return cache_miss_tiled;
+  const bool tiled = cache_miss_tiled ? !(fused_ms < 0.97 * tiled_ms) : tiled_ms < 0.97 * fused_ms;
   std::filesystem::create_directories(cache.parent_path());
   const auto temp = cache.string() + ".tmp";
   {
@@ -4268,7 +4469,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         const auto extent = [&](const AxisPitch &axis) {
           return TuneEndpoint(length, 2, length, axis_spec(axis)).capacity(lines * batch) * (elem_bytes / 2);
         };
-        const auto key = json{spec, axis_spec(ends.input), axis_spec(ends.output), direction,
+        const auto key = json{2, spec, axis_spec(ends.input), axis_spec(ends.output), direction,
             build_device_json(desc.device_arch), fused.source_digest, plain.source_digest,
             transpose.compiled.source_digest, transpose.compiled.kernel->num_warps,
             transpose.compiled.kernel->num_stages, batch}.dump();
@@ -4490,10 +4691,11 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
 
 std::pair<std::size_t, json> measure_plane_local(
     const VolumeLayout &layout, int64_t batch, bool inplace,
-    const std::array<std::optional<Slice4ThreeDimPasses>, 4> &plans, adaptor::Stream &stream) {
+    const std::array<std::optional<Slice4ThreeDimPasses>, 4> &plans, std::size_t baseline,
+    adaptor::Stream &stream) {
   const auto first = std::find_if(plans.begin(), plans.end(), [](const auto &plan) { return plan.has_value(); });
   if (first == plans.end()) throw std::invalid_argument("no plane-local decomposition available");
-  auto winner = static_cast<std::size_t>(first - plans.begin());
+  auto winner = plans[baseline] ? baseline : static_cast<std::size_t>(first - plans.begin());
   auto timings = json::array();
   timings[plans.size() - 1] = nullptr;
   try {
@@ -4527,7 +4729,6 @@ std::pair<std::size_t, json> measure_plane_local(
         samples[i][sample] = timer.elapsed_ms();
       }
     }
-    double best = std::numeric_limits<double>::infinity();
     for (std::size_t i = 0; i < plans.size(); ++i) {
       if (!plans[i]) continue;
       auto &values = samples[i];
@@ -4535,10 +4736,11 @@ std::pair<std::size_t, json> measure_plane_local(
       const auto ms = values[values.size() / 2];
       if (!std::isfinite(ms) || ms <= 0) continue;
       timings[i] = ms;
-      if (ms < best) {
-        best = ms;
-        winner = i;
-      }
+    }
+    for (std::size_t i = 0; i < plans.size(); ++i) {
+      if (!timings[i].is_number()) continue;
+      if (timings[winner].is_null() ||
+          timings[i].get<double>() < 0.97 * timings[winner].get<double>()) winner = i;
     }
   } catch (const std::exception &e) {
     std::fprintf(stderr, "[flagfft-v2] volume timings unavailable: %s\n", e.what());
@@ -4861,7 +5063,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       if (batch == 0) return fused_axis;
       const auto input_bytes = input.capacity(lines * batch) * (elem_bytes / 2);
       const auto output_bytes = output.capacity(lines * batch) * (elem_bytes / 2);
-      const auto key = json{spec, axis_spec(fused.input), axis_spec(fused.output), direction,
+      const auto key = json{2, spec, axis_spec(fused.input), axis_spec(fused.output), direction,
           build_device_json(desc.device_arch), fused_axis.source_digest,
           plain_axis.source_digest, rotation.compiled.source_digest,
           rotation.compiled.kernel->num_warps, rotation.compiled.kernel->num_stages, batch, inplace}.dump();
@@ -4955,7 +5157,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                       bool for_inplace, int64_t buffers) {
     const auto hybrid = desc.real_output ? Slice4ThreeDimMode::PlaneLocalHybridInverse
                                          : Slice4ThreeDimMode::PlaneLocalHybrid;
-    const auto analytic_default = analytic_plane_local_mode(desc.real_input, desc.real_output);
+    // Three coalesced axis passes save a full-volume materialization.
+    const auto sector_pack = std::max<int64_t>(1, 64 / elem_bytes);
+    const bool coalesced_complex = wave >= 64 && caps.value("supports_wave_gather", false) &&
+        std::gcd(n0, w2) % sector_pack == 0 && n1 <= registers / (2 * sector_pack * elem_bytes);
+    const auto analytic_default = analytic_plane_local_mode(desc.real_input, desc.real_output, coalesced_complex);
     const auto build = [&](Slice4ThreeDimMode decomposition) {
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
     };
@@ -4963,7 +5169,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto side_key = [](const VolumeSide &side) {
       return json::array({side.row_pitch, side.slice_pitch, side.volume_pitch, side.batch_pitch});
     };
-    const auto key = json::array({3, build_device_json(desc.device_arch), desc.n, desc.type,
+    const auto key = json::array({4, build_device_json(desc.device_arch), desc.n, desc.type,
         direction, desc.batch, slot_budget, for_inplace, buffers, signal, side_key(sides.input),
         side_key(sides.output), env_overrides_fingerprint(),
         std::getenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES")
@@ -4993,7 +5199,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         std::fprintf(stderr, "[flagfft-v2] volume candidate %zu unavailable: %s\n", i, e.what());
       }
     }
-    auto [winner, timings] = measure_plane_local(sides, desc.batch, for_inplace, plans, init);
+    const auto baseline = static_cast<std::size_t>(
+        std::find(candidates.begin(), candidates.end(), analytic_default) - candidates.begin());
+    auto [winner, timings] = measure_plane_local(sides, desc.batch, for_inplace, plans, baseline, init);
     if (timings[winner].is_null()) return std::move(*plans[winner]);
     std::filesystem::create_directories(cache.parent_path());
     const auto temp = cache.string() + ".tmp";
@@ -5539,11 +5747,24 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
     } else {
       const auto elem_bytes = complex_bytes_for(dtype);
       const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
-      if (split.row == 0 || n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) {
-        return std::nullopt;
+      if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
+      const auto caps = json::parse(adaptor::device_capabilities_json());
+      if (split.row == 0 || wide_cta_leaf(n, elem_bytes, desc.batch, caps)) {
+        if (factorize_v2(n).empty()) return std::nullopt;
+        out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode);
+        out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode);
+        return out;
       }
-      out.forward = compile_fused_four_step(split, "forward", dtype, desc.device_arch, desc.batch);
-      out.inverse = compile_fused_four_step(split, "inverse", dtype, desc.device_arch, desc.batch);
+      const auto compile = [&](const char *direction) -> std::shared_ptr<CompiledRawNode> {
+        try {
+          return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch);
+        } catch (const std::runtime_error &error) {
+          std::fprintf(stderr, "[flagfft-v2] fused complex axis unavailable: %s\n", error.what());
+          return compile_stockham_1d(n, direction, dtype, desc.device_arch, mode);
+        }
+      };
+      out.forward = compile("forward");
+      out.inverse = compile("inverse");
     }
     return out;
   }

@@ -348,3 +348,72 @@ def test_packed_wave_transposes_complex_values_once():
     assert source.count("tl.trans(z)") == 1
     assert "tl.trans(r)" not in source and "tl.trans(i)" not in source
     assert "tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + (out_base + (idx) * 72), z, mask=valid)" in source
+
+
+@pytest.mark.parametrize("kind", ["bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row"])
+def test_bluestein_axes_prepare_and_replay(kind, tmp_path, monkeypatch):
+    caps = device("ppu")
+    spec = TransformSpec(kind, 8191, n1=128, n2=128, conv_length=16384, batch_hint=1)
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "online")
+    args = dict(spec=spec, caps=caps, out_dir=tmp_path, mode="slice3")
+    search = emit_v2_artifact(**args, prepare_autotune=True)["autotune_search"]
+    candidates = enumerate_configs(caps, spec, mode="slice3")
+    assert search["candidates"] == [cfg.to_dict() for cfg in candidates]
+    assert candidates[0] == select_config(caps, spec, mode="slice3")
+    assert len(candidates) > 1
+    if kind == "bluestein_pointwise_col":
+        assert all(cfg.batch_pack == 1 for cfg in candidates)
+    winner = candidates[-1]
+    save_autotuned_config(tmp_path, caps, spec, "slice3", winner,
+                          evaluations=[{"config": winner.to_dict(), "status": "ok", "ms": 0.01}],
+                          expected_identity=search["identity"])
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "cache")
+    replay = emit_v2_artifact(**args)
+    assert replay["autotune_cache_hit"]
+    assert replay["config"] == winner.to_dict()
+
+
+def test_wide_leaf_uses_dense_grid_and_cta_capacity():
+    caps = device("ix")
+    spec = TransformSpec("leaf_c2c", 16384, batch_hint=64)
+    cfg = select_config(caps, spec)
+    assert cfg.algorithm == "stockham_reg"
+    assert cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread >= 2 * 16384 * 8
+    kernel = generate_kernel(spec, cfg, caps)
+    assert kernel.batch_per_block == 1
+    assert kernel.config.stage_radices
+    for less in (replace(caps, register_file_bytes_per_thread=128),
+                 replace(caps, supports_wave_gather=False)):
+        with pytest.raises(ValueError):
+            select_config(less, spec)
+    with pytest.raises(ValueError):
+        select_config(caps, replace(spec, batch_hint=1))
+
+
+def test_fourstep_register_exchange_limits_pack_and_warps():
+    caps = device("maca")
+    spec = TransformSpec("leaf_c2c", 476, dtype="complex128", n1=390, n2=476,
+                         io_layout="fourstep_col", batch_hint=390)
+    cfg = select_config(caps, spec, mode="slice2")
+    assert cfg.algorithm == "ct2d_register" and cfg.num_warps >= 2
+    with pytest.raises(ValueError, match="launch register budget"):
+        select_config(caps, spec, mode="slice2", overrides={"num_warps": 1, "inner_pack": 4})
+
+
+@pytest.mark.parametrize("batch", [1, 64])
+def test_bounded_global_stage_has_batch_independent_source(batch, tmp_path, monkeypatch):
+    caps = device("npu")
+    spec = TransformSpec("stockham_stage", 663000, stage_span=15, stage_radix=13, batch_hint=batch)
+    cfg = select_config(caps, spec, mode="slice2")
+    other = replace(spec, batch_hint=2 * batch)
+    src = generate_kernel(spec, cfg, caps)
+    assert cfg.block_size * 4 * 13 * spec.complex_bytes <= caps.max_shared_memory_bytes // 4
+    assert src.source == generate_kernel(other, select_config(caps, other, mode="slice2"), caps).source
+    assert len(src.source.splitlines()) < 1000
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "off")
+    first = emit_v2_artifact(spec=spec, caps=caps, out_dir=tmp_path, mode="slice2")
+    path = Path(first["module_path"])
+    stamp = path.stat().st_mtime_ns
+    second = emit_v2_artifact(spec=other, caps=caps, out_dir=tmp_path, mode="slice2")
+    assert second["module_path"] == first["module_path"]
+    assert path.stat().st_mtime_ns == stamp

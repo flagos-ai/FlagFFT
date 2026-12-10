@@ -178,9 +178,10 @@ enum class Slice4ThreeDimMode {
   StridedMidInPlace,
 };
 
-constexpr Slice4ThreeDimMode analytic_plane_local_mode(bool real_input, bool real_output) {
+constexpr Slice4ThreeDimMode analytic_plane_local_mode(bool real_input, bool real_output,
+                                                        bool coalesced_complex = false) {
   return real_output ? Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst
-       : real_input ? Slice4ThreeDimMode::PlaneLocalCyclic
+       : real_input || coalesced_complex ? Slice4ThreeDimMode::PlaneLocalCyclic
                     : Slice4ThreeDimMode::PlaneLocalHybrid;
 }
 

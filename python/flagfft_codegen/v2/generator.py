@@ -2522,20 +2522,43 @@ def _emit_stockham_stage(
         "    in_base = batch * in_dist",
         "    out_base = batch * out_dist",
     ]
+    first = span == 1
+    last = radix * span == n
+    inverse = spec.direction == "inverse"
+    pitched = spec.input_axis or spec.output_axis
+    if pitched:
+        lines.extend(_LeafIO(spec, cfg, lines).bases("batch"))
     for d in range(radix):
-        lines.extend(
-            emit_complex_load(
-                "    ",
-                io_mode=cfg.io_mode,
-                dtype=spec.dtype,
-                ptr_expr="in_ptr",
-                idx_expr=f"in_base + k + {d * m}",
-                mask_expr="mask",
-                r_var=f"r{d}",
-                i_var=f"i{d}",
-                pair_var=f"_in_p_{d}",
+        index = f"k + {d * m}"
+        if spec.stockham_real and first:
+            lines.append(f"    src = {index}")
+            index = "src"
+            if inverse:
+                lines.append(f"    mirror = src > {n // 2}")
+                lines.append(f"    src = tl.where(mirror, {n} - src, src)")
+        src = f"in_base + {spec.input_axis.offset(index) if spec.input_axis else index}"
+        if spec.stockham_real and first and not inverse:
+            lines.extend([f"    r{d} = tl.load(in_ptr + {src}, mask=mask, other=0.0)",
+                          f"    i{d} = tl.zeros(r{d}.shape, dtype={spec.real_dtype_str})"])
+        else:
+            if not pitched and not spec.stockham_real:
+                src = f"in_base + k + {d * m}"
+            lines.extend(
+                emit_complex_load(
+                    "    ",
+                    io_mode=cfg.io_mode,
+                    dtype=spec.dtype,
+                    ptr_expr="in_ptr",
+                    idx_expr=src,
+                    mask_expr="mask",
+                    r_var=f"r{d}",
+                    i_var=f"i{d}",
+                    pair_var=f"_in_p_{d}",
+                )
             )
-        )
+            if spec.stockham_real and first and inverse:
+                endpoints = "src == 0" if n % 2 else f"(src == 0) | (src == {n // 2})"
+                lines.append(f"    i{d} = tl.where({endpoints}, 0.0, tl.where(mirror, -i{d}, i{d}))")
         if d > 0 and span > 1:
             _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
 
@@ -2548,16 +2571,33 @@ def _emit_stockham_stage(
             [f"i{d}" for d in range(radix)],
         )
     )
-    lines.append(f"    dst = out_base + {radix} * k - {radix - 1} * j")
+    if pitched or spec.stockham_real:
+        lines.append(f"    dst = {radix} * k - {radix - 1} * j")
+    else:
+        lines.append(f"    dst = out_base + {radix} * k - {radix - 1} * j")
     for d in range(radix):
+        index = f"dst + {d * span}"
+        dst = index
+        mask = "mask"
+        if pitched or spec.stockham_real:
+            dst = f"out_base + {spec.output_axis.offset(index) if spec.output_axis else index}"
+        if spec.stockham_real and last:
+            if inverse:
+                lines.append(f"    tl.store(out_ptr + {dst}, r{d}, mask=mask)")
+                continue
+            mask = f"mask & (({index}) <= {n // 2})"
+            endpoints = f"({index}) == 0"
+            if n % 2 == 0:
+                endpoints = f"({endpoints}) | (({index}) == {n // 2})"
+            lines.append(f"    i{d} = tl.where({endpoints}, 0.0, i{d})")
         lines.extend(
             emit_complex_store(
                 "    ",
                 io_mode=cfg.io_mode,
                 dtype=spec.dtype,
                 ptr_expr="out_ptr",
-                idx_expr=f"dst + {d * span}",
-                mask_expr="mask",
+                idx_expr=dst,
+                mask_expr=mask,
                 r_expr=f"r{d}",
                 i_expr=f"i{d}",
                 tmp_prefix=f"_out_{d}",
@@ -3350,6 +3390,10 @@ def generate_kernel(
             fused_name += "_folded"
         body = body.replace(f"def {kernel_name}(", f"def {fused_name}(", 1)
         kernel_name = fused_name
+    if spec.stockham_real:
+        edge = f"{kernel_name}_real"
+        body = body.replace(f"def {kernel_name}(", f"def {edge}(", 1)
+        kernel_name = edge
     if spec.input_axis or spec.output_axis:
         # Keep distinct entry names for different physical mappings.
         tag = hashlib.sha256(repr((spec.input_axis, spec.output_axis)).encode()).hexdigest()[:12]
@@ -3358,6 +3402,11 @@ def generate_kernel(
         body = body.replace(entry, f"def {axis_name}({', '.join(params)}):\n"
                             "    if nbatch == 0:\n        return\n", 1)
         kernel_name = axis_name
+    if spec.preflight_launch:
+        entry = f"def {kernel_name}({', '.join(params)}):\n"
+        guard = "    if nbatch == 0:\n        return\n"
+        if entry + guard not in body:
+            body = body.replace(entry, entry + guard, 1)
     if spec.completion_signal:
         if spec.kind != "leaf_c2c" or not (spec.input_axis and spec.output_axis):
             raise ValueError("completion signaling requires a pitched FFT leaf")
@@ -3376,7 +3425,7 @@ def generate_kernel(
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
-        spec.input_axis or spec.output_axis
+        spec.input_axis or spec.output_axis or spec.stockham_real or spec.kind == "stockham_stage"
         or (spec.kind == "fused_tensor" and (spec.dtype == "complex128" or spec.tensor_real_forward))
         or (spec.tiled_transpose and spec.dtype == "complex128")
         or spec.packed_fourstep_axis

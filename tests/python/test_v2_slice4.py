@@ -327,6 +327,7 @@ using namespace flagfft::v2;
 // C2C and Z2Z use the hybrid decomposition. Packed complex axes at or
 // above 64 bytes still take the single tiled transpose on that route.
 static_assert(analytic_plane_local_mode(false, false) == Slice4ThreeDimMode::PlaneLocalHybrid);
+static_assert(analytic_plane_local_mode(false, false, true) == Slice4ThreeDimMode::PlaneLocalCyclic);
 static_assert(analytic_cyclic_uses_tiled_transpose(true, 64));
 static_assert(analytic_cyclic_uses_tiled_transpose(true, 128));
 static_assert(!analytic_cyclic_uses_tiled_transpose(false, 64));
@@ -1023,7 +1024,9 @@ def test_wide_pitched_fp64_leaf_uses_paired_io_by_default(warp_size):
     assert paired.io_mode == "interleaved_pair"
     assert generate_kernel(spec, paired, caps).signature.split(",")[:2] == ["*fp64:16"] * 2
     assert generate_kernel(spec, scalar, caps).signature.split(",")[:2] == ["*fp64"] * 2
-    assert enumerate_configs(caps, spec, mode="slice4")[0] == scalar
+    candidates = enumerate_configs(caps, spec, mode="slice4")
+    assert candidates[0] == paired
+    assert scalar in enumerate_configs(caps, spec, mode="slice4", max_candidates=32)
 
 
 @pytest.mark.parametrize("real", [False, True])
@@ -1060,3 +1063,77 @@ def test_pair_io_tensor_volume(real):
     np.testing.assert_allclose(np.asarray(dst.buf[:-2]).view(np.complex128).reshape(output.shape), output,
                                rtol=2e-12, atol=2e-12)
     assert dst.buf[-2:] == [71.0, 71.0]
+
+
+@pytest.mark.parametrize("shape,factors", [(105, (7, 5, 3)), (210, (7, 5, 3, 2))])
+@pytest.mark.parametrize("boundary", ["complex", "real_forward", "real_inverse"])
+def test_staged_stockham_pitched_edges_match_numpy(shape, factors, boundary):
+    caps = HardwareCapabilities(warp_size=1, max_threads_per_block=1)
+    count, pitch = 3, 5
+    inverse = boundary == "real_inverse"
+    direction = "inverse" if inverse else "forward"
+    real = boundary != "complex"
+    in_width = shape // 2 + 1 if inverse else shape
+    out_width = shape // 2 + 1 if boundary == "real_forward" else shape
+    rng = np.random.default_rng(51)
+    src = rng.normal(size=(count, in_width))
+    if boundary != "real_forward":
+        src = src + 1j * rng.normal(size=src.shape)
+    if inverse:
+        expected = np.fft.irfft(src, n=shape, axis=1) * shape
+    elif real:
+        expected = np.fft.rfft(src, axis=1)
+    else:
+        expected = np.fft.fft(src, axis=1)
+    src_stride = 1 if boundary == "real_forward" else 2
+    dst_stride = 1 if inverse else 2
+    input_data = np.full((in_width, pitch, src_stride), 213.0)
+    input_data[:, :count, 0] = src.real.T
+    if src_stride == 2:
+        input_data[:, :count, 1] = src.imag.T
+    inp = _SimPointer(input_data.ravel().tolist(), "f64")
+    original = inp.buf.copy()
+    roots = _SimPointer(_build_roots_flat(shape, direction), "f64")
+    span = 1
+    for radix in factors:
+        first, last = span == 1, span * radix == shape
+        spec = TransformSpec(
+            "stockham_stage", shape, dtype="complex128", direction=direction,
+            stage_radix=radix, stage_span=span, stockham_real=real and (first or last),
+            input_axis=AxisLayout(count, pitch, pitch * in_width, True) if first else None,
+            output_axis=AxisLayout(count, pitch, pitch * out_width, True) if last else None,
+        )
+        cfg = select_config(caps, spec, mode="slice4")
+        kernel = generate_kernel(spec, cfg, caps)
+        dest = _SimPointer([191.0] * (out_width * pitch * dst_stride if last else 2 * shape * count), "f64")
+        args = [inp, dest, roots] if kernel.requires_root_table else [inp, dest]
+        _run_simulated_kernel(kernel.source, kernel.kernel_name,
+                              (math.ceil(count * (shape // radix) / cfg.block_size), 1, 1),
+                              *args, count, shape, shape)
+        if first:
+            assert inp.buf == original
+        inp = dest
+        span *= radix
+    data = np.asarray(inp.buf).reshape(out_width, pitch, dst_stride)
+    assert np.all(data[:, count:, :] == 191.0)
+    got = data[:, :count, 0]
+    if dst_stride == 2:
+        got = got + 1j * data[:, :count, 1]
+    np.testing.assert_allclose(got.T, expected, rtol=1e-11, atol=1e-11)
+
+
+def test_dense_grouped_axis_uses_coalesced_register_tiles():
+    caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
+                                supports_tle_smem=True, supports_fast_trig=True)
+    outer, middle, inner = 128, 2048, 64
+    grouped = TransformSpec(
+        "leaf_c2c", middle, batch_hint=4 * outer * inner,
+        input_axis=AxisLayout(outer * inner, middle * inner, outer * middle * inner, False, inner, middle),
+        output_axis=AxisLayout(outer * inner, inner, outer * middle * inner, True, inner, middle * inner),
+    )
+    cfg = select_config(caps, grouped, mode="slice4")
+    assert cfg.algorithm == "dit_register"
+    assert cfg.batch_pack == 4
+    assert 2 * cfg.batch_pack * middle * grouped.complex_bytes <= (
+        cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread
+    )

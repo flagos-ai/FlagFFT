@@ -38,7 +38,7 @@ from .autotune import (
 )
 from .capabilities import HardwareCapabilities, capabilities_from_device
 from .config import (
-    PRIME_AXES, PRIME_KERNELS, AxisLayout, OptimizationConfig, PrimeCapacityError,
+    PRIME_KERNELS, AxisLayout, OptimizationConfig, PrimeCapacityError,
     TransformSpec, enumerate_configs, select_config,
 )
 from .generator import GeneratedKernelV2, generate_kernel
@@ -100,9 +100,7 @@ def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
     merged = _parse_env_overrides() if mode != "fallback" else {}
     if mode != "fallback" and overrides:
         merged.update(overrides)
-    eligible = spec.kind in ("leaf_c2c", "fused_tensor") or (
-        spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES
-    )
+    eligible = spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS)
     if autotune != "off" and mode != "fallback" and not merged and (eligible or spec.tiled_transpose):
         identity = autotune_identity(caps, spec, mode)
         cached = load_autotuned_config(out_dir, caps, spec, mode, identity=identity)
@@ -137,7 +135,14 @@ def emit_v2_artifact(
     target_dir = Path(out_dir) / "v2" / f"{caps.fingerprint}_{cfg.fingerprint}_{artifact.source_digest}"
     target_dir.mkdir(parents=True, exist_ok=True)
     module_path = target_dir / f"{artifact.kernel_name}.py"
-    write_text_atomic(module_path, artifact.source)
+    # Keep immutable source paths stable for native compiler caches. A
+    # different batch that selects the same tile shares the generated module.
+    try:
+        source_matches = module_path.read_text() == artifact.source
+    except FileNotFoundError:
+        source_matches = False
+    if not source_matches:
+        write_text_atomic(module_path, artifact.source)
     metadata = artifact.metadata(str(module_path))
 
     if compile_script:
@@ -165,9 +170,12 @@ def emit_v2_artifact(
             {},
             compile_target=GPUTarget(backend, int(arch), int(warp)),
         )
+        compiled_path = Path(metadata["binary_dir"]) / f"{artifact.kernel_name}.json"
+        compiled = json.loads(compiled_path.read_text())
+        shared = compiled.get("shared", 0)
+        if isinstance(shared, int) and shared > caps.max_shared_memory_bytes:
+            raise RuntimeError("compiled shared-memory use exceeds the device launch budget")
         if compile_backend:
-            compiled_path = Path(metadata["binary_dir"]) / f"{artifact.kernel_name}.json"
-            compiled = json.loads(compiled_path.read_text())
             if compiled.get("global_scratch_size", 0) or compiled.get("profile_scratch_size", 0):
                 raise RuntimeError(
                     f"{compile_backend} kernel requires scratch allocation unsupported by raw launch"
