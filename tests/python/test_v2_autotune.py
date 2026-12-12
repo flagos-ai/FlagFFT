@@ -449,8 +449,15 @@ def test_wide_real_preflight_codegen(boundary, direction):
                          preflight_launch=True, factors=(16, 16, 16, 2))
     cfg = select_config(caps, spec, mode="slice2")
     assert cfg.algorithm == "stockham_reg" and cfg.stage_radices == (16, 8, 8, 8)
-    assert cfg.real_pair_exchange == "smem" and cfg.num_warps == 16
+    assert cfg.num_warps == 16
+    # Exercise the explicit leaf, independent of the default plan's CTA guard.
     kernel = generate_kernel(spec, cfg, caps)
+    if boundary == "packed_r2c":
+        assert kernel.source.count("tl.gather(") == 2
+        assert "_peer_idx = tl.broadcast_to(" in kernel.source
+        assert "_phase_pair = tl.load(" in kernel.source
+    else:
+        assert "tl.gather(" not in kernel.source
     larger = replace(spec, batch_hint=128)
     assert kernel.source == generate_kernel(larger, select_config(caps, larger, mode="slice2"), caps).source
     for less in (replace(caps, register_file_bytes_per_thread=255),

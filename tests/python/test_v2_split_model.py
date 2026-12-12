@@ -54,6 +54,14 @@ int main() {
       assert(split.row == rows && split.col == 850);
     }
   }
+  caps["max_dynamic_shared_memory"] = 262144;
+  caps["multiprocessor_count"] = 64;
+  caps["supports_fp64"] = true;
+  caps["supports_packed_u64_io"] = true;
+  caps["supports_smem_swizzle"] = true;
+  profile = caps.dump();
+  const auto roomy = fused_fourstep_split(663000, 16, 64);
+  assert(roomy.row == 780 && roomy.col == 850);
   // Either resource alone can invalidate the shared tile. The register
   // fallback cannot expand the long subaxis on these profiles.
   for (int reg : {119,120}) for (int smem : {16383,16384}) {
@@ -88,6 +96,25 @@ int main() {
   assert(!wide_cta_leaf(8192, 16, 64, caps));
   caps["register_file_bytes_per_thread"] = 255;
   assert(!wide_cta_leaf(8192, 8, 64, caps));
+
+  for (int wave : {32,64}) {
+    caps["warp_size"] = wave;
+    const auto length = wave * 256;
+    const auto forward = FourStepIO::RealForward;
+    const auto inverse = FourStepIO::RealInverse;
+    caps["register_file_bytes_per_thread"] = 256;
+    assert(!wide_cta_leaf(length, 8, 64, caps, forward));
+    assert(wide_cta_leaf(length, 8, 64, caps, inverse));
+    assert(wide_cta_leaf(length, 8, 64, caps));
+    assert(!wide_cta_leaf(length * 2, 8, 64, caps, inverse));
+    caps["register_file_bytes_per_thread"] = 383;
+    assert(!wide_cta_leaf(length, 8, 64, caps, forward));
+    caps["register_file_bytes_per_thread"] = 384;
+    assert(wide_cta_leaf(length, 8, 54, caps, forward));
+    assert(!wide_cta_leaf(length, 8, 53, caps, forward));
+    assert(!wide_cta_leaf(length * 2, 8, 64, caps, forward));
+    assert(wide_cta_leaf(length / 2, 8, 64, caps, forward) == (length / 2 > kMaxPower2LeafLength));
+  }
 }
 """)
     program = tmp_path / "model"

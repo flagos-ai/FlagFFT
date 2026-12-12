@@ -3488,15 +3488,25 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(int64_t n, bool inverse,
 std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length, bool inverse,
     const std::string &dtype, const std::string &device_arch, int64_t batch_hint, V2Mode mode);
 
-bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps) {
+bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
+                   FourStepIO io = FourStepIO::Complex) {
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto warps = std::bit_floor(static_cast<uint64_t>(
       std::clamp(caps.value("max_threads_per_block", int64_t{1024}) / wave, int64_t{1}, int64_t{16})));
   const auto threads = static_cast<int64_t>(warps) * wave;
   const auto registers = threads * caps.value("register_file_bytes_per_thread", int64_t{128});
-  return wave >= 16 && caps.value("supports_wave_gather", false) && is_pow2(length) &&
-      length > kMaxPower2LeafLength && length <= registers / (2 * elem_bytes) &&
-      batch >= ceil_div(caps.value("multiprocessor_count", int64_t{64}), 2);
+  if (wave < 16 || !caps.value("supports_wave_gather", false) || !is_pow2(length) ||
+      length <= kMaxPower2LeafLength ||
+      batch < ceil_div(caps.value("multiprocessor_count", int64_t{64}), 2)) return false;
+  // Packed forward materializes a full register bank before gathering its
+  // Hermitian peers. Recombination consumes the bank, peers and phase table
+  // together. Inverse loads pairs by digit and stores the last stage directly.
+  const auto tiles = io == FourStepIO::RealForward ? 3 : 2;
+  const bool fits = length <= registers / (tiles * elem_bytes);
+  if (trace_planning()) plan_event("wide length=%ld tiles=%d capacity=%ld elements=%ld fits=%d",
+                                   long(length), tiles, long(registers), long(registers / (tiles * elem_bytes)),
+                                   int(fits));
+  return fits;
 }
 
 std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
@@ -3515,7 +3525,7 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   const int64_t launch_latency_elements =
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
-  if (n % 2 == 0 && wide_cta_leaf(n / 2, elem_bytes, desc.batch, device)) {
+  if (n % 2 == 0 && wide_cta_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
     try {
       return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
     } catch (const std::runtime_error &error) {
