@@ -1,0 +1,131 @@
+"""Host regression controls for the FourStep planner and its emitted column kernel."""
+
+import math
+import os
+from pathlib import Path
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+
+from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
+from flagfft_codegen.v2.config import cooperative_radices
+import test_v2_unified_generator as simulator
+
+
+def test_split_boundaries(tmp_path):
+    """Link the real planner with synthetic capabilities, without a device or SDK."""
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    includes = []
+    try:
+        import nlohmann_json
+    except ImportError:
+        if subprocess.run([compiler, "-std=c++20", "-E", "-x", "c++", "-"],
+                          input=b"#include <nlohmann/json.hpp>", capture_output=True).returncode:
+            pytest.skip("planner test requires nlohmann/json.hpp")
+    else:
+        includes.append("-I" + str(nlohmann_json.get_include()))
+
+    probe = tmp_path / "model.cpp"
+    probe.write_text(r"""
+#include "v2/v2_router.cpp"
+#include <cassert>
+
+static std::string profile;
+namespace flagfft::adaptor {
+std::string device_capabilities_json() { return profile; }
+}
+
+int main() {
+  using namespace flagfft::v2;
+  json caps{{"warp_size",32},{"max_threads_per_block",1024},{"supports_tle_smem",true},
+            {"max_dynamic_shared_memory",49152},{"register_file_bytes_per_thread",128}};
+  profile = caps.dump();
+  const auto cost = cooperative_axis_cost(850, 850, 32);
+  assert(cost.stages == 3 && cost.lanes == 256 && cost.largest_radix == 17);
+  assert(cost.peak_stage_elements == 1280);
+  for (int bytes : {8,16}) for (int batch : {1,64}) {
+    for (int rows : {780,800}) {
+      const auto split = fused_fourstep_split(rows * 850, bytes, batch);
+      assert(split.row == rows && split.col == 850);
+    }
+  }
+  // Either resource alone can invalidate the shared tile. The register
+  // fallback cannot expand the long subaxis on these profiles.
+  for (int reg : {119,120}) for (int smem : {16383,16384}) {
+    caps["register_file_bytes_per_thread"] = reg;
+    caps["max_dynamic_shared_memory"] = smem;
+    profile = caps.dump();
+    assert((fused_fourstep_split(663000, 16, 1).row != 0) == (reg == 120 && smem == 16384));
+  }
+  caps["supports_tle_smem"] = false;
+  caps["register_file_bytes_per_thread"] = 256;
+  caps["warp_size"] = 64;
+  profile = caps.dump();
+  assert(fused_fourstep_split(663000, 16, 64).row == 0);
+  const auto guarded = fused_fourstep_split(185640, 16, 64);
+  assert(guarded.row == 357 && guarded.col == 520);
+
+  caps["warp_size"] = 1;
+  caps["max_dynamic_shared_memory"] = 196608;
+  profile = caps.dump();
+  for (int n : {185640,340200,663000}) assert(fused_fourstep_split(n, 8, 64).row == 0);
+
+  caps["warp_size"] = 32;
+  caps["multiprocessor_count"] = 108;
+  caps["supports_wave_gather"] = true;
+  caps["supports_tle_smem"] = true;
+  profile = caps.dump();
+  auto split = packed_fourstep_split(170100, 16, 1);
+  assert(split.row == 405 && split.col == 420);
+  // Admission at the exact grid and register thresholds of a packed leaf.
+  assert(!wide_cta_leaf(8192, 8, 53, caps));
+  assert(wide_cta_leaf(8192, 8, 54, caps));
+  assert(!wide_cta_leaf(8192, 16, 64, caps));
+  caps["register_file_bytes_per_thread"] = 255;
+  assert(!wide_cta_leaf(8192, 8, 64, caps));
+}
+""")
+    program = tmp_path / "model"
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-ffunction-sections",
+                    "-fdata-sections", "-Wl,--gc-sections", "-Iinclude", "-Isrc", "-Isrc/utils/include",
+                    *includes, str(probe), "src/utils/base.cpp", "-o", str(program)], cwd=root, check=True)
+    plain = subprocess.run([program], env=dict(os.environ, FLAGFFT_V2_TRACE_PLAN="0"),
+                           check=True, capture_output=True)
+    trace = subprocess.run([program], env=dict(os.environ, FLAGFFT_V2_TRACE_PLAN="1"),
+                           check=True, capture_output=True)
+    assert not plain.stdout and not plain.stderr and not trace.stdout
+    assert b"live=61440/65536" in trace.stderr and b"reject=codelet" in trace.stderr
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("length", [850, 765])
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_mixed_cooperative_column(length, direction, dtype):
+    # A short, odd number of input rows exercises the last partial column pack.
+    rows = 3
+    n = rows * length
+    caps = HardwareCapabilities(warp_size=32, register_file_bytes_per_thread=128,
+                                supports_wave_gather=False, supports_tle_smem=True,
+                                max_shared_memory_bytes=65536, multiprocessor_count=64)
+    spec = TransformSpec("leaf_c2c", length, direction, dtype, n1=rows, n2=length,
+                         io_layout="fourstep_col", batch_hint=rows * 64)
+    cfg = select_config(caps, spec, mode="slice2")
+    assert cfg.algorithm == "coop_smem" and cfg.inner_pack > 1
+    radices = cooperative_radices(length, 32, fused=True)
+    assert len(radices) == 3
+    kernel = generate_kernel(spec, cfg, caps)
+    rng = np.random.default_rng(71)
+    data = rng.normal(size=(rows, length)) + 1j * rng.normal(size=(rows, length))
+    expected = np.fft.fft(data) if direction == "forward" else np.fft.ifft(data) * length
+    source = data.ravel().view(np.float64).tolist()
+    before = source.copy()
+    dest = [199.0] * (2 * n + 6)
+    simulator.TestV2Slice2Numerical._launch(kernel, spec, source, dest, (math.ceil(rows / kernel.batch_per_block), 1, 1),
+                       rows, n, n)
+    assert source == before and dest[-6:] == [199.0] * 6
+    actual = np.asarray(dest[:-6]).view(np.complex128).reshape(length, rows)
+    tolerance = 2e-6 if dtype == "complex64" else 2e-12
+    assert np.linalg.norm(actual - expected.T) <= tolerance * np.linalg.norm(expected)

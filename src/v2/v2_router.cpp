@@ -144,6 +144,7 @@ struct AxisCost {
   int64_t elements;
   int64_t smallest_radix;
   int64_t largest_radix;
+  int64_t peak_stage_elements = 0;
   auto operator<=>(const AxisCost &) const = default;
 };
 
@@ -165,7 +166,8 @@ AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radi
     best = std::min(best, AxisCost {tail.stages + 1, std::max(tail.lanes, padded),
                                   tail.nested_prime_work + (nested_prime ? radix : 0), common,
                                   tail.radix_sum + radix, tail.elements + radix * padded,
-                                  tail.stages == 0 ? radix : tail.smallest_radix, radix});
+                                  tail.stages == 0 ? radix : tail.smallest_radix, radix,
+                                  std::max(tail.peak_stage_elements, padded * radix)});
   }
   return best;
 }
@@ -205,7 +207,11 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
         // padded input, output and phase tiles live through the exchange.
         const auto fits = [&](int64_t length, const AxisCost &axis) {
           const auto padded = ceil_power_of_two(length) * elem_bytes;
-          const auto live = 3 * axis.lanes * axis.largest_radix * elem_bytes;
+          // Shared exchanges separate consecutive butterflies. Count three
+          // live tiles at the peak stage, not the widest lane group times
+          // the largest radix of a different stage. Keep the register-only
+          // emitter's expansion checks below independent of this estimate.
+          const auto live = 3 * axis.peak_stage_elements * elem_bytes;
           if (trace) plan_event("axis length=%ld wave=%ld threads=%ld shared=%d smem=%ld/%ld live=%ld/%ld",
                                 long(length), long(wave), long(threads), int(shared), long(padded),
                                 long(smem), long(live), long(threads * registers));
