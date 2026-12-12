@@ -310,3 +310,86 @@ def test_scalar_wave_fourstep_real_guards(n, inverse):
     actual = rows[:, :n] if inverse else rows[:, :2 * half].view(np.complex128)
     assert np.isfinite(actual).all()
     np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
+
+
+@pytest.mark.parametrize("n", [17, 22, 23, 24, 29, 32])
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize("alias", [False, True])
+def test_vector_real_direct_compact_rows(n, inverse, alias):
+    """Exercise odd and even ends with distinct row data and protected gaps."""
+    caps = HardwareCapabilities(warp_size=1, register_file_bytes_per_thread=256,
+                                supports_wave_gather=False, supports_packed_u64_io=False,
+                                max_shared_memory_bytes=196608, supports_fp64=False)
+    batch, half = 3, n // 2 + 1
+    spec = TransformSpec("prime_direct", n, "inverse" if inverse else "forward",
+                         prime_io="real_inverse" if inverse else "real_forward", batch_hint=batch)
+    kernel = artifact(spec, caps)
+    assert kernel.config.algorithm == "dense_direct" and kernel.requires_root_table
+    assert kernel.batch_per_block == 1 and kernel.source.count("tl.store(") == 1
+    assert "tl.gather(" not in kernel.source
+    rng = np.random.default_rng(23)
+    signal = rng.standard_normal((batch, n), dtype=np.float32)
+    signal[1] = 0
+    signal[1, -1] = 1
+    if inverse:
+        spectrum = np.fft.rfft(signal.astype(np.float64)).astype(np.complex64).astype(np.complex128)
+        spectrum[:, 0] += 3j
+        if n % 2 == 0:
+            spectrum[:, -1] -= 7j
+        data = spectrum.view(np.float64)
+        expected = n * np.fft.irfft(spectrum, n=n)
+    else:
+        data = signal
+        expected = np.fft.rfft(signal.astype(np.float64))
+    real_pitch, complex_pitch = 2 * half + 6 if alias else n + 3, half + 3
+    di, do = (complex_pitch, real_pitch) if inverse else (real_pitch, complex_pitch)
+    src_stride = di * (2 if inverse else 1)
+    dst_stride = do * (1 if inverse else 2)
+    src = np.full((batch, src_stride), 173.0)
+    src[:, :data.shape[1]] = data
+    inp = _SimPointer(src.ravel().tolist())
+    dst = inp if alias else _SimPointer([173.] * (batch * dst_stride))
+    before = dst.buf.copy()
+    width = 1 << (n - 1).bit_length()
+    phase = np.zeros((width, width), dtype=np.complex64)
+    j = np.arange(n)
+    phase[:n, :n] = np.exp((2j if inverse else -2j) * np.pi * (np.outer(j, j) % n) / n)
+    coeff = _SimPointer(np.stack((phase.real, phase.imag)).ravel().tolist())
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch + 1, 1, 1),
+                          inp, dst, coeff, batch, di, do, int(not alias))
+    if not alias:
+        assert inp.buf == src.ravel().tolist()
+    out = np.asarray(dst.buf).reshape(batch, dst_stride)
+    valid = n if inverse else 2 * half
+    np.testing.assert_array_equal(out[:, valid:], np.asarray(before).reshape(out.shape)[:, valid:])
+    result = out[:, :valid] if inverse else out[:, :valid].view(np.complex128)
+    if not inverse:
+        assert np.all(result[:, 0].imag == 0)
+        if n % 2 == 0:
+            assert np.all(result[:, -1].imag == 0)
+    error = result - expected
+    assert np.all(np.linalg.norm(error, axis=1) <= 1e-6 * np.linalg.norm(expected, axis=1))
+    assert np.all(np.max(abs(error), axis=1) <= 1e-6 * np.max(abs(expected), axis=1))
+
+
+def test_vector_real_direct_capacity_and_controls():
+    from flagfft_codegen.v2 import validate_config
+
+    n = 23
+    spec = TransformSpec("prime_direct", n, prime_io="real_forward")
+    minimum = 12 * 32 * 32 * spec.complex_bytes
+    caps = HardwareCapabilities(warp_size=1, register_file_bytes_per_thread=256,
+                                supports_packed_u64_io=False, supports_wave_gather=False,
+                                max_shared_memory_bytes=minimum)
+    cfg = select_config(caps, spec, mode="slice3")
+    assert cfg.algorithm == "dense_direct"
+    smaller = replace(caps, max_shared_memory_bytes=minimum - 1)
+    for limited in (smaller, replace(caps, supports_packed_u64_io=True)):
+        with pytest.raises(ValueError):
+            validate_config(limited, spec, cfg)
+    with pytest.raises(PrimeCapacityError):
+        select_config(smaller, spec, mode="slice3")
+    with pytest.raises(PrimeCapacityError):
+        validate_config(caps, spec, replace(cfg, batch_pack=2))
+    assert select_config(caps, replace(spec, prime_io="complex"), mode="slice3").algorithm == "direct"
+    assert select_config(HardwareCapabilities(), spec, mode="slice3").algorithm == "direct"

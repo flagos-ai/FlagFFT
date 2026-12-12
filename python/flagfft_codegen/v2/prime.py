@@ -362,6 +362,49 @@ def _emit_prefetched_direct(spec, cfg, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_vector_real_direct(spec, name):
+    """One contiguous masked load and store around a table-based real DFT."""
+    n = spec.length
+    width = 1 << (n - 1).bit_length()
+    half = n // 2 + 1
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist", "non_aliasing"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(0).to(tl.int64)",
+        "    if batch >= nbatch:",
+        "        return",
+        f"    k = tl.arange(0, {width})",
+        f"    lane = tl.arange(0, {2 * width})",
+        # The host table is symmetric in sample and frequency. Reduce
+        # adjacent input elements so both user boundaries stay contiguous.
+        f"    offset = k[:, None] * {width} + k[None, :]",
+        "    wr = tl.load(roots_ptr + offset)",
+        f"    wi = tl.load(roots_ptr + {width * width} + offset)",
+    ]
+    endpoints = "k == 0" if n % 2 else f"(k == 0) | (k == {n // 2})"
+    if spec.prime_io == "real_forward":
+        lines.extend([
+            f"    x = tl.load(in_ptr + batch * in_dist + k, k < {n}, other=0.0)",
+            "    real = tl.sum(wr * x[None, :], axis=1)",
+            "    imag = tl.sum(wi * x[None, :], axis=1)",
+            f"    imag = tl.where({endpoints}, 0.0, imag)",
+            f"    pairs = tl.reshape(tl.join(real, imag), ({2 * width},))",
+            f"    tl.store(out_ptr + batch * out_dist * 2 + lane, pairs, lane < {2 * half})",
+        ])
+    else:
+        # Mirror only the interior bins. DC and the even-length Nyquist
+        # bin contribute their real component exactly once.
+        lines.extend([
+            f"    raw = tl.load(in_ptr + batch * in_dist * 2 + lane, lane < {2 * half}, other=0.0)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({width}, 2)))",
+            f"    real = tl.where({endpoints}, real, real + real)",
+            f"    imag = tl.where({endpoints}, 0.0, imag + imag)",
+            "    x = tl.sum(wr * real[None, :] - wi * imag[None, :], axis=1)",
+            f"    tl.store(out_ptr + batch * out_dist + k, x, k < {n})",
+        ])
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_dense_direct(spec, cfg, name):
     n = spec.length
     width = 1 << (n - 1).bit_length()
@@ -435,6 +478,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         if cfg.algorithm == "prefetched_direct":
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
         if cfg.algorithm == "dense_direct":
+            if cfg.io_mode == "vector_interleaved":
+                return _emit_vector_real_direct(spec, name + "_vector_real")
             return _emit_dense_direct(spec, cfg, name + "_dense")
         if cfg.io_mode == "vector_interleaved":
             return _emit_vector_direct(spec, name + "_vector")

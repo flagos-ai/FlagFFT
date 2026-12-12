@@ -782,7 +782,7 @@ def validate_config(
         not vector_io_supported(caps, spec)
         or not (
             spec.kind in VECTOR_CONVOLUTION_EDGES
-            or (spec.kind == "prime_direct" and spec.prime_io == "complex"
+            or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
                 and spec.input_axis is None and spec.output_axis is None)
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
             or cfg.algorithm == "fused_tensor"
@@ -993,6 +993,15 @@ def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -
     return cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
 
 
+def _vector_real_direct_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
+    # One contiguous transform per vector block. Reserve the full padded
+    # coefficient square and the same live-tile allowance as vector complex IO.
+    return (spec.kind == "prime_direct" and vector_io_supported(caps, spec)
+            and spec.prime_io in ("real_forward", "real_inverse")
+            and not (spec.input_axis or spec.output_axis)
+            and next_power_of_two(spec.length) ** 2 <= vector_local_elements(caps, spec))
+
+
 def _prime_direct_needs_gather_free(caps: HardwareCapabilities) -> bool:
     return caps.is_simt and caps.warp_size >= 64 and not caps.supports_wave_gather
 
@@ -1044,6 +1053,13 @@ def _validate_prime_config(
                 or cfg.batch_pack not in (1, 2, 4, 8)
                 or elements * spec.complex_bytes > caps.max_shared_memory_bytes):
             raise PrimeCapacityError("prefetched pair tile exceeds the vector layout or memory budget")
+        return
+    if cfg.algorithm == "dense_direct" and not caps.is_simt:
+        if (not _vector_real_direct_fits(caps, spec) or cfg.batch_pack != 1 or cfg.num_warps != 1
+                or cfg.io_mode != "vector_interleaved" or cfg.exchange != "register_permute"
+                or cfg.twiddle_mode != "table" or cfg.reverse_fourstep_axis != "none"
+                or cfg.reorder_output_in_wave or cfg.wave_radix):
+            raise PrimeCapacityError("vector real DirectDFT exceeds the layout or local memory budget")
         return
     if cfg.algorithm == "dense_direct":
         if (not caps.is_simt or cfg.batch_pack != 1 or cfg.twiddle_mode != "table"
@@ -1117,6 +1133,10 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
 
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
     direct = spec.kind == "prime_direct"
+    if _vector_real_direct_fits(caps, spec):
+        return OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
+                                  io_mode="vector_interleaved", twiddle_mode="table",
+                                  num_warps=1, batch_pack=1)
     if direct and _prime_direct_needs_gather_free(caps):
         io_mode = "packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar"
         for count in caps.legal_num_warps():
