@@ -440,3 +440,20 @@ def test_trace_preserves_cli_json_and_cache_identity(tmp_path, kind, eligible):
     assert "[flagfft-v2-plan]" not in before.stderr
     assert ("eligibility=supported" if eligible else "eligibility=unsupported_kind") in after.stderr
     assert {f: f.read_bytes() for f in tmp_path.rglob("*") if f.is_file()} == snapshot
+
+
+@pytest.mark.parametrize("boundary,direction", [("packed_r2c", "forward"), ("packed_c2r", "inverse")])
+def test_wide_real_preflight_codegen(boundary, direction):
+    caps = device("cuda")
+    spec = TransformSpec("leaf_c2c", 8192, direction, real_boundary=boundary, batch_hint=64,
+                         preflight_launch=True, factors=(16, 16, 16, 2))
+    cfg = select_config(caps, spec, mode="slice2")
+    assert cfg.algorithm == "stockham_reg" and cfg.stage_radices == (16, 8, 8, 8)
+    assert cfg.real_pair_exchange == "smem" and cfg.num_warps == 16
+    kernel = generate_kernel(spec, cfg, caps)
+    larger = replace(spec, batch_hint=128)
+    assert kernel.source == generate_kernel(larger, select_config(caps, larger, mode="slice2"), caps).source
+    for less in (replace(caps, register_file_bytes_per_thread=255),
+                 replace(caps, max_threads_per_block=511)):
+        with pytest.raises(ValueError, match="stockham_stage"):
+            select_config(less, spec, mode="slice2")

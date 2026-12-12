@@ -18,6 +18,8 @@ def test_split_boundaries(tmp_path):
     """Link the real planner with synthetic capabilities, without a device or SDK."""
     root = Path(__file__).resolve().parents[2]
     compiler = shutil.which("c++") or shutil.which("g++")
+    if not compiler:
+        pytest.skip("planner test requires a C++20 compiler")
     includes = []
     try:
         import nlohmann_json

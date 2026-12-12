@@ -258,3 +258,55 @@ def test_bluestein_stockham_register_uses_natural_frequency_order():
                           roots(m), fp64(chirp), fp64(np.fft.fft(conv) / m), fp64([]), 1, n, n)
     np.testing.assert_allclose(np.asarray(memory.buf).view(np.complex128),
                                np.fft.fft(signal), atol=4e-12)
+
+
+@pytest.mark.parametrize("n", [23, 29])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_scalar_wave_fourstep_real_guards(n, inverse):
+    """Exercise all three generated passes and non-unit row padding on a scalar wave."""
+    caps = HardwareCapabilities(warp_size=1, max_shared_memory_bytes=196608,
+                                register_file_bytes_per_thread=256, max_threads_per_block=65535,
+                                multiprocessor_count=40, supports_fp64=False,
+                                supports_wave_gather=False, supports_packed_u64_io=False)
+    batch, m, axis = 3, 64, 8
+    half = n // 2 + 1
+    base = TransformSpec("fourstep", n, "inverse" if inverse else "forward", "complex64",
+                         conv_length=m, n1=axis, n2=axis, batch_hint=batch,
+                         prime_io="real_inverse" if inverse else "real_forward")
+    rng = np.random.default_rng(835)
+    signal = rng.normal(size=(batch, n)).astype(np.float32)
+    if inverse:
+        signal = np.fft.rfft(signal).astype(np.complex64)
+        expected = n * np.fft.irfft(signal, n=n)
+    else:
+        expected = np.fft.rfft(signal)
+    in_dist, out_dist = ((half + 2, n + 3) if inverse else (n + 3, half + 2))
+    data = np.pad(signal, ((0, 0), (0, in_dist - signal.shape[1])), constant_values=123)
+    data = data.astype(np.complex128 if inverse else np.float64).ravel().view(np.float64).tolist()
+    source = _SimPointer(data.copy())
+    stride = out_dist if inverse else 2 * out_dist
+    output = _SimPointer([199.] * (batch * stride))
+    work = _SimPointer([np.nan] * (2 * batch * m))
+
+    def table(values):
+        return _SimPointer(np.asarray(values, dtype=np.complex64).astype(np.complex128)
+                           .ravel().view(np.float64).tolist())
+
+    t = np.arange(n)
+    chirp = np.exp((1j if inverse else -1j) * np.pi * ((t * t) % (2 * n)) / n)
+    conv = np.zeros(m, dtype=np.complex128)
+    conv[:n], conv[1-n:] = chirp.conj(), chirp[:0:-1].conj()
+    spectrum = table((np.fft.fft(conv) / m).reshape(axis, axis).T)
+    twiddle = table(np.exp(-2j * np.pi * np.outer(np.arange(axis), np.arange(axis)) / m))
+    root = table(np.exp(-2j * np.pi * np.arange(axis) / axis))
+    for stage, pack, src, dst in zip(PRIME_AXES, (2, 1, 2), (source, work, work), (work, work, output)):
+        kernel = artifact(replace(base, kind=stage), caps)
+        assert kernel.batch_per_block == pack
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (axis // pack, batch, 1),
+                              src, dst, root, table(chirp), spectrum, twiddle, batch, in_dist, out_dist)
+    assert source.buf == data
+    rows = np.asarray(output.buf).reshape(batch, stride)
+    assert np.all(rows[:, n if inverse else 2 * half:] == 199.)
+    actual = rows[:, :n] if inverse else rows[:, :2 * half].view(np.complex128)
+    assert np.isfinite(actual).all()
+    np.testing.assert_allclose(actual, expected, rtol=2e-5, atol=2e-5)
