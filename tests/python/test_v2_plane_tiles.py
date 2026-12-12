@@ -1,0 +1,147 @@
+"""Host-only execution of the 2D pass scheduler with pitched, independent lines."""
+
+from pathlib import Path
+import shutil
+import subprocess
+
+import numpy as np
+import pytest
+
+
+@pytest.fixture(scope="module")
+def schedule(tmp_path_factory):
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    if not compiler:
+        pytest.skip("planner test requires a C++20 compiler")
+    includes = []
+    try:
+        import nlohmann_json
+    except ImportError:
+        if subprocess.run([compiler, "-std=c++20", "-E", "-x", "c++", "-"],
+                          input=b"#include <nlohmann/json.hpp>", capture_output=True).returncode:
+            pytest.skip("planner test requires nlohmann/json.hpp")
+    else:
+        includes.append("-I" + str(nlohmann_json.get_include()))
+    tmp = tmp_path_factory.mktemp("plane")
+    probe = tmp / "schedule.cpp"
+    probe.write_text(r"""
+#include "v2/v2_router.cpp"
+#include <cassert>
+#include <iostream>
+
+int main(int argc, char **argv) {
+  using namespace flagfft::v2;
+  assert(argc == 9);
+  const int64_t h = std::stoi(argv[1]), n = std::stoi(argv[2]), batch = std::stoi(argv[3]);
+  const int kind = std::stoi(argv[4]);  // complex, real forward, real inverse
+  const bool transposed = std::stoi(argv[5]);
+  const int64_t limit = std::stoi(argv[6]), available = std::stoi(argv[7]);
+  const bool alias = std::stoi(argv[8]);
+  const int64_t w = kind ? n / 2 + 1 : n, plane = h * w;
+  const auto side = [&](bool real, int gap) {
+    const auto pitch = (real ? 2 : 1) * (w + gap);
+    return PlaneSide{pitch, pitch*h, pitch*(h+1), real ? 4 : 8};
+  };
+  const PlaneLayout layout{side(kind == 1, 2), side(kind == 2, alias ? 2 : 3)};
+  const AxisPitch inner{h, transposed ? h : w, plane, transposed};
+  const AxisPitch outer{w, inner.row_pitch, plane, !transposed};
+  const bool inverse = kind == 2;
+  const auto first = inverse ? outer : inner, second = inverse ? inner : outer;
+  const auto pass = [&](int i, const AxisEndpoints &ends, int64_t in, int64_t out) {
+    Slice4Axis axis{[i](auto, auto src, auto scratch, auto dst, auto count, auto completion) {
+      assert(completion == 0);
+      std::cout << i << " " << src << " " << dst << " " << count << " " << scratch << "\n";
+    }, limit, 64, 2, "axis"};
+    tile_plane_axis(axis, ends, in, out, available);
+    return Slice4Passes::Pass{ends.input.lines, std::move(axis)};
+  };
+  try {
+    auto a = pass(0, {plane_axis(layout.input, first.lines, inverse), first}, layout.input.element_bytes, 8);
+    auto b = pass(1, {second, plane_axis(layout.output, second.lines, !inverse)}, 8, layout.output.element_bytes);
+    const Slice4Passes plan(layout, std::move(a), std::move(b), 8*plane, batch, 8*plane+available);
+    assert(plan.chunk * plan.bytes_per_batch <= 8*plane + available);
+    std::cout << plan.chunk << " " << plan.bytes_per_batch << " "
+              << plan.passes[0].second.launches + plan.passes[1].second.launches << "\n";
+    launch_slice4(plan, batch, nullptr, 0, 1000000, alias ? 0 : 2000000);
+  } catch (const std::invalid_argument &) {
+    std::cout << "rejected\n";
+  }
+}
+""")
+    exe = tmp / "schedule"
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-ffunction-sections",
+                    "-fdata-sections", "-Wl,--gc-sections", "-Iinclude", "-Isrc", "-Isrc/utils/include",
+                    *includes, str(probe), "src/utils/base.cpp", "-o", str(exe)], cwd=root, check=True)
+
+    def run(*args):
+        return subprocess.check_output([exe, *map(str, args)], text=True).splitlines()
+    return run
+
+
+@pytest.mark.parametrize("kind", range(3))
+@pytest.mark.parametrize("transposed", [0, 1])
+@pytest.mark.parametrize("alias", [0, 1])
+@pytest.mark.parametrize("h,n,batch,limit,space", [(7, 10, 3, 3, 2048), (9, 11, 1, 20, 4 * 64)])
+def test_plane_tile_offsets(schedule, kind, transposed, alias, h, n, batch, limit, space):
+    """Use actual launch offsets and counts with NumPy as the per-line FFT."""
+    records = schedule(h, n, batch, kind, transposed, limit, space, alias)
+    chunk, size, launches = map(int, records[0].split())
+    tile = min(limit, space // 64)
+    w = n // 2 + 1 if kind else n
+    assert chunk == 1 and size == 8 * h * w + tile * 64
+    assert launches * batch == 2 * (len(records) - 1)
+    rng = np.random.default_rng(17)
+    x = rng.standard_normal((batch, h, n))
+    if not kind:
+        x = x + 1j * rng.standard_normal(x.shape)
+    data = np.fft.rfft2(x) if kind == 2 else x
+    target = (np.fft.fft2(x), np.fft.rfft2(x.real), x.real * h * n)[kind]
+    marker = np.float32(1234.5)
+    src = np.full((batch, h + 1, w + 2), marker, np.complex64)
+    dst = src if alias else np.full((batch, h + 1, w + 3), marker, np.complex64)
+    inputs = src.view(np.float32) if kind == 1 else src
+    outputs = dst.view(np.float32) if kind == 2 else dst
+    inputs[:, :h, :data.shape[2]] = data
+    before = src.copy()
+    preserved = outputs.copy()
+    temp = np.empty((w, h) if transposed else (h, w), np.complex64)
+    temp = temp.T if transposed else temp
+    pos = 1
+    for b in range(batch):
+        temp.fill(np.nan)
+        for phase in (0, 1):
+            rows = (phase == 0) != (kind == 2)
+            left = inputs[b, :h, :data.shape[2]] if phase == 0 else temp
+            right = temp if phase == 0 else outputs[b, :h, :target.shape[2]]
+            if not rows:
+                left, right = left.T, right.T
+            for start in range(0, len(left), tile):
+                op, si, so, count, scratch = map(int, records[pos].split())
+                pos += 1
+                assert op == phase and count == min(tile, len(left) - start)
+                assert scratch == 1000000 + 8 * h * w
+                assert si == (1000000 if phase else b * src.strides[0]) + start * left.strides[0]
+                out_base = (0 if alias else 2000000) + b * dst.strides[0]
+                assert so == (out_base if phase else 1000000) + start * right.strides[0]
+                sl = slice(start, start + count)
+                if kind == 2:
+                    right[sl] = np.fft.irfft(left[sl], n=n) * n if rows else np.fft.ifft(left[sl]) * h
+                else:
+                    right[sl] = np.fft.rfft(left[sl]) if kind and rows else np.fft.fft(left[sl])
+    assert pos == len(records)
+    if not alias:
+        np.testing.assert_array_equal(src, before)
+    np.testing.assert_array_equal(outputs[:, h:], preserved[:, h:])
+    np.testing.assert_array_equal(outputs[:, :h, target.shape[2]:], preserved[:, :h, target.shape[2]:])
+    np.testing.assert_allclose(outputs[:, :h, :target.shape[2]], target, atol=5e-5, rtol=1e-5)
+
+
+def test_plane_tile_limits(schedule):
+    def run(limit, space):
+        return schedule(8, 8, 3, 0, 1, limit, space, 0)
+    assert run(0, 4096) == run(1, 63) == ["rejected"]
+    assert run(1, 64)[0] == "1 576 32"
+    assert run(7, 4096)[0] == "1 960 8"
+    assert run(8, 512)[0] == "1 1024 4"
+    assert run(24, 4096)[0] == "3 1024 4"

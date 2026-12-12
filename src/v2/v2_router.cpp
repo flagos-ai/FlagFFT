@@ -3914,7 +3914,41 @@ struct Slice4Axis {
   std::string description;
   int64_t completion_blocks = 0;
   std::string source_digest {};
+  int64_t tile_lines = 0;
 };
+
+// A regular 2D axis has independent lines. Keep the entire intermediate
+// plane live, but allow each pass to reuse the scratch for a single tile.
+void tile_plane_axis(Slice4Axis &axis, const AxisEndpoints &ends, int64_t input_bytes,
+                     int64_t output_bytes, int64_t scratch_budget) {
+  const auto lines = ends.input.lines;
+  auto tile = axis.line_limit;
+  if (axis.scratch_per_line > 0) tile = std::min(tile, scratch_budget / axis.scratch_per_line);
+  if (tile >= lines) return;
+  if (tile < 1) throw std::invalid_argument("2D axis cannot fit one line in the workspace or grid");
+  if (ends.output.lines != lines || ends.input.inner_lines || ends.output.inner_lines ||
+      axis.completion_blocks) {
+    throw std::invalid_argument("2D axis requires whole-plane submission");
+  }
+  const auto step = [](const AxisPitch &side, int64_t bytes) {
+    return PlaneSide::checked_product(side.transposed ? 1 : side.row_pitch, bytes);
+  };
+  const auto in_step = step(ends.input, input_bytes);
+  const auto out_step = step(ends.output, output_bytes);
+  axis.tile_lines = tile;
+  axis.launches = PlaneSide::checked_product(axis.launches, ceil_div(lines, tile));
+  axis.description += ", tile_lines=" + std::to_string(tile);
+  axis.source_digest += ":tile=" + std::to_string(tile);
+  axis.launch = [submit = std::move(axis.launch), tile, in_step, out_step](
+                    auto stream, auto src, auto scratch, auto dst, auto count, auto) {
+    // Each tile starts at local line zero. The two endpoints can have
+    // different pitches and scalar widths, notably at a real boundary.
+    for (int64_t start = 0; start < count; start += tile) {
+      submit(stream, src + start * in_step, scratch, dst + start * out_step,
+             std::min(tile, count - start), 0);
+    }
+  };
+}
 
 Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
                                const std::string &direction, const std::string &dtype,
@@ -4089,8 +4123,10 @@ struct Slice4Passes {
         bytes_per_batch(intermediate), chunk(std::min(batch, kV2MaxGridYZ)) {
     int64_t scratch = 0;
     for (const auto &[lines, axis] : passes) {
-      scratch = std::max(scratch, PlaneSide::checked_product(lines, axis.scratch_per_line));
-      chunk = std::min(chunk, axis.line_limit / lines);
+      const auto resident = axis.tile_lines ? axis.tile_lines : lines;
+      scratch = std::max(scratch, PlaneSide::checked_product(resident, axis.scratch_per_line));
+      // Rebasing a partial tile must never cross a plane or its batch gap.
+      chunk = std::min(chunk, axis.tile_lines ? int64_t{1} : axis.line_limit / lines);
     }
     if (scratch > budget - intermediate) {
       throw std::invalid_argument("2D plane and axis scratch exceed the per-stream budget");
@@ -4579,9 +4615,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                                      desc.real_input ? FourStepIO::RealForward : FourStepIO::RealInverse,
                                      signal && outer_first, full_real_forward)
                       : complex_axis(n1, inner_ends, false);
-    auto outer = complex_axis(n0, outer_first ? AxisEndpoints{plane_axis(in, width, true), outer_temp}
-                                             : AxisEndpoints{outer_temp, plane_axis(out, width, true)},
-                              signal && !outer_first);
+    const auto outer_ends = outer_first ? AxisEndpoints{plane_axis(in, width, true), outer_temp}
+                                       : AxisEndpoints{outer_temp, plane_axis(out, width, true)};
+    auto outer = complex_axis(n0, outer_ends, signal && !outer_first);
+    const auto bytes = complex_bytes_for(dtype);
+    tile_plane_axis(inner, inner_ends, outer_first ? bytes : in.element_bytes,
+                    outer_first ? out.element_bytes : bytes, slot_budget - intermediate);
+    tile_plane_axis(outer, outer_ends, bytes, bytes, slot_budget - intermediate);
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
     return outer_first
