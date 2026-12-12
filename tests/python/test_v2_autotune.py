@@ -417,3 +417,26 @@ def test_bounded_global_stage_has_batch_independent_source(batch, tmp_path, monk
     second = emit_v2_artifact(spec=other, caps=caps, out_dir=tmp_path, mode="slice2")
     assert second["module_path"] == first["module_path"]
     assert path.stat().st_mtime_ns == stamp
+
+
+@pytest.mark.parametrize("kind,eligible", [("leaf_c2c", True), ("stockham_stage", False)])
+def test_trace_preserves_cli_json_and_cache_identity(tmp_path, kind, eligible):
+    spec = dict(kind=kind, length=64)
+    if not eligible:
+        spec.update(stage_span=1, stage_radix=8)
+    args = [sys.executable, "-m", "flagfft_codegen.v2.cli", "--spec-json", json.dumps(spec),
+            "--device-json", json.dumps(device_fixture("ppu")), "--out-dir", str(tmp_path),
+            "--mode", "slice2", "--prepare-autotune"]
+
+    def run(trace):
+        env = dict(os.environ, FLAGFFT_V2_TRACE_PLAN=trace, FLAGFFT_V2_AUTOTUNE="online")
+        return subprocess.run(args, capture_output=True, text=True, check=True, env=env)
+
+    before = run("0")
+    snapshot = {f: f.read_bytes() for f in tmp_path.rglob("*") if f.is_file()}
+    after = run("1")
+    assert before.stdout == after.stdout
+    assert ("autotune_search" in json.loads(after.stdout)) == eligible
+    assert "[flagfft-v2-plan]" not in before.stderr
+    assert ("eligibility=supported" if eligible else "eligibility=unsupported_kind") in after.stderr
+    assert {f: f.read_bytes() for f in tmp_path.rglob("*") if f.is_file()} == snapshot

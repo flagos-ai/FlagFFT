@@ -240,6 +240,7 @@ revisions, the passing canonical suite and the remaining expanded-suite gaps.
 |---|---|
 | `FLAGFFT_PYTHON` | Path to the Python interpreter used by JIT codegen (default: `python3` from PATH); keep its Python minor version aligned with the CMake build interpreter |
 | `FLAGFFT_V2_MODE` | Unset, empty, and `slice4` use Slice4. Diagnostic modes are `auto`, `slice1`, `slice2`, `slice3`, and `fallback`. |
+| `FLAGFFT_V2_TRACE_PLAN` | Set to `1` to trace plan selection, tuning eligibility and compilation on stderr (process ID and monotonic microseconds). Leave unset for measurements. Does not affect cache keys. |
 | `FLAGFFT_V2_AUTOTUNE` | `off` selects analytically, `online` measures and persists supported candidates, and `cache` reuses measurements when present. |
 | `FLAGFFT_V2_CACHE_DIR` | V2 artifact and tuning cache root. Uses `.flagfft` beside the executable when writable, otherwise the user cache directory. |
 | `FLAGFFT_HCU_PREPARED_LAUNCH` | HCU reuses prepared native kernel handles for explicit streams by default; set `0` to use generic dispatch. Default streams and installed launch hooks use the generic path. |

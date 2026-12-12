@@ -25,6 +25,7 @@
 #include <cerrno>
 #include <charconv>
 #include <chrono>
+#include <cstdarg>
 #include <compare>
 #include <complex>
 #include <limits>
@@ -53,6 +54,26 @@ namespace flagfft::v2 {
 namespace {
 
 using json = nlohmann::json;
+
+// Plan construction only. Keep diagnostics out of descriptors and cache keys.
+bool trace_planning() {
+  const auto *setting = std::getenv("FLAGFFT_V2_TRACE_PLAN");
+  return setting && std::string_view(setting) == "1";
+}
+
+void plan_event(const char *format, ...) {
+  const int saved = errno;
+  char message[768];
+  va_list args;
+  va_start(args, format);
+  std::vsnprintf(message, sizeof(message), format, args);
+  va_end(args);
+  const auto now = std::chrono::steady_clock::now().time_since_epoch();
+  const auto us = std::chrono::duration_cast<std::chrono::microseconds>(now).count();
+  std::fprintf(stderr, "[flagfft-v2-plan] pid=%ld us=%lld %s\n",
+               static_cast<long>(getpid()), static_cast<long long>(us), message);
+  errno = saved;
+}
 
 constexpr int64_t kDirectDftMaxN = 128;
 constexpr int64_t kBluesteinMaxBatchChunk = 32;
@@ -152,6 +173,7 @@ AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radi
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(
     int64_t n, bool fused = false, int64_t elem_bytes = 8, int64_t radix_limit = 32,
     bool prefer_balanced_grid = false, const json *caps = nullptr) {
+  const bool trace = trace_planning();
   int64_t best_n1 = 0;
   int64_t best_n2 = 0;
   using SplitCost = std::tuple<int64_t, int64_t, int64_t, int64_t, bool, int64_t, int64_t, int64_t>;
@@ -161,12 +183,18 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
     if (n % d != 0) continue;
     int64_t q = n / d;
     if (fused ? (!has_single_cta_leaf(d) || !has_single_cta_leaf(q))
-              : (factorize_v2(d).empty() || factorize_v2(q).empty())) continue;
+              : (factorize_v2(d).empty() || factorize_v2(q).empty())) {
+      if (trace) plan_event("split row=%ld col=%ld reject=leaf", long(d), long(q));
+      continue;
+    }
     SplitCost cost {0, 0, 0, 0, false, 0, 0, q - d};
     if (fused) {
       const auto row = cooperative_axis_cost(d, d, radix_limit);
       const auto col = cooperative_axis_cost(q, q, radix_limit);
-      if (std::max(row.stages, col.stages) >= kMaxPower2LeafLength) continue;
+      if (std::max(row.stages, col.stages) >= kMaxPower2LeafLength) {
+        if (trace) plan_event("split row=%ld col=%ld reject=radices", long(d), long(q));
+        continue;
+      }
       if (caps) {
         const auto wave = caps->value("warp_size", int64_t{32});
         const auto threads = std::min(caps->value("max_threads_per_block", int64_t{1024}), 16 * wave);
@@ -177,7 +205,11 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
         // padded input, output and phase tiles live through the exchange.
         const auto fits = [&](int64_t length, const AxisCost &axis) {
           const auto padded = ceil_power_of_two(length) * elem_bytes;
-          if (shared && padded <= smem && 3 * axis.lanes * axis.largest_radix * elem_bytes <= threads * registers) {
+          const auto live = 3 * axis.lanes * axis.largest_radix * elem_bytes;
+          if (trace) plan_event("axis length=%ld wave=%ld threads=%ld shared=%d smem=%ld/%ld live=%ld/%ld",
+                                long(length), long(wave), long(threads), int(shared), long(padded),
+                                long(smem), long(live), long(threads * registers));
+          if (shared && padded <= smem && live <= threads * registers) {
             return true;
           }
           if (wave == 1) return is_pow2(length) && 12 * padded <= smem;
@@ -186,13 +218,24 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
           if (a == 0) return length <= kMaxThreadLocalMixedLength;
           // The CT register emitter expands the long subaxis as scalar
           // codelet calls. Its live values and generated IR grow with b.
-          if (b * elem_bytes > 4 * registers) return false;
+          if (b * elem_bytes > 4 * registers) {
+            if (trace) plan_event("axis length=%ld reject=codelet bytes=%ld limit=%ld",
+                                  long(length), long(b * elem_bytes), long(4 * registers));
+            return false;
+          }
           const auto ct_tile = ceil_power_of_two(a) * ceil_power_of_two(b) * elem_bytes;
           const bool expensive_codelet = axis.nested_prime_work > 0 || axis.largest_radix * elem_bytes > registers;
           const auto tile_budget = threads * registers / (expensive_codelet ? 12 : 4);
+          if (trace && ct_tile > tile_budget) {
+            plan_event("axis length=%ld reject=register_tile bytes=%ld limit=%ld",
+                       long(length), long(ct_tile), long(tile_budget));
+          }
           return ct_tile <= tile_budget;
         };
-        if (!fits(d, row) || !fits(q, col)) continue;
+        if (!fits(d, row) || !fits(q, col)) {
+          if (trace) plan_event("split row=%ld col=%ld reject=resource", long(d), long(q));
+          continue;
+        }
       }
       // The final stores cover adjacent frequencies along n1. If the
       // output pitch breaks the alignment of a 32-byte sector, some stores
@@ -213,6 +256,8 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
       best_n2 = q;
     }
   }
+  if (trace) plan_event("split length=%ld bytes=%ld fused=%d radix_limit=%ld row=%ld col=%ld",
+                        long(n), long(elem_bytes), int(fused), long(radix_limit), long(best_n1), long(best_n2));
   return {best_n1, best_n2};
 }
 
@@ -446,7 +491,10 @@ V2CompiledKernel load_v2_kernel(const json &meta) {
   kernel->batch_per_block = meta.at("batch_per_block").get<int64_t>();
   kernel->profile_id = meta.at("profile_id").get<std::string>();
   kernel->binary_dir = meta.value("binary_dir", std::string{});
+  const bool trace = trace_planning();
+  if (trace) plan_event("jit.begin kernel=%s", kernel->kernel_name.c_str());
   kernel->compile();
+  if (trace) plan_event("jit.end kernel=%s", kernel->kernel_name.c_str());
 
   const json &cfg = meta.at("config");
   std::ostringstream summary;
@@ -516,8 +564,11 @@ void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta) {
     }
   }
   adaptor::Stream init;
+  const bool trace = trace_planning();
+  if (trace) plan_event("preflight.begin kernel=%s", compiled.kernel->kernel_name.c_str());
   compiled.kernel->launch(init.get(), warmup_args, 1, 1, 1);
   init.sync();
+  if (trace) plan_event("preflight.end kernel=%s", compiled.kernel->kernel_name.c_str());
 }
 
 void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const std::string &command) {
@@ -548,23 +599,30 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
       "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" +
       (mode == V2Mode::Fallback ? "" : env_overrides_fingerprint());
 
+  const bool trace = trace_planning();
+  if (trace) plan_event("kernel.begin mode=%s autotune=%s spec=%s",
+                        mode_str.c_str(), autotune.data(), spec_str.c_str());
   auto &cache = v2_cache();
   if (analytic) {
     std::lock_guard<std::mutex> lock(cache.mutex);
     auto it = cache.kernels.find(cache_key);
     if (it != cache.kernels.end()) {
+      if (trace) plan_event("kernel.reuse memory=1");
       return it->second;
     }
   }
 
   const auto out_dir = default_cache_dir();
   const std::string lock_id = fnv_hash_hex(cache_key);
+  if (trace) plan_event("lock.begin id=%s", lock_id.c_str());
   FileLock file_lock(out_dir / ".locks" / ("v2_" + lock_id + ".lock"));
+  if (trace) plan_event("lock.end id=%s", lock_id.c_str());
 
   if (analytic) {
     std::lock_guard<std::mutex> lock(cache.mutex);
     auto it = cache.kernels.find(cache_key);
     if (it != cache.kernels.end()) {
+      if (trace) plan_event("kernel.reuse memory=1");
       return it->second;
     }
   }
@@ -577,9 +635,12 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
       << " --out-dir " << shell_quote(out_dir.string())
       << " --mode " << shell_quote(mode_str);
   const auto command = cmd.str();
+  if (trace) plan_event("codegen.begin id=%s", lock_id.c_str());
   const auto started = TuneClock::now();
   const auto meta = json::parse(run_capture_stdout(
       autotune == "online" ? command + " --prepare-autotune" : command));
+  if (trace) plan_event("codegen.end id=%s search=%d hit=%d", lock_id.c_str(),
+                        int(meta.contains("autotune_search")), int(meta.value("autotune_cache_hit", false)));
   if (meta.contains("autotune_search")) {
     return tune_kernel(spec_json, meta.at("autotune_search"), command, started, prime_launch);
   }
@@ -3274,6 +3335,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const std::string &device_arch, int64_t batch, FourStepIO io = FourStepIO::Complex,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr) {
   const auto [n1, n2, row_budget, col_budget] = split;
+  if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
+                                   long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const bool preflight = !caps.value("supports_tle_smem", false) &&
                          caps.value("warp_size", int64_t{32}) > 1;
@@ -3532,6 +3595,8 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
 
 std::shared_ptr<CompiledRawNode> compile_stockham_1d(int64_t length, const std::string &direction,
     const std::string &dtype, const std::string &device_arch, V2Mode mode) {
+  if (trace_planning()) plan_event("staged length=%ld direction=%s dtype=%s",
+                                   long(length), direction.c_str(), dtype.c_str());
   std::vector<V2StockhamNode::Stage> stages;
   int64_t span = 1;
   bool need_roots = false;
@@ -3838,6 +3903,8 @@ struct Slice4Axis {
 Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
                                const std::string &direction, const std::string &dtype,
                                const std::string &device_arch, Slice4Storage &storage, adaptor::Stream &init) {
+  if (trace_planning()) plan_event("staged length=%ld direction=%s dtype=%s",
+                                   long(length), direction.c_str(), dtype.c_str());
   std::vector<V2StockhamNode::Stage> stages;
   auto line_limit = int64_t{std::numeric_limits<int32_t>::max()};
   auto digest = json::array();
@@ -5890,7 +5957,11 @@ std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V
       !json::parse(adaptor::device_capabilities_json()).value("supports_fp64", true)) {
     throw PlanRejected("device capability does not support FP64 V2 transforms");
   }
-  return compile_v2_plan(desc, mode);
+  const bool trace = trace_planning();
+  if (trace) plan_event("plan.begin rank=%d batch=%ld", int(desc.rank), long(desc.batch));
+  auto result = compile_v2_plan(desc, mode);
+  if (trace) plan_event("plan.end available=%d", int(result.has_value()));
+  return result;
 }
 
 void clear_v2_kernel_cache() {

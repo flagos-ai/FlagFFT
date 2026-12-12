@@ -28,6 +28,7 @@ import importlib.util
 import json
 import os
 import sys
+import time
 from pathlib import Path
 from typing import Any
 
@@ -94,14 +95,26 @@ def _parse_env_overrides() -> dict[str, Any]:
     return overrides
 
 
+def _trace_plan(event: str, **fields: Any) -> None:
+    if os.environ.get("FLAGFFT_V2_TRACE_PLAN") == "1":
+        try:
+            print("[flagfft-v2-plan]", f"pid={os.getpid()}", f"us={time.monotonic_ns() // 1000}",
+                  event, *(f"{key}={value}" for key, value in fields.items()), file=sys.stderr, flush=True)
+        except (OSError, ValueError):
+            pass  # Diagnostics must not invalidate a successful compilation.
+
+
 def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
     autotune = autotune_mode_from_env()
     max_candidates, budget_ms = autotune_limits_from_env()
     merged = _parse_env_overrides() if mode != "fallback" else {}
     if mode != "fallback" and overrides:
         merged.update(overrides)
-    eligible = spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS)
-    if autotune != "off" and mode != "fallback" and not merged and (eligible or spec.tiled_transpose):
+    eligible = spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS) or spec.tiled_transpose
+    reason = ("fallback" if mode == "fallback" else "overrides" if merged else
+              "supported" if eligible else "unsupported_kind")
+    _trace_plan("tuning", kind=spec.kind, length=spec.length, mode=autotune, eligibility=reason)
+    if autotune != "off" and mode != "fallback" and not merged and eligible:
         identity = autotune_identity(caps, spec, mode)
         cached = load_autotuned_config(out_dir, caps, spec, mode, identity=identity)
         if cached is not None:
@@ -130,7 +143,9 @@ def emit_v2_artifact(
     cfg, cache_hit, search = _resolve_config(spec, caps, out_dir, mode, overrides, prepare_autotune)
     if search is not None:
         return {"autotune_search": search}
+    _trace_plan("generate.begin", algorithm=cfg.algorithm, cache_hit=int(cache_hit))
     artifact: GeneratedKernelV2 = generate_kernel(spec, cfg, caps)
+    _trace_plan("generate.end", kernel=artifact.kernel_name)
 
     target_dir = Path(out_dir) / "v2" / f"{caps.fingerprint}_{cfg.fingerprint}_{artifact.source_digest}"
     target_dir.mkdir(parents=True, exist_ok=True)
@@ -160,6 +175,7 @@ def emit_v2_artifact(
         from triton.backends.compiler import GPUTarget
 
         backend, arch, warp = caps.target_triple.split(":", 2)
+        _trace_plan("standalone.begin", kernel=artifact.kernel_name)
         metadata["binary_dir"] = compiler.compile_a_kernel(
             metadata["module_path"],
             metadata["kernel_name"],
@@ -170,6 +186,7 @@ def emit_v2_artifact(
             {},
             compile_target=GPUTarget(backend, int(arch), int(warp)),
         )
+        _trace_plan("standalone.end", kernel=artifact.kernel_name)
         compiled_path = Path(metadata["binary_dir"]) / f"{artifact.kernel_name}.json"
         compiled = json.loads(compiled_path.read_text())
         shared = compiled.get("shared", 0)
