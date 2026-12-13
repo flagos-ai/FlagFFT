@@ -83,6 +83,25 @@ TEST(Plan1D, BatchedFourStepKeepsBothAxes) {
   }
 }
 
+TEST(Plan1D, MixedFourStepKeepsBothDirections) {
+  flagfftHandle plan = nullptr;
+  ASSERT_EQ(flagfftPlan1d(&plan, 46189, FLAGFFT_C2C, 1), FLAGFFT_SUCCESS);
+  const char* raw = flagfftGetPlanDescription(plan);
+  const std::string desc = raw ? raw : "";
+  EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
+  const auto inverse = desc.find("-- Inverse execution --");
+  ASSERT_NE(inverse, std::string::npos);
+  for (const auto& section : {desc.substr(0, inverse), desc.substr(inverse)}) {
+    EXPECT_NE(section.find("FourStep(n="), std::string::npos);
+    if (section.find("V2FourStep(n=") != std::string::npos) {
+      EXPECT_NE(section.find("row=V2Stockham("), std::string::npos);
+      EXPECT_NE(section.find("col=V2Stockham("), std::string::npos);
+      EXPECT_NE(section.find("twiddle=["), std::string::npos);
+      EXPECT_NE(section.find("transpose=["), std::string::npos);
+    }
+  }
+}
+
 TEST(Plan1D, ShortComplexStaysSingleLeaf) {
   flagfftHandle plan = nullptr;
   ASSERT_EQ(flagfftPlan1d(&plan, 2048, FLAGFFT_C2C, 64), FLAGFFT_SUCCESS);

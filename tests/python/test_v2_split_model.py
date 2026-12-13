@@ -81,7 +81,13 @@ int main() {
   caps["warp_size"] = 1;
   caps["max_dynamic_shared_memory"] = 196608;
   profile = caps.dump();
-  for (int n : {185640,340200,663000}) assert(fused_fourstep_split(n, 8, 64).row == 0);
+  for (int n : {5005,46189,185640,340200,663000}) {
+    assert(fused_fourstep_split(n, 8, 64).row == 0);
+    const auto [rows, cols] = choose_balanced_four_step_split(n);
+    assert(rows > 1 && cols > 1 && rows * cols == n);
+    assert(!factorize_v2(rows).empty() && !factorize_v2(cols).empty());
+  }
+  assert(choose_balanced_four_step_split(8191).first == 0);
 
   caps["warp_size"] = 32;
   caps["multiprocessor_count"] = 108;
@@ -158,3 +164,51 @@ def test_mixed_cooperative_column(length, direction, dtype):
     actual = np.asarray(dest[:-6]).view(np.complex128).reshape(length, rows)
     tolerance = 2e-6 if dtype == "complex64" else 2e-12
     assert np.linalg.norm(actual - expected.T) <= tolerance * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("dims", [((3, 5), (7,)), ((3, 3, 3), (2, 5))])
+def test_staged_fourstep_planes(direction, dims):
+    """Alternate exactly two planes, testing odd/even stage counts and edge tiles."""
+    caps = HardwareCapabilities(warp_size=32, supports_wave_gather=False,
+                                supports_packed_u64_io=False, supports_tle_smem=False)
+    a, b = map(math.prod, dims)
+    n, batch = a * b, 3
+    rng = np.random.default_rng(337)
+    data = rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))
+    original = data.ravel().view(np.float64).tolist()
+    guard = [99.0] * 6
+    planes = [[math.nan] * len(original) + guard for _ in range(2)]
+    dst = [math.nan] * len(original) + guard
+
+    def launch(kind, length, src, out, count, **options):
+        spec = TransformSpec(kind, length, direction=direction, preflight_launch=True, **options)
+        kernel = generate_kernel(spec, select_config(caps, spec), caps)
+        assert all(":16" not in arg for arg in kernel.signature.split(",")[:2])
+        simulator._run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1),
+                                        *([None] * (len(kernel.arg_names) - 3)), 0, 0, 0)
+        if kind == "stockham_stage":
+            grid = (math.ceil(count * (length // spec.stage_radix) / kernel.config.block_size), 1, 1)
+        else:
+            tile = kernel.config.tile_size
+            grid = (math.ceil(spec.n1 / tile), math.ceil(spec.n2 / tile), count)
+        simulator.TestV2Slice2Numerical._launch(kernel, spec, src, out, grid, count, length, length)
+        assert out[-6:] == guard
+
+    launch("transpose2d", n, original, planes[0], batch, n1=a, n2=b)
+    for axis, factors in enumerate(dims):
+        length = math.prod(factors)
+        span = 1
+        for radix in factors:
+            launch("stockham_stage", length, *planes, batch * (n // length),
+                   stage_radix=radix, stage_span=span)
+            planes.reverse()
+            span *= radix
+        if axis == 0:
+            launch("four_step_twiddle_transpose", n, *planes, batch, n1=b, n2=a, apply_twiddle=True)
+            planes.reverse()
+    launch("transpose2d", n, planes[0], dst, batch, n1=a, n2=b)
+    assert original == data.ravel().view(np.float64).tolist()
+    actual = np.array(dst[:-6]).view(np.complex128).reshape(batch, n)
+    expected = np.fft.fft(data) if direction == "forward" else np.fft.ifft(data) * n
+    np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)

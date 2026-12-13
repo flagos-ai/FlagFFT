@@ -2627,6 +2627,29 @@ class V2StockhamNode final : public CompiledRawNode {
     }
   }
 
+  // A FourStep axis has two dense planes available for its entire
+  // lifetime. Alternate them directly, including when the radix count is odd.
+  int64_t outer_limit(int64_t lines) const {
+    int64_t limit = std::numeric_limits<int32_t>::max() / lines;
+    for (const auto &stage : stages_) {
+      const auto blocks = ceil_div(lines * (length_ / stage.radix), stage.compiled.block_size);
+      limit = std::min(limit, max_grid_blocks() / blocks);
+    }
+    return limit;
+  }
+
+  flagfftResult execute_borrowed(adaptor::DevicePtr &data, adaptor::DevicePtr &spare,
+                                const RawExecutionContext &ctx) const {
+    const bool odd = stages_.size() % 2 != 0;
+    flagfftResult result = FLAGFFT_SUCCESS;
+    // Keep the root table ordered even though this axis allocates no scratch.
+    workspace_.submit(ctx.stream, {0, 0}, [&](const auto &) {
+      result = execute_chunk(data, odd ? spare : data, ctx, {spare, data});
+    });
+    if (odd) std::swap(data, spare);
+    return result;
+  }
+
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2Stockham(n=" << length_ << ", stages=" << stages_.size();
@@ -2697,22 +2720,38 @@ class V2StockhamNode final : public CompiledRawNode {
   NodeWorkspace<2> workspace_;
 };
 
+template <typename Axis>
 class V2FourStepNode final : public CompiledRawNode {
  public:
   V2FourStepNode(int64_t n1,
                  int64_t n2,
                  std::string dtype,
-                 std::shared_ptr<CompiledRawNode> row_fft,
-                 std::shared_ptr<CompiledRawNode> col_fft,
+                 std::shared_ptr<Axis> row_fft,
+                 std::shared_ptr<Axis> col_fft,
                  V2CompiledKernel twiddle_transpose,
-                 V2CompiledKernel final_transpose)
+                 V2CompiledKernel final_transpose, bool real_boundary = false)
       : n1_(n1),
         n2_(n2),
         dtype_(std::move(dtype)),
         row_fft_(std::move(row_fft)),
         col_fft_(std::move(col_fft)),
         twiddle_transpose_(std::move(twiddle_transpose)),
-        final_transpose_(std::move(final_transpose)) {}
+        final_transpose_(std::move(final_transpose)) {
+    if constexpr (std::is_same_v<Axis, V2StockhamNode>) {
+      const auto tile = std::min(final_transpose_.tile_size, twiddle_transpose_.tile_size);
+      const auto x = ceil_div(n1_, tile);
+      const auto y = ceil_div(n2_, tile);
+      // Account for the caller's complex boundary plane as well as both
+      // transpose planes. No line may exceed the launch or int32 batch limit.
+      const auto bytes = (real_boundary ? 3 : 2) * n1_ * n2_ * complex_bytes_for(dtype_);
+      limit_ = std::min({workspace_budget() / bytes, max_grid_blocks() / (x * y),
+                         kV2MaxGridYZ, row_fft_->outer_limit(n2_), col_fft_->outer_limit(n1_)});
+      if (limit_ < 1 || std::max(x, y) > kV2MaxGridYZ)
+        throw std::runtime_error("staged FourStep exceeds workspace or grid capacity");
+    }
+  }
+
+  int64_t chunk_limit() const { return limit_; }
 
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
@@ -2726,7 +2765,7 @@ class V2FourStepNode final : public CompiledRawNode {
       const int64_t grid_y = std::max(ceil_div(n1_, tile), ceil_div(n2_, tile));
       if (grid_y > kV2MaxGridYZ) return FLAGFFT_NOT_SUPPORTED;
       const auto chunk = fallback_chunk_limit(2 * n * elem_bytes,
-          ceil_div(n1_, tile) * ceil_div(n2_, tile), kV2MaxGridYZ);
+          ceil_div(n1_, tile) * ceil_div(n2_, tile), limit_);
       return execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
                             [this](auto in, auto out, const auto &sub) {
                               return execute_chunk(in, out, sub);
@@ -2743,10 +2782,22 @@ class V2FourStepNode final : public CompiledRawNode {
         << ", row=" << row_fft_->describe() << ", col=" << col_fft_->describe()
         << ", twiddle=[" << twiddle_transpose_.describe() << "]"
         << ", transpose=[" << final_transpose_.describe() << "])";
+    if constexpr (std::is_same_v<Axis, V2StockhamNode>) {
+      oss << " staged_chunk_limit=" << limit_;
+    }
     return oss.str();
   }
 
  private:
+  static flagfftResult run_axis(Axis &axis, adaptor::DevicePtr &data, adaptor::DevicePtr &spare,
+                                const RawExecutionContext &ctx) {
+    if constexpr (std::is_same_v<Axis, V2StockhamNode>) {
+      return axis.execute_borrowed(data, spare, ctx);
+    } else {
+      return axis.execute(data, data, ctx);
+    }
+  }
+
   flagfftResult execute_chunk(adaptor::DevicePtr input, adaptor::DevicePtr output,
                               const RawExecutionContext &ctx) const {
     // Standard Four-Step decomposition of length N = n1 * n2:
@@ -2759,12 +2810,14 @@ class V2FourStepNode final : public CompiledRawNode {
     const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : n;
     const std::size_t bytes = static_cast<std::size_t>(ctx.batch * n * elem_bytes);
     auto work = workspace_.acquire(ctx.stream, {bytes, bytes});
+    auto first = work.buffers[0].get();
+    auto second = work.buffers[1].get();
     // Step 1: Transpose (n1, n2) -> (n2, n1) using final_transpose_ (plain n1 x n2 -> n2 x n1)
     {
       const int64_t t = final_transpose_.tile_size;
       std::vector<JitKernelArg> args = {
           JitKernelArg::device(input),
-          JitKernelArg::device(work.buffers[0].get()),
+          JitKernelArg::device(first),
           JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
           JitKernelArg::i64(in_dist),
           JitKernelArg::i64(n),
@@ -2775,15 +2828,15 @@ class V2FourStepNode final : public CompiledRawNode {
     // Step 2: FFT along n1 (batch * n2 transforms)
     {
       RawExecutionContext sub {ctx.request, ctx.stream, ctx.batch * n2_, n1_, n1_};
-      auto res = row_fft_->execute(work.buffers[0].get(), work.buffers[0].get(), sub);
+      auto res = run_axis(*row_fft_, first, second, sub);
       if (res != FLAGFFT_SUCCESS) return res;
     }
     // Step 3: Multiply Four-Step twiddle W_N^{sign * r * c} and transpose (n2, n1) -> (n1, n2)
     {
       const int64_t t = twiddle_transpose_.tile_size;
       std::vector<JitKernelArg> args = {
-          JitKernelArg::device(work.buffers[0].get()),
-          JitKernelArg::device(work.buffers[1].get()),
+          JitKernelArg::device(first),
+          JitKernelArg::device(second),
           JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
           JitKernelArg::i64(n),
           JitKernelArg::i64(n),
@@ -2794,14 +2847,14 @@ class V2FourStepNode final : public CompiledRawNode {
     // Step 4: FFT along n2 (batch * n1 transforms)
     {
       RawExecutionContext sub {ctx.request, ctx.stream, ctx.batch * n1_, n2_, n2_};
-      auto res = col_fft_->execute(work.buffers[1].get(), work.buffers[1].get(), sub);
+      auto res = run_axis(*col_fft_, second, first, sub);
       if (res != FLAGFFT_SUCCESS) return res;
     }
     // Step 5: Final transpose (n1, n2) -> (n2, n1) to natural order
     {
       const int64_t t = final_transpose_.tile_size;
       std::vector<JitKernelArg> args = {
-          JitKernelArg::device(work.buffers[1].get()),
+          JitKernelArg::device(second),
           JitKernelArg::device(output),
           JitKernelArg::i32(static_cast<int32_t>(ctx.batch)),
           JitKernelArg::i64(n),
@@ -2813,11 +2866,12 @@ class V2FourStepNode final : public CompiledRawNode {
     return FLAGFFT_SUCCESS;
   }
 
+  int64_t limit_ = kV2MaxGridYZ;
   int64_t n1_;
   int64_t n2_;
   std::string dtype_;
-  std::shared_ptr<CompiledRawNode> row_fft_;
-  std::shared_ptr<CompiledRawNode> col_fft_;
+  std::shared_ptr<Axis> row_fft_;
+  std::shared_ptr<Axis> col_fft_;
   V2CompiledKernel twiddle_transpose_;
   V2CompiledKernel final_transpose_;
   StreamWorkspace<2> workspace_;
@@ -2974,13 +3028,13 @@ class V2Real1DNode final : public CompiledRawNode {
                std::string dtype,
                V2CompiledKernel pre_kernel,
                std::shared_ptr<CompiledRawNode> complex_fft,
-               V2CompiledKernel post_kernel)
+               V2CompiledKernel post_kernel, int64_t limit)
       : length_(length),
         inverse_(inverse),
         dtype_(std::move(dtype)),
         pre_kernel_(std::move(pre_kernel)),
         complex_fft_(std::move(complex_fft)),
-        post_kernel_(std::move(post_kernel)) {}
+        post_kernel_(std::move(post_kernel)), limit_(limit) {}
 
   flagfftResult execute(adaptor::DevicePtr input,
                         adaptor::DevicePtr output,
@@ -2992,7 +3046,7 @@ class V2Real1DNode final : public CompiledRawNode {
       const int64_t scalar_bytes = real_bytes_for(dtype_);
       const auto chunk = fallback_chunk_limit(length_ * complex_bytes_for(dtype_),
           std::max(ceil_div(length_, pre_kernel_.block_size),
-                   ceil_div(inverse_ ? length_ : half, post_kernel_.block_size)), kV2MaxGridYZ);
+                   ceil_div(inverse_ ? length_ : half, post_kernel_.block_size)), limit_);
       return execute_chunks(input, output, ctx, chunk, in_dist * scalar_bytes * (inverse_ ? 2 : 1),
                             out_dist * scalar_bytes * (inverse_ ? 1 : 2),
                             [this](auto in, auto out, const auto &sub) {
@@ -3063,6 +3117,7 @@ class V2Real1DNode final : public CompiledRawNode {
   V2CompiledKernel pre_kernel_;
   std::shared_ptr<CompiledRawNode> complex_fft_;
   V2CompiledKernel post_kernel_;
+  int64_t limit_;
   StreamWorkspace<1> workspace_;
 };
 
@@ -3486,7 +3541,8 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(int64_t n, bool inverse,
     const std::string &dtype, const std::string &device_arch, int64_t batch);
 
 std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length, bool inverse,
-    const std::string &dtype, const std::string &device_arch, int64_t batch_hint, V2Mode mode);
+    const std::string &dtype, const std::string &device_arch, int64_t batch_hint, V2Mode mode,
+    bool staged_fourstep = false);
 
 bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
                    FourStepIO io = FourStepIO::Complex) {
@@ -3554,7 +3610,7 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     }
   }
   return factorize_v2(n).empty() ? nullptr :
-      compile_v2_1d_real(n, inverse, dtype, desc.device_arch, desc.batch, V2Mode::Slice2);
+      compile_v2_1d_real(n, inverse, dtype, desc.device_arch, desc.batch, V2Mode::Slice2, true);
 }
 
 bool valid_1d_embed(const std::vector<int64_t> &embed, int64_t distance, int64_t extent) {
@@ -3610,8 +3666,8 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
                                             std::move(compiled), std::move(roots));
 }
 
-std::shared_ptr<CompiledRawNode> compile_stockham_1d(int64_t length, const std::string &direction,
-    const std::string &dtype, const std::string &device_arch, V2Mode mode) {
+std::shared_ptr<V2StockhamNode> compile_stockham_1d(int64_t length, const std::string &direction,
+    const std::string &dtype, const std::string &device_arch, V2Mode mode, bool preflight = false) {
   if (trace_planning()) plan_event("staged length=%ld direction=%s dtype=%s",
                                    long(length), direction.c_str(), dtype.c_str());
   std::vector<V2StockhamNode::Stage> stages;
@@ -3626,6 +3682,7 @@ std::shared_ptr<CompiledRawNode> compile_stockham_1d(int64_t length, const std::
         {"stage_radix", r},
         {"stage_span", span},
     };
+    if (preflight) spec["preflight_launch"] = true;
     auto compiled = compile_v2_kernel(spec, device_arch, mode);
     need_roots = need_roots || compiled.requires_root_table;
     stages.push_back({r, span, std::move(compiled)});
@@ -3638,6 +3695,64 @@ std::shared_ptr<CompiledRawNode> compile_stockham_1d(int64_t length, const std::
     roots = build_root_table(length, direction, dtype, 0, init ? &*init : nullptr);
   }
   return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(roots));
+}
+
+template <typename Axis>
+std::shared_ptr<V2FourStepNode<Axis>> assemble_four_step(
+    int64_t length, int64_t n1, int64_t n2, const std::string &direction,
+    const std::string &dtype, const std::string &device_arch, int64_t batch_hint, V2Mode mode,
+    std::shared_ptr<Axis> row_fft, std::shared_ptr<Axis> col_fft, bool real_boundary = false) {
+  json tw_spec = {
+      {"kind", "four_step_twiddle_transpose"},
+      {"length", length},
+      {"direction", direction},
+      {"dtype", dtype},
+      {"n1", n2},
+      {"n2", n1},
+      {"apply_twiddle", true},
+      {"batch_hint", batch_hint},
+  };
+  json tr_spec = {
+      {"kind", "transpose2d"},
+      {"length", length},
+      {"direction", direction},
+      {"dtype", dtype},
+      {"n1", n1},
+      {"n2", n2},
+      {"apply_twiddle", false},
+      {"batch_hint", batch_hint},
+  };
+  if constexpr (std::is_same_v<Axis, V2StockhamNode>) {
+    tw_spec["preflight_launch"] = true;
+    tr_spec["preflight_launch"] = true;
+  }
+  auto tw_t = compile_v2_kernel(tw_spec, device_arch, mode);
+  auto tr = compile_v2_kernel(tr_spec, device_arch, mode);
+  return std::make_shared<V2FourStepNode<Axis>>(n1, n2, dtype, std::move(row_fft), std::move(col_fft),
+                                               std::move(tw_t), std::move(tr), real_boundary);
+}
+
+// Split only a top-level transform that could not use fused axes. A recursive
+// leaf choice here would bypass the resource checks that rejected the split.
+std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
+    int64_t length, const std::string &direction, const std::string &dtype,
+    const std::string &device_arch, int64_t batch, V2Mode mode, bool real_boundary) {
+  if (length <= kMaxPower2LeafLength) return {};
+  const auto [rows, cols] = choose_balanced_four_step_split(length);
+  if (!rows || !cols) return {};
+  // A single complete transform must fit before committing to either axis.
+  if (length > workspace_budget() / ((real_boundary ? 3 : 2) * complex_bytes_for(dtype))) {
+    throw std::runtime_error("staged FourStep exceeds workspace budget");
+  }
+  try {
+    auto row = compile_stockham_1d(rows, direction, dtype, device_arch, mode, true);
+    auto col = compile_stockham_1d(cols, direction, dtype, device_arch, mode, true);
+    return assemble_four_step(length, rows, cols, direction, dtype, device_arch, batch, mode,
+                              std::move(row), std::move(col), real_boundary);
+  } catch (const std::runtime_error &error) {
+    std::fprintf(stderr, "[flagfft-v2] staged FourStep unavailable: %s\n", error.what());
+    return {};
+  }
 }
 
 std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
@@ -3695,30 +3810,8 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
     if (n1 > 1 && n2 > 1) {
       auto row_fft = compile_v2_1d_complex(n1, direction, dtype, device_arch, batch_hint * n2, mode);
       auto col_fft = compile_v2_1d_complex(n2, direction, dtype, device_arch, batch_hint * n1, mode);
-      json tw_spec = {
-          {"kind", "four_step_twiddle_transpose"},
-          {"length", length},
-          {"direction", direction},
-          {"dtype", dtype},
-          {"n1", n2},
-          {"n2", n1},
-          {"apply_twiddle", true},
-          {"batch_hint", batch_hint},
-      };
-      json tr_spec = {
-          {"kind", "transpose2d"},
-          {"length", length},
-          {"direction", direction},
-          {"dtype", dtype},
-          {"n1", n1},
-          {"n2", n2},
-          {"apply_twiddle", false},
-          {"batch_hint", batch_hint},
-      };
-      auto tw_t = compile_v2_kernel(tw_spec, device_arch, mode);
-      auto tr = compile_v2_kernel(tr_spec, device_arch, mode);
-      return std::make_shared<V2FourStepNode>(n1, n2, dtype, std::move(row_fft), std::move(col_fft),
-                                              std::move(tw_t), std::move(tr));
+      return assemble_four_step(length, n1, n2, direction, dtype, device_arch, batch_hint, mode,
+                                std::move(row_fft), std::move(col_fft));
     }
   }
 
@@ -3790,25 +3883,30 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
                                                     const std::string &dtype,
                                                     const std::string &device_arch,
                                                     int64_t batch_hint,
-                                                    V2Mode mode) {
+                                                    V2Mode mode, bool staged_fourstep) {
   const std::string dir = inverse ? "inverse" : "forward";
-  auto pre = compile_v2_kernel(
-      {{"kind", inverse ? "c2r_hermitian_expand" : "real_to_complex"},
-       {"length", length},
-       {"direction", dir},
-       {"dtype", dtype},
-       {"batch_hint", batch_hint}},
-      device_arch, mode);
-  auto complex_fft = compile_v2_1d_complex(length, dir, dtype, device_arch, batch_hint, mode);
-  auto post = compile_v2_kernel(
-      {{"kind", inverse ? "complex_to_real" : "r2c_half_pack"},
-       {"length", length},
-       {"direction", dir},
-       {"dtype", dtype},
-       {"batch_hint", batch_hint}},
-      device_arch, mode);
+  const auto boundary = [&](const char *kind) {
+    json spec = {{"kind", kind}, {"length", length}, {"direction", dir},
+                 {"dtype", dtype}, {"batch_hint", batch_hint}};
+    if (staged_fourstep) spec["preflight_launch"] = true;
+    return compile_v2_kernel(spec, device_arch, mode);
+  };
+  auto pre = boundary(inverse ? "c2r_hermitian_expand" : "real_to_complex");
+  std::shared_ptr<CompiledRawNode> complex_fft;
+  int64_t limit = kV2MaxGridYZ;
+  if (staged_fourstep) {
+    if (auto staged = try_staged_four_step(length, dir, dtype, device_arch, batch_hint, mode, true)) {
+      limit = staged->chunk_limit();
+      complex_fft = std::move(staged);
+    } else {
+      complex_fft = compile_stockham_1d(length, dir, dtype, device_arch, mode, true);
+    }
+  } else {
+    complex_fft = compile_v2_1d_complex(length, dir, dtype, device_arch, batch_hint, mode);
+  }
+  auto post = boundary(inverse ? "complex_to_real" : "r2c_half_pack");
   return std::make_shared<V2Real1DNode>(length, inverse, dtype, std::move(pre),
-                                        std::move(complex_fft), std::move(post));
+                                        std::move(complex_fft), std::move(post), limit);
 }
 
 AxisPitch plane_axis(const PlaneSide &side, int64_t lines, bool transposed) {
@@ -5872,24 +5970,31 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       const auto elem_bytes = complex_bytes_for(dtype);
       const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
-      // Prefer a feasible FourStep at the top level. Internal transforms
-      // may still use a wide leaf without replacing the outer decomposition.
-      if (split.row == 0) {
-        if (factorize_v2(n).empty()) return std::nullopt;
-        out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode);
-        out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode);
-        return out;
-      }
-      const auto compile = [&](const char *direction) -> std::shared_ptr<CompiledRawNode> {
+      if (split.row != 0) {
         try {
-          return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch);
+          out.forward = compile_fused_four_step(split, "forward", dtype, desc.device_arch, desc.batch);
+          out.inverse = compile_fused_four_step(split, "inverse", dtype, desc.device_arch, desc.batch);
+          return out;
         } catch (const std::runtime_error &error) {
+          out.forward.reset();
           std::fprintf(stderr, "[flagfft-v2] fused complex axis unavailable: %s\n", error.what());
-          return compile_stockham_1d(n, direction, dtype, desc.device_arch, mode);
         }
-      };
-      out.forward = compile("forward");
-      out.inverse = compile("inverse");
+      } else if (factorize_v2(n).empty()) {
+        return std::nullopt;
+      }
+      // A plan is shared by both directions. If either axis cannot be
+      // compiled, discard the partial pair before trying the next algorithm.
+      if (n > kMaxPower2LeafLength) {
+        out.forward = try_staged_four_step(n, "forward", dtype, desc.device_arch, desc.batch, mode, false);
+        if (out.forward) {
+          out.inverse = try_staged_four_step(n, "inverse", dtype, desc.device_arch, desc.batch, mode, false);
+          if (out.inverse) return out;
+          out.forward.reset();
+        }
+      }
+      const bool preflight = n > kMaxPower2LeafLength;
+      out.forward = compile_stockham_1d(n, "forward", dtype, desc.device_arch, mode, preflight);
+      out.inverse = compile_stockham_1d(n, "inverse", dtype, desc.device_arch, mode, preflight);
     }
     return out;
   }
