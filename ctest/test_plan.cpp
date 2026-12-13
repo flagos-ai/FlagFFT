@@ -14,6 +14,7 @@
 
 #include "adaptor/adaptor.h"
 #include "flagfft_test.h"
+#include <array>
 
 #include <cstdlib>
 #include <cstring>
@@ -309,6 +310,27 @@ TEST(Plan3D, PrimeAxisUsesV2) {
   ASSERT_NE(desc, nullptr);
   ExpectPlanContains(plan, "V2Router(");
   EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
+}
+
+TEST(Plan3D, DenseVolumesSpanLaunchBoundaries) {
+  // Include a one-line tail and a middle pass requiring multiple CTAs per line.
+  for (const auto& shape : {std::array<int, 3>{256, 256, 256}, {128, 2048, 64}}) {
+    for (auto type : {FLAGFFT_C2C, FLAGFFT_R2C, FLAGFFT_C2R}) {
+      auto n = shape;
+      const int full = n[0] * n[1] * n[2];
+      const int half = n[0] * n[1] * (n[2] / 2 + 1);
+      flagfftHandle plan = nullptr;
+      ASSERT_EQ(flagfftPlanMany(&plan, 3, n.data(), nullptr, 1, type == FLAGFFT_C2R ? half : full,
+                                nullptr, 1, type == FLAGFFT_R2C ? half : full, type, 4), FLAGFFT_SUCCESS);
+      const char* raw = flagfftGetPlanDescription(plan);
+      const std::string desc = raw ? raw : "";
+      EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
+      EXPECT_NE(desc.find("V2Router("), std::string::npos);
+      if (desc.find("tile_lines=") != std::string::npos) {
+        EXPECT_NE(desc.find("batch_chunk=1,"), std::string::npos);
+      }
+    }
+  }
 }
 
 TEST(Plan3D, InvalidParameters) {

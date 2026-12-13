@@ -4073,18 +4073,18 @@ struct Slice4Axis {
   int64_t tile_lines = 0;
 };
 
-// A regular 2D axis has independent lines. Keep the entire intermediate
-// plane live, but allow each pass to reuse the scratch for a single tile.
+// Dense plane and volume passes can rebase independent lines. Keep the
+// full intermediate live and reuse only the per-tile scratch.
 void tile_plane_axis(Slice4Axis &axis, const AxisEndpoints &ends, int64_t input_bytes,
                      int64_t output_bytes, int64_t scratch_budget) {
   const auto lines = ends.input.lines;
   auto tile = axis.line_limit;
   if (axis.scratch_per_line > 0) tile = std::min(tile, scratch_budget / axis.scratch_per_line);
   if (tile >= lines) return;
-  if (tile < 1) throw std::invalid_argument("2D axis cannot fit one line in the workspace or grid");
+  if (tile < 1) throw std::invalid_argument("axis cannot fit one line in the workspace or grid");
   if (ends.output.lines != lines || ends.input.inner_lines || ends.output.inner_lines ||
       axis.completion_blocks) {
-    throw std::invalid_argument("2D axis requires whole-plane submission");
+    throw std::invalid_argument("axis requires whole-plane submission");
   }
   const auto step = [](const AxisPitch &side, int64_t bytes) {
     return PlaneSide::checked_product(side.transposed ? 1 : side.row_pitch, bytes);
@@ -4884,8 +4884,10 @@ struct Slice4ThreeDimPasses {
         chunk(std::min({batch, kV2MaxGridYZ, max_chunk})), transposes(std::move(transposes)) {
     int64_t scratch = 0;
     for (const auto &[lines, axis] : passes) {
-      scratch = std::max(scratch, PlaneSide::checked_product(lines, axis.scratch_per_line));
-      chunk = std::min(chunk, axis.line_limit / lines);
+      // A rebased tile must end before the next volume, including its padding.
+      const auto resident = axis.tile_lines ? axis.tile_lines : lines;
+      scratch = std::max(scratch, PlaneSide::checked_product(resident, axis.scratch_per_line));
+      chunk = std::min(chunk, axis.tile_lines ? int64_t{1} : axis.line_limit / lines);
     }
     for (const auto &rotation : this->transposes) {
       if (rotation) chunk = std::min({chunk, rotation->batch_limit(), max_grid_blocks() / rotation->blocks});
@@ -5298,11 +5300,22 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       return compile_slice4_axis(length, endpoints, io, direction, dtype, desc, *storage, init,
                                  signal_axis, false, tune_lines);
     };
+    const auto compile_fused = [&] {
+      auto axis = compile(fused, signal_leaf);
+      if (!plane_local && axis.line_limit < fused.input.lines) {
+        const auto volumes = PlaneSide::checked_product(buffers, vol_bytes);
+        if (volumes > slot_budget) throw std::invalid_argument("3D volumes exceed slot budget");
+        tile_plane_axis(axis, fused, io == FourStepIO::RealForward ? elem_bytes / 2 : elem_bytes,
+                        io == FourStepIO::RealInverse ? elem_bytes / 2 : elem_bytes,
+                        slot_budget - volumes);
+      }
+      return axis;
+    };
     const auto axis_length = io == FourStepIO::Complex ? length : length / 2;
     if (!compact || wave < 16 || smem < 2 * 16 * 16 * elem_bytes ||
         !strided.transposed || (!plane_local && strided.row_pitch < (64 * 1024) / elem_bytes) ||
         !has_single_cta_leaf(axis_length) || (io != FourStepIO::Complex && length % 2 != 0)) {
-      return compile(fused, signal_leaf);
+      return compile_fused();
     }
 
     auto aligned_pack = std::gcd(int64_t{32}, std::gcd(
@@ -5313,14 +5326,14 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     }
     const auto legal_pack = std::min(aligned_pack, registers / (2 * axis_length * elem_bytes));
     if (mode == "off" && !analytic_cyclic_uses_tiled_transpose(plane_local, legal_pack * elem_bytes)) {
-      return compile(fused, signal_leaf);
+      return compile_fused();
     }
 
     const auto spec = json{{"kind", "transpose3d"}, {"length", vol}, {"n0", dims[0]},
                            {"n1", dims[1]}, {"n2", dims[2]}, {"dtype", dtype},
                            {"perm", plane_local ? "210" : reverse ? "120" : "201"}, {"tiled_transpose", true},
                            {"batch_hint", std::max<int64_t>(1, chunk)}};
-    auto fused_axis = compile(fused, signal_leaf);
+    auto fused_axis = compile_fused();
     try {
       auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
       const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
