@@ -393,3 +393,13 @@ def test_vector_real_direct_capacity_and_controls():
         validate_config(caps, spec, replace(cfg, batch_pack=2))
     assert select_config(caps, replace(spec, prime_io="complex"), mode="slice3").algorithm == "direct"
     assert select_config(HardwareCapabilities(), spec, mode="slice3").algorithm == "direct"
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("kind", ["bluestein_prepare", "bluestein_finish"])
+def test_staged_chirp_accepts_odd_chunk_offsets(kind, direction):
+    spec = TransformSpec(kind, 1031, conv_length=4096, direction=direction,
+                         dtype="complex64", preflight_launch=True)
+    kernel = artifact(spec)
+    assert all(":16" not in arg for arg in kernel.signature.split(",")[:2])
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), None, None, 0, 0, 0)

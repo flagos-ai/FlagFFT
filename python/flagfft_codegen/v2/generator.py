@@ -3459,8 +3459,9 @@ def generate_kernel(
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
         spec.input_axis or spec.output_axis or spec.stockham_real or spec.kind == "stockham_stage"
-        # Staged FourStep may start a chunk at an odd complex or real offset.
+        # Staged transforms may start a chunk at an odd complex or real offset.
         or (spec.preflight_launch and spec.kind in (
+            "bluestein_prepare", "bluestein_finish",
             "transpose2d", "four_step_twiddle_transpose", "real_to_complex",
             "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand",
         ))

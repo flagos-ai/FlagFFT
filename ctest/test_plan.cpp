@@ -146,6 +146,33 @@ TEST(Plan1D, PrimeLengthSupportsReal) {
   EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
 }
 
+TEST(Plan1D, PrimeConvolutionPreservesDirections) {
+  for (auto type : {FLAGFFT_C2C, FLAGFFT_R2C, FLAGFFT_C2R}) {
+    flagfftHandle plan = nullptr;
+    ASSERT_EQ(flagfftPlan1d(&plan, 2053, type, 3), FLAGFFT_SUCCESS);
+    const auto* raw = flagfftGetPlanDescription(plan);
+    const std::string desc = raw ? raw : "";
+    EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
+    EXPECT_NE(desc.find("V2Router("), std::string::npos);
+    const auto check = [&](const char* header) {
+      const auto pos = desc.find(header);
+      ASSERT_NE(pos, std::string::npos);
+      const auto section = desc.substr(pos, desc.find("\n-- ", pos + 1) - pos);
+      if (section.find("V2Bluestein(") != std::string::npos) {
+        EXPECT_NE(section.find("conv=8192"), std::string::npos);
+        EXPECT_NE(section.find("planes=2"), std::string::npos);
+        EXPECT_NE(section.find("forward=V2Stockham("), std::string::npos);
+        EXPECT_NE(section.find("inverse=V2Stockham("), std::string::npos);
+        EXPECT_NE(section.find("v2_bluestein_pointwise"), std::string::npos);
+      } else {
+        EXPECT_NE(section.find("V2BluesteinFourStep("), std::string::npos);
+      }
+    };
+    if (type != FLAGFFT_C2R) check("-- Forward execution --");
+    if (type != FLAGFFT_R2C) check("-- Inverse execution --");
+  }
+}
+
 // =========================================================================
 // 2D plan tests
 // =========================================================================
