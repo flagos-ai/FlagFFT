@@ -1137,3 +1137,63 @@ def test_dense_grouped_axis_uses_coalesced_register_tiles():
     assert 2 * cfg.batch_pack * middle * grouped.complex_bytes <= (
         cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread
     )
+
+
+@pytest.mark.parametrize("a,b,pack", [(3, 2, 1), (5, 8, 1), (6, 16, 2), (8, 32, 4), (7, 64, 1)])
+@pytest.mark.parametrize("transposed", [False, True])
+def test_dif_half_plane_store_domain(monkeypatch, a, b, pack, transposed):
+    """Check every generated store address before applying masks, including both edges."""
+    lines, batches = 3, 2
+    n = a * b
+    width = n // 2 + 1
+    pitch = (lines if transposed else width) + 1
+    plane = pitch * (width if transposed else lines) + 3
+    axis = AxisLayout(lines, pitch, plane, transposed)
+    spec = TransformSpec("leaf_c2c", b, "forward", "complex128", n1=a, n2=b,
+                         io_layout="fourstep_r2c_col", output_axis=axis)
+    caps = HardwareCapabilities(supports_fp64=True)
+    cfg = select_config(caps, spec, mode="slice4", overrides={
+        "algorithm": "dif_register", "exchange": "register_permute",
+        "io_mode": "scalar", "inner_pack": pack, "twiddle_mode": "recurrence",
+    })
+    artifact = generate_kernel(spec, cfg, caps)
+    # Keep integer division a simulated Triton scalar for pitched batch indexing.
+    scalar = v2_tests._SimScalar
+    monkeypatch.setattr(scalar, "__floordiv__", lambda x, y: scalar(int(x) // int(y)))
+    fake = v2_tests._make_fake_triton
+    addresses = []
+
+    def trace(pid):
+        modules = fake(pid)
+        tl = modules["triton.language"]
+        store = tl.store
+
+        def record(ptr, value, mask=None):
+            addresses.extend(ptr.offsets.data)
+            store(ptr, value, mask)
+
+        tl.store = record
+        return modules
+
+    monkeypatch.setattr(v2_tests, "_make_fake_triton", trace)
+    rng = np.random.default_rng(153)
+    data = rng.normal(size=(lines * batches, a, b, 2))
+    spectrum = np.fft.fft(data[..., 0] + 1j * data[..., 1], axis=-1)
+    expected = np.full(2 * plane * batches, -871.0)
+    domain = []
+    for outer in range(lines * batches):
+        batch, line = divmod(outer, lines)
+        for k in range(width):
+            pos = batch * plane + (k * pitch + line if transposed else line * pitch + k)
+            q, row = divmod(k, a)
+            z = spectrum[outer, row, q]
+            expected[2 * pos:2 * pos + 2] = z.real, 0.0 if k in (0, width - 1) else z.imag
+            domain.extend((2 * pos, 2 * pos + 1))
+    dst = [-871.0] * len(expected)
+    args = (_SimPointer(data.ravel().tolist(), "f64"), _SimPointer(dst, "f64"))
+    grid = (a // pack, lines * batches, 1)
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, grid, *args, 0, n, 0)
+    assert not addresses
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, grid, *args, a, n, 0)
+    assert sorted(addresses) == sorted(domain)
+    np.testing.assert_allclose(dst, expected, rtol=1e-11, atol=1e-11)

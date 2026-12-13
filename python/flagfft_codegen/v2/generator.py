@@ -1034,6 +1034,36 @@ def _emit_dif_register_stages(
 
 
 
+def _store_dif_half_plane(io: _LeafIO) -> None:
+    """Write just the natural-order R2C bins, without forming upper-half pointers."""
+    spec, pack, lines = io.spec, io.cfg.leaf_pack, io.lines
+    axis = spec.output_axis
+    assert axis is not None
+    half = spec.n2 // 2
+    # k = row + q*n1. Complete row packs cover [0, N/2) exactly for q < n2/2.
+    for part in ("real", "imag"):
+        lines.append(
+            f"    _lo_{part}, _hi_{part} = tl.split(tl.permute("
+            f"tl.reshape({part}, ({pack}, 2, {half})), (0, 2, 1)))"
+        )
+    lines.append(f"    _q = tl.arange(0, {half})[None, :]")
+    io.store("_q", "valid", "_lo_real", "_lo_imag", "_out")
+
+    # Only (row=0, q=n2/2) remains. Select its real component in registers,
+    # without a gather, floating reduction, or a masked scatter to a dummy bin.
+    lines.append("    if tl.program_id(0) == 0:")
+    width = pack * half
+    lines.append(f"        _edge = tl.reshape(_hi_real, ({width},))")
+    while width > 1:
+        width //= 2
+        lines.append(f"        _edge, _unused = tl.split(tl.reshape(_edge, ({width}, 2)))")
+    offset = axis.offset(str(spec.n1 * half))
+    lines.extend([
+        f"        _end = tl.reshape(tl.join(_edge, tl.zeros((1,), {spec.real_dtype_str})), (2,))",
+        f"        tl.store(out_ptr + (out_base + {offset}) * 2 + tl.arange(0, 2), _end)",
+    ])
+
+
 def _emit_dif_register_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -1120,7 +1150,10 @@ def _emit_dif_register_leaf(
             lines.append(f"    _negative_k = {peer_index}")
             peer_index = " | ".join(terms)
         peer = io.gather_pair("real", "imag", peer_index, (pack, n))
-    if io.coalesces_output():
+    if (cfg.io_layout == "fourstep_r2c_col" and spec.output_axis is not None
+            and dst_idx_expr == "idx" and spec.n1 % pack == 0):
+        _store_dif_half_plane(io)
+    elif io.coalesces_output():
         io.store_pitched(dst_idx_expr, "valid", "real", "imag", n)
     else:
         io.store(dst_idx_expr, "valid", "real", "imag", "_out", peer=peer)
