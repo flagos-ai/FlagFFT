@@ -3525,13 +3525,6 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   const int64_t launch_latency_elements =
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
-  if (n % 2 == 0 && wide_cta_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
-    try {
-      return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
-    } catch (const std::runtime_error &error) {
-      std::fprintf(stderr, "[flagfft-v2] wide real leaf unavailable: %s\n", error.what());
-    }
-  }
   const bool launch_bound = desc.batch <= launch_latency_elements / n;
   const auto compile = [&](FourStepSplit split, bool packed = false) -> std::shared_ptr<CompiledRawNode> {
     if (split.row == 0) return {};
@@ -3551,6 +3544,14 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   }
   if (!launch_bound) {
     if (auto node = compile(split)) return node;
+  }
+  // A packed leaf is a fallback, not a two-axis decomposition.
+  if (n % 2 == 0 && wide_cta_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
+    try {
+      return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
+    } catch (const std::runtime_error &error) {
+      std::fprintf(stderr, "[flagfft-v2] wide real leaf unavailable: %s\n", error.what());
+    }
   }
   return factorize_v2(n).empty() ? nullptr :
       compile_v2_1d_real(n, inverse, dtype, desc.device_arch, desc.batch, V2Mode::Slice2);
@@ -5871,8 +5872,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       const auto elem_bytes = complex_bytes_for(dtype);
       const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
-      const auto caps = json::parse(adaptor::device_capabilities_json());
-      if (split.row == 0 || wide_cta_leaf(n, elem_bytes, desc.batch, caps)) {
+      // Prefer a feasible FourStep at the top level. Internal transforms
+      // may still use a wide leaf without replacing the outer decomposition.
+      if (split.row == 0) {
         if (factorize_v2(n).empty()) return std::nullopt;
         out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode);
         out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode);

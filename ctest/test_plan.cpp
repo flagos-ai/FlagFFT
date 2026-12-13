@@ -59,6 +59,37 @@ TEST(Plan1D, WithBatch) {
   EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
 }
 
+TEST(Plan1D, BatchedFourStepKeepsBothAxes) {
+  for (auto type : {FLAGFFT_C2C, FLAGFFT_R2C, FLAGFFT_C2R}) {
+    SCOPED_TRACE(type);
+    flagfftHandle plan = nullptr;
+    ASSERT_EQ(flagfftPlan1d(&plan, 16384, type, 64), FLAGFFT_SUCCESS);
+    const char* raw = flagfftGetPlanDescription(plan);
+    const std::string desc = raw ? raw : "";
+    EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
+    const auto forward = desc.find("-- Forward execution --");
+    const auto inverse = desc.find("-- Inverse execution --");
+    if (type != FLAGFFT_R2C) {
+      ASSERT_NE(inverse, std::string::npos);
+    }
+    ASSERT_LT(forward, inverse);
+    const auto check_axes = [](const std::string& section) {
+      EXPECT_NE(section.find("FourStep(n="), std::string::npos);
+      EXPECT_NE(section.find("io_layout=fourstep_row"), std::string::npos);
+      EXPECT_NE(section.find("io_layout=fourstep_col"), std::string::npos);
+    };
+    if (type != FLAGFFT_C2R) check_axes(desc.substr(forward, inverse - forward));
+    if (type != FLAGFFT_R2C) check_axes(desc.substr(inverse));
+  }
+}
+
+TEST(Plan1D, ShortComplexStaysSingleLeaf) {
+  flagfftHandle plan = nullptr;
+  ASSERT_EQ(flagfftPlan1d(&plan, 2048, FLAGFFT_C2C, 64), FLAGFFT_SUCCESS);
+  ExpectPlanContains(plan, "V2Leaf(");
+  EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
+}
+
 TEST(Plan1D, InvalidParameters) {
   flagfftHandle plan = nullptr;
   // Zero size
