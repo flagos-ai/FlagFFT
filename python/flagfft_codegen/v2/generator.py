@@ -2981,7 +2981,7 @@ def _emit_bluestein_prepare(
         "    batch = tl.program_id(1).to(tl.int64)",
         f"    out_mask = (batch < nbatch) & (k < {m})",
         f"    in_mask = (batch < nbatch) & (k < {n})",
-        "    src_idx = batch * in_dist + k",
+        f"    src_idx = {_axis_address(spec.input_axis, 'k', 'in_dist')}",
         "    dst_idx = batch * out_dist + k",
     ]
     if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
@@ -3108,7 +3108,7 @@ def _emit_bluestein_finish(
         "    batch = tl.program_id(1).to(tl.int64)",
         f"    mask = (batch < nbatch) & (k < {n})",
         "    src_idx = batch * in_dist + k",
-        "    dst_idx = batch * out_dist + k",
+        f"    dst_idx = {_axis_address(spec.output_axis, 'k', 'out_dist')}",
     ]
     if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
         lines.extend(emit_complex_load(

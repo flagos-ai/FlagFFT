@@ -9,7 +9,7 @@ import numpy as np
 import pytest
 
 from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
-from flagfft_codegen.v2.config import PRIME_AXES, PrimeCapacityError
+from flagfft_codegen.v2.config import AxisLayout, PRIME_AXES, PrimeCapacityError
 from test_v2_unified_generator import _SimPointer, _run_simulated_kernel
 
 
@@ -403,3 +403,39 @@ def test_staged_chirp_accepts_odd_chunk_offsets(kind, direction):
     kernel = artifact(spec)
     assert all(":16" not in arg for arg in kernel.signature.split(",")[:2])
     _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), None, None, 0, 0, 0)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("kind", ["bluestein_prepare", "bluestein_finish"])
+def test_pitched_chirp_honors_volume_and_transposed_frequency(kind, direction):
+    n, m, rows, groups = 37, 128, 5, 2
+    pitch = rows + 2
+    volume = n * pitch + 3
+    layout = AxisLayout(rows, pitch, volume, True)
+    prepare = kind == "bluestein_prepare"
+    edge = {"input_axis": layout} if prepare else {"output_axis": layout}
+    spec = TransformSpec(kind, n, direction=direction, conv_length=m, dtype="complex128", **edge)
+    kernel = artifact(spec)
+    assert kernel.config.io_mode != "vector_interleaved"
+    dist = np.full(groups * volume, 123.0 + 45.0j)
+    idx = (np.arange(groups)[:, None, None] * volume + np.arange(rows)[None, :, None]
+           + np.arange(n)[None, None, :] * pitch).reshape(-1, n)
+    dense = np.zeros((groups * rows, m), dtype=np.complex128)
+    x = np.random.default_rng(312).standard_normal(idx.shape) * (1 + 2j)
+    if prepare:
+        dist[idx] = x
+    else:
+        dense[:, :n] = x
+    src, dst = (fp64(dist), fp64(dense)) if prepare else (fp64(dense), fp64(dist))
+    width = m if prepare else n
+    block = kernel.config.block_size
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, ((width + block - 1) // block, groups * rows, 1),
+                          src, dst, groups * rows, n if prepare else m, m if prepare else n)
+    sign = 1 if direction == "inverse" else -1
+    expected = x * np.exp(sign * 1j * np.pi * (np.arange(n) ** 2 % (2 * n)) / n)
+    if prepare:
+        dense[:, :n] = expected
+    else:
+        dist[idx] = expected / m
+    np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128),
+                               dense.ravel() if prepare else dist, rtol=1e-10, atol=1e-10)

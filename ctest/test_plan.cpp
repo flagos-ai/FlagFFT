@@ -333,6 +333,28 @@ TEST(Plan3D, DenseVolumesSpanLaunchBoundaries) {
   }
 }
 
+TEST(Plan3D, PitchedPrimeAxis) {
+  for (auto type : {FLAGFFT_C2C, FLAGFFT_R2C, FLAGFFT_C2R}) {
+    int n[] = {16, 997, 64};
+    const int full = n[0] * n[1] * n[2];
+    const int half = n[0] * n[1] * (n[2] / 2 + 1);
+    flagfftHandle plan = nullptr;
+    ASSERT_EQ(flagfftPlanMany(&plan, 3, n, nullptr, 1, type == FLAGFFT_C2R ? half : full,
+                              nullptr, 1, type == FLAGFFT_R2C ? half : full, type, 4), FLAGFFT_SUCCESS);
+    const auto* raw = flagfftGetPlanDescription(plan);
+    const std::string desc = raw ? raw : "";
+    EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
+    EXPECT_NE(desc.find("V2Router("), std::string::npos);
+    if (desc.find("second=Bluestein(") != std::string::npos) {
+      EXPECT_NE(desc.find("planes=2"), std::string::npos);
+      EXPECT_NE(desc.find("forward=Stockham("), std::string::npos);
+      EXPECT_NE(desc.find("inverse=Stockham("), std::string::npos);
+      EXPECT_NE(desc.find(type == FLAGFFT_C2C ? "second_lines=1024" : "second_lines=528"),
+                std::string::npos);
+    }
+  }
+}
+
 TEST(Plan3D, InvalidParameters) {
   flagfftHandle plan = nullptr;
   EXPECT_EQ(flagfftPlan3d(&plan, 0, 16, 8, FLAGFFT_C2C), FLAGFFT_INVALID_SIZE);

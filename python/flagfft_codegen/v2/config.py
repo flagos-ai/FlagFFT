@@ -781,7 +781,7 @@ def validate_config(
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
-            spec.kind in VECTOR_CONVOLUTION_EDGES
+            (spec.kind in VECTOR_CONVOLUTION_EDGES and not (spec.input_axis or spec.output_axis))
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
                 and spec.input_axis is None and spec.output_axis is None)
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
@@ -1535,6 +1535,8 @@ def _packed_scalar_axis(spec: TransformSpec) -> AxisLayout | None:
 
 
 def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig) -> OptimizationConfig:
+    if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
+        return replace(cfg, io_mode="scalar")
     if vector_io_supported(caps, spec) and spec.kind in VECTOR_CONVOLUTION_EDGES:
         return replace(cfg, io_mode="vector_interleaved")
     if (

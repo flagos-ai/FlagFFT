@@ -293,6 +293,12 @@ def _to_tensor(v: Any) -> _SimTensor:
 
 
 class _SimScalar(int):
+    def __floordiv__(self, divisor):
+        # AxisLayout widens the volume index after the integer quotient.
+        if isinstance(divisor, int):
+            return _SimScalar(int(self) // divisor)
+        return NotImplemented
+
     def to(self, dtype: str) -> "_SimScalar":
         return _SimScalar(int(self))
 

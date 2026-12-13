@@ -2877,6 +2877,28 @@ class V2FourStepNode final : public CompiledRawNode {
   StreamWorkspace<2> workspace_;
 };
 
+ConstantTable bluestein_spectrum(int64_t length, int64_t conv_length, const std::string &direction,
+                                  const std::string &dtype, adaptor::Stream *init) {
+  std::vector<std::complex<double>> phase(conv_length);
+  phase[0] = {1.0, 0.0};
+  const auto sign = direction == "inverse" ? -1 : 1;
+  for (int64_t k = 1; k < length; ++k) {
+    const auto value = prime_phase((k * k) % (2 * length), length, sign);
+    phase[k] = phase[conv_length - k] = value;
+  }
+  prime_host_fft(phase);
+  const auto upload = [&]<typename Scalar>() {
+    std::vector<Scalar> interleaved;
+    interleaved.reserve(2 * phase.size());
+    for (auto value : phase) {
+      interleaved.push_back(static_cast<Scalar>(value.real()));
+      interleaved.push_back(static_cast<Scalar>(value.imag()));
+    }
+    return upload_table(interleaved, init);
+  };
+  return dtype == "complex128" ? upload.template operator()<double>() : upload.template operator()<float>();
+}
+
 template <typename Axis>
 class V2BluesteinNode final : public CompiledRawNode {
  public:
@@ -2909,26 +2931,9 @@ class V2BluesteinNode final : public CompiledRawNode {
     }
     // Publish the convolution spectrum at plan creation so first use on
     // any stream follows the same ordered submission path.
-    std::vector<std::complex<double>> phase(conv_length_);
-    phase[0] = {1.0, 0.0};
-    const auto sign = direction == "inverse" ? -1 : 1;
-    for (int64_t k = 1; k < length_; ++k) {
-      const auto value = prime_phase((k * k) % (2 * length_), length_, sign);
-      phase[k] = phase[conv_length_ - k] = value;
-    }
-    prime_host_fft(phase);
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
-    const auto upload = [&]<typename Scalar>() {
-      std::vector<Scalar> interleaved;
-      interleaved.reserve(2 * phase.size());
-      for (auto value : phase) {
-        interleaved.push_back(static_cast<Scalar>(value.real()));
-        interleaved.push_back(static_cast<Scalar>(value.imag()));
-      }
-      return upload_table(interleaved, init ? &*init : nullptr);
-    };
-    b_fft_ = dtype_ == "complex128" ? upload.template operator()<double>() : upload.template operator()<float>();
+    b_fft_ = bluestein_spectrum(length_, conv_length_, direction, dtype_, init ? &*init : nullptr);
   }
 
   int64_t chunk_limit() const { return limit_; }
@@ -4106,7 +4111,7 @@ void tile_plane_axis(Slice4Axis &axis, const AxisEndpoints &ends, int64_t input_
   };
 }
 
-Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
+Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints *endpoints, FourStepIO io,
                                const std::string &direction, const std::string &dtype,
                                const std::string &device_arch, Slice4Storage &storage, adaptor::Stream &init) {
   if (trace_planning()) plan_event("staged length=%ld direction=%s dtype=%s",
@@ -4120,8 +4125,9 @@ Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints &endpoints, F
     const bool last = span * radix == length;
     json spec = {{"kind", "stockham_stage"}, {"length", length}, {"dtype", dtype},
                  {"direction", direction}, {"stage_span", span}, {"stage_radix", radix}};
-    if (span == 1) spec["input_axis"] = axis_spec(endpoints.input);
-    if (last) spec["output_axis"] = axis_spec(endpoints.output);
+    if (endpoints && span == 1) spec["input_axis"] = axis_spec(endpoints->input);
+    if (endpoints && last) spec["output_axis"] = axis_spec(endpoints->output);
+    if (!endpoints) spec["preflight_launch"] = true;
     if ((span == 1 || last) && io != FourStepIO::Complex) spec["stockham_real"] = true;
     auto compiled = compile_v2_kernel(spec, device_arch, V2Mode::Slice4);
     const auto blocks = ceil_div(length / radix, compiled.block_size);
@@ -4139,12 +4145,16 @@ Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints &endpoints, F
   }
   const auto bytes = length * complex_bytes_for(dtype);
   const auto count = static_cast<int64_t>(stages.size());
-  const auto scratch = std::min(int64_t{2}, count - 1) * bytes;
-  return {[stages = std::move(stages), roots, length, bytes](
+  // Internal convolution transforms can overwrite their own input on even
+  // stages. External pitched inputs must remain read-only.
+  const auto scratch = endpoints ? std::min(int64_t{2}, count - 1) * bytes : bytes;
+  return {[stages = std::move(stages), roots, length, bytes, dense = !endpoints](
               auto stream, auto src, auto tmp, auto dst, auto lines, auto) {
+            const auto initial = src;
             for (std::size_t i = 0; i < stages.size(); ++i) {
               const auto &stage = stages[i];
-              const auto out = i + 1 == stages.size() ? dst : tmp + (i % 2) * lines * bytes;
+              const auto out = i + 1 == stages.size() ? dst :
+                  dense ? (i % 2 ? initial : tmp) : tmp + (i % 2) * lines * bytes;
               std::vector<JitKernelArg> args{JitKernelArg::device(src), JitKernelArg::device(out)};
               if (stage.compiled.requires_root_table) args.push_back(JitKernelArg::device(roots->get()));
               args.push_back(JitKernelArg::i32(static_cast<int32_t>(lines)));
@@ -4155,6 +4165,64 @@ Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints &endpoints, F
               src = out;
             }
           }, line_limit, scratch, count, "Stockham(n=" + std::to_string(length) + ")", 0, digest.dump()};
+}
+
+// Only the chirp edges see the pitched layout. All interior passes alternate
+// over two temporary complex planes supplied by the enclosing plan.
+Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
+    const std::string &direction, const std::string &dtype, const std::string &arch,
+    Slice4Storage &storage, adaptor::Stream &init) {
+  const auto m = ceil_power_of_two(2 * n - 1);
+  const auto edge = [&](const char *kind, const char *side, const AxisPitch *pitch) {
+    json spec = {{"kind", kind}, {"length", pitch ? n : m}, {"conv_length", m},
+                 {"direction", direction}, {"dtype", dtype}, {"preflight_launch", true}};
+    if (pitch) spec[side] = axis_spec(*pitch);
+    return compile_v2_kernel(spec, arch, V2Mode::Slice4);
+  };
+  auto prepare = edge("bluestein_prepare", "input_axis", &ends.input);
+  auto product = edge("bluestein_pointwise", nullptr, nullptr);
+  auto finish = edge("bluestein_finish", "output_axis", &ends.output);
+  const auto fft = [&](const char *dir) {
+    return compile_staged_axis(m, nullptr, FourStepIO::Complex, dir, dtype, arch, storage, init);
+  };
+  auto forward = fft("forward");
+  auto inverse = fft("inverse");
+  const auto blocks = std::max({ceil_div(m, prepare.block_size), ceil_div(m, product.block_size),
+                                ceil_div(n, finish.block_size)});
+  const auto limit = std::min({kV2MaxGridYZ, max_grid_blocks() / blocks,
+                               forward.line_limit, inverse.line_limit});
+  if (limit < 1) throw std::invalid_argument("axis convolution exceeds the grid limit");
+  const auto bytes = PlaneSide::checked_product(m, complex_bytes_for(dtype));
+  auto spectrum = std::make_shared<ConstantTable>(bluestein_spectrum(n, m, direction, dtype, &init));
+  if (spectrum->owns_uncached_buffer()) {
+    storage.tables.emplace_back([spectrum](auto stream) { spectrum->release_ordered(stream); });
+  }
+  const auto count = 3 + forward.launches + inverse.launches;
+  const auto desc = "Bluestein(n=" + std::to_string(n) + ", conv=" + std::to_string(m) +
+                    ", planes=2, prepare=[" + prepare.describe() + "], forward=" + forward.description +
+                    ", product=[" + product.describe() + "], inverse=" + inverse.description +
+                    ", finish=[" + finish.describe() + "])";
+  auto digest = json::array({prepare.launch_fingerprint(), forward.source_digest,
+      product.launch_fingerprint(), inverse.source_digest, finish.launch_fingerprint()}).dump();
+  return {[n, m, bytes, spectrum, prepare = std::move(prepare), product = std::move(product),
+           finish = std::move(finish), forward = std::move(forward), inverse = std::move(inverse)](
+              auto stream, auto src, auto data, auto dst, auto lines, auto) {
+            auto spare = data + PlaneSide::checked_product(lines, bytes);
+            const auto nb = JitKernelArg::i32(static_cast<int32_t>(lines));
+            const auto transform = [&](const Slice4Axis &axis) {
+              const bool odd = axis.launches % 2 != 0;
+              axis.launch(stream, data, spare, odd ? spare : data, lines, 0);
+              if (odd) std::swap(data, spare);
+            };
+            prepare.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(data),
+                nb, JitKernelArg::i64(n), JitKernelArg::i64(m)}, ceil_div(m, prepare.block_size), lines, 1);
+            transform(forward);
+            product.kernel->launch(stream, {JitKernelArg::device(data), JitKernelArg::device(spectrum->get()),
+                JitKernelArg::device(data), nb}, ceil_div(m, product.block_size), lines, 1);
+            transform(inverse);
+            finish.kernel->launch(stream, {JitKernelArg::device(data), JitKernelArg::device(dst),
+                nb, JitKernelArg::i64(m), JitKernelArg::i64(n)}, ceil_div(n, finish.block_size), lines, 1);
+          }, limit, PlaneSide::checked_product(2, bytes), count, desc, 0, std::move(digest)};
 }
 
 Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
@@ -4238,7 +4306,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
                                      false, &endpoints, &init);
     } catch (const std::runtime_error &error) {
       std::fprintf(stderr, "[flagfft-v2] fused pitched axis unavailable: %s\n", error.what());
-      return compile_staged_axis(length, endpoints, io, direction, dtype, desc.device_arch, storage, init);
+      return compile_staged_axis(length, &endpoints, io, direction, dtype, desc.device_arch, storage, init);
     }
     if (node->owns_uncached_tables()) {
       storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
@@ -4250,12 +4318,18 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
             }, node->line_limit(), node->scratch_per_line(), 2, name, 0, node->axis_source_digest()};
   }
   if (!factorize_v2(length).empty()) {
-    return compile_staged_axis(length, endpoints, io, direction, dtype, desc.device_arch, storage, init);
+    return compile_staged_axis(length, &endpoints, io, direction, dtype, desc.device_arch, storage, init);
   }
   FlagFFTPlanDesc axis = desc;
   axis.n = {length};
   axis.batch = lines;
-  auto node = compile_prime(axis, io, direction, dtype, 0, &endpoints);
+  std::shared_ptr<V2PrimeNode> node;
+  try {
+    node = compile_prime(axis, io, direction, dtype, 0, &endpoints);
+  } catch (const PrimeCapacityError &) {
+    if (io != FourStepIO::Complex || !adaptor::supports_ordered_memory()) throw;
+    return compile_prime_axis_fallback(length, endpoints, direction, dtype, desc.device_arch, storage, init);
+  }
   if (node->owns_uncached_tables()) {
     storage.tables.emplace_back([node](auto stream) { node->release_tables(stream); });
   }
