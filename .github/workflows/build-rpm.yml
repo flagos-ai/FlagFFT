@@ -23,6 +23,7 @@ on:
     paths:
       - 'packaging/rpm/**'
       - 'packaging/common/**'
+      - 'packaging/debian/changelog'
       - '.github/workflows/build-rpm.yml'
   workflow_dispatch:
 
