@@ -5598,9 +5598,10 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     // that tile consumes more than a wave's registers, let the compact
     // terminal FFT and the tiled rotation own those costs separately.
     const bool terminal_fits = n0 <= wave_registers / (sector_pack * elem_bytes);
+    const bool terminal_can_rotate = sides.output.row_pitch == w2 && sides.output.slice_pitch == plane_12;
     const bool coalesced_complex = wave >= 64 && caps.value("supports_wave_gather", false) &&
         std::gcd(n0, w2) % sector_pack == 0 && n1 <= registers / (2 * sector_pack * elem_bytes) &&
-        terminal_fits;
+        (terminal_fits || !terminal_can_rotate);
     const auto analytic_default = analytic_plane_local_mode(desc.real_input, desc.real_output, coalesced_complex);
     const auto build = [&](Slice4ThreeDimMode decomposition) {
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
