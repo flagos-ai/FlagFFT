@@ -4795,13 +4795,30 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       const auto &strided = ends.output;
       const auto elem_bytes = complex_bytes_for(dtype);
       const auto lines = strided.lines;
+      const auto smem = caps.value("max_dynamic_shared_memory", int64_t{0});
+      const auto tune_mode = autotune_mode_v2();
       if (real || !caps.value("is_simt", true) || wave < 16 || !strided.transposed ||
           strided.row_pitch != lines || ends.input.transposed || length < 16 * wave ||
           strided.row_pitch < (8 * 1024) / elem_bytes || !has_single_cta_leaf(length) ||
-          intermediate > slot_budget / 2 || autotune_mode_v2() == "off" ||
-          caps.value("max_dynamic_shared_memory", int64_t{0}) < 2 * 16 * 16 * elem_bytes) {
+          intermediate > slot_budget / 2 || smem < 2 * 16 * 16 * elem_bytes) {
         return fused;
       }
+      // Estimate the number of adjoining stores that fit while leaving room
+      // for two cooperative CTAs. A separate tiled store has one full extra
+      // read and write, and leaves the FFT with contiguous endpoints.
+      constexpr int64_t sector_bytes = 64;
+      const auto tile_bytes = PlaneSide::checked_product(length, elem_bytes);
+      const auto resident_pack = smem / 2 / tile_bytes;
+      const auto aligned_pack = std::gcd(lines, sector_bytes / elem_bytes);
+      const auto packed_bytes = std::bit_floor(static_cast<uint64_t>(
+          std::min(resident_pack, aligned_pack))) * elem_bytes;
+      const auto split_bytes = 4 * static_cast<long double>(intermediate);
+      const auto fused_bytes = static_cast<long double>(intermediate) *
+          (2 + sector_bytes / std::max<long double>(packed_bytes, elem_bytes));
+      const bool analytic_split = is_pow2(length) && caps.value("supports_tle_smem", false) &&
+          caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
+          packed_bytes > 0 && fused_bytes >= split_bytes;
+      if (tune_mode == "off" && !analytic_split) return fused;
       const auto spec = json{{"kind", "transpose2d"}, {"length", plane}, {"n1", lines},
                              {"n2", length}, {"dtype", dtype}, {"tiled_transpose", true},
                              {"batch_hint", desc.batch}};
@@ -4815,6 +4832,10 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         const auto batch = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (2 * intermediate),
                                      grid_batch, fused.line_limit / lines, plain.line_limit / lines});
         if (batch < 1) return fused;
+        const auto fused_batch = std::min({desc.batch, kV2MaxGridYZ, slot_budget / intermediate,
+                                           fused.line_limit / lines});
+        const bool no_extra_chunks = fused_batch > 0 &&
+            ceil_div(desc.batch, batch) <= ceil_div(desc.batch, fused_batch);
         const auto extent = [&](const AxisPitch &axis) {
           return TuneEndpoint(length, 2, length, axis_spec(axis)).capacity(lines * batch) * (elem_bytes / 2);
         };
@@ -4822,8 +4843,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
             build_device_json(desc.device_arch), fused.source_digest, plain.source_digest,
             transpose.compiled.source_digest, transpose.compiled.kernel->num_warps,
             transpose.compiled.kernel->num_stages, batch}.dump();
-        if (prefer_measured_rotation(key, fused, plain, transpose, lines, batch, extent(ends.input),
-                                     extent(strided), intermediate * batch, false, false, init)) {
+        if (tune_mode == "off" ? no_extra_chunks
+                              : prefer_measured_rotation(key, fused, plain, transpose, lines, batch,
+                                    extent(ends.input), extent(strided), intermediate * batch, false, false, init)) {
           const auto limit = std::min(plain.line_limit, lines * grid_batch);
           const auto name = plain.description + " + Transpose2D(" + transpose.compiled.describe() + ")";
           auto source_digest = json::array({plain.source_digest, transpose.compiled.launch_fingerprint()}).dump();
