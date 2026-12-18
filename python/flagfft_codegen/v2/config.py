@@ -1415,24 +1415,31 @@ def _select_fourstep_config(
     elif cfg.batch_pack != 1:
         cfg = replace(cfg, inner_pack=cfg.batch_pack, batch_pack=1)
     if (cfg.algorithm == "coop_smem" and cfg.io_mode == "packed_u64"
-            and caps.warp_size >= 64 and spec.length >= 8 * caps.warp_size
-            and spec.io_layout in ("fourstep_row", "fourstep_col")
-            and not (spec.input_axis or spec.output_axis)
-            and is_power_of_two(spec.length) and spec.batch_hint == other):
+            and caps.warp_size >= 64 and spec.io_layout in ("fourstep_row", "fourstep_col")
+            and not (spec.input_axis or spec.output_axis)):
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
         if len(factors) == 2:
-            # A whole 128-byte segment reduces transactions across the
-            # strided edge. The wider CTA must still fit the exchange.
-            pack = 128 // spec.complex_bytes
-            lanes = next_power_of_two(spec.length // min(factors))
-            warps = math.ceil(lanes * pack / caps.warp_size)
-            smem = cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers)
-            live = spec.length * pack * spec.complex_bytes * 2
-            if (other >= pack and smem <= caps.max_shared_memory_bytes
-                    and warps <= caps.max_warps_per_block
-                    and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread):
-                cfg = replace(cfg, inner_pack=pack, block_size=lanes * pack,
-                              num_warps=_clamp_warps(caps, warps))
+            # Keep enough CTAs on both passes. Wider packs cover a segment
+            # on the strided edge when registers and the exchange allow it.
+            batches = spec.batch_hint // other
+            grid_pack = min(spec.n1, spec.n2) * batches // max(1, caps.multiprocessor_count // 2)
+            binary = is_power_of_two(spec.length)
+            segment = (128 if binary else 64) // spec.complex_bytes
+            lanes = max(next_power_of_two(spec.length // r) for r in factors)
+            peak = max(next_power_of_two(spec.length // r) * r for r in factors)
+            smem = cooperative_smem_bytes(spec, 1, len(factors), cfg.smem_buffers)
+            wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+            max_warps = min(8, caps.max_warps_per_block)
+            max_pack = min(segment, grid_pack, other, caps.max_shared_memory_bytes // smem,
+                           max_warps * wave_bytes // (2 * peak * spec.complex_bytes))
+            if max_pack > cfg.inner_pack:
+                pack = 1 << (max_pack.bit_length() - 1)
+                work = lanes * pack
+                warps = max(math.ceil(work / caps.warp_size),
+                            math.ceil(2 * pack * peak * spec.complex_bytes / wave_bytes))
+                if warps <= max_warps:
+                    cfg = replace(cfg, inner_pack=pack, block_size=work,
+                                  num_warps=_clamp_warps(caps, warps))
     twiddle: FourStepTwiddle = "compute"
     if spec.io_layout in FOURSTEP_ROW_LAYOUTS:
         if spec.dtype == "complex64" and caps.supports_fast_trig:

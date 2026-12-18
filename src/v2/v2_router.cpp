@@ -3655,9 +3655,12 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
     if (auto staged = try_staged_four_step(length, direction, dtype, device_arch, batch,
                                           V2Mode::Slice2, false)) return staged;
   }
-  // Compare the eliminated full-buffer write/read and launch against the
-  // available block parallelism. A sparse wide leaf cannot fill the device.
-  if (wide_cta_leaf(length, bytes, batch, caps)) {
+  // Leave half of the register capacity for codelet temporaries and layout
+  // exchange before spending a whole CTA on a single transform. A wide
+  // leaf that only fits its two banks can lose to two smaller resident axes.
+  const auto max_threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
+  if (length <= max_threads * registers / (4 * bytes) &&
+      wide_cta_leaf(length, bytes, batch, caps)) {
     try {
       auto kernel = compile_v2_kernel(
           {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction},

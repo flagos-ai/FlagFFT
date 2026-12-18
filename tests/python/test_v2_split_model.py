@@ -1,5 +1,6 @@
 """Host regression controls for the FourStep planner and its emitted column kernel."""
 
+from dataclasses import replace
 import math
 import os
 from pathlib import Path
@@ -164,6 +165,42 @@ def test_mixed_cooperative_column(length, direction, dtype):
     actual = np.asarray(dest[:-6]).view(np.complex128).reshape(length, rows)
     tolerance = 2e-6 if dtype == "complex64" else 2e-12
     assert np.linalg.norm(actual - expected.T) <= tolerance * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("layout", ["fourstep_row", "fourstep_col"])
+def test_register_tile_packs_fourstep_lines(layout):
+    caps = HardwareCapabilities(
+        warp_size=32, max_threads_per_block=1024, multiprocessor_count=64,
+        register_file_bytes_per_thread=128, supports_tle_smem=False,
+        supports_wave_gather=False, supports_packed_u64_io=True,
+    )
+    length, other = 210, 129
+    n1, n2 = (length, other) if layout == "fourstep_row" else (other, length)
+    spec = TransformSpec("leaf_c2c", length, n1=n1, n2=n2, io_layout=layout, batch_hint=other)
+    cfg = select_config(caps, spec, mode="slice2")
+    assert cfg.algorithm == "ct2d_register"
+    assert cfg.inner_pack == 2 and cfg.num_warps == 4
+    # Compare the last partial tile with a transform on the corresponding
+    # physical line. The neighboring lines are part of the output guard.
+    kernel = generate_kernel(spec, replace(cfg, fourstep_twiddle="compute"), caps)
+    rng = np.random.default_rng(24)
+    data = rng.normal(size=(n1, n2)) + 1j * rng.normal(size=(n1, n2))
+    if layout == "fourstep_row":
+        expected = np.fft.fft(data, axis=0) * np.exp(
+            -2j * np.pi * np.arange(n1)[:, None] * np.arange(n2)[None, :] / data.size
+        )
+    else:
+        expected = np.fft.fft(data, axis=1).T
+    source = data.ravel().view(np.float64).tolist()
+    dest = [199.0] * (2 * data.size + 6)
+    simulator.TestV2Slice2Numerical._launch(
+        kernel, spec, source, dest, (math.ceil(other / cfg.inner_pack), 1, 1),
+        other, data.size, data.size,
+    )
+    assert source == data.ravel().view(np.float64).tolist()
+    assert dest[-6:] == [199.0] * 6
+    actual = np.asarray(dest[:-6]).view(np.complex128).reshape(expected.shape)
+    np.testing.assert_allclose(actual, expected, rtol=3e-6, atol=1e-5)
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
