@@ -18,6 +18,20 @@ def artifact(spec, caps=HardwareCapabilities(), **overrides):
     return generate_kernel(spec, cfg, caps)
 
 
+@pytest.mark.parametrize("kind", PRIME_AXES)
+def test_fused_prime_shared_exchange_capacity(kind):
+    spec = TransformSpec(kind, 524287, conv_length=1048576, n1=1024, n2=1024, batch_hint=64)
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True,
+                                register_file_bytes_per_thread=256, max_shared_memory_bytes=65536)
+    cfg = select_config(caps, spec, mode="slice3")
+    assert cfg.algorithm == "coop_smem"
+    if kind == "bluestein_pointwise_col":
+        assert cfg.batch_pack == 1 and cfg.smem_buffers == 2
+    else:
+        assert cfg.batch_pack == 8 and cfg.smem_buffers == 1
+    assert select_config(replace(caps, supports_tle_smem=False), spec, mode="slice3").algorithm == "dif_register"
+
+
 def fp64(values):
     return _SimPointer(np.asarray(values, dtype=np.complex128).ravel().view(np.float64).tolist(), "f64")
 
@@ -403,6 +417,20 @@ def test_staged_chirp_accepts_odd_chunk_offsets(kind, direction):
     kernel = artifact(spec)
     assert all(":16" not in arg for arg in kernel.signature.split(",")[:2])
     _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), None, None, 0, 0, 0)
+
+
+def test_staged_prepare_writes_complete_zero_padding_tiles():
+    n, m = 37, 128
+    spec = TransformSpec("bluestein_prepare", n, conv_length=m, dtype="complex128")
+    kernel = artifact(spec, block_size=16)
+    signal = np.arange(2 * n).reshape(2, n) * (1 + 2j)
+    src = fp64(signal)
+    dst = fp64(np.full((2, m), np.nan))
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (8, 2, 1), src, dst, 2, n, m)
+    expected = np.zeros((2, m), dtype=np.complex128)
+    expected[:, :n] = signal * np.exp(-1j * np.pi * (np.arange(n) ** 2 % (2 * n)) / n)
+    np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128).reshape(2, m), expected,
+                               rtol=1e-10, atol=1e-10)
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])

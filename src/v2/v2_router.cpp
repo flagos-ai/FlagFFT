@@ -2989,15 +2989,16 @@ class V2BluesteinNode final : public CompiledRawNode {
         child_inv_(std::move(child_inv)),
         prepare_(std::move(prepare)),
         pointwise_(std::move(pointwise)),
-        finish_(std::move(finish)), limit_(limit), workspace_(true) {
+        finish_(std::move(finish)),
+        edge_blocks_{ceil_div(conv_length_, prepare_.block_size),
+                     ceil_div(conv_length_, pointwise_.block_size),
+                     ceil_div(length_, finish_.block_size)},
+        limit_(limit), workspace_(true) {
     if constexpr (staged) {
       // Both convolution FFTs alternate over the same pair of dense planes.
       // The real adapter, if present, owns one more length-N complex plane.
-      const auto blocks = std::max({ceil_div(conv_length_, prepare_.block_size),
-                                    ceil_div(conv_length_, pointwise_.block_size),
-                                    ceil_div(length_, finish_.block_size)});
-      limit_ = std::min({limit_, max_grid_blocks() / blocks, child_fwd_->outer_limit(1),
-                         child_inv_->outer_limit(1)});
+      limit_ = std::min({limit_, kV2MaxGridYZ, max_grid_blocks() / max_edge_blocks(),
+                         child_fwd_->outer_limit(1), child_inv_->outer_limit(1)});
       if (limit_ < 1) throw std::runtime_error("Bluestein convolution exceeds grid capacity");
     }
     // Publish the convolution spectrum at plan creation so first use on
@@ -3020,22 +3021,42 @@ class V2BluesteinNode final : public CompiledRawNode {
       const int64_t elem_bytes = complex_bytes_for(dtype_);
       const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
       const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
-      const int64_t chunk_max = std::min(ctx.batch, fallback_chunk_limit(
-          planes * conv_length_ * elem_bytes,
-          std::max({ceil_div(conv_length_, prepare_.block_size),
-                    ceil_div(conv_length_, pointwise_.block_size),
-                    ceil_div(length_, finish_.block_size)}), limit_));
+      const int64_t chunk_max = std::min(ctx.batch, staged ? limit_ : fallback_chunk_limit(
+          planes * conv_length_ * elem_bytes, max_edge_blocks(), limit_));
       const std::size_t buf_bytes = static_cast<std::size_t>(chunk_max * conv_length_ * elem_bytes);
+      const char *setting = staged ? std::getenv("FLAGFFT_V2_TRACE_BLUESTEIN") : nullptr;
+      const std::string_view progress = setting ? setting : "";
+      const bool trace = progress == "submit" || progress == "event";
+      const auto mark = [&](const char *phase, const char *status, int64_t offset, int64_t chunk) {
+        if (trace) plan_event("bluestein.%s.%s n=%ld m=%ld offset=%ld chunk=%ld", phase, status,
+                              long(length_), long(conv_length_), long(offset), long(chunk));
+      };
+      if (trace) plan_event("bluestein.workspace.begin bytes=%zu", planes * buf_bytes);
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {planes * buf_bytes}, [&](const auto &buffers) {
+        if (trace) plan_event("bluestein.workspace.end");
+        std::optional<adaptor::EventTimer> timer;
+        if (progress == "event") timer.emplace();
         for (int64_t offset = 0; offset < ctx.batch; offset += chunk_max) {
           const int64_t chunk = std::min(chunk_max, ctx.batch - offset);
+          const auto run = [&](const char *phase, const auto &submit) {
+            mark(phase, "begin", offset, chunk);
+            if (timer) timer->start(ctx.stream);
+            submit();
+            mark(phase, "submitted", offset, chunk);
+            if (timer) {
+              timer->stop(ctx.stream);
+              const auto ms = timer->elapsed_ms();
+              plan_event("bluestein.%s.complete offset=%ld chunk=%ld device_ms=%.6f",
+                         phase, long(offset), long(chunk), double(ms));
+            }
+          };
           const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
           const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
           auto scratch = buffers[0];
           auto spare = scratch + buf_bytes;
           // 1. Prepare padded chirped sequence
-          {
+          run("prepare", [&] {
             std::vector<JitKernelArg> args = {
                 JitKernelArg::device(in_ptr),
                 JitKernelArg::device(scratch),
@@ -3043,36 +3064,34 @@ class V2BluesteinNode final : public CompiledRawNode {
                 JitKernelArg::i64(in_dist),
                 JitKernelArg::i64(conv_length_),
             };
-            prepare_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, prepare_.block_size),
-                                    chunk, 1);
-          }
+            prepare_.kernel->launch(ctx.stream, args, edge_blocks_[0], chunk, 1);
+          });
           // 2. Forward FFT of length M
-          {
+          run("forward", [&] {
             RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
             if constexpr (staged) result = child_fwd_->execute_borrowed(scratch, spare, sub);
             else result = child_fwd_->execute(scratch, scratch, sub);
-            if (result != FLAGFFT_SUCCESS) return;
-          }
+          });
+          if (result != FLAGFFT_SUCCESS) return;
           // 3. Pointwise multiply with B_fft
-          {
+          run("pointwise", [&] {
             std::vector<JitKernelArg> args = {
                 JitKernelArg::device(scratch),
                 JitKernelArg::device(b_fft_.get()),
                 JitKernelArg::device(scratch),
                 JitKernelArg::i32(static_cast<int32_t>(chunk)),
             };
-            pointwise_.kernel->launch(ctx.stream, args, ceil_div(conv_length_, pointwise_.block_size),
-                                      chunk, 1);
-          }
+            pointwise_.kernel->launch(ctx.stream, args, edge_blocks_[1], chunk, 1);
+          });
           // 4. Inverse FFT of length M
-          {
+          run("inverse", [&] {
             RawExecutionContext sub {ctx.request, ctx.stream, chunk, conv_length_, conv_length_};
             if constexpr (staged) result = child_inv_->execute_borrowed(scratch, spare, sub);
             else result = child_inv_->execute(scratch, scratch, sub);
-            if (result != FLAGFFT_SUCCESS) return;
-          }
+          });
+          if (result != FLAGFFT_SUCCESS) return;
           // 5. Finish (scale 1/M and multiply chirp)
-          {
+          run("finish", [&] {
             std::vector<JitKernelArg> args = {
                 JitKernelArg::device(scratch),
                 JitKernelArg::device(out_ptr),
@@ -3080,8 +3099,8 @@ class V2BluesteinNode final : public CompiledRawNode {
                 JitKernelArg::i64(conv_length_),
                 JitKernelArg::i64(out_dist),
             };
-            finish_.kernel->launch(ctx.stream, args, ceil_div(length_, finish_.block_size), chunk, 1);
-          }
+            finish_.kernel->launch(ctx.stream, args, edge_blocks_[2], chunk, 1);
+          });
         }
       });
       return result;
@@ -3094,7 +3113,11 @@ class V2BluesteinNode final : public CompiledRawNode {
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2Bluestein(n=" << length_ << ", conv=" << conv_length_;
-    if constexpr (staged) oss << ", batch_chunk=" << limit_ << ", planes=" << planes;
+    if constexpr (staged) {
+      oss << ", batch_chunk=" << limit_ << ", planes=" << planes
+          << ", workspace_bytes=" << limit_ * planes * conv_length_ * complex_bytes_for(dtype_)
+          << ", edge_grid_x=" << edge_blocks_[0] << "/" << edge_blocks_[1] << "/" << edge_blocks_[2];
+    }
     oss << ", forward=" << child_fwd_->describe() << ", inverse=" << child_inv_->describe()
         << ", prepare=[" << prepare_.describe() << "], pointwise=[" << pointwise_.describe()
         << "], finish=[" << finish_.describe() << "])";
@@ -3104,6 +3127,7 @@ class V2BluesteinNode final : public CompiledRawNode {
  private:
   static constexpr bool staged = std::is_same_v<Axis, V2StockhamNode>;
   static constexpr int64_t planes = staged ? 2 : 1;
+  int64_t max_edge_blocks() const { return *std::max_element(edge_blocks_.begin(), edge_blocks_.end()); }
   int64_t length_;
   int64_t conv_length_;
   std::string dtype_;
@@ -3112,6 +3136,7 @@ class V2BluesteinNode final : public CompiledRawNode {
   V2CompiledKernel prepare_;
   V2CompiledKernel pointwise_;
   V2CompiledKernel finish_;
+  std::array<int64_t, 3> edge_blocks_;
   int64_t limit_;
   ConstantTable b_fft_;
   mutable NodeWorkspace<1> workspace_;
@@ -4017,7 +4042,8 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
   const auto m = ceil_power_of_two(2 * n - 1);
   const bool real = io != FourStepIO::Complex;
   const auto bytes = (2 * m + (real ? n : 0)) * complex_bytes_for(dtype);
-  auto limit = std::min({desc.batch, kBluesteinMaxBatchChunk, workspace_budget() / bytes});
+  const auto budget = workspace_budget();
+  auto limit = std::min(desc.batch, budget / bytes);
   if (limit < 1) throw std::runtime_error("staged Bluestein exceeds workspace budget");
 
   const auto edge = [&](const char *kind, int64_t length, int64_t convolution) {
@@ -4034,13 +4060,23 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
   auto child = std::make_shared<V2BluesteinNode<V2StockhamNode>>(
       n, m, direction, dtype, std::move(forward), std::move(inverse),
       std::move(prepare), std::move(product), std::move(finish), limit);
-  if (!real) return child;
+  const auto trace_chunk = [&](int64_t chunk) {
+    if (trace_planning())
+      plan_event("bluestein.chunk n=%ld m=%ld batch=%ld chunk=%ld live_bytes_per_batch=%ld budget=%ld grid_blocks=%ld",
+                 long(n), long(m), long(desc.batch), long(chunk), long(bytes), long(budget),
+                 long(max_grid_blocks()));
+  };
+  if (!real) {
+    trace_chunk(child->chunk_limit());
+    return child;
+  }
   const bool reverse = io == FourStepIO::RealInverse;
   auto pre = edge(reverse ? "c2r_hermitian_expand" : "real_to_complex", n, 0);
   auto post = edge(reverse ? "complex_to_real" : "r2c_half_pack", n, 0);
   const auto blocks = std::max(ceil_div(n, pre.block_size), ceil_div(reverse ? n : n / 2 + 1, post.block_size));
   limit = std::min(child->chunk_limit(), max_grid_blocks() / blocks);
   if (limit < 1) throw std::runtime_error("real Bluestein exceeds grid capacity");
+  trace_chunk(limit);
   return std::make_shared<V2Real1DNode>(n, reverse, dtype, std::move(pre), std::move(child),
                                         std::move(post), limit);
 }

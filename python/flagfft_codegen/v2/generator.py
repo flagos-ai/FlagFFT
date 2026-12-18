@@ -3023,6 +3023,11 @@ def _emit_bluestein_prepare(
         f"    src_idx = {_axis_address(spec.input_axis, 'k', 'in_dist')}",
         "    dst_idx = batch * out_dist + k",
     ]
+    # A tile wholly in the padded region needs only a zero store. Avoid the
+    # 64-bit chirp remainder and trigonometry on that tile.
+    input_tiles = (n + block - 1) // block
+    split_padding = m // block >= 2 * input_tiles
+    work_begin = len(lines)
     if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
         lines.extend(emit_complex_load(
             "    ",
@@ -3053,6 +3058,14 @@ def _emit_bluestein_prepare(
             "    yi = tl.where(in_mask, yi, 0.0)",
         ]
     )
+    if split_padding:
+        lines[work_begin:] = [
+            f"    if tl.program_id(0) < {input_tiles}:",
+            *("    " + line for line in lines[work_begin:]),
+            "    else:",
+            f"        yr = tl.full(({block},), 0.0, {spec.real_dtype_str})",
+            f"        yi = tl.full(({block},), 0.0, {spec.real_dtype_str})",
+        ]
     if not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", m, "yr", "yi", store=True):
         lines.extend(emit_complex_store(
             "    ",
