@@ -1860,6 +1860,35 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     _unpack_complex_flat(in_place, 1, n // 2 + 1, n // 2 + 1), [expected]
                 ), 2e-12)
 
+    def test_grouped_wave_inverse_matches_packed_real_oracle(self):
+        caps = HardwareCapabilities(
+            warp_size=64, multiprocessor_count=1, register_file_bytes_per_thread=128,
+            supports_fast_trig=True, supports_tle_smem=True,
+        )
+        for half in (512, 1024):
+            with self.subTest(half=half):
+                spec = TransformSpec("leaf_c2c", half, "inverse", "complex64",
+                                     batch_hint=2, real_boundary="packed_c2r")
+                cfg = select_config(caps, spec)
+                kernel = generate_kernel(spec, cfg, caps)
+                self.assertEqual(cfg.algorithm, "wave_dif")
+                self.assertEqual(cfg.num_warps, half // 256)
+                half_spectrum = _random_complex_batch(2, half + 1, seed=527)
+                expected = []
+                for row in half_spectrum:
+                    row[0], row[-1] = row[0].real, row[-1].real
+                    full = row + [z.conjugate() for z in row[1:-1][::-1]]
+                    expected.append(_naive_dft_1d(full, "inverse"))
+                dist = 2 * half + 2
+                for inplace in (False, True):
+                    source = _pack_complex_flat(half_spectrum, half + 1)
+                    output = source if inplace else [0.0] * len(source)
+                    tail = output[2 * half:dist]
+                    self._launch(kernel, spec, source, output, (2, 1, 1), 2, half + 1, dist)
+                    actual = [output[b * dist:b * dist + 2 * half] for b in range(2)]
+                    self.assertLess(_max_rel_error(actual, expected), 4e-6)
+                    self.assertEqual(output[2 * half:dist], tail)
+
     def test_packed_real_independent_oracles_and_padded_inplace(self):
         batch = 3
         for n, dtype, shared in itertools.product(
