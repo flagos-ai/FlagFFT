@@ -1641,6 +1641,41 @@ def _select_plane_axis_config(
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
 
     strided = (src and src.transposed) or (dst and dst.transposed)
+    if (src and dst and strided and caps.is_simt and not caps.supports_wave_gather
+            and not caps.supports_tle_smem and spec.real_boundary == "none"
+            and is_power_of_two(spec.length) and spec.length >= 16 * caps.warp_size
+            and spec.batch_hint >= 8 * caps.multiprocessor_count and grouped_pitched_axis(spec)):
+        # A single line per tile scatters a wide-pitch store. Keep adjacent
+        # lines together when the live complex values fit in registers.
+        warps = min(8, max(caps.legal_num_warps()))
+        capacity = (warps * caps.warp_size * caps.register_file_bytes_per_thread
+                    // (2 * spec.length * spec.complex_bytes))
+        pack = math.gcd(math.gcd(src.inner_lines, dst.inner_lines), 4)
+        while pack > capacity and pack > 1:
+            pack //= 2
+        if pack >= 2:
+            return replace(cfg, algorithm="dit_register", exchange="register_permute",
+                           twiddle_mode="compute", batch_pack=pack, block_size=spec.length,
+                           num_warps=warps, num_stages=1, smem_buffers=1, swizzle_smem=False,
+                           wave_radix=0, reorder_output_in_wave=False)
+
+    if (src and dst and src.transposed != dst.transposed and caps.supports_wave_gather
+            and spec.real_boundary == "none" and spec.dtype == "complex128"
+            and is_power_of_two(spec.length) and spec.batch_hint >= 8 * caps.multiprocessor_count):
+        radix = spec.length // caps.warp_size
+        strided_axis = src if src.transposed else dst
+        adjacent = math.gcd(strided_axis.inner_lines or strided_axis.lines, strided_axis.row_pitch)
+        if (4 <= radix <= max(WAVE_LOCAL_RADICES)
+                and spec.length % caps.warp_size == 0
+                and 2 * radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+            legal = [w for w in caps.legal_num_warps() if w <= 8 and adjacent % w == 0]
+            if legal and max(legal) >= 4:
+                pack = max(legal)
+                return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
+                               twiddle_mode="table", batch_pack=pack, block_size=pack * caps.warp_size,
+                               num_warps=pack, num_stages=1, smem_buffers=1, swizzle_smem=False,
+                               wave_radix=radix, reorder_output_in_wave=True)
+
     if (src and dst and strided and caps.warp_size >= 64 and caps.supports_wave_gather
             and spec.real_boundary == "none" and is_power_of_two(spec.length)
             and spec.batch_hint >= 8 * caps.multiprocessor_count):
@@ -1738,6 +1773,14 @@ def _select_plane_axis_config(
                 spec.batch_hint // (2 * caps.multiprocessor_count)),
         )
         pack = max(candidate.batch_pack, 1 << (wanted.bit_length() - 1))
+        if (src and dst and src.transposed != dst.transposed and spec.real_boundary == "none"
+                and fast_scalar_phase and caps.supports_wave_gather
+                and spec.batch_hint >= 8 * caps.multiprocessor_count
+                and 2 * cooperative_smem_bytes(spec, pack, len(factors), candidate.smem_buffers)
+                > caps.max_shared_memory_bytes
+                and 2 * cooperative_smem_bytes(spec, pack // 2, len(factors), candidate.smem_buffers)
+                <= caps.max_shared_memory_bytes and pack >= 4):
+            pack //= 2
         resident_pack_limited = (
             spec.dtype == "complex64" and pack > 2 and
             caps.max_shared_memory_bytes <= pack * tile_bytes
