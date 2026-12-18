@@ -1,5 +1,6 @@
 """Exercise composed 2D axis kernels and byte-level placement rules on the host."""
 
+from dataclasses import replace
 import itertools
 import math
 from pathlib import Path
@@ -816,13 +817,52 @@ def test_tiled_middle_slice_transpose(shape, traversal, dtype, io):
     assert np.all(actual[:, vol:] == -5)
 
 
+def test_dense_vector_plane_pack_requires_compact_endpoints():
+    caps = HardwareCapabilities(warp_size=1, max_shared_memory_bytes=192 * 1024,
+                                supports_packed_u64_io=False, supports_fp64=False)
+    lines, length = 4096, 64
+    axis = AxisLayout(lines, length, lines * length)
+    packed = TransformSpec("leaf_c2c", length, batch_hint=lines, input_axis=axis, output_axis=axis)
+    cfg = select_config(caps, packed, mode="slice4")
+    assert cfg.algorithm == "vector_radix4"
+    assert 1 < cfg.leaf_pack <= 16
+    padded = replace(packed, output_axis=replace(axis, plane_pitch=axis.plane_pitch + 32))
+    assert select_config(caps, padded, mode="slice4").algorithm == "dif_register"
+
+
+@pytest.mark.parametrize("shape", [(1, 37, 64), (17, 3, 35), (9, 16, 33)])
+@pytest.mark.parametrize("perm", ["120", "201"])
+def test_vector_cyclic_transpose_keeps_complete_complex_pairs(shape, perm):
+    n0, n1, n2 = shape
+    vol = math.prod(shape)
+    caps = HardwareCapabilities(warp_size=1, max_shared_memory_bytes=192 * 1024,
+                                supports_packed_u64_io=False, supports_fp64=False)
+    spec = TransformSpec("transpose3d", vol, n0=n0, n1=n1, n2=n2, perm=perm, tiled_transpose=True)
+    cfg = select_config(caps, spec)
+    kernel = generate_kernel(spec, cfg, caps)
+    rows, cols = (n0, n1 * n2) if perm == "120" else (n0 * n1, n2)
+    batches = 2
+    src = _SimPointer(list(map(float, range(2 * batches * (vol + 3)))), "f32")
+    dst = _SimPointer([-7.0] * (2 * batches * (vol + 5)), "f32")
+    tiles = math.ceil(rows / cfg.tile_size) * math.ceil(cols / cfg.tile_size)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (tiles, batches, 1),
+                          src, dst, batches, vol + 3, vol + 5)
+    values = np.asarray(src.buf).reshape(batches, vol + 3, 2)[:, :vol].reshape(batches, *shape, 2)
+    expected = values.transpose(0, *(int(axis) + 1 for axis in perm), 4)
+    actual = np.asarray(dst.buf).reshape(batches, vol + 5, 2)
+    np.testing.assert_array_equal(actual[:, :vol], expected.reshape(batches, vol, 2))
+    assert np.all(actual[:, vol:] == -7.0)
+
+
 @pytest.mark.parametrize("n2", [6, 8])
 @pytest.mark.parametrize("dtype", ["complex128", "complex64"])
-@pytest.mark.parametrize("kind,split_middle", [
-    ("complex", False), ("complex", True), ("real_forward", False), ("real_inverse", False),
+@pytest.mark.parametrize("kind,middle_rotation", [
+    ("complex", None), ("complex", "120"), ("complex", "210"),
+    ("real_forward", None), ("real_forward", "120"), ("real_forward", "210"),
+    ("real_inverse", None), ("real_inverse", "201"), ("real_inverse", "210"),
 ])
 @pytest.mark.parametrize("alias", [False, True])
-def test_plane_local_3d_matches_numpy(n2, dtype, kind, split_middle, alias):
+def test_plane_local_3d_matches_numpy(n2, dtype, kind, middle_rotation, alias):
     n0, n1, count = 4, 4, 2
     w2 = n2 if kind == "complex" else n2 // 2 + 1
     p01, p20, p12 = n0 * n1, w2 * n0, n1 * w2
@@ -859,8 +899,24 @@ def test_plane_local_3d_matches_numpy(n2, dtype, kind, split_middle, alias):
         src = _SimPointer(spectrum.ravel().view(real_dtype).tolist(), scalar)
         dst = src if alias else _SimPointer([-3.0] * (count * p01 * real_pitch), scalar)
         buf_b = _SimPointer([0.0] * (2 * vol * count), scalar)
+        if middle_rotation == "210":
+            outer = AxisLayout(p12, n0, vol)
         do_fft(n0, natural, outer, src, buf_a)
-        do_fft(n1, mid_transposed, AxisLayout(p20, p12, vol, False, n0, n1), buf_a, buf_b)
+        if middle_rotation:
+            slices = w2 if middle_rotation == "210" else 1
+            rows = n1 if middle_rotation == "210" else p12
+            spec = TransformSpec("transpose3d", vol, n0=n1 if middle_rotation == "210" else w2,
+                                 n1=w2 if middle_rotation == "210" else n1, n2=n0,
+                                 dtype=dtype, perm=middle_rotation, tiled_transpose=True)
+            cfg = select_config(caps, spec)
+            kernel = generate_kernel(spec, cfg, caps)
+            blocks = math.ceil(rows / cfg.tile_size) * math.ceil(n0 / cfg.tile_size)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, (blocks, count * slices, 1),
+                                  buf_a, buf_b, count, vol, vol)
+            rows = AxisLayout(p20, n1, vol)
+            do_fft(n1, rows, rows, buf_b, buf_b)
+        else:
+            do_fft(n1, mid_transposed, AxisLayout(p20, p12, vol, False, n0, n1), buf_a, buf_b)
         do_fft(n2 // 2, AxisLayout(p01, n1, vol, True, n1, p12), real_axis,
                buf_b, dst, "packed_c2r")
         actual = np.asarray(dst.buf).reshape(count, n0, n1, real_pitch)[..., :n2]
@@ -876,18 +932,22 @@ def test_plane_local_3d_matches_numpy(n2, dtype, kind, split_middle, alias):
         inner = real_axis if is_real else AxisLayout(p01, n2, vol)
         do_fft(n2 // 2 if is_real else n2, inner, AxisLayout(p01, n1, vol, True, n1, p12),
                src, first, "packed_r2c" if is_real else "none")
-        if split_middle:
+        if middle_rotation:
             dense_rows = AxisLayout(p20, n1, vol)
             do_fft(n1, dense_rows, dense_rows, first, first)
             spec = TransformSpec("transpose3d", vol, n0=n0, n1=w2, n2=n1,
-                                 dtype=dtype, perm="120", tiled_transpose=True)
+                                 dtype=dtype, perm=middle_rotation, tiled_transpose=True)
             cfg = select_config(caps, spec)
             kernel = generate_kernel(spec, cfg, caps)
-            blocks = math.ceil(n0 / cfg.tile_size) * math.ceil(p12 / cfg.tile_size)
-            _run_simulated_kernel(kernel.source, kernel.kernel_name, (blocks, count, 1),
+            slices = w2 if middle_rotation == "210" else 1
+            cols = n1 if middle_rotation == "210" else p12
+            blocks = math.ceil(n0 / cfg.tile_size) * math.ceil(cols / cfg.tile_size)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, (blocks, count * slices, 1),
                                   first, buf_a, count, vol, vol)
         else:
             do_fft(n1, AxisLayout(p20, p12, vol, False, n0, n1), mid_transposed, first, buf_a)
+        if middle_rotation == "210":
+            outer = AxisLayout(p12, n0, vol)
         do_fft(n0, outer, natural, buf_a, dst)
         actual = np.asarray(dst.buf, dtype=real_dtype).view(complex_dtype).reshape(count, n0, n1, w2)
         oracle = np.fft.rfftn if is_real else np.fft.fftn
