@@ -1990,6 +1990,8 @@ def _emit_ct2d_register_leaf(
     n, pack, sign = spec.length, cfg.leaf_pack, _sign(spec.direction)
     pfa = cfg.pfa_active(spec)
     use_table = not pfa and cfg.twiddle_mode == "table"
+    # Roots are interleaved independently of either endpoint's layout.
+    root_io = "interleaved_pair" if cfg.io_mode == "scalar" and spec.dtype == "complex64" else cfg.io_mode
     params = _leaf_parameters(spec, cfg, use_table)
 
     mapping = "pfa" if pfa else cfg.twiddle_mode
@@ -2017,7 +2019,7 @@ def _emit_ct2d_register_leaf(
         for ka in range(1, a):
             if use_table:
                 lines.extend(emit_complex_load(
-                    "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
+                    "    ", io_mode=root_io, dtype=spec.dtype, ptr_expr="roots_ptr",
                     idx_expr=_root_index(spec, cfg, f"jb * {ka}"), mask_expr=f"jb < {b}",
                     r_var="_wr", i_var="_wi", pair_var="_cross_tw",
                 ))
