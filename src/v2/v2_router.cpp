@@ -616,14 +616,26 @@ void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const 
 
 V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    const std::string &device_arch,
-                                   V2Mode mode, const TuneLaunch &prime_launch = {}) {
+                                   V2Mode mode, const TuneLaunch &prime_launch = {},
+                                   bool probe_fourstep_smem = false) {
   const auto autotune = autotune_mode_v2();
-  const bool analytic = autotune == "off" || spec_json.at("kind") == "stockham_stage";
+  const bool analytic = autotune == "off" || spec_json.at("kind") == "stockham_stage" ||
+                        probe_fourstep_smem;
   const std::string mode_str =
       mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3 ||
       mode == V2Mode::Slice4
           ? v2_mode_name(mode) : "auto";
-  const std::string device_json = build_device_json(device_arch);
+  std::string device_json = build_device_json(device_arch);
+  if (probe_fourstep_smem) {
+    const auto layout = spec_json.value("io_layout", std::string{});
+    if (spec_json.at("kind") != "leaf_c2c" || !layout.starts_with("fourstep_") ||
+        !spec_json.value("preflight_launch", false)) {
+      throw std::runtime_error("shared-memory probe requires a FourStep axis with launch preflight");
+    }
+    auto device = json::parse(device_json);
+    device["supports_tle_smem"] = true;
+    device_json = device.dump();
+  }
   const std::string spec_str = spec_json.dump();
   const std::string cache_key =
       "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" +
@@ -697,7 +709,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   if (trace) plan_event("codegen.begin id=%s", lock_id.c_str());
   const auto started = TuneClock::now();
   const auto meta = json::parse(run_capture_stdout(
-      autotune == "online" ? command + " --prepare-autotune" : command));
+      autotune == "online" && !probe_fourstep_smem ? command + " --prepare-autotune" : command));
   if (trace) plan_event("codegen.end id=%s search=%d hit=%d", lock_id.c_str(),
                         int(meta.contains("autotune_search")), int(meta.value("autotune_cache_hit", false)));
   if (meta.contains("autotune_search")) {
@@ -708,6 +720,9 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
 #else
     return tune_kernel(spec_json, meta.at("autotune_search"), command, started, prime_launch);
 #endif
+  }
+  if (probe_fourstep_smem && meta.at("config").at("algorithm") != "coop_smem") {
+    throw std::runtime_error("FourStep axis has no cooperative shared-memory configuration");
   }
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   auto result = load_v2_kernel(meta, request);
@@ -3515,13 +3530,15 @@ struct FourStepSplit {
 std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io,
-    bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr) {
+    bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
+    bool probe_fourstep_smem = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
   const auto caps = json::parse(adaptor::device_capabilities_json());
-  const bool preflight = !caps.value("supports_tle_smem", false) &&
-                         caps.value("warp_size", int64_t{32}) > 1;
+  const bool preflight = probe_fourstep_smem ||
+                         (!caps.value("supports_tle_smem", false) &&
+                          caps.value("warp_size", int64_t{32}) > 1);
   const bool single_outer_batch = !endpoints && batch == 1 && dtype == "complex128";
   const bool direct = io != FourStepIO::Complex && !packed;
   const bool inverse = io == FourStepIO::RealInverse;
@@ -3545,7 +3562,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
         spec["output_axis"] = axis_spec(endpoints->output);
       }
     }
-    return compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2);
+    return compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2,
+                             {}, probe_fourstep_smem);
   };
   const char *row_layout = direct ? (inverse ? "fourstep_hermitian_row" : "fourstep_real_row") : "fourstep_row";
   const char *col_layout = direct ? (inverse ? "fourstep_c2r_col" : "fourstep_r2c_col") : "fourstep_col";
@@ -3591,9 +3609,19 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr);
 }
 
-FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
+FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch,
+                                  bool probe_fourstep_smem = false) {
   if (factorize_v2(n).empty()) return {};
-  const auto caps = json::parse(adaptor::device_capabilities_json());
+  auto caps = json::parse(adaptor::device_capabilities_json());
+  if (probe_fourstep_smem) {
+    const auto wave = caps.value("warp_size", int64_t{32});
+    const auto shared = caps.value("max_dynamic_shared_memory", int64_t{49152});
+    // Only try mixed axes whose exchange tile can use at least two waves.
+    // The compiler and native launch must validate the capability separately.
+    if (wave < 16 || wave > 32 || is_pow2(n) ||
+        shared < 2 * wave * caps.value("register_file_bytes_per_thread", int64_t{128})) return {};
+    caps["supports_tle_smem"] = true;
+  }
   auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes, 32, false, &caps);
   const auto wave = caps.value("warp_size", int64_t{32});
   if (row && wave > 1 && elem_bytes == 8 && caps.value("supports_packed_u64_io", false) &&
@@ -3742,9 +3770,23 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
   const auto units = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
+  const bool register_pressure =
+      ceil_power_of_two(std::max(split.row, split.col)) * bytes > wave * registers;
+  if (wave > 1 && !caps.value("supports_tle_smem", false) && !is_pow2(length) &&
+      register_pressure && length <= workspace_budget() / bytes) {
+    const auto shared = fused_fourstep_split(length, bytes, batch, true);
+    if (shared.row != 0) {
+      try {
+        return compile_fused_four_step(shared, direction, dtype, device_arch, batch,
+                                      FourStepIO::Complex, false, nullptr, nullptr, true);
+      } catch (const std::runtime_error &error) {
+        if (trace_planning()) plan_event("fourstep.smem_probe_rejected %s", error.what());
+      }
+    }
+  }
   if (wave > 1 && !is_pow2(length) && !caps.value("supports_tle_smem", false) &&
       batch >= ceil_div(units, wave) && length <= workspace_budget() / (2 * bytes) &&
-      ceil_power_of_two(std::max(split.row, split.col)) * bytes > wave * registers) {
+      register_pressure) {
     // A dense grid of full register CT tiles serializes the strided edge.
     // Global stages give consecutive lanes to the transpose and bound the
     // local butterfly footprint independently of the axis length.
@@ -3795,10 +3837,12 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
   const bool launch_bound = desc.batch <= launch_latency_elements / n;
-  const auto compile = [&](FourStepSplit split, bool packed = false) -> std::shared_ptr<CompiledRawNode> {
+  const auto compile = [&](FourStepSplit split, bool packed = false,
+                           bool probe = false) -> std::shared_ptr<CompiledRawNode> {
     if (split.row == 0) return {};
     try {
-      return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io, packed);
+      return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io,
+                                    packed, nullptr, nullptr, probe);
     } catch (const std::runtime_error &error) {
       std::fprintf(stderr, "[flagfft-v2] fused real axis unavailable: %s\n", error.what());
       return {};
@@ -3809,7 +3853,12 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     if (auto node = compile(split)) return node;
   }
   if (n % 2 == 0 && real_dist % 2 == 0) {
-    if (auto node = compile(packed_fourstep_split(n / 2, elem_bytes, desc.batch), true)) return node;
+    const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
+    if (packed.row == 0 && !device.value("supports_tle_smem", false)) {
+      const auto shared = fused_fourstep_split(n / 2, elem_bytes, desc.batch, true);
+      if (auto node = compile(shared, true, true)) return node;
+    }
+    if (auto node = compile(packed, true)) return node;
   }
   if (!launch_bound) {
     if (auto node = compile(split)) return node;
