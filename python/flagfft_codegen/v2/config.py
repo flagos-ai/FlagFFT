@@ -771,8 +771,12 @@ def validate_config(
         raise ValueError("natural-order prime DIF requires a single register transform")
     if cfg.transpose_order not in ("destination", "diagonal", "source"):
         raise ValueError("invalid cyclic transpose traversal")
-    if spec.tiled_transpose and (not caps.is_simt or cfg.tile_size not in (16, 32)
-                                 or 2 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
+    if spec.tiled_transpose and (
+        (not caps.is_simt and (spec.kind != "transpose3d" or spec.perm not in ("120", "201")
+                              or not vector_io_supported(caps, spec)))
+        or cfg.tile_size not in (16, 32)
+        or 2 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes
+    ):
         raise ValueError("cyclic transpose tile exceeds the shared-memory budget")
     if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved", "interleaved_pair"):
         raise ValueError(f"invalid IO mode: {cfg.io_mode}")
@@ -1702,6 +1706,53 @@ def _select_plane_axis_config(
         or (real_axis.inner_lines > 0 and real_axis.group_pitch % 2)
     ):
         cfg = replace(cfg, io_mode="scalar")
+    if (src and dst and vector_io_supported(caps, spec)
+            and not src.transposed and not dst.transposed
+            and not src.inner_lines and not dst.inner_lines
+            and spec.length >= 2 and is_power_of_two(spec.length)
+            and spec.batch_hint >= 8 * caps.multiprocessor_count):
+        input_width = 2 * spec.length if spec.real_boundary == "packed_r2c" else (
+            spec.length + 1 if spec.real_boundary == "packed_c2r" else spec.length
+        )
+        output_width = 2 * spec.length if spec.real_boundary == "packed_c2r" else (
+            spec.length + 1 if spec.real_boundary == "packed_r2c" else spec.length
+        )
+        # Reserve space for the compiler's masks, index vectors and
+        # radix exchange in addition to the input/output tiles.
+        resident = caps.max_shared_memory_bytes // (24 * spec.length * spec.complex_bytes)
+        if (resident and src.row_pitch == input_width and dst.row_pitch == output_width
+                and src.plane_pitch == src.lines * input_width
+                and dst.plane_pitch == dst.lines * output_width):
+            aligned = math.gcd(src.lines, dst.lines)
+            pack = math.gcd(aligned, 1 << (resident.bit_length() - 1))
+            short, long = vector_ct_factors(spec.length)
+            algorithm = "vector_ct2d" if short >= 4 and long >= 16 else "vector_radix4"
+            return replace(cfg, algorithm=algorithm, exchange="register_permute",
+                           io_mode="vector_interleaved", twiddle_mode="table",
+                           batch_pack=pack, block_size=spec.length, num_warps=1)
+    if (src and dst and caps.is_simt and not caps.supports_fast_trig
+            and not caps.supports_tle_smem and cfg.algorithm == "dif_register"
+            and cfg.twiddle_mode == "recurrence" and spec.real_boundary == "none"
+            and not src.transposed and not dst.transposed
+            and src.row_pitch == dst.row_pitch == spec.length
+            and spec.length * spec.complex_bytes >= caps.warp_size * caps.register_file_bytes_per_thread
+            and spec.batch_hint >= 8 * caps.multiprocessor_count):
+        # Reuse the base phase across the dense set of rows and retain
+        # the radix recurrence for the remaining powers.
+        return replace(cfg, twiddle_mode="table_recurrence")
+    if (src and dst and not src.transposed and dst.transposed and dst.inner_lines
+            and cfg.algorithm == "dit_register" and cfg.io_mode == "packed_u64"
+            and spec.real_boundary == "none" and not caps.supports_tle_smem
+            and caps.warp_size > 32 and spec.batch_hint >= 8 * caps.multiprocessor_count):
+        # Use a wider strip of adjacent outputs when the live short FFTs
+        # fit in the registers already assigned to the block.
+        registers = cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread
+        resident = min(caps.warp_size // 2, registers // (2 * spec.length * spec.complex_bytes))
+        if resident > cfg.leaf_pack:
+            aligned = math.gcd(src.inner_lines or src.lines, dst.inner_lines)
+            pack = math.gcd(aligned, 1 << (resident.bit_length() - 1))
+            if pack > cfg.leaf_pack:
+                return replace(cfg, batch_pack=pack)
     both_strided = src and dst and src.transposed and dst.transposed
     if spec.length == 1 or (both_strided and spec.real_boundary == "none" and
             spec.batch_hint >= caps.warp_size * caps.multiprocessor_count and

@@ -2826,6 +2826,7 @@ def _emit_four_step_twiddle_transpose(
 def _emit_transpose3d(
     spec: TransformSpec,
     cfg: OptimizationConfig,
+    caps: HardwareCapabilities,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Universal 3D axis permutation kernel for arbitrary (n0, n1, n2) and perm."""
     n0, n1, n2 = spec.n0, spec.n1, spec.n2
@@ -2834,7 +2835,7 @@ def _emit_transpose3d(
         if perm == "210":
             return _emit_cyclic_transpose(spec, cfg, n0, n2, slices=n1)
         rows, cols = (n0 * n1, n2) if perm == "201" else (n0, n1 * n2)
-        return _emit_cyclic_transpose(spec, cfg, rows, cols)
+        return _emit_cyclic_transpose(spec, cfg, rows, cols, vector=not caps.is_simt)
     p0, p1, p2 = int(perm[0]), int(perm[1]), int(perm[2])
     dims = (n0, n1, n2)
     out_dims = (dims[p0], dims[p1], dims[p2])
@@ -2888,7 +2889,7 @@ def _emit_transpose3d(
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None):
+def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None, vector=False):
     tile = cfg.tile_size
     row_tiles = (rows + tile - 1) // tile
     col_tiles = (cols + tile - 1) // tile
@@ -2936,6 +2937,25 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None):
         f"    row = ({row_tile}) * {tile} + tl.arange(0, {tile})",
         f"    col = ({col_tile}) * {tile} + tl.arange(0, {tile})",
     ]
+    if vector:
+        # Load and store contiguous strips containing both components so
+        # the vector compiler can use its bulk transfers on both endpoints.
+        name += "_vector"
+        lines[1] = f"def {name}({', '.join(params)}):"
+        lines.extend([
+            f"    lanes = tl.arange(0, {2 * tile})[None, :]",
+            f"    src_lane = ({col_tile}) * {2 * tile} + lanes",
+            f"    dst_lane = ({row_tile}) * {2 * tile} + lanes",
+            f"    src = 2 * (batch * in_dist + row[:, None] * {cols}) + src_lane",
+            f"    dst = 2 * (batch * out_dist + col[:, None] * {rows}) + dst_lane",
+            f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (src_lane < {2 * cols})",
+            f"    dst_mask = (batch < nbatch) & (col[:, None] < {cols}) & (dst_lane < {2 * rows})",
+            "    values = tl.load(in_ptr + src, mask=src_mask, other=0.0)",
+            f"    pairs = tl.reshape(values, ({tile}, {tile}, 2))",
+            f"    exchanged = tl.reshape(tl.permute(pairs, (1, 0, 2)), ({tile}, {2 * tile}))",
+            "    tl.store(out_ptr + dst, exchanged, mask=dst_mask)",
+        ])
+        return name, "\n".join(lines) + "\n", params, ()
     if slices is not None and cfg.io_mode == "interleaved_pair":
         # Keep both components in one contiguous lane dimension through the
         # exchange to preserve aligned vector loads and stores.
@@ -3451,7 +3471,7 @@ def generate_kernel(
     elif spec.kind in ("four_step_twiddle_transpose", "transpose2d"):
         kernel_name, body, params, radices = _emit_four_step_twiddle_transpose(spec, cfg)
     elif spec.kind == "transpose3d":
-        kernel_name, body, params, radices = _emit_transpose3d(spec, cfg)
+        kernel_name, body, params, radices = _emit_transpose3d(spec, cfg, caps)
     elif spec.kind == "completion_wait":
         kernel_name, body, params, radices = _emit_completion_wait(cfg)
     elif spec.kind == "bluestein_prepare":
