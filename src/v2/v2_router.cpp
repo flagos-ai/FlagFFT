@@ -6004,15 +6004,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
     };
     if (mode == "off") {
-      if (real && split_grouped_middle && (desc.real_output || terminal_can_rotate)) {
-        try {
-          auto candidate = build(hybrid);
-          if (candidate.transposes[1]) return candidate;
-        } catch (const std::invalid_argument &e) {
-          if (trace_planning()) plan_event("compact real volume candidate unavailable: %s", e.what());
-        }
-      }
-      return build(analytic_default);
+      return build_analytic_plane_local(
+          real && split_grouped_middle && (desc.real_output || terminal_can_rotate),
+          hybrid, analytic_default, build, [](const char *message) {
+            if (trace_planning()) plan_event("compact real volume candidate unavailable: %s", message);
+          });
     }
     const auto side_key = [](const VolumeSide &side) {
       return json::array({side.row_pitch, side.slice_pitch, side.volume_pitch, side.batch_pitch});

@@ -193,6 +193,22 @@ constexpr Slice4ThreeDimMode analytic_plane_local_mode(bool real_input, bool rea
                     : Slice4ThreeDimMode::PlaneLocalHybrid;
 }
 
+template <class Build, class OnUnavailable>
+auto build_analytic_plane_local(bool try_hybrid, Slice4ThreeDimMode hybrid, Slice4ThreeDimMode analytic_default,
+                                const Build &build, const OnUnavailable &unavailable) {
+  if (try_hybrid) {
+    try {
+      auto candidate = build(hybrid);
+      if (candidate.transposes[1]) return candidate;
+    } catch (const std::invalid_argument &e) {
+      unavailable(e.what());
+    } catch (const std::runtime_error &e) {
+      unavailable(e.what());
+    }
+  }
+  return build(analytic_default);
+}
+
 constexpr bool analytic_cyclic_uses_tiled_transpose(bool plane_local, int64_t legal_pack_bytes) {
   return plane_local || legal_pack_bytes < 64;
 }

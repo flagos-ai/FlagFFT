@@ -387,6 +387,72 @@ static_assert(analytic_plane_local_mode(false, true) ==
                     "-I", str(root / "src"), str(source)], check=True)
 
 
+def test_compact_real_volume_optional_leaf_build_falls_back(tmp_path):
+    source = tmp_path / "compact_volume_fallback.cpp"
+    binary = tmp_path / "compact_volume_fallback"
+    source.write_text("""
+#include "v2/plane_layout.hpp"
+#include <cassert>
+#include <new>
+#include <string_view>
+
+using namespace flagfft::v2;
+
+struct Passes {
+  Slice4ThreeDimMode mode;
+  std::array<bool, 3> transposes;
+};
+
+enum class Failure { None, Compile, Preflight, Allocation };
+
+void check_optional_outer_leaf(bool inverse, Failure failure) {
+  const auto hybrid = inverse ? Slice4ThreeDimMode::PlaneLocalHybridInverse
+                              : Slice4ThreeDimMode::PlaneLocalHybrid;
+  const auto analytic = analytic_plane_local_mode(!inverse, inverse);
+  const char *leaf = inverse ? "C2R natural_outer p0" : "R2C natural_outer_lines p2";
+  int hybrid_attempts = 0, analytic_attempts = 0;
+  std::string_view unavailable;
+  const auto build = [&](Slice4ThreeDimMode mode) -> Passes {
+    if (mode == hybrid) {
+      ++hybrid_attempts;
+      // The optional transpose was selected before compiling the outer leaf.
+      if (failure == Failure::Compile) throw std::runtime_error(leaf);
+      if (failure == Failure::Preflight) throw std::invalid_argument(leaf);
+      if (failure == Failure::Allocation) throw std::bad_alloc();
+      return {mode, {false, true, false}};
+    }
+    assert(mode == analytic);
+    ++analytic_attempts;
+    return {mode, {}};
+  };
+  try {
+    const auto plan = build_analytic_plane_local(true, hybrid, analytic, build,
+        [&](const char *message) { assert(std::string_view(message) == leaf); unavailable = leaf; });
+    assert(failure != Failure::Allocation);
+    if (failure == Failure::None) {
+      assert(plan.mode == hybrid && analytic_attempts == 0 && unavailable.empty());
+    } else {
+      assert(plan.mode == analytic && analytic_attempts == 1 && unavailable == leaf);
+    }
+  } catch (const std::bad_alloc &) {
+    assert(failure == Failure::Allocation && analytic_attempts == 0 && unavailable.empty());
+  }
+  assert(hybrid_attempts == 1);
+}
+
+int main() {
+  for (bool inverse : {false, true})
+    for (auto failure : {Failure::None, Failure::Compile, Failure::Preflight, Failure::Allocation})
+      check_optional_outer_leaf(inverse, failure);
+}
+""")
+    root = Path(__file__).resolve().parents[2]
+    compiler = shutil.which("c++") or shutil.which("g++")
+    subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(root / "src"),
+                    str(source), "-o", str(binary)], check=True)
+    subprocess.run([str(binary)], check=True)
+
+
 def test_plane_layout_checks_byte_ranges_and_overflow(tmp_path):
     source = tmp_path / "placement.cpp"
     binary = tmp_path / "placement"
