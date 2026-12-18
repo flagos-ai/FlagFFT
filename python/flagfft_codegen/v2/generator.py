@@ -2784,7 +2784,7 @@ def _emit_four_step_twiddle_transpose(
     )
     if spec.apply_twiddle:
         step = _fmt_float(sign * 2.0 * math.pi / n_total)
-        phase = phase_angle(f"(r * c) % {n_total}", step, spec.dtype)
+        phase = phase_angle("r * c", step, spec.dtype)
         lines.append(f"    _angle = {phase}")
         lines.extend(
             emit_trig(

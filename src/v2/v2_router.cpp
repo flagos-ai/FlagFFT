@@ -3514,7 +3514,7 @@ struct FourStepSplit {
 
 std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, FourStepIO io = FourStepIO::Complex,
+    const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
@@ -3527,8 +3527,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool inverse = io == FourStepIO::RealInverse;
   const auto row_count = n2 / 2 + 1;
   const bool fold_hermitian_rows = direct && inverse &&
-      batch >= ceil_div(4 * json::parse(adaptor::device_capabilities_json())
-                                .value("multiprocessor_count", int64_t{1}), row_count);
+      batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
   auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget, bool aligned = false) {
     json spec {{"kind", "leaf_c2c"}, {"length", length},
                               {"direction", direction}, {"dtype", dtype},
@@ -3596,6 +3595,50 @@ FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch)
   if (factorize_v2(n).empty()) return {};
   const auto caps = json::parse(adaptor::device_capabilities_json());
   auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes, 32, false, &caps);
+  const auto wave = caps.value("warp_size", int64_t{32});
+  if (row && wave > 1 && elem_bytes == 8 && caps.value("supports_packed_u64_io", false) &&
+      !caps.value("supports_tle_smem", false) && !is_pow2(n)) {
+    // Register CT expands each local axis into scalar codelet calls. Size
+    // and rank that tile with the emitted factorization rather than with
+    // the cooperative exchange factorization.
+    const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+    const auto threads = std::min(caps.value("max_threads_per_block", int64_t{1024}), 16 * wave);
+    const auto units = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
+    const auto sector = 32 / elem_bytes;
+    const auto axis_time = [&](int64_t axis, int64_t lines, bool column) {
+      const auto [a, b] = register_ct_split(axis);
+      if (a == 0 || b * elem_bytes > 4 * registers) return std::numeric_limits<double>::infinity();
+      const auto tile = ceil_power_of_two(a) * ceil_power_of_two(b);
+      const auto af = factorize_v2(a);
+      const auto bf = factorize_v2(b);
+      const auto live = (std::max(af.size(), bf.size()) > 1 ? 4 : 3) * tile * elem_bytes;
+      if (live > threads * registers) return std::numeric_limits<double>::infinity();
+      const auto warps = ceil_power_of_two(ceil_div(live, wave * registers));
+      // Butterfly work, padding, and exchanging across waves. Both passes
+      // have one strided edge, but it is a store on the column pass.
+      const double work = double(tile) *
+          (af.size() + bf.size() + 0.5 * (warps - 1) + (std::gcd(a, b) != 1));
+      const double edge = axis * (1.0 + (column ? 2.0 : 1.0) *
+                                           (sector - std::gcd(lines, sector)) / sector);
+      const auto ctas = double(lines) * batch;
+      return (work + edge) * std::max(1.0, ctas / units);
+    };
+    auto best = axis_time(row, col, false) + axis_time(col, row, true);
+    for (int64_t a = std::max(int64_t{2}, ceil_div(n, kMaxCt2dElements)); a <= n / a; ++a) {
+      if (n % a) continue;
+      const auto b = n / a;
+      for (const auto &[r, c] : {std::pair{a, b}, std::pair{b, a}}) {
+        const auto cost = axis_time(r, c, false) + axis_time(c, r, true);
+        if (trace_planning()) plan_event("split.register row=%ld col=%ld cost=%.3f",
+                                         long(r), long(c), cost);
+        if (cost < best) {
+          best = cost;
+          row = r;
+          col = c;
+        }
+      }
+    }
+  }
   const auto budget = sparse_fourstep_register_budget(col, elem_bytes, batch);
   if (budget != 0) {
     const auto limit = std::clamp(4 * budget / elem_bytes, int64_t{2}, int64_t{32});
@@ -3684,6 +3727,55 @@ bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json
                                    long(length), tiles, long(registers), long(registers / (tiles * elem_bytes)),
                                    int(fits));
   return fits;
+}
+
+std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
+    int64_t length, const std::string &direction, const std::string &dtype,
+    const std::string &device_arch, int64_t batch, V2Mode mode, bool real_boundary);
+
+std::shared_ptr<CompiledRawNode> compile_fused_four_step(
+    FourStepSplit split, const std::string &direction, const std::string &dtype,
+    const std::string &device_arch, int64_t batch) {
+  const auto length = split.row * split.col;
+  const auto bytes = complex_bytes_for(dtype);
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto units = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
+  if (wave > 1 && !is_pow2(length) && !caps.value("supports_tle_smem", false) &&
+      batch >= ceil_div(units, wave) && length <= workspace_budget() / (2 * bytes) &&
+      ceil_power_of_two(std::max(split.row, split.col)) * bytes > wave * registers) {
+    // A dense grid of full register CT tiles serializes the strided edge.
+    // Global stages give consecutive lanes to the transpose and bound the
+    // local butterfly footprint independently of the axis length.
+    if (auto staged = try_staged_four_step(length, direction, dtype, device_arch, batch,
+                                          V2Mode::Slice2, false)) return staged;
+  }
+  // Leave half of the register capacity for codelet temporaries and layout
+  // exchange before spending a whole CTA on a single transform. A wide
+  // leaf that only fits its two banks can lose to two smaller resident axes.
+  const auto max_threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
+  if (length <= max_threads * registers / (4 * bytes) &&
+      wide_cta_leaf(length, bytes, batch, caps)) {
+    try {
+      auto kernel = compile_v2_kernel(
+          {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction},
+           {"dtype", dtype}, {"batch_hint", batch}, {"preflight_launch", true}},
+          device_arch, V2Mode::Slice2);
+      auto roots = build_standalone_leaf_roots(kernel, length, direction, dtype);
+      return std::make_shared<V2LeafNode>(length, dtype, std::move(kernel), std::move(roots));
+    } catch (const std::runtime_error &error) {
+      std::fprintf(stderr, "[flagfft-v2] wide FourStep candidate unavailable: %s\n", error.what());
+    }
+  }
+  if (caps.value("supports_tle_smem", false) && wave >= 64 && batch == 1 &&
+      is_pow2(length) && split.col / wave >= 8 && split.row < split.col) {
+    // More adjacent output columns per tile and fewer contiguous reads per
+    // output frequency in the final pass.
+    std::swap(split.row, split.col);
+    std::swap(split.row_register_budget, split.col_register_budget);
+  }
+  return compile_fused_four_step(split, direction, dtype, device_arch, batch, FourStepIO::Complex);
 }
 
 std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
