@@ -1173,9 +1173,21 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     prefer_cooperative = rader or (
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
+    axis_bytes = spec.prime_axis * spec.complex_bytes
+    use_shared_for_exchange = (
+        spec.kind in PRIME_AXES and not prefer_cooperative and caps.is_simt
+        and caps.supports_tle_smem and spec.prime_axis >= 8 * caps.warp_size
+        and axis_bytes <= caps.max_shared_memory_bytes
+    )
+    # The fused axes exchange the complete tile at every radix. When a wave
+    # holds several values per lane, keep those exchanges in shared memory.
+    prefer_cooperative |= use_shared_for_exchange
     algorithm = "direct" if direct else "coop_smem" if prefer_cooperative else "dif_register"
     exchange = "tle_smem" if prefer_cooperative else "register_permute"
-    for pack in ((4, 2, 1) if packed else (1,)):
+    packs = (4, 2, 1) if packed else (1,)
+    if packed and use_shared_for_exchange and 8 * axis_bytes <= caps.max_shared_memory_bytes:
+        packs = (8, *packs)
+    for pack in packs:
         warps = caps.legal_num_warps()
         if prefer_cooperative:
             radices = prime_cooperative_radices(caps, spec)
@@ -1202,6 +1214,8 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             rader and
             spec.batch_hint <= caps.multiprocessor_count and
             2 * pack * next_power_of_two(spec.prime_axis) * spec.complex_bytes <= caps.max_shared_memory_bytes
+        ) or (
+            use_shared_for_exchange and not packed and 4 * axis_bytes <= caps.max_shared_memory_bytes
         )
         for count in warps:
             cfg = OptimizationConfig(
