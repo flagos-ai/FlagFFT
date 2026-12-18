@@ -5575,8 +5575,14 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                          : Slice4ThreeDimMode::PlaneLocalHybrid;
     // Three coalesced axis passes save a full-volume materialization.
     const auto sector_pack = std::max<int64_t>(1, 64 / elem_bytes);
+    const auto wave_registers = wave * caps.value("register_file_bytes_per_thread", int64_t{128});
+    // The terminal store needs neighboring lines to fill a sector. If
+    // that tile consumes more than a wave's registers, let the compact
+    // terminal FFT and the tiled rotation own those costs separately.
+    const bool terminal_fits = n0 <= wave_registers / (sector_pack * elem_bytes);
     const bool coalesced_complex = wave >= 64 && caps.value("supports_wave_gather", false) &&
-        std::gcd(n0, w2) % sector_pack == 0 && n1 <= registers / (2 * sector_pack * elem_bytes);
+        std::gcd(n0, w2) % sector_pack == 0 && n1 <= registers / (2 * sector_pack * elem_bytes) &&
+        terminal_fits;
     const auto analytic_default = analytic_plane_local_mode(desc.real_input, desc.real_output, coalesced_complex);
     const auto build = [&](Slice4ThreeDimMode decomposition) {
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
@@ -5585,7 +5591,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto side_key = [](const VolumeSide &side) {
       return json::array({side.row_pitch, side.slice_pitch, side.volume_pitch, side.batch_pitch});
     };
-    const auto key = json::array({4, build_device_json(desc.device_arch), desc.n, desc.type,
+    const auto key = json::array({5, build_device_json(desc.device_arch), desc.n, desc.type,
         direction, desc.batch, slot_budget, for_inplace, buffers, signal, side_key(sides.input),
         side_key(sides.output), env_overrides_fingerprint(),
         std::getenv("FLAGFFT_V2_AUTOTUNE_MAX_CANDIDATES")

@@ -1746,24 +1746,6 @@ def _select_plane_axis_config(
         candidate = _select_fused_cooperative(caps, spec, cfg)
         if candidate.algorithm != "coop_smem":
             return cfg
-        if (src and dst and src.transposed != dst.transposed and caps.supports_wave_gather
-                and spec.dtype == "complex128" and spec.real_boundary == "none"
-                and spec.length >= 4 * caps.warp_size
-                and spec.batch_hint * spec.length * spec.complex_bytes >
-                2 * caps.multiprocessor_count * caps.max_threads_per_block * caps.register_file_bytes_per_thread
-                and (split := choose_ct2d_split(spec.length))):
-            # Keep adjacent lines packed through both factors. Account
-            # for the entire live complex tile in the register budget.
-            lanes = max(map(next_power_of_two, split))
-            pack = math.gcd(caps.warp_size // lanes, math.gcd(src.inner_lines, dst.inner_lines))
-            live_bytes = pack * spec.length * spec.complex_bytes
-            warp_bytes = caps.warp_size * caps.register_file_bytes_per_thread
-            warps = next((w for w in caps.legal_num_warps() if w <= pack and live_bytes <= w * warp_bytes), 0)
-            if pack >= 2 and warps:
-                return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
-                               twiddle_mode="table", batch_pack=pack, block_size=lanes * pack,
-                               num_warps=warps, num_stages=1, smem_buffers=1, swizzle_smem=False,
-                               wave_radix=0, reorder_output_in_wave=False)
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
         tile_bytes = spec.length * spec.complex_bytes
         wanted = min(
