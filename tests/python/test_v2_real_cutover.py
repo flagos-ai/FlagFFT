@@ -154,6 +154,31 @@ def test_scalar_four_step_moves_complete_pairs_at_tile_edges(twiddle):
     np.testing.assert_array_equal(actual[:, n:], 173 + 173j)
 
 
+def test_packed_inverse_reads_neighboring_components_from_transposed_spectrum():
+    length, lines, pitch = 32, 3, 5
+    width = length // 2 + 1
+    caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
+    spec = TransformSpec(
+        "leaf_c2c", length // 2, "inverse", real_boundary="packed_c2r", batch_hint=lines,
+        input_axis=AxisLayout(lines, pitch, width * pitch, transposed=True),
+        output_axis=AxisLayout(lines, length, lines * length),
+    )
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.io_mode == "scalar"
+    artifact = generate_kernel(spec, cfg, caps)
+    assert "real, imag = tl.split(tl.load(in_ptr" in artifact.source
+    assert "_peer_r, _peer_i = tl.split(tl.load(in_ptr" in artifact.source
+    data = np.random.default_rng(18).normal(size=(lines, length))
+    physical = np.full((width, pitch), 173 + 173j)
+    physical[:, :lines] = np.fft.rfft(data).T
+    src = _SimPointer(physical.ravel().view(np.float64).tolist(), "f64")
+    dst = _SimPointer([173.] * (lines * length), "f64")
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (lines, 1, 1),
+                          src, dst, lines, 0, 0)
+    np.testing.assert_allclose(np.asarray(dst.buf).reshape(lines, length), data * length, atol=2e-5)
+    np.testing.assert_array_equal(np.asarray(src.buf).view(np.complex128).reshape(width, pitch), physical)
+
+
 def test_mixed_ct_real_leaf_pairs_cross_roots_with_transposed_output():
     length, lines, pitch = 48, 3, 5
     width = length // 2 + 1

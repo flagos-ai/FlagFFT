@@ -420,6 +420,10 @@ class _LeafIO:
             lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
             lines.append(f"    {i} = tl.where({tmp}_reflected, -{i}, {i})")
             return
+        if (cfg.real_boundary == "packed_c2r" and cfg.io_mode == "scalar" and spec.dtype == "complex64"
+                and spec.input_axis is not None and spec.input_axis.transposed):
+            # The pitched spectrum and its reflected bin still contain adjacent complex pairs.
+            kwargs["io_mode"] = "interleaved_pair"
         lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
         if cfg.real_boundary != "packed_c2r":
             return
