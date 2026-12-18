@@ -26,9 +26,15 @@ def test_fused_prime_shared_exchange_capacity(kind):
     cfg = select_config(caps, spec, mode="slice3")
     assert cfg.algorithm == "coop_smem"
     if kind == "bluestein_pointwise_col":
-        assert cfg.batch_pack == 1 and cfg.smem_buffers == 2
+        assert cfg.batch_pack == 1 and cfg.smem_buffers == 1
     else:
         assert cfg.batch_pack == 8 and cfg.smem_buffers == 1
+        wider = replace(caps, multiprocessor_count=16, max_threads_per_block=4096,
+                        max_shared_memory_bytes=2 * caps.max_shared_memory_bytes)
+        aligned = select_config(wider, spec, mode="slice3")
+        assert (aligned.batch_pack, aligned.num_warps) == (16, 16)
+        scalar = select_config(replace(wider, supports_packed_u64_io=False), spec, mode="slice3")
+        assert scalar.batch_pack == 8
     assert select_config(replace(caps, supports_tle_smem=False), spec, mode="slice3").algorithm == "dif_register"
 
 
@@ -38,6 +44,26 @@ def fp64(values):
 
 def roots(length):
     return fp64(np.exp(-2j * np.pi * np.arange(length) / length))
+
+
+@pytest.mark.parametrize("axis", [16, 128, 512])
+def test_cooperative_column_reverses_stockham_stages(axis):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
+    spec = TransformSpec("bluestein_pointwise_col", axis // 2, dtype="complex128",
+                         conv_length=2 * axis, n1=2, n2=axis, batch_hint=2)
+    kernel = artifact(spec, caps, algorithm="coop_smem", exchange="tle_smem",
+                      smem_buffers=1, swizzle_smem=True)
+    rng = np.random.default_rng(41)
+    tiles = rng.normal(size=(2, 2, axis)) + 1j * rng.normal(size=(2, 2, axis))
+    spectrum = rng.normal(size=(2, axis)) + 1j * rng.normal(size=(2, axis))
+    phase = np.exp(2j * np.pi * np.outer(np.arange(2), np.arange(axis)) / (2 * axis))
+    work = fp64(tiles)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 2, 1),
+                          work, work, roots(axis), fp64([]), fp64(spectrum), fp64(phase),
+                          2, 2 * axis, 2 * axis)
+    expected = np.fft.ifft(np.fft.fft(tiles) * spectrum) * axis * phase.conj()
+    actual = np.asarray(work.buf).view(np.complex128).reshape(tiles.shape)
+    np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=2e-12)
 
 
 @pytest.mark.parametrize(("n", "impl", "n1", "n2", "shared"), [

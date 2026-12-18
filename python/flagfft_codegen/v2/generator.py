@@ -670,12 +670,20 @@ def _emit_wave_dif_leaf(
     w = n // radix
     w_bits = w.bit_length() - 1
     pack = cfg.leaf_pack
+    grouped_inverse = (
+        cfg.real_boundary == "packed_c2r" and cfg.twiddle_mode == "fast_trig"
+        and cfg.io_layout == "contiguous" and not spec.input_axis and not spec.output_axis
+        and caps.warp_size >= 64 and pack == 1 and 1 < cfg.num_warps <= radix
+        and radix % cfg.num_warps == 0
+    )
+    groups = cfg.num_warps if grouped_inverse else 1
+    radix //= groups
     # Place adjacent strided lines beside each other in the wave.
     adjacent_lines = w < caps.warp_size and pack > 1 and any(
         endpoint and endpoint.transposed for endpoint in (spec.input_axis, spec.output_axis)
     )
     axis = 0 if adjacent_lines else 1
-    shape = (w, pack) if adjacent_lines else (pack, w)
+    shape = (w, pack) if adjacent_lines else (max(pack, groups), w)
     row_dims, lane_dims = ("None, :", ":, None") if adjacent_lines else (":, None", "None, :")
     sign = _sign(spec.direction)
     use_table = cfg.twiddle_mode == "table"
@@ -687,6 +695,8 @@ def _emit_wave_dif_leaf(
         f"v2_wave_dif_{spec.direction}_n{n}_w{w}_r{radix}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}_{reord_tag}_{spec.dtype_suffix}"
     )
+    if grouped_inverse:
+        name += f"_groups{groups}"
 
     lines = [
         "@triton.jit",
@@ -698,9 +708,45 @@ def _emit_wave_dif_leaf(
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
-    # Step 1: Load radix strided elements per wave lane.
-    for q in range(radix):
-        io.load(f"{q * w} + lane", "valid", f"r{q}", f"i{q}", f"_in_pair_{q}")
+    if grouped_inverse:
+        # One CTA owns the packed input. Rotate a short leading butterfly
+        # into independent wave-local FFTs of length span.
+        span = w * radix
+        lines.append(f"    sample = tl.arange(0, {span})[None, :]")
+        for g in range(groups):
+            io.load(f"{g * span} + sample", "valid", f"r{g}", f"i{g}", f"_in_pair_{g}")
+        lines.extend([
+            "    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+            "        tl.debug_barrier()",
+        ])
+        lines.extend(emit_codelet_call(
+            "    ", groups, spec.direction,
+            [f"r{g}" for g in range(groups)], [f"i{g}" for g in range(groups)],
+        ))
+        step = _fmt_float(sign * math.tau / n)
+        lines.extend(emit_trig(
+            "    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+            angle_expr=phase_angle("sample", step, spec.dtype),
+            cos_var="_base_wr", sin_var="_base_wi",
+        ))
+        lines.append("    _wr, _wi = _base_wr, _base_wi")
+        for g in range(1, groups):
+            if g > 1:
+                lines.append("    _wr, _wi = _cmul(_wr, _wi, _base_wr, _base_wi)")
+            lines.append(f"    r{g}, i{g} = _cmul(r{g}, i{g}, _wr, _wi)")
+        for component in ("r", "i"):
+            bank = _join_register_bank([f"{component}{g}" for g in range(groups)])
+            lines.extend([
+                f"    _ct = tl.trans(tl.reshape({bank}, ({span}, {groups})))",
+                f"    _ct = tl.permute(tl.reshape(_ct, ({groups}, {radix}, {w})), (0, 2, 1))",
+                f"    _ct = tl.reshape(_ct, ({groups}, {w}"
+                + ", 2" * (radix.bit_length() - 1) + "))",
+            ])
+            _split_register_bank(lines, "_ct", [f"{component}{q}" for q in range(radix)])
+        lines.append(f"    group = tl.arange(0, {groups})[:, None]")
+    else:
+        for q in range(radix):
+            io.load(f"{q * w} + lane", "valid", f"r{q}", f"i{q}", f"_in_pair_{q}")
 
     # Step 2: Local radix-R DFT across the R register elements in each lane
     if radix > 1:
@@ -752,7 +798,7 @@ def _emit_wave_dif_leaf(
                 lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, _twr_{q}, _twi_{q})")
         else:
             for q in range(1, radix):
-                step = _fmt_float(sign * 2.0 * math.pi * q / n)
+                step = _fmt_float(sign * 2.0 * math.pi * q * groups / n)
                 lines.extend(
                     emit_trig(
                         "    ",
@@ -863,9 +909,12 @@ def _emit_wave_dif_leaf(
                 peer_lane = _bit_reverse_expr(f"({peer_lane})", w_bits)
             peer_q = (-q) % radix
             peer = io.gather_pair(f"r{peer_q}", f"i{peer_q}", peer_lane, shape, axis)
-        io.store(f"{k1_expr} * {radix} + {q}", "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
+        index = f"{k1_expr} * {radix} + {q}"
+        if grouped_inverse:
+            index = f"({index}) * {groups} + group"
+        io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
-    used_radices = (radix,) if radix > 1 else ()
+    used_radices = (*((groups,) if grouped_inverse else ()), *((radix,) if radix > 1 else ()))
     return name, "\n".join(lines) + "\n", params, used_radices
 
 

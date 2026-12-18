@@ -1174,9 +1174,14 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
+    populated_wide_grid = (
+        caps.warp_size >= 64 and spec.batch_hint >= 2 * caps.multiprocessor_count
+        and axis_bytes >= 2 * caps.warp_size * spec.complex_bytes
+    )
     use_shared_for_exchange = (
         spec.kind in PRIME_AXES and not prefer_cooperative and caps.is_simt
-        and caps.supports_tle_smem and spec.prime_axis >= 8 * caps.warp_size
+        and caps.supports_tle_smem
+        and (spec.prime_axis >= 8 * caps.warp_size or (packed and populated_wide_grid))
         and axis_bytes <= caps.max_shared_memory_bytes
     )
     # The fused axes exchange the complete tile at every radix. When a wave
@@ -1187,6 +1192,12 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     packs = (4, 2, 1) if packed else (1,)
     if packed and use_shared_for_exchange and 8 * axis_bytes <= caps.max_shared_memory_bytes:
         packs = (8, *packs)
+        # Coalesce a 128-byte row segment with one packed load per sample.
+        aligned_pack = 128 // spec.complex_bytes
+        if (caps.supports_packed_u64_io and aligned_pack > 8 and populated_wide_grid
+                and aligned_pack <= spec.n2
+                and aligned_pack * axis_bytes <= caps.max_shared_memory_bytes):
+            packs = (aligned_pack, *packs)
     for pack in packs:
         warps = caps.legal_num_warps()
         if prefer_cooperative:
@@ -1201,7 +1212,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
                 )
                 wanted = max(2, min(4, next_power_of_two(max(1, math.ceil(min_threads / caps.warp_size)))))
             else:
-                wanted = min(8, next_power_of_two(max(1, lanes // caps.warp_size)))
+                wanted = min(max(8, pack), next_power_of_two(max(1, lanes // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
         elif computed_direct or parallel_table_direct:
             # Share the paired reductions across waves. For an exact complex
@@ -1210,12 +1221,16 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             width = next_power_of_two(spec.length // 2 + 1)
             wanted = min(4, next_power_of_two(max(1, pack * width * width // caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
+        # A second exchange tile can hide barriers on a sparse grid. On a
+        # populated convolution grid it takes shared memory from other CTAs.
         use_ping_pong = (
             rader and
             spec.batch_hint <= caps.multiprocessor_count and
             2 * pack * next_power_of_two(spec.prime_axis) * spec.complex_bytes <= caps.max_shared_memory_bytes
         ) or (
-            use_shared_for_exchange and not packed and 4 * axis_bytes <= caps.max_shared_memory_bytes
+            use_shared_for_exchange and not packed
+            and spec.n1 * spec.batch_hint < 4 * caps.multiprocessor_count
+            and 4 * axis_bytes <= caps.max_shared_memory_bytes
         )
         for count in warps:
             cfg = OptimizationConfig(
@@ -1514,6 +1529,37 @@ def _select_packed_real_config(
         )
         inverse_exchange = spec.real_boundary == "packed_c2r" and 2 * tile_bytes >= wave_bytes
         if (
+            direct_layout and populated_forward and cfg.io_mode == "packed_u64"
+            and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
+            and 2 * tile_bytes <= wave_bytes <= 4 * tile_bytes
+            and tile_bytes <= caps.max_shared_memory_bytes
+        ):
+            # Short butterflies leave room for the forward phase and several
+            # independent lanes per thread. A final radix-2 pass makes the
+            # full Hermitian exchange coalesced across the CTA.
+            first, *middle = cooperative_radices(spec.length // 2, 8)
+            factors = (first, *reversed(middle), 2)
+            warps = _clamp_warps(caps, math.ceil(spec.length / (4 * caps.warp_size)))
+            return replace(cfg, algorithm="coop_smem", exchange="tle_smem", batch_pack=1,
+                           twiddle_mode="fast_trig", stage_radices=factors, num_warps=warps,
+                           block_size=spec.length // min(factors), smem_buffers=1,
+                           swizzle_smem=caps.supports_smem_swizzle, wave_radix=0,
+                           reorder_output_in_wave=False, real_pair_exchange="smem")
+        wave_radix = spec.length // caps.warp_size
+        if (
+            direct_layout and inverse_exchange and cfg.io_mode == "packed_u64"
+            and caps.warp_size >= 64 and caps.supports_wave_gather and caps.supports_fast_trig
+            and spec.batch_hint >= 2 * caps.multiprocessor_count
+            and wave_radix in WAVE_LOCAL_RADICES and 4 < wave_radix
+        ):
+            # Split a live Hermitian tile across waves before the lane FFT.
+            # Allow at most four complex butterfly values per tail lane.
+            groups = _clamp_warps(caps, wave_radix // 4)
+            if 1 < groups <= wave_radix and wave_radix % groups == 0:
+                return replace(cfg, algorithm="wave_dif", exchange="wave_gather", batch_pack=1,
+                               twiddle_mode="fast_trig", num_warps=groups, block_size=caps.warp_size,
+                               swizzle_smem=False, wave_radix=wave_radix, reorder_output_in_wave=True)
+        if (
             direct_layout and (populated_forward or inverse_exchange) and cfg.io_mode == "packed_u64"
             and caps.warp_size >= 64 and caps.supports_wave_gather and caps.supports_tle_smem
         ):
@@ -1621,12 +1667,19 @@ def _select_packed_real_config(
                     num_warps=1 if sparse_wide_grid else cfg.num_warps,
                 )
         cfg = _select_fused_cooperative(caps, spec, cfg)
-        if native_trig and spec.real_boundary == "packed_r2c":
+        if spec.real_boundary == "packed_r2c" and spec.dtype == "complex64" and caps.supports_fast_trig:
             factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
             if cooperative_pfa_active(factors, cfg):
                 # The coprime FFT stages use no runtime phase. Only the
                 # Hermitian separation needs a twiddle.
-                cfg = replace(cfg, twiddle_mode="fast_trig")
+                if native_trig:
+                    cfg = replace(cfg, twiddle_mode="fast_trig")
+                elif (spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+                      and spec.batch_hint >= 2 * caps.multiprocessor_count
+                      and next_power_of_two(spec.length // min(factors)) <= caps.warp_size):
+                    lanes = next_power_of_two(spec.length // min(factors))
+                    cfg = replace(cfg, twiddle_mode="fast_trig", batch_pack=1,
+                                  num_warps=1, block_size=lanes)
     if cfg.algorithm == "wave_dif" and spec.real_boundary == "packed_r2c":
         cfg = replace(cfg, algorithm="dif_register", exchange="register_permute", wave_radix=0)
     if cfg.twiddle_mode == "recurrence" and caps.is_simt:
@@ -2030,6 +2083,12 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         caps, spec, max_elements_per_block=spec.length * max_pack,
                         max_pack=max_pack,
                     )
+                    if (mixed and standalone and spec.real_boundary == "none" and caps.warp_size >= 64
+                            and spec.batch_hint >= 2 * caps.multiprocessor_count
+                            and next_power_of_two(spec.length // min(factors)) <= caps.warp_size):
+                        # One wave can exchange the whole mixed-radix tile.
+                        # Independent CTAs keep its subgroups off other rows.
+                        batch_pack = 1
                     work = max(next_power_of_two(spec.length // r) for r in factors) * batch_pack
                     lanes_per_thread = 1 if mixed and spec.batch_hint < caps.multiprocessor_count else 2
                     num_warps = _clamp_warps(

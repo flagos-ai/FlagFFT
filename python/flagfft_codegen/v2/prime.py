@@ -602,6 +602,9 @@ def _emit_cooperative(spec, cfg, caps, name):
         ])
         if pointwise:
             lines.append(f"    base = tl.program_id(0) * {spec.n2}")
+            if cfg.smem_buffers == 1 and caps.warp_size >= 64 and cfg.swizzle_smem:
+                _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+                return name, "\n".join(lines) + "\n", params, radices
     if rader:
         lines.extend(["    batch = tl.program_id(0).to(tl.int64)", "    valid = batch < nbatch"])
         _load_input(lines, spec, cfg, "0", "valid")
@@ -725,3 +728,90 @@ def _emit_cooperative(spec, cfg, caps, name):
             write_buffer = (write_buffer + 1) % cfg.smem_buffers
             span *= radix
     return name, "\n".join(lines) + "\n", params, radices
+
+
+def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
+    """Undo the forward Stockham stages in reverse order around the spectrum."""
+    axis = spec.prime_axis
+    spans = [1]
+    for radix in radices[:-1]:
+        spans.append(spans[-1] * radix)
+
+    def exchange(index, span, radix):
+        return f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
+
+    def load_shared(index, r, i):
+        lines.extend([
+            f"    {r} = tl.load({smem_ptr('tile_r', index)})",
+            f"    {i} = tl.load({smem_ptr('tile_i', index)})",
+        ])
+
+    def store_shared(index, r, i):
+        lines.extend([
+            f"    tl.store({smem_ptr('tile_r', index)}, {r})",
+            f"    tl.store({smem_ptr('tile_i', index)}, {i})",
+        ])
+
+    for stage, (span, radix) in enumerate(zip(spans, radices)):
+        rows = axis // radix
+        lines.extend([
+            f"    k = tl.arange(0, {rows})",
+            f"    j = k % {span}",
+            f"    start = {radix} * k - {radix - 1} * j",
+        ])
+        real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
+        for d, (r, i) in enumerate(zip(real, imag)):
+            index = f"k + {rows * d}"
+            if stage == 0:
+                _load(lines, spec, cfg, "in_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
+            else:
+                load_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+            if d and span > 1:
+                step = d * axis // (span * radix)
+                _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+                lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, wi{d})")
+        lines.extend(emit_codelet_call("    ", radix, "forward", real, imag))
+        last = stage == len(radices) - 1
+        if stage:
+            lines.append(emit_smem_barrier())
+        for d, (r, i) in enumerate(zip(real, imag)):
+            index = f"start + {span * d}"
+            if last:
+                _load(lines, spec, cfg, "b_ptr", f"base + {index}", None, "br", "bi")
+                lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
+            else:
+                store_shared(exchange(index, span, radix), r, i)
+        if not last:
+            lines.append(emit_smem_barrier())
+
+    for stage in reversed(range(len(radices))):
+        span, radix = spans[stage], radices[stage]
+        rows = axis // radix
+        real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
+        last = stage == len(radices) - 1
+        if not last:
+            lines.extend([
+                f"    k = tl.arange(0, {rows})",
+                f"    j = k % {span}",
+                f"    start = {radix} * k - {radix - 1} * j",
+            ])
+            for d, (r, i) in enumerate(zip(real, imag)):
+                load_shared(exchange(f"start + {span * d}", span, radix), r, i)
+        lines.extend(emit_codelet_call("    ", radix, "inverse", real, imag))
+        if stage and not last:
+            lines.append(emit_smem_barrier())
+        for d, (r, i) in enumerate(zip(real, imag)):
+            index = f"k + {rows * d}"
+            if d and span > 1:
+                step = d * axis // (span * radix)
+                if not last:
+                    _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+                lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, -wi{d})")
+            if stage:
+                store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+            else:
+                _load(lines, spec, cfg, "tw_ptr", f"base + {index}", None, "wr", "wi")
+                lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, -wi)")
+                _store(lines, spec, cfg, "out_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
+        if stage:
+            lines.append(emit_smem_barrier())
