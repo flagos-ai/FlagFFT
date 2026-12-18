@@ -86,6 +86,44 @@ def test_leaf_axes_transpose_and_preserve_padded_rows(batch, kind):
             assert aliased[start + n1:start + row_pitch] == padding[row]
 
 
+@pytest.mark.parametrize("alias", [False, True])
+def test_independent_plane_transposes_keep_batch_gaps(alias):
+    height, width, batch = 8, 32, 3
+    plane, gap = height * width, 5
+    rng = np.random.default_rng(73)
+    signal = rng.normal(size=(batch, height, width)) + 1j * rng.normal(size=(batch, height, width))
+    entries = np.full((batch, plane + gap), 431 + 21j)
+    entries[:, :plane] = signal.reshape(batch, plane)
+    src = entries.view(np.float64).ravel().tolist()
+    dst = src if alias else entries.view(np.float64).ravel().tolist()
+    scratch = [0.] * (2 * plane * batch)
+    interleaved = scratch.copy()
+    caps = HardwareCapabilities(supports_tle_smem=True)
+
+    for rows, cols, in_pitch, out_pitch, left, right in [
+        (height, width, plane + gap, plane, src, interleaved),
+        (width, height, plane, plane + gap, interleaved, dst),
+    ]:
+        spec = TransformSpec("leaf_c2c", cols, dtype="complex128", batch_hint=batch * rows,
+                             input_axis=AxisLayout(rows, cols, in_pitch),
+                             output_axis=AxisLayout(rows, cols, plane))
+        launch(spec, left, scratch, batch * rows, caps)
+        transpose = TransformSpec("transpose2d", plane, n1=rows, n2=cols, dtype=spec.dtype,
+                                  tiled_transpose=True)
+        cfg = select_config(caps, transpose)
+        kernel = generate_kernel(transpose, cfg, caps)
+        blocks = math.ceil(rows / cfg.tile_size) * math.ceil(cols / cfg.tile_size)
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (blocks, batch, 1),
+                              _SimPointer(scratch, "f64"), _SimPointer(right, "f64"),
+                              batch, plane, out_pitch)
+
+    actual = np.asarray(dst).view(np.complex128).reshape(batch, plane + gap)
+    np.testing.assert_allclose(actual[:, :plane].reshape(signal.shape), np.fft.fft2(signal), atol=1e-11)
+    assert np.all(actual[:, plane:] == 431 + 21j)
+    if not alias:
+        np.testing.assert_array_equal(np.asarray(src).view(np.complex128).reshape(entries.shape), entries)
+
+
 @pytest.mark.parametrize("length,radix", [(32, 2), (128, 4)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_wave_dif_packs_pitched_columns_across_plane_boundaries(direction, length, radix):
@@ -776,9 +814,11 @@ def test_tiled_middle_slice_transpose(shape, traversal, dtype, io):
 
 @pytest.mark.parametrize("n2", [6, 8])
 @pytest.mark.parametrize("dtype", ["complex128", "complex64"])
-@pytest.mark.parametrize("kind", ["complex", "real_forward", "real_inverse"])
+@pytest.mark.parametrize("kind,split_middle", [
+    ("complex", False), ("complex", True), ("real_forward", False), ("real_inverse", False),
+])
 @pytest.mark.parametrize("alias", [False, True])
-def test_plane_local_3d_matches_numpy(n2, dtype, kind, alias):
+def test_plane_local_3d_matches_numpy(n2, dtype, kind, split_middle, alias):
     n0, n1, count = 4, 4, 2
     w2 = n2 if kind == "complex" else n2 // 2 + 1
     p01, p20, p12 = n0 * n1, w2 * n0, n1 * w2
@@ -832,7 +872,18 @@ def test_plane_local_3d_matches_numpy(n2, dtype, kind, alias):
         inner = real_axis if is_real else AxisLayout(p01, n2, vol)
         do_fft(n2 // 2 if is_real else n2, inner, AxisLayout(p01, n1, vol, True, n1, p12),
                src, first, "packed_r2c" if is_real else "none")
-        do_fft(n1, AxisLayout(p20, p12, vol, False, n0, n1), mid_transposed, first, buf_a)
+        if split_middle:
+            dense_rows = AxisLayout(p20, n1, vol)
+            do_fft(n1, dense_rows, dense_rows, first, first)
+            spec = TransformSpec("transpose3d", vol, n0=n0, n1=w2, n2=n1,
+                                 dtype=dtype, perm="120", tiled_transpose=True)
+            cfg = select_config(caps, spec)
+            kernel = generate_kernel(spec, cfg, caps)
+            blocks = math.ceil(n0 / cfg.tile_size) * math.ceil(p12 / cfg.tile_size)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, (blocks, count, 1),
+                                  first, buf_a, count, vol, vol)
+        else:
+            do_fft(n1, AxisLayout(p20, p12, vol, False, n0, n1), mid_transposed, first, buf_a)
         do_fft(n0, outer, natural, buf_a, dst)
         actual = np.asarray(dst.buf, dtype=real_dtype).view(complex_dtype).reshape(count, n0, n1, w2)
         oracle = np.fft.rfftn if is_real else np.fft.fftn

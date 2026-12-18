@@ -5047,7 +5047,8 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
         const auto first = plan.num_buffers == 1 ? dst : buf_a;
         const auto second = plan.num_buffers == 1 ? buf_a : buf_b;
         p0.launch(stream, src, scratch, first, p0_lines * count, 0);
-        p1.launch(stream, first, scratch, second, p1_lines * count, 0);
+        p1.launch(stream, first, scratch, t1 ? first : second, p1_lines * count, 0);
+        if (t1) t1->launch(stream, first, second, count);
         p2.launch(stream, second, scratch, t2 ? second : dst, p2_lines * count, completion);
         if (t2) t2->launch(stream, second, dst, count);
         break;
@@ -5530,8 +5531,35 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     auto p0 = compile(n2, plane_01, {volume_inner_axis(in, n0, n1),
                           {plane_01, n1, first_pitch, true, n1, plane_12}},
                       desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex, false);
-    auto p1 = compile(n1, plane_20, {{plane_20, plane_12, first_pitch, false, n0, n1}, middle_transposed},
-                      FourStepIO::Complex, false);
+    const AxisPitch middle_input{plane_20, plane_12, first_pitch, false, n0, n1};
+    auto p1 = compile(n1, plane_20, {middle_input, middle_transposed}, FourStepIO::Complex, false);
+    // A long grouped axis can exhaust its registers before its stores fill
+    // a sector. Transform the compact rows in place and rotate the volume
+    // into the second buffer if the saved transactions pay for that pass.
+    constexpr int64_t sector_bytes = 64;
+    const auto align = std::gcd(n0, sector_bytes / elem_bytes);
+    const auto resident_lines = registers / 4 / (2 * n1 * elem_bytes);
+    const auto group_bytes = std::min(align, resident_lines) * elem_bytes;
+    if (!real && !caps.value("supports_tle_smem", false) && is_pow2(n1) &&
+        group_bytes > 0 && group_bytes <= sector_bytes / 2 &&
+        p1.launches == 1 && p1.line_limit / plane_20 >= chunk) {
+      const auto spec = json{{"kind", "transpose3d"}, {"length", vol}, {"n0", n0},
+          {"n1", w2}, {"n2", n1}, {"dtype", dtype}, {"perm", "120"},
+          {"tiled_transpose", true}, {"batch_hint", chunk}};
+      try {
+        auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+        const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
+        const AxisPitch rows{plane_20, n1, first_pitch, false};
+        auto plain = compile(n1, plane_20, {rows, rows}, FourStepIO::Complex, false);
+        if (plain.launches == 1 && plain.line_limit / plane_20 >= chunk &&
+            blocks <= max_grid_blocks() / chunk) {
+          transposes[1].emplace(CyclicTranspose{std::move(kernel), blocks, first_pitch, vol});
+          p1 = std::move(plain);
+        }
+      } catch (const std::exception &e) {
+        std::fprintf(stderr, "[flagfft-v2] grouped axis alternative unavailable: %s\n", e.what());
+      }
+    }
     auto p2 = compile_cyclic_axis(n0, {outer_grouped, volume_outer_axis(out, n1, w2)},
         outer_contiguous, FourStepIO::Complex, direction, signal && !for_inplace, false,
         out.row_pitch == w2 && out.slice_pitch == plane_12, true, buffers, {w2, n1, n0},
