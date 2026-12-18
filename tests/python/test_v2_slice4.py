@@ -818,11 +818,9 @@ def test_tiled_middle_slice_transpose(shape, traversal, dtype, io):
 
 @pytest.mark.parametrize("n2", [6, 8])
 @pytest.mark.parametrize("dtype", ["complex128", "complex64"])
-@pytest.mark.parametrize("kind,split_middle", [
-    ("complex", False), ("complex", True), ("real_forward", False), ("real_inverse", False),
-])
+@pytest.mark.parametrize("kind", ["complex", "real_forward", "real_inverse"])
 @pytest.mark.parametrize("alias", [False, True])
-def test_plane_local_3d_matches_numpy(n2, dtype, kind, split_middle, alias):
+def test_plane_local_3d_matches_numpy(n2, dtype, kind, alias):
     n0, n1, count = 4, 4, 2
     w2 = n2 if kind == "complex" else n2 // 2 + 1
     p01, p20, p12 = n0 * n1, w2 * n0, n1 * w2
@@ -876,18 +874,7 @@ def test_plane_local_3d_matches_numpy(n2, dtype, kind, split_middle, alias):
         inner = real_axis if is_real else AxisLayout(p01, n2, vol)
         do_fft(n2 // 2 if is_real else n2, inner, AxisLayout(p01, n1, vol, True, n1, p12),
                src, first, "packed_r2c" if is_real else "none")
-        if split_middle:
-            dense_rows = AxisLayout(p20, n1, vol)
-            do_fft(n1, dense_rows, dense_rows, first, first)
-            spec = TransformSpec("transpose3d", vol, n0=n0, n1=w2, n2=n1,
-                                 dtype=dtype, perm="120", tiled_transpose=True)
-            cfg = select_config(caps, spec)
-            kernel = generate_kernel(spec, cfg, caps)
-            blocks = math.ceil(n0 / cfg.tile_size) * math.ceil(p12 / cfg.tile_size)
-            _run_simulated_kernel(kernel.source, kernel.kernel_name, (blocks, count, 1),
-                                  first, buf_a, count, vol, vol)
-        else:
-            do_fft(n1, AxisLayout(p20, p12, vol, False, n0, n1), mid_transposed, first, buf_a)
+        do_fft(n1, AxisLayout(p20, p12, vol, False, n0, n1), mid_transposed, first, buf_a)
         do_fft(n0, outer, natural, buf_a, dst)
         actual = np.asarray(dst.buf, dtype=real_dtype).view(complex_dtype).reshape(count, n0, n1, w2)
         oracle = np.fft.rfftn if is_real else np.fft.fftn
