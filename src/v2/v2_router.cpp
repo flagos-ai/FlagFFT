@@ -3747,6 +3747,9 @@ bool use_full_real_forward(int64_t length, const std::string &dtype, bool contig
 std::shared_ptr<CompiledRawNode> compile_packed_real(
     int64_t n, bool inverse, const std::string &dtype, const std::string &device_arch,
     int64_t batch) {
+  if (n < 2 || n % 2 != 0) {
+    throw std::invalid_argument("Packed real FFT requires a positive even length");
+  }
   const bool direct = !inverse && use_full_real_forward(n, dtype, true);
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";

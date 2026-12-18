@@ -13,8 +13,11 @@ def launch(spec, caps, pointer_args, count, in_dist=0, out_dist=0, *, axis=False
     cfg = select_config(caps, spec, mode="slice4")
     artifact = generate_kernel(spec, cfg, caps)
     extent = spec.length // 2 + 1 if spec.kind == "r2c_half_pack" else spec.length
-    grid = (math.ceil(count / cfg.block_size), 1, 1) if axis else (
-        math.ceil(extent / cfg.block_size), count, 1)
+    if axis:
+        lines_per_block = artifact.batch_per_block if spec.kind == "leaf_c2c" else cfg.block_size
+        grid = (math.ceil(count / lines_per_block), 1, 1)
+    else:
+        grid = (math.ceil(extent / cfg.block_size), count, 1)
     _run_simulated_kernel(artifact.source, artifact.kernel_name, grid,
                           *pointer_args, count, in_dist, out_dist)
 
@@ -75,6 +78,139 @@ def test_singleton_real_axis_casts_use_both_physical_pitches():
     launch(TransformSpec("complex_to_real", direction="inverse", input_axis=sides[1],
                          output_axis=sides[0], **common), caps, (spectrum, dst), 6, axis=True)
     np.testing.assert_array_equal(np.asarray(dst.buf).reshape(2, 17), real)
+
+
+@pytest.mark.parametrize("length", [63, 64])
+def test_real_boundary_projects_self_conjugate_bins_only(length):
+    caps = HardwareCapabilities()
+    width = length // 2 + 1
+    spectrum = np.arange(length, dtype=np.float64) + 1j * np.arange(1, length + 1)
+    src = _SimPointer(spectrum.view(np.float64).tolist(), "f64")
+    dst = _SimPointer([173.] * (2 * width + 4), "f64")
+    spec = TransformSpec("r2c_half_pack", length, dtype="complex128")
+    launch(spec, caps, (src, dst), 1, length, width + 2)
+    expected = spectrum[:width].copy()
+    expected[0] = expected[0].real
+    if length % 2 == 0:
+        expected[-1] = expected[-1].real
+    np.testing.assert_array_equal(np.asarray(dst.buf).view(np.complex128)[:width], expected)
+    assert dst.buf[-4:] == [173.] * 4
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_scalar_packed_inverse_with_odd_complex_row_pitch(in_place):
+    length = 64
+    batch = 3
+    compact = length // 2 + 1
+    input_pitch = compact + 2
+    output_pitch = 2 * input_pitch if in_place else length + 4
+    rng = np.random.default_rng(19)
+    spectrum = rng.normal(size=(batch, compact)) + 1j * rng.normal(size=(batch, compact))
+    data = np.full((batch, input_pitch), 173 + 173j)
+    data[:, :compact] = spectrum
+    src = _SimPointer(data.ravel().view(np.float64).tolist(), "f64")
+    dst = src if in_place else _SimPointer([173.] * (batch * output_pitch), "f64")
+    caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
+    spec = TransformSpec(
+        "leaf_c2c", length // 2, "inverse", "complex64", batch_hint=batch,
+        real_boundary="packed_c2r",
+        input_axis=AxisLayout(batch, input_pitch, batch * input_pitch),
+        output_axis=AxisLayout(batch, output_pitch, batch * output_pitch),
+    )
+    launch(spec, caps, (src, dst), batch, axis=True)
+    actual = np.asarray(dst.buf).reshape(batch, output_pitch)
+    np.testing.assert_allclose(actual[:, :length], np.fft.irfft(spectrum, n=length) * length, atol=2e-5)
+    before = data.view(np.float64)[:, length:] if in_place else 173.
+    np.testing.assert_array_equal(actual[:, length:], before)
+
+
+@pytest.mark.parametrize("twiddle", [False, True])
+def test_scalar_four_step_moves_complete_pairs_at_tile_edges(twiddle):
+    n1, n2, batch = 17, 19, 2
+    n = n1 * n2
+    in_dist, out_dist = n + 3, n + 5
+    rng = np.random.default_rng(21)
+    data = rng.normal(size=(batch, n1, n2)) + 1j * rng.normal(size=(batch, n1, n2))
+    source = np.full((batch, in_dist), 173 + 173j)
+    source[:, :n] = data.reshape(batch, n)
+    src = _SimPointer(source.ravel().view(np.float64).tolist(), "f64")
+    dst = _SimPointer([173.] * (2 * batch * out_dist), "f64")
+    caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
+    kind = "four_step_twiddle_transpose" if twiddle else "transpose2d"
+    spec = TransformSpec(kind, n, n1=n1, n2=n2, apply_twiddle=twiddle)
+    cfg = select_config(caps, spec, mode="slice4")
+    artifact = generate_kernel(spec, cfg, caps)
+    assert "tl.join(tr, ti)" in artifact.source
+    tile = cfg.tile_size
+    _run_simulated_kernel(artifact.source, artifact.kernel_name,
+                          (math.ceil(n1 / tile), math.ceil(n2 / tile), batch),
+                          src, dst, batch, in_dist, out_dist)
+    if twiddle:
+        phase = np.arange(n1)[:, None] * np.arange(n2)
+        data *= np.exp(-2j * np.pi * phase / n)
+    expected = data.transpose(0, 2, 1).reshape(batch, n)
+    actual = np.asarray(dst.buf).view(np.complex128).reshape(batch, out_dist)
+    np.testing.assert_allclose(actual[:, :n], expected, atol=2e-6)
+    np.testing.assert_array_equal(actual[:, n:], 173 + 173j)
+
+
+def test_packed_inverse_reads_neighboring_components_from_transposed_spectrum():
+    length, lines, pitch = 32, 3, 5
+    width = length // 2 + 1
+    caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
+    spec = TransformSpec(
+        "leaf_c2c", length // 2, "inverse", real_boundary="packed_c2r", batch_hint=lines,
+        input_axis=AxisLayout(lines, pitch, width * pitch, transposed=True),
+        output_axis=AxisLayout(lines, length, lines * length),
+    )
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.io_mode == "scalar"
+    artifact = generate_kernel(spec, cfg, caps)
+    assert "real, imag = tl.split(tl.load(in_ptr" in artifact.source
+    assert "_peer_r, _peer_i = tl.split(tl.load(in_ptr" in artifact.source
+    data = np.random.default_rng(18).normal(size=(lines, length))
+    physical = np.full((width, pitch), 173 + 173j)
+    physical[:, :lines] = np.fft.rfft(data).T
+    src = _SimPointer(physical.ravel().view(np.float64).tolist(), "f64")
+    dst = _SimPointer([173.] * (lines * length), "f64")
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (lines, 1, 1),
+                          src, dst, lines, 0, 0)
+    np.testing.assert_allclose(np.asarray(dst.buf).reshape(lines, length), data * length, atol=2e-5)
+    np.testing.assert_array_equal(np.asarray(src.buf).view(np.complex128).reshape(width, pitch), physical)
+
+
+@pytest.mark.parametrize("real_forward", [False, True])
+def test_mixed_ct_leaf_pairs_loads_with_transposed_output(real_forward):
+    length, lines, pitch = 48, 3, 5
+    width = length // 2 + 1 if real_forward else length
+    caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
+    spec = TransformSpec(
+        "leaf_c2c", length, real_boundary="packed_r2c_direct" if real_forward else "none", batch_hint=lines,
+        input_axis=AxisLayout(lines, length, lines * length),
+        output_axis=AxisLayout(lines, pitch, width * pitch, transposed=True),
+    )
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.algorithm == "ct2d_register" and cfg.twiddle_mode == "table"
+    assert cfg.io_mode == "scalar"
+    artifact = generate_kernel(spec, cfg, caps)
+    assert "_wr, _wi = tl.split(tl.load(roots_ptr" in artifact.source
+    rng = np.random.default_rng(18)
+    data = rng.normal(size=(lines, length))
+    if real_forward:
+        expected = np.fft.rfft(data)
+    else:
+        assert "ar_0, ai_0 = tl.split(tl.load(in_ptr" in artifact.source
+        data = data + 1j * rng.normal(size=data.shape)
+        expected = np.fft.fft(data)
+    roots = np.exp(-2j * np.pi * np.arange(length) / length)
+    src = _SimPointer(data.ravel().view(np.float64).tolist(), "f64")
+    table = _SimPointer(roots.view(np.float64).tolist(), "f64")
+    dst = _SimPointer([173.] * (2 * width * pitch), "f64")
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (lines, 1, 1),
+                          src, dst, table, lines, 0, 0)
+    actual = np.asarray(dst.buf).view(np.complex128).reshape(width, pitch)
+    np.testing.assert_allclose(actual[:, :lines].T, expected, atol=2e-5)
+    np.testing.assert_array_equal(actual[:, lines:], 173 + 173j)
 
 
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
