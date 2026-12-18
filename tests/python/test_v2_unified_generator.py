@@ -863,6 +863,33 @@ class TestV2ArchitectureGates(unittest.TestCase):
         cfg = select_config(caps, spec, overrides={"twiddle_mode": "compute", "use_pfa": False})
         self._check_phase_products(generate_kernel(spec, cfg, caps))
 
+    def test_direct_wide_wave_dif_uses_the_register_budget(self) -> None:
+        caps = HardwareCapabilities(
+            warp_size=64, supports_wave_gather=False, register_file_bytes_per_thread=256,
+        )
+        spec = TransformSpec("leaf_c2c", 16 * caps.warp_size)
+        selected = select_config(caps, spec)
+        self.assertEqual((selected.algorithm, selected.batch_pack, selected.num_warps,
+                          selected.twiddle_mode), ("dif_register", 1, 1, "table_recurrence"))
+        neighbors = (
+            (dataclasses.replace(spec, length=2 * spec.length), caps),
+            (dataclasses.replace(spec, batch_hint=64), caps),
+            (dataclasses.replace(spec, io_layout="fourstep_row", n1=spec.length, n2=64), caps),
+            (spec, dataclasses.replace(caps, register_file_bytes_per_thread=128)),
+        )
+        for neighbor, device in neighbors:
+            with self.subTest(spec=neighbor, caps=device):
+                self.assertGreaterEqual(select_config(device, neighbor).num_warps, 2)
+
+    def test_small_scalar_complex_leaf_can_coalesce_across_a_wide_wave(self) -> None:
+        spec = TransformSpec("leaf_c2c", 16, dtype="complex128")
+        caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256)
+        self.assertEqual(select_config(caps, spec).algorithm, "dif_register")
+        self.assertEqual(select_config(dataclasses.replace(caps, warp_size=32), spec).algorithm,
+                         "thread_local")
+        self.assertEqual(select_config(caps, dataclasses.replace(spec, dtype="complex64")).algorithm,
+                         "thread_local")
+
     def test_cooperative_exchange_respects_capability_and_budget(self) -> None:
         caps = HardwareCapabilities(supports_tle_smem=True)
         spec = TransformSpec(kind="leaf_c2c", length=210, dtype="complex128")
@@ -989,7 +1016,10 @@ class TestV2Slice1Numerical(unittest.TestCase):
         ):
             with self.subTest(n=n, dtype=dtype, direction=direction, in_place=in_place):
                 spec = TransformSpec(kind="leaf_c2c", length=n, dtype=dtype, direction=direction)
-                cfg = select_config(caps, spec, overrides={"batch_pack": 4})
+                cfg = select_config(caps, spec, overrides={
+                    "algorithm": "thread_local", "exchange": "thread_local",
+                    "twiddle_mode": "compute", "batch_pack": 4, "block_size": 4,
+                })
                 self.assertEqual(cfg.algorithm, "thread_local")
                 source = generate_kernel(spec, cfg, caps).source
                 for op in ("gather", "permute", "reshape", "split", "join", "debug_barrier"):

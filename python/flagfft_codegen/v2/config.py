@@ -1507,6 +1507,41 @@ def _select_packed_real_config(
     )
     if caps.is_simt and is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size:
         tile_bytes = spec.length * spec.complex_bytes
+        wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+        direct_layout = spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        populated_forward = (
+            spec.real_boundary == "packed_r2c" and spec.batch_hint * 2 >= caps.multiprocessor_count
+        )
+        inverse_exchange = spec.real_boundary == "packed_c2r" and 2 * tile_bytes >= wave_bytes
+        if (
+            direct_layout and (populated_forward or inverse_exchange) and cfg.io_mode == "packed_u64"
+            and caps.warp_size >= 64 and caps.supports_wave_gather and caps.supports_tle_smem
+        ):
+            factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+            if (
+                len(factors) == 2 and spec.length // min(factors) <= caps.warp_size
+                and max(factors) * spec.complex_bytes <= caps.register_file_bytes_per_thread
+                and 2 * tile_bytes <= caps.max_shared_memory_bytes
+            ):
+                # One row owns the exchange tile. Model that tile independently
+                # of the total batch so the cooperative grid cannot repack it.
+                shared = _select_fused_cooperative(caps, replace(spec, batch_hint=1), cfg)
+                if shared.algorithm == "coop_smem":
+                    return replace(shared, real_pair_exchange="wave") if populated_forward else shared
+        if (
+            direct_layout and spec.real_boundary == "packed_r2c" and spec.batch_hint == 1
+            and spec.dtype == "complex128"
+            and caps.warp_size == 32 and caps.supports_tle_smem and not caps.supports_wave_gather
+            and cfg.leaf_pack == 1 and 4 in caps.legal_num_warps()
+            and 2 * tile_bytes <= min(4 * wave_bytes, caps.max_shared_memory_bytes)
+        ):
+            # A sparse, complete tile can keep the partner exchange in the
+            # register layout without paying the cooperative stage boundaries.
+            return replace(
+                cfg, algorithm="dif_register", exchange="register_permute",
+                twiddle_mode="table_recurrence", block_size=spec.length, num_warps=4,
+                swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
+            )
         if (spec.real_boundary == "packed_r2c" and not caps.supports_wave_gather
                 and 2 * tile_bytes >= 128 * caps.register_file_bytes_per_thread):
             shared = _select_fused_cooperative(caps, spec, cfg)
@@ -1517,9 +1552,36 @@ def _select_packed_real_config(
         wide_wave = caps.warp_size >= 64
         fit_one_wave = (
             wide_wave and spec.length <= 8 * caps.warp_size
-            and spec.length * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
+            and tile_bytes <= wave_bytes
+        )
+        # A direct packed edge does not need to gather a conjugate partner
+        # from the final FFT tile. Keep that tile in one wave when two live
+        # copies fit and each CTA owns a complete transform.
+        fit_one_wave |= (
+            wide_wave and not caps.supports_wave_gather and not caps.supports_tle_smem
+            and direct_layout
+            and spec.real_boundary in ("packed_r2c_direct", "packed_c2r")
+            and cfg.io_mode == "packed_u64" and cfg.leaf_pack == 1
+            and 2 * tile_bytes <= wave_bytes
         )
         warps = 1 if fit_one_wave else max(cfg.num_warps, 128 // caps.warp_size)
+        if (
+            caps.warp_size == 32 and not caps.supports_wave_gather and not caps.supports_tle_smem
+            and direct_layout
+            and spec.real_boundary == "packed_r2c_direct" and cfg.io_mode == "packed_u64"
+            and cfg.leaf_pack == 1
+        ):
+            launch_warps = _clamp_warps(caps, warps)
+            if wave_bytes < tile_bytes <= 2 * wave_bytes and 2 * tile_bytes <= launch_warps * wave_bytes:
+                orders = stockham_factor_orders(caps, spec)
+                if orders:
+                    # Small early butterflies keep the input lanes populated.
+                    # The final stage emits natural frequency order directly.
+                    return replace(
+                        cfg, algorithm="stockham_reg", exchange="register_permute",
+                        twiddle_mode="table_recurrence", stage_radices=tuple(sorted(orders[0])),
+                        num_warps=launch_warps, block_size=spec.length // min(orders[0]),
+                    )
         twiddle: TwiddleMode = "table_recurrence" if wide_wave else "table"
         return replace(
             cfg, algorithm="dif_register", exchange="register_permute",
@@ -1908,6 +1970,10 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
     )
 
     if spec.kind == "leaf_c2c":
+        standalone = (
+            spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+            and not spec.completion_signal
+        )
         if spec.length > MAX_POWER2_LEAF_LENGTH and _wide_leaf_fits(caps, spec):
             orders = stockham_factor_orders(caps, spec)
             if orders:
@@ -1924,7 +1990,9 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             is_power_of_two(spec.length)
             and io_mode == "scalar"
             and spec.length * spec.complex_bytes >= caps.register_file_bytes_per_thread
-            and 4 * spec.batch_hint >= caps.multiprocessor_count
+            and (4 * spec.batch_hint >= caps.multiprocessor_count
+                 or (standalone and spec.batch_hint == 1 and caps.warp_size >= 64
+                     and spec.dtype == "complex128"))
         )
         if short_transform and (not parallel_scalar_io or spec.real_boundary != "none"):
             batch_pack = _choose_batch_pack(
@@ -2028,6 +2096,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             )
             total_elems = batch_pack * spec.length
             wanted_warps = 1
+            use_phase_table = False
             if caps.is_simt:
                 # A compact CTA limits cross-wave layout exchanges. Widen it when
                 # the live tile exceeds the conservative per-wave register estimate.
@@ -2036,13 +2105,22 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 byte_budget = 2 * register_bytes_per_wave
                 need_warps = (total_elems * spec.complex_bytes + byte_budget - 1) // byte_budget
                 wanted_warps = max(need_warps, min(compact_warps, tile_warps))
+                if (standalone and spec.real_boundary == "none" and spec.batch_hint == 1
+                        and caps.warp_size >= 64 and not caps.supports_wave_gather
+                        and not caps.supports_tle_smem and io_mode == "packed_u64"
+                        and 2 * total_elems * spec.complex_bytes <= register_bytes_per_wave):
+                    wanted_warps = 1
+                    use_phase_table = use_dif
+            phase: TwiddleMode = "table"
+            if use_phase_table:
+                phase = "table_recurrence"
+            elif use_dif and (not caps.is_simt or spec.dtype == "complex64"):
+                phase = "recurrence"
             return OptimizationConfig(
                 algorithm="dif_register" if use_dif else "dit_register",
                 exchange="register_permute",
                 io_mode=io_mode,
-                twiddle_mode="recurrence" if use_dif and (
-                    not caps.is_simt or spec.dtype == "complex64"
-                ) else "table",
+                twiddle_mode=phase,
                 batch_pack=batch_pack,
                 block_size=spec.length,
                 num_warps=_clamp_warps(caps, wanted_warps),

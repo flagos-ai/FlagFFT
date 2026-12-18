@@ -1,4 +1,5 @@
 """Host numerics for the real boundary and direct DFT routes."""
+from dataclasses import replace
 import math
 
 import numpy as np
@@ -7,6 +8,99 @@ import pytest
 from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
 from flagfft_codegen.v2.config import AxisLayout
 from test_v2_unified_generator import _run_simulated_kernel, _SimPointer
+
+
+def test_direct_real_leaf_uses_one_wave_only_when_its_register_tile_fits():
+    caps = HardwareCapabilities(
+        warp_size=64, supports_wave_gather=False, register_file_bytes_per_thread=256,
+    )
+    spec = TransformSpec("leaf_c2c", 16 * caps.warp_size, batch_hint=64,
+                         real_boundary="packed_r2c_direct")
+    cfg = select_config(caps, spec)
+    assert (cfg.algorithm, cfg.batch_pack, cfg.num_warps) == ("dif_register", 1, 1)
+    assert select_config(caps, replace(spec, dtype="complex128")).num_warps == 2
+    assert select_config(caps, replace(spec, real_boundary="packed_r2c")).num_warps == 2
+    assert select_config(replace(caps, register_file_bytes_per_thread=128), spec).num_warps == 2
+
+
+def test_direct_real_leaf_uses_register_stockham_with_bounded_live_state():
+    caps = HardwareCapabilities(warp_size=32, supports_wave_gather=False)
+    spec = TransformSpec("leaf_c2c", 32 * caps.warp_size, batch_hint=64,
+                         real_boundary="packed_r2c_direct")
+    cfg = select_config(caps, spec)
+    assert (cfg.algorithm, cfg.batch_pack, cfg.num_warps) == ("stockham_reg", 1, 4)
+    assert tuple(sorted(cfg.stage_radices)) == cfg.stage_radices
+    assert math.prod(cfg.stage_radices) == spec.length
+    assert select_config(caps, replace(spec, length=2 * spec.length)).algorithm == "dif_register"
+    assert select_config(caps, replace(spec, real_boundary="packed_r2c")).algorithm == "dif_register"
+    assert select_config(replace(caps, max_threads_per_block=64), spec).algorithm == "dif_register"
+
+
+def test_sparse_real_register_exchange_preserves_populated_cooperative_tiles():
+    caps = HardwareCapabilities(
+        warp_size=32, supports_wave_gather=False, supports_tle_smem=True,
+    )
+    spec = TransformSpec("leaf_c2c", 16 * caps.warp_size, dtype="complex128",
+                         real_boundary="packed_r2c")
+    cfg = select_config(caps, spec)
+    assert (cfg.algorithm, cfg.twiddle_mode, cfg.num_warps) == (
+        "dif_register", "table_recurrence", 4,
+    )
+    assert select_config(caps, replace(spec, batch_hint=64)).algorithm == "coop_smem"
+    assert select_config(caps, replace(spec, length=2 * spec.length)).algorithm == "coop_smem"
+
+
+def test_populated_real_leaf_pairs_bins_within_one_wave():
+    caps = HardwareCapabilities(
+        warp_size=64, supports_wave_gather=True, supports_tle_smem=True,
+        register_file_bytes_per_thread=256, multiprocessor_count=16,
+    )
+    spec = TransformSpec("leaf_c2c", 16 * caps.warp_size, batch_hint=64,
+                         real_boundary="packed_r2c")
+    cfg = select_config(caps, spec)
+    assert (cfg.algorithm, cfg.real_pair_exchange, cfg.batch_pack, cfg.num_warps) == (
+        "coop_smem", "wave", 1, 2,
+    )
+    assert select_config(caps, replace(spec, batch_hint=1)).real_pair_exchange == "smem"
+    assert select_config(caps, replace(spec, batch_hint=128)).batch_pack == 1
+    assert select_config(replace(caps, register_file_bytes_per_thread=128),
+                         spec).real_pair_exchange == "smem"
+    assert select_config(replace(caps, max_shared_memory_bytes=4096),
+                         spec).real_pair_exchange == "smem"
+    inverse = replace(spec, direction="inverse", real_boundary="packed_c2r", batch_hint=1)
+    cfg = select_config(caps, inverse)
+    assert (cfg.algorithm, cfg.real_pair_exchange, cfg.batch_pack, cfg.num_warps) == (
+        "coop_smem", "smem", 1, 1,
+    )
+    assert select_config(caps, replace(inverse, batch_hint=64)).batch_pack == 1
+    assert select_config(caps, replace(inverse, length=spec.length // 2)).algorithm == "dif_register"
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_direct_real_register_stockham_preserves_batch_edges(in_place):
+    caps = HardwareCapabilities(warp_size=32, supports_wave_gather=False)
+    n, batch = 32 * caps.warp_size, 3
+    spec = TransformSpec("leaf_c2c", n, batch_hint=batch, real_boundary="packed_r2c_direct")
+    cfg = select_config(caps, spec)
+    assert cfg.algorithm == "stockham_reg"
+    artifact = generate_kernel(spec, cfg, caps)
+    signal = np.random.default_rng(182).normal(size=(batch, n)).astype(np.float32)
+    half = n // 2 + 1
+    out_dist = half + 3
+    in_dist = out_dist * 2 if in_place else n + 5
+    source = np.full((batch, in_dist), 173, dtype=np.float32)
+    source[:, :n] = signal
+    src = _SimPointer(source.ravel().tolist())
+    dst = src if in_place else _SimPointer([173.] * (2 * batch * out_dist))
+    angles = -2j * np.pi * np.arange(n) / n
+    roots = _SimPointer(np.exp(angles).astype(np.complex64).view(np.float32).tolist())
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (batch, 1, 1),
+                          src, dst, roots, batch, in_dist, out_dist)
+    output = np.asarray(dst.buf, dtype=np.float32).view(np.complex64).reshape(batch, out_dist)
+    np.testing.assert_allclose(output[:, :half], np.fft.rfft(signal), rtol=2e-5, atol=2e-5)
+    assert (output[:, half:] == 173 + 173j).all()
+    if not in_place:
+        np.testing.assert_array_equal(np.asarray(src.buf).reshape(source.shape), source)
 
 
 def launch(spec, caps, pointer_args, count, in_dist=0, out_dist=0, *, axis=False):
