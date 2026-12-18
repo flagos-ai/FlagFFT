@@ -18,6 +18,7 @@
 #include <array>
 #include <cstdint>
 #include <limits>
+#include <new>
 #include <stdexcept>
 
 namespace flagfft::v2 {
@@ -200,9 +201,9 @@ auto build_analytic_plane_local(bool try_hybrid, Slice4ThreeDimMode hybrid, Slic
     try {
       auto candidate = build(hybrid);
       if (candidate.transposes[1]) return candidate;
-    } catch (const std::invalid_argument &e) {
-      unavailable(e.what());
-    } catch (const std::runtime_error &e) {
+    } catch (const std::bad_alloc &) {
+      throw;
+    } catch (const std::exception &e) {
       unavailable(e.what());
     }
   }

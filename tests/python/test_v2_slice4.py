@@ -388,12 +388,14 @@ static_assert(analytic_plane_local_mode(false, true) ==
 
 
 def test_compact_real_volume_optional_leaf_build_falls_back(tmp_path):
+    json_package = pytest.importorskip("nlohmann_json")
     source = tmp_path / "compact_volume_fallback.cpp"
     binary = tmp_path / "compact_volume_fallback"
     source.write_text("""
 #include "v2/plane_layout.hpp"
 #include <cassert>
 #include <new>
+#include <nlohmann/json.hpp>
 #include <string_view>
 
 using namespace flagfft::v2;
@@ -403,7 +405,7 @@ struct Passes {
   std::array<bool, 3> transposes;
 };
 
-enum class Failure { None, Compile, Preflight, Allocation };
+enum class Failure { None, Compile, Preflight, MissingMetadata, Allocation };
 
 void check_optional_outer_leaf(bool inverse, Failure failure) {
   const auto hybrid = inverse ? Slice4ThreeDimMode::PlaneLocalHybridInverse
@@ -418,6 +420,7 @@ void check_optional_outer_leaf(bool inverse, Failure failure) {
       // The optional transpose was selected before compiling the outer leaf.
       if (failure == Failure::Compile) throw std::runtime_error(leaf);
       if (failure == Failure::Preflight) throw std::invalid_argument(leaf);
+      if (failure == Failure::MissingMetadata) (void)nlohmann::json::object().at(leaf);
       if (failure == Failure::Allocation) throw std::bad_alloc();
       return {mode, {false, true, false}};
     }
@@ -427,7 +430,8 @@ void check_optional_outer_leaf(bool inverse, Failure failure) {
   };
   try {
     const auto plan = build_analytic_plane_local(true, hybrid, analytic, build,
-        [&](const char *message) { assert(std::string_view(message) == leaf); unavailable = leaf; });
+        [&](const char *message) { assert(std::string_view(message).find(leaf) != std::string_view::npos);
+                                  unavailable = leaf; });
     assert(failure != Failure::Allocation);
     if (failure == Failure::None) {
       assert(plan.mode == hybrid && analytic_attempts == 0 && unavailable.empty());
@@ -442,14 +446,15 @@ void check_optional_outer_leaf(bool inverse, Failure failure) {
 
 int main() {
   for (bool inverse : {false, true})
-    for (auto failure : {Failure::None, Failure::Compile, Failure::Preflight, Failure::Allocation})
+    for (auto failure : {Failure::None, Failure::Compile, Failure::Preflight,
+                         Failure::MissingMetadata, Failure::Allocation})
       check_optional_outer_leaf(inverse, failure);
 }
 """)
     root = Path(__file__).resolve().parents[2]
     compiler = shutil.which("c++") or shutil.which("g++")
     subprocess.run([compiler, "-std=c++20", "-Wall", "-Wextra", "-Werror", "-I", str(root / "src"),
-                    str(source), "-o", str(binary)], check=True)
+                    "-I", json_package.get_include(), str(source), "-o", str(binary)], check=True)
     subprocess.run([str(binary)], check=True)
 
 
