@@ -240,6 +240,15 @@ class _LeafIO:
 
     def __init__(self, spec: TransformSpec, cfg: OptimizationConfig, lines: list[str]):
         self.spec = spec
+        # Preserve complete pairs in masked CT banks and the compact inverse
+        # boundary. A transposed endpoint keeps its distinct strided access.
+        contiguous_rows = cfg.io_layout == "contiguous" and not any(
+            axis is not None and axis.transposed for axis in (spec.input_axis, spec.output_axis)
+        )
+        masked_ct = cfg.algorithm == "ct2d_register" and not is_power_of_two(spec.length)
+        if (cfg.io_mode == "scalar" and spec.dtype == "complex64" and contiguous_rows
+                and (masked_ct or cfg.real_boundary == "packed_c2r")):
+            cfg = replace(cfg, io_mode="interleaved_pair")
         self.cfg = cfg
         self.lines = lines
 
@@ -482,13 +491,21 @@ class _LeafIO:
         phase_prepared: bool = False,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
-        contiguous = cfg.io_mode == "vector_interleaved" and cfg.io_layout == "contiguous" and index == "idx" and (
+        linear_row = cfg.io_layout == "contiguous" and index == "idx" and (
             not spec.output_axis or not spec.output_axis.transposed
         )
-        if contiguous and cfg.real_boundary == "packed_c2r":
-            self.store_contiguous_pairs(r, i, mask, scalar_base=True)
-            return
+        contiguous = linear_row and cfg.io_mode == "vector_interleaved"
         if cfg.real_boundary == "packed_c2r":
+            axis = spec.output_axis
+            padded = axis is not None and (
+                axis.row_pitch != 2 * spec.length or
+                axis.plane_pitch != axis.lines * axis.row_pitch or axis.inner_lines != 0
+            )
+            if contiguous or (linear_row and padded and cfg.io_mode == "interleaved_pair"):
+                # Write the logical real row as one linear tile within its
+                # physical pitch, including when the buffer aliases the input.
+                self.store_contiguous_pairs(r, i, mask, scalar_base=True)
+                return
             if cfg.io_mode != "packed_u64":
                 idx = f"out_base + ({index}) * 2" if not spec.output_axis else self.output_index(f"({index}) * 2")
                 second = f"{idx} + 1" if not spec.output_axis else self.output_index(f"({index}) * 2 + 1")
@@ -569,6 +586,11 @@ class _LeafIO:
             r, i = "_xr", "_xi"
         if cfg.real_boundary == "packed_r2c_direct":
             mask = f"({mask}) & (({index}) < {spec.length // 2 + 1})"
+            edge = f"(({index}) == 0)"
+            if spec.length % 2 == 0:
+                edge += f" | (({index}) == {spec.length // 2})"
+            lines.append(f"    _hermitian_i = tl.where({edge}, 0.0, {i})")
+            i = "_hermitian_i"
         if contiguous:
             if cfg.real_boundary == "packed_r2c_direct":
                 mask = f"(valid & (_io_lane < {2 * (spec.length // 2 + 1)}))"
@@ -3279,6 +3301,7 @@ def _emit_real_boundary(
             "    tl.store(out_ptr + batch * out_dist + k, val, mask=mask)",
         ]
     elif spec.kind == "r2c_half_pack":
+        nyquist_cond = f" | (k == {n // 2})" if n % 2 == 0 else ""
         lines = [
             "@triton.jit",
             f"def {name}({', '.join(params)}):",
@@ -3289,6 +3312,7 @@ def _emit_real_boundary(
             "    dst = (batch * out_dist + k) * 2",
             "    xr = tl.load(in_ptr + src, mask=mask, other=0.0)",
             "    xi = tl.load(in_ptr + src + 1, mask=mask, other=0.0)",
+            f"    xi = tl.where((k == 0){nyquist_cond}, 0.0, xi)",
             "    tl.store(out_ptr + dst, xr, mask=mask)",
             "    tl.store(out_ptr + dst + 1, xi, mask=mask)",
         ]

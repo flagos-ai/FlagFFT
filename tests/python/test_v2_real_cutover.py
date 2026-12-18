@@ -13,8 +13,11 @@ def launch(spec, caps, pointer_args, count, in_dist=0, out_dist=0, *, axis=False
     cfg = select_config(caps, spec, mode="slice4")
     artifact = generate_kernel(spec, cfg, caps)
     extent = spec.length // 2 + 1 if spec.kind == "r2c_half_pack" else spec.length
-    grid = (math.ceil(count / cfg.block_size), 1, 1) if axis else (
-        math.ceil(extent / cfg.block_size), count, 1)
+    if axis:
+        lines_per_block = artifact.batch_per_block if spec.kind == "leaf_c2c" else cfg.block_size
+        grid = (math.ceil(count / lines_per_block), 1, 1)
+    else:
+        grid = (math.ceil(extent / cfg.block_size), count, 1)
     _run_simulated_kernel(artifact.source, artifact.kernel_name, grid,
                           *pointer_args, count, in_dist, out_dist)
 
@@ -75,6 +78,50 @@ def test_singleton_real_axis_casts_use_both_physical_pitches():
     launch(TransformSpec("complex_to_real", direction="inverse", input_axis=sides[1],
                          output_axis=sides[0], **common), caps, (spectrum, dst), 6, axis=True)
     np.testing.assert_array_equal(np.asarray(dst.buf).reshape(2, 17), real)
+
+
+@pytest.mark.parametrize("length", [63, 64])
+def test_real_boundary_projects_self_conjugate_bins_only(length):
+    caps = HardwareCapabilities()
+    width = length // 2 + 1
+    spectrum = np.arange(length, dtype=np.float64) + 1j * np.arange(1, length + 1)
+    src = _SimPointer(spectrum.view(np.float64).tolist(), "f64")
+    dst = _SimPointer([173.] * (2 * width + 4), "f64")
+    spec = TransformSpec("r2c_half_pack", length, dtype="complex128")
+    launch(spec, caps, (src, dst), 1, length, width + 2)
+    expected = spectrum[:width].copy()
+    expected[0] = expected[0].real
+    if length % 2 == 0:
+        expected[-1] = expected[-1].real
+    np.testing.assert_array_equal(np.asarray(dst.buf).view(np.complex128)[:width], expected)
+    assert dst.buf[-4:] == [173.] * 4
+
+
+@pytest.mark.parametrize("in_place", [False, True])
+def test_scalar_packed_inverse_with_odd_complex_row_pitch(in_place):
+    length = 64
+    batch = 3
+    compact = length // 2 + 1
+    input_pitch = compact + 2
+    output_pitch = 2 * input_pitch if in_place else length + 4
+    rng = np.random.default_rng(19)
+    spectrum = rng.normal(size=(batch, compact)) + 1j * rng.normal(size=(batch, compact))
+    data = np.full((batch, input_pitch), 173 + 173j)
+    data[:, :compact] = spectrum
+    src = _SimPointer(data.ravel().view(np.float64).tolist(), "f64")
+    dst = src if in_place else _SimPointer([173.] * (batch * output_pitch), "f64")
+    caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
+    spec = TransformSpec(
+        "leaf_c2c", length // 2, "inverse", "complex64", batch_hint=batch,
+        real_boundary="packed_c2r",
+        input_axis=AxisLayout(batch, input_pitch, batch * input_pitch),
+        output_axis=AxisLayout(batch, output_pitch, batch * output_pitch),
+    )
+    launch(spec, caps, (src, dst), batch, axis=True)
+    actual = np.asarray(dst.buf).reshape(batch, output_pitch)
+    np.testing.assert_allclose(actual[:, :length], np.fft.irfft(spectrum, n=length) * length, atol=2e-5)
+    before = data.view(np.float64)[:, length:] if in_place else 173.
+    np.testing.assert_array_equal(actual[:, length:], before)
 
 
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])

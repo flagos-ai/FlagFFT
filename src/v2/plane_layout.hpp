@@ -58,8 +58,16 @@ struct PlaneSide {
   int64_t batch_bytes() const { return checked_product(batch_pitch, element_bytes); }
 
   int64_t span_bytes(int64_t batches) const {
-    const auto full = checked_product(batch_bytes(), batches);
-    return full - checked_product(batch_pitch - plane_pitch, element_bytes);
+    if (batches < 1 || element_bytes < 1 || row_pitch < 1 ||
+        plane_pitch < row_pitch || batch_pitch < plane_pitch) {
+      throw std::invalid_argument("Invalid 2D pitches or batch count");
+    }
+    const auto plane_bytes = checked_product(plane_pitch, element_bytes);
+    const auto preceding = checked_product(batch_bytes(), batches - 1);
+    if (preceding > std::numeric_limits<int64_t>::max() - plane_bytes) {
+      throw std::invalid_argument("2D extent exceeds signed 64-bit addressing");
+    }
+    return preceding + plane_bytes;
   }
 
   static int64_t checked_product(int64_t a, int64_t b) {
