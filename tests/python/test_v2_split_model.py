@@ -78,6 +78,20 @@ int main() {
   assert(fused_fourstep_split(663000, 16, 64).row == 0);
   const auto guarded = fused_fourstep_split(185640, 16, 64);
   assert(guarded.row == 357 && guarded.col == 520);
+  assert(fused_fourstep_split(331500, 16, 64, true).row == 0);
+
+  caps["warp_size"] = 32;
+  caps["register_file_bytes_per_thread"] = 128;
+  caps["max_dynamic_shared_memory"] = 65536;
+  profile = caps.dump();
+  assert(fused_fourstep_split(331500, 16, 64).row == 0);
+  const auto probe = fused_fourstep_split(331500, 16, 64, true);
+  assert(probe.row > 0 && probe.row * probe.col == 331500);
+  assert(fused_fourstep_split(16384, 16, 1, true).row == 0);
+  caps["max_dynamic_shared_memory"] = 4096;
+  profile = caps.dump();
+  assert(fused_fourstep_split(331500, 16, 64, true).row == 0);
+  caps["register_file_bytes_per_thread"] = 256;
 
   caps["warp_size"] = 1;
   caps["max_dynamic_shared_memory"] = 196608;
@@ -134,6 +148,41 @@ int main() {
                            check=True, capture_output=True)
     assert not plain.stdout and not plain.stderr and not trace.stdout
     assert b"live=61440/65536" in trace.stderr and b"reject=codelet" in trace.stderr
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("layout,length,rows,expected", [
+    ("fourstep_row", 504, 675, (18, 28)),
+    ("fourstep_col", 675, 504, (25, 27)),
+])
+def test_dense_cooperative_fourstep_orders_edge_codelets(direction, layout, length, rows, expected):
+    caps = HardwareCapabilities(supports_tle_smem=True, multiprocessor_count=108,
+                                max_shared_memory_bytes=65536)
+    n1, n2 = (length, rows) if layout == "fourstep_row" else (rows, length)
+    spec = TransformSpec("leaf_c2c", length, direction, n1=n1, n2=n2,
+                         io_layout=layout, batch_hint=64 * rows)
+    dense = generate_kernel(spec, select_config(caps, spec), caps)
+    assert "_f" + "x".join(str(radix) for radix in expected) + "_" in dense.kernel_name
+    assert dense.batch_per_block == dense.num_warps == 8
+    fast_trig = select_config(replace(caps, supports_fast_trig=True), spec)
+    assert fast_trig.inner_pack < dense.batch_per_block
+    small_shared = select_config(replace(caps, max_shared_memory_bytes=16384), spec)
+    assert small_shared.inner_pack < dense.batch_per_block
+    sparse = replace(spec, batch_hint=rows)
+    assert select_config(caps, sparse).reverse_fourstep_axis == "none"
+
+
+@pytest.mark.parametrize("layout", ["fourstep_hermitian_row", "fourstep_c2r_col"])
+def test_sparse_double_real_fourstep_shortens_codelets(layout):
+    caps = HardwareCapabilities(supports_tle_smem=True, supports_wave_gather=False)
+    spec = TransformSpec("leaf_c2c", 128, "inverse", "complex128", n1=128, n2=128,
+                         io_layout=layout, batch_hint=128, single_outer_batch=True)
+    cfg = select_config(caps, spec)
+    assert cfg.stage_radices == (8, 4, 4)
+    assert cfg.block_size == 128 and cfg.num_warps == 4
+    assert "_f8x4x4_" in generate_kernel(spec, cfg, caps).kernel_name
+    dense = replace(spec, batch_hint=128 * 64, single_outer_batch=False)
+    assert select_config(caps, dense).stage_radices == ()
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])

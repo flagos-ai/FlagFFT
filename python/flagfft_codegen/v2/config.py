@@ -1457,6 +1457,35 @@ def _select_fourstep_config(
             twiddle = "table"
         else:
             twiddle = "recurrence"
+    if (cfg.algorithm == "coop_smem" and spec.dtype == "complex64"
+            and spec.io_layout in ("fourstep_row", "fourstep_col")
+            and not (spec.input_axis or spec.output_axis or spec.packed_fourstep_axis)
+            and not is_power_of_two(spec.length)
+            and spec.batch_hint >= other * max(2, math.ceil(caps.multiprocessor_count / caps.warp_size))):
+        factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+        if len(factors) == 2:
+            a, b = factors
+            # For a dense tile, move the larger butterfly to the output
+            # stage if both stages pad to one wave per line. This
+            # reduces the number of live phase or strided address vectors
+            # at that edge without increasing the shared exchange tile.
+            if (a > b and next_power_of_two(spec.length // a) == caps.warp_size
+                    and next_power_of_two(spec.length // b) == caps.warp_size):
+                axis = "column" if spec.io_layout in FOURSTEP_COL_LAYOUTS else "row"
+                cfg = replace(cfg, reverse_fourstep_axis=axis)
+                # A table-driven row also transfers the cross-axis phases.
+                # Pack a full 64-byte group of adjacent lines on both axes
+                # when the grid can fill the wider CTAs and each line keeps
+                # one wave for its butterflies.
+                pack = 64 // spec.complex_bytes
+                if (not caps.supports_fast_trig and cfg.inner_pack < pack <= other
+                        and pack <= caps.max_warps_per_block
+                        and spec.batch_hint >= 8 * pack * caps.multiprocessor_count
+                        and a * spec.complex_bytes <= 2 * cooperative_register_budget(caps, spec)
+                        and cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers)
+                        <= caps.max_shared_memory_bytes):
+                    cfg = replace(cfg, inner_pack=pack, block_size=pack * caps.warp_size,
+                                  num_warps=pack)
     if caps.warp_size >= 64:
         dense_packed = (spec.packed_fourstep_axis and is_power_of_two(spec.length)
                         and spec.batch_hint >= 8 * caps.multiprocessor_count)
@@ -1479,6 +1508,20 @@ def _select_fourstep_config(
     # Leave room for its live outputs and the recurrence multipliers.
     a, b = factors
     binary_axis = is_power_of_two(spec.length)
+    if (binary_axis and spec.single_outer_batch
+            and spec.io_layout in ("fourstep_hermitian_row", "fourstep_c2r_col")):
+        # The direct real edges add reflection and phase state to the
+        # butterfly. Use shorter codelets when one extra local exchange
+        # keeps the largest radix within the per-thread register budget
+        # and the widest stage needs at most two lane groups per thread.
+        limit = cooperative_register_budget(caps, spec) // spec.complex_bytes
+        if 2 <= limit < max(factors):
+            narrower = cooperative_radices(spec.length, limit, fused=True)
+            lanes = spec.length // min(narrower) * cfg.inner_pack
+            if (len(narrower) == len(factors) + 1
+                    and lanes <= 2 * cfg.num_warps * caps.warp_size):
+                cfg = replace(cfg, stage_radices=narrower, block_size=lanes,
+                              num_warps=_clamp_warps(caps, math.ceil(lanes / caps.warp_size)))
     reverse_axis = "none"
     coalesced_reuse = (
         (spec.single_outer_batch or not binary_axis)
