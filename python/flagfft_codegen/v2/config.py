@@ -1749,7 +1749,8 @@ def _select_plane_axis_config(
         if (src and dst and src.transposed != dst.transposed and caps.supports_wave_gather
                 and spec.dtype == "complex128" and spec.real_boundary == "none"
                 and spec.length >= 4 * caps.warp_size
-                and spec.batch_hint >= 8 * caps.multiprocessor_count
+                and spec.batch_hint * spec.length * spec.complex_bytes >
+                2 * caps.multiprocessor_count * caps.max_threads_per_block * caps.register_file_bytes_per_thread
                 and (split := choose_ct2d_split(spec.length))):
             # Keep adjacent lines packed through both factors. Account
             # for the entire live complex tile in the register budget.
