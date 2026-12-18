@@ -50,6 +50,13 @@
 #include <unistd.h>
 #include <unordered_map>
 
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+namespace flagfft::jit_witness {
+uint64_t new_call() noexcept;
+void emit(uint64_t call, const char *event, nlohmann::json data) noexcept;
+}
+#endif
+
 namespace flagfft::v2 {
 namespace {
 
@@ -483,7 +490,11 @@ using TuneLaunch = std::function<void(const V2CompiledKernel &, adaptor::Stream 
 V2CompiledKernel tune_kernel(const json &spec, const json &search, const std::string &command,
                              TuneClock::time_point started, const TuneLaunch &prime_launch);
 
-V2CompiledKernel load_v2_kernel(const json &meta) {
+V2CompiledKernel load_v2_kernel(const json &meta
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+                                , uint64_t request = 0
+#endif
+                                ) {
   if (meta.contains("prime_capacity_error")) {
     throw PrimeCapacityError(meta.at("prime_capacity_error").get<std::string>());
   }
@@ -497,6 +508,19 @@ V2CompiledKernel load_v2_kernel(const json &meta) {
   kernel->batch_per_block = meta.at("batch_per_block").get<int64_t>();
   kernel->profile_id = meta.at("profile_id").get<std::string>();
   kernel->binary_dir = meta.value("binary_dir", std::string{});
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  if (const auto call = jit_witness::new_call()) {
+    const int saved = errno;
+    try {
+      jit_witness::emit(call, "v2.metadata", {
+          {"request", request}, {"kernel", reinterpret_cast<std::uintptr_t>(kernel.get())},
+          {"entry", kernel->kernel_name}, {"source_path", kernel->module_path},
+          {"source_digest", meta.at("source_digest")}, {"binary_dir", kernel->binary_dir}});
+    } catch (...) {
+    }
+    errno = saved;
+  }
+#endif
   const bool trace = trace_planning();
   if (trace) plan_event("jit.begin kernel=%s", kernel->kernel_name.c_str());
   kernel->compile();
@@ -605,6 +629,29 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
       "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" +
       (mode == V2Mode::Fallback ? "" : env_overrides_fingerprint());
 
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  const auto request = jit_witness::new_call();
+  if (request) {
+    const int saved = errno;
+    try {
+      jit_witness::emit(request, "v2.request", {{"spec", spec_json}, {"arch", device_arch},
+                                               {"mode", mode_str}, {"autotune", autotune}});
+    } catch (...) {
+    }
+    errno = saved;
+  }
+  const auto selected = [request](const V2CompiledKernel &compiled, bool reused) noexcept {
+    if (!request) return;
+    const int saved = errno;
+    try {
+      jit_witness::emit(request, "v2.selected", {
+          {"kernel", reinterpret_cast<std::uintptr_t>(compiled.kernel.get())},
+          {"source_digest", compiled.source_digest}, {"reused", reused}});
+    } catch (...) {
+    }
+    errno = saved;
+  };
+#endif
   const bool trace = trace_planning();
   if (trace) plan_event("kernel.begin mode=%s autotune=%s spec=%s",
                         mode_str.c_str(), autotune.data(), spec_str.c_str());
@@ -614,6 +661,9 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
     auto it = cache.kernels.find(cache_key);
     if (it != cache.kernels.end()) {
       if (trace) plan_event("kernel.reuse memory=1");
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+      selected(it->second, true);
+#endif
       return it->second;
     }
   }
@@ -629,6 +679,9 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
     auto it = cache.kernels.find(cache_key);
     if (it != cache.kernels.end()) {
       if (trace) plan_event("kernel.reuse memory=1");
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+      selected(it->second, true);
+#endif
       return it->second;
     }
   }
@@ -648,17 +701,35 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   if (trace) plan_event("codegen.end id=%s search=%d hit=%d", lock_id.c_str(),
                         int(meta.contains("autotune_search")), int(meta.value("autotune_cache_hit", false)));
   if (meta.contains("autotune_search")) {
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+    auto tuned = tune_kernel(spec_json, meta.at("autotune_search"), command, started, prime_launch);
+    selected(tuned, false);
+    return tuned;
+#else
     return tune_kernel(spec_json, meta.at("autotune_search"), command, started, prime_launch);
+#endif
   }
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  auto result = load_v2_kernel(meta, request);
+#else
   auto result = load_v2_kernel(meta);
+#endif
   prepare_unaligned_io(result, meta.at("config"), command);
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
     warmup_v2_kernel(result, meta);
   }
-  if (!analytic) return result;
+  if (!analytic) {
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+    selected(result, false);
+#endif
+    return result;
+  }
 
   std::lock_guard<std::mutex> lock(cache.mutex);
   auto [it, inserted] = cache.kernels.emplace(cache_key, result);
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  selected(inserted ? result : it->second, !inserted);
+#endif
   return inserted ? result : it->second;
 }
 
