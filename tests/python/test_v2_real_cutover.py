@@ -124,6 +124,36 @@ def test_scalar_packed_inverse_with_odd_complex_row_pitch(in_place):
     np.testing.assert_array_equal(actual[:, length:], before)
 
 
+@pytest.mark.parametrize("twiddle", [False, True])
+def test_scalar_four_step_moves_complete_pairs_at_tile_edges(twiddle):
+    n1, n2, batch = 17, 19, 2
+    n = n1 * n2
+    in_dist, out_dist = n + 3, n + 5
+    rng = np.random.default_rng(21)
+    data = rng.normal(size=(batch, n1, n2)) + 1j * rng.normal(size=(batch, n1, n2))
+    source = np.full((batch, in_dist), 173 + 173j)
+    source[:, :n] = data.reshape(batch, n)
+    src = _SimPointer(source.ravel().view(np.float64).tolist(), "f64")
+    dst = _SimPointer([173.] * (2 * batch * out_dist), "f64")
+    caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
+    kind = "four_step_twiddle_transpose" if twiddle else "transpose2d"
+    spec = TransformSpec(kind, n, n1=n1, n2=n2, apply_twiddle=twiddle)
+    cfg = select_config(caps, spec, mode="slice4")
+    artifact = generate_kernel(spec, cfg, caps)
+    assert "tl.join(tr, ti)" in artifact.source
+    tile = cfg.tile_size
+    _run_simulated_kernel(artifact.source, artifact.kernel_name,
+                          (math.ceil(n1 / tile), math.ceil(n2 / tile), batch),
+                          src, dst, batch, in_dist, out_dist)
+    if twiddle:
+        phase = np.arange(n1)[:, None] * np.arange(n2)
+        data *= np.exp(-2j * np.pi * phase / n)
+    expected = data.transpose(0, 2, 1).reshape(batch, n)
+    actual = np.asarray(dst.buf).view(np.complex128).reshape(batch, out_dist)
+    np.testing.assert_allclose(actual[:, :n], expected, atol=2e-6)
+    np.testing.assert_array_equal(actual[:, n:], 173 + 173j)
+
+
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
 @pytest.mark.parametrize("io", ["complex", "real_forward", "real_inverse"])
 def test_wide_simt_direct_dft_without_wave_gather(dtype, io):

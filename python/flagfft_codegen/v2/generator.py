@@ -2737,6 +2737,11 @@ def _emit_four_step_twiddle_transpose(
     n1 = spec.n1
     n2 = spec.n2
     tile = cfg.tile_size
+    io_mode = cfg.io_mode
+    if io_mode == "scalar" and spec.dtype == "complex64" and (n1 % tile or n2 % tile):
+        # Move complete complex samples through masked edge tiles. Separate
+        # component transfers can lower to different physical tile layouts.
+        io_mode = "interleaved_pair"
     sign = _sign(spec.direction)
     n_total = n1 * n2
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
@@ -2755,7 +2760,7 @@ def _emit_four_step_twiddle_transpose(
     lines.extend(
         emit_complex_load(
             "    ",
-            io_mode=cfg.io_mode,
+            io_mode=io_mode,
             dtype=spec.dtype,
             ptr_expr="in_ptr",
             idx_expr="src_idx",
@@ -2793,7 +2798,7 @@ def _emit_four_step_twiddle_transpose(
     lines.extend(
         emit_complex_store(
             "    ",
-            io_mode=cfg.io_mode,
+            io_mode=io_mode,
             dtype=spec.dtype,
             ptr_expr="out_ptr",
             idx_expr="dst_idx",
