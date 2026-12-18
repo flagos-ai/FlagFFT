@@ -2888,13 +2888,6 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None):
     else:
         col_tile = f"block // {row_tiles}"
         row_tile = f"block % {row_tiles}"
-        if (spec.kind == "transpose2d" and cfg.transpose_order == "destination"
-                and 1 < row_tiles <= col_tiles // tile and col_tiles % tile == 0):
-            # Keep a band of source columns together when a complete row
-            # tile spans many memory pages. Each band still traverses all
-            # row tiles before touching the next range of destination rows.
-            col_tile = f"block // {row_tiles * tile} * {tile} + block % {tile}"
-            row_tile = f"block // {tile} % {row_tiles}"
         if cfg.transpose_order == "diagonal" and row_tiles > 1:
             row_tile = f"(({row_tile}) + ({col_tile}) % {row_tiles}) % {row_tiles}"
     lines = [

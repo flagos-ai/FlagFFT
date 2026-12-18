@@ -5561,8 +5561,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     if (!real && !caps.value("supports_tle_smem", false) && is_pow2(n1) &&
         group_bytes > 0 && group_bytes <= sector_bytes / 2 &&
         p1.launches == 1 && p1.line_limit / plane_20 >= chunk) {
-      const auto spec = json{{"kind", "transpose2d"}, {"length", vol}, {"n1", n0},
-          {"n2", plane_12}, {"dtype", dtype},
+      const auto spec = json{{"kind", "transpose3d"}, {"length", vol}, {"n0", n0},
+          {"n1", w2}, {"n2", n1}, {"dtype", dtype}, {"perm", "120"},
           {"tiled_transpose", true}, {"batch_hint", chunk}};
       try {
         auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
