@@ -87,25 +87,28 @@ def test_leaf_axes_transpose_and_preserve_padded_rows(batch, kind):
 
 
 @pytest.mark.parametrize("alias", [False, True])
-def test_independent_plane_transposes_keep_batch_gaps(alias):
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_independent_plane_transposes_keep_batch_gaps(alias, direction):
     height, width, batch = 8, 32, 3
     plane, gap = height * width, 5
     rng = np.random.default_rng(73)
     signal = rng.normal(size=(batch, height, width)) + 1j * rng.normal(size=(batch, height, width))
-    entries = np.full((batch, plane + gap), 431 + 21j)
-    entries[:, :plane] = signal.reshape(batch, plane)
+    row_pitch = width if alias else width + 3
+    input_pitch = height * row_pitch + gap
+    entries = np.full((batch, input_pitch), 431 + 21j)
+    entries[:, :-gap].reshape(batch, height, row_pitch)[..., :width] = signal
     src = entries.view(np.float64).ravel().tolist()
-    dst = src if alias else entries.view(np.float64).ravel().tolist()
+    dst = src if alias else [431., 21.] * (batch * (plane + gap))
     scratch = [0.] * (2 * plane * batch)
     interleaved = scratch.copy()
     caps = HardwareCapabilities(supports_tle_smem=True)
 
-    for rows, cols, in_pitch, out_pitch, left, right in [
-        (height, width, plane + gap, plane, src, interleaved),
-        (width, height, plane, plane + gap, interleaved, dst),
+    for rows, cols, input_row, in_pitch, out_pitch, left, right in [
+        (height, width, row_pitch, input_pitch, plane, src, interleaved),
+        (width, height, height, plane, plane + gap, interleaved, dst),
     ]:
-        spec = TransformSpec("leaf_c2c", cols, dtype="complex128", batch_hint=batch * rows,
-                             input_axis=AxisLayout(rows, cols, in_pitch),
+        spec = TransformSpec("leaf_c2c", cols, direction=direction, dtype="complex128", batch_hint=batch * rows,
+                             input_axis=AxisLayout(rows, input_row, in_pitch),
                              output_axis=AxisLayout(rows, cols, plane))
         launch(spec, left, scratch, batch * rows, caps)
         transpose = TransformSpec("transpose2d", plane, n1=rows, n2=cols, dtype=spec.dtype,
@@ -118,7 +121,8 @@ def test_independent_plane_transposes_keep_batch_gaps(alias):
                               batch, plane, out_pitch)
 
     actual = np.asarray(dst).view(np.complex128).reshape(batch, plane + gap)
-    np.testing.assert_allclose(actual[:, :plane].reshape(signal.shape), np.fft.fft2(signal), atol=1e-11)
+    expected = np.fft.fft2(signal) if direction == "forward" else np.fft.ifft2(signal) * plane
+    np.testing.assert_allclose(actual[:, :plane].reshape(signal.shape), expected, atol=1e-11)
     assert np.all(actual[:, plane:] == 431 + 21j)
     if not alias:
         np.testing.assert_array_equal(np.asarray(src).view(np.complex128).reshape(entries.shape), entries)

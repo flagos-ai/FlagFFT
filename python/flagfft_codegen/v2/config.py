@@ -1641,24 +1641,6 @@ def _select_plane_axis_config(
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
 
     strided = (src and src.transposed) or (dst and dst.transposed)
-    if (src and dst and strided and caps.is_simt and not caps.supports_wave_gather
-            and not caps.supports_tle_smem and spec.real_boundary == "none"
-            and is_power_of_two(spec.length) and spec.length >= 16 * caps.warp_size
-            and spec.batch_hint >= 8 * caps.multiprocessor_count and grouped_pitched_axis(spec)):
-        # A single line per tile scatters a wide-pitch store. Keep adjacent
-        # lines together when the live complex values fit in registers.
-        warps = min(8, max(caps.legal_num_warps()))
-        capacity = (warps * caps.warp_size * caps.register_file_bytes_per_thread
-                    // (2 * spec.length * spec.complex_bytes))
-        pack = math.gcd(math.gcd(src.inner_lines, dst.inner_lines), 4)
-        while pack > capacity and pack > 1:
-            pack //= 2
-        if pack >= 2:
-            return replace(cfg, algorithm="dit_register", exchange="register_permute",
-                           twiddle_mode="compute", batch_pack=pack, block_size=spec.length,
-                           num_warps=warps, num_stages=1, smem_buffers=1, swizzle_smem=False,
-                           wave_radix=0, reorder_output_in_wave=False)
-
     if (src and dst and strided and caps.warp_size >= 64 and caps.supports_wave_gather
             and spec.real_boundary == "none" and is_power_of_two(spec.length)
             and spec.batch_hint >= 8 * caps.multiprocessor_count):

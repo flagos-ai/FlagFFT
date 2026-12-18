@@ -4817,8 +4817,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           (2 + sector_bytes / std::max<long double>(packed_bytes, elem_bytes));
       const bool analytic_split = is_pow2(length) && caps.value("supports_tle_smem", false) &&
           caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
-          packed_bytes > 0 && fused_bytes >= split_bytes;
-      if (tune_mode == "off" && !analytic_split) return fused;
+          packed_bytes > 0 && fused_bytes >= split_bytes && plane > dispatch_bound;
+      if (tune_mode == "off" && !analytic_split) {
+        if (trace_planning()) {
+          plan_event("plane_rotation selected=fused fused_bytes=%.0Lf tiled_bytes=%.0Lf", fused_bytes, split_bytes);
+        }
+        return fused;
+      }
       const auto spec = json{{"kind", "transpose2d"}, {"length", plane}, {"n1", lines},
                              {"n2", length}, {"dtype", dtype}, {"tiled_transpose", true},
                              {"batch_hint", desc.batch}};
@@ -4836,16 +4841,25 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                                            fused.line_limit / lines});
         const bool no_extra_chunks = fused_batch > 0 &&
             ceil_div(desc.batch, batch) <= ceil_div(desc.batch, fused_batch);
-        const auto extent = [&](const AxisPitch &axis) {
-          return TuneEndpoint(length, 2, length, axis_spec(axis)).capacity(lines * batch) * (elem_bytes / 2);
+        const auto measured_tiled = [&] {
+          const auto extent = [&](const AxisPitch &axis) {
+            return TuneEndpoint(length, 2, length, axis_spec(axis)).capacity(lines * batch) * (elem_bytes / 2);
+          };
+          const auto key = json{2, spec, axis_spec(ends.input), axis_spec(ends.output), direction,
+              build_device_json(desc.device_arch), fused.source_digest, plain.source_digest,
+              transpose.compiled.source_digest, transpose.compiled.kernel->num_warps,
+              transpose.compiled.kernel->num_stages, batch}.dump();
+          return prefer_measured_rotation(key, fused, plain, transpose, lines, batch, extent(ends.input),
+                                          extent(strided), intermediate * batch, false, false, init);
         };
-        const auto key = json{2, spec, axis_spec(ends.input), axis_spec(ends.output), direction,
-            build_device_json(desc.device_arch), fused.source_digest, plain.source_digest,
-            transpose.compiled.source_digest, transpose.compiled.kernel->num_warps,
-            transpose.compiled.kernel->num_stages, batch}.dump();
-        if (tune_mode == "off" ? no_extra_chunks
-                              : prefer_measured_rotation(key, fused, plain, transpose, lines, batch,
-                                    extent(ends.input), extent(strided), intermediate * batch, false, false, init)) {
+        const bool use_tiled = tune_mode == "off" ? no_extra_chunks : measured_tiled();
+        if (trace_planning()) {
+          plan_event("plane_rotation selected=%s fused_bytes=%.0Lf tiled_bytes=%.0Lf "
+                     "fused_batch=%lld tiled_batch=%lld tiled_extra_launches=1",
+                     use_tiled ? "tiled" : "fused", fused_bytes, split_bytes,
+                     static_cast<long long>(fused_batch), static_cast<long long>(batch));
+        }
+        if (use_tiled) {
           const auto limit = std::min(plain.line_limit, lines * grid_batch);
           const auto name = plain.description + " + Transpose2D(" + transpose.compiled.describe() + ")";
           auto source_digest = json::array({plain.source_digest, transpose.compiled.launch_fingerprint()}).dump();
@@ -5388,7 +5402,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       int64_t length, const AxisEndpoints &fused, const AxisPitch &contiguous,
       FourStepIO io, const std::string &direction, bool signal_leaf, bool reverse,
       bool compact, bool inplace, int64_t buffers, std::array<int64_t, 3> dims,
-      std::optional<CyclicTranspose> &selected, bool plane_local = false) -> Slice4Axis {
+      std::optional<CyclicTranspose> &selected, bool plane_local = false,
+      bool earlier_rotation = false) -> Slice4Axis {
     const auto &strided = reverse ? fused.input : fused.output;
     const auto max_chunk = std::min(kV2MaxGridYZ, slot_budget / (buffers * vol_bytes));
     const auto chunk = balanced_volume_chunk(desc.batch, std::max<int64_t>(1, max_chunk));
@@ -5422,7 +5437,10 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       aligned_pack = std::gcd(aligned_pack, std::gcd(fused.input.inner_lines, fused.output.inner_lines));
     }
     const auto legal_pack = std::min(aligned_pack, registers / (2 * axis_length * elem_bytes));
-    if (mode == "off" && !analytic_cyclic_uses_tiled_transpose(plane_local, legal_pack * elem_bytes)) {
+    // A well-packed terminal store can absorb the final permutation and
+    // save a full-volume pass when the preceding axis already rotates.
+    if (mode == "off" &&
+        !analytic_cyclic_uses_tiled_transpose(plane_local && !earlier_rotation, legal_pack * elem_bytes)) {
       return compile_fused();
     }
 
@@ -5563,7 +5581,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     auto p2 = compile_cyclic_axis(n0, {outer_grouped, volume_outer_axis(out, n1, w2)},
         outer_contiguous, FourStepIO::Complex, direction, signal && !for_inplace, false,
         out.row_pitch == w2 && out.slice_pitch == plane_12, true, buffers, {w2, n1, n0},
-        transposes[2], true);
+        transposes[2], true, transposes[1].has_value());
     return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(p1)},
                                 {plane_12, std::move(p2)}, Slice4ThreeDimMode::PlaneLocalHybrid,
                                 buffers, vol_bytes, desc.batch, slot_budget, chunk, std::move(transposes));
