@@ -128,6 +128,25 @@ def test_independent_plane_transposes_keep_batch_gaps(alias, direction):
         np.testing.assert_array_equal(np.asarray(src).view(np.complex128).reshape(entries.shape), entries)
 
 
+def test_wide_tiled_transpose_visits_each_band_once():
+    rows, cols, batch = 21, 512, 2
+    plane, tile = rows * cols, 16
+    spec = TransformSpec("transpose2d", plane, n1=rows, n2=cols, dtype="complex128", tiled_transpose=True)
+    caps = HardwareCapabilities()
+    cfg = select_config(caps, spec, overrides={"tile_size": tile, "transpose_order": "destination"})
+    kernel = generate_kernel(spec, cfg, caps)
+    src = _SimPointer(np.arange(2 * batch * (plane + 3), dtype=float).tolist(), "f64")
+    dst = _SimPointer([-7.] * (2 * batch * (plane + 5)), "f64")
+    blocks = math.ceil(rows / tile) * math.ceil(cols / tile)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (blocks, batch, 1),
+                          src, dst, batch, plane + 3, plane + 5)
+    original = np.asarray(src.buf).reshape(batch, plane + 3, 2)
+    result = np.asarray(dst.buf).reshape(batch, plane + 5, 2)
+    np.testing.assert_array_equal(result[:, :plane].reshape(batch, cols, rows, 2),
+                                  original[:, :plane].reshape(batch, rows, cols, 2).transpose(0, 2, 1, 3))
+    assert np.all(result[:, plane:] == -7.)
+
+
 @pytest.mark.parametrize("length,radix", [(32, 2), (128, 4)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_wave_dif_packs_pitched_columns_across_plane_boundaries(direction, length, radix):
