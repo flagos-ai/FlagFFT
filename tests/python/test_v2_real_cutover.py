@@ -179,12 +179,13 @@ def test_packed_inverse_reads_neighboring_components_from_transposed_spectrum():
     np.testing.assert_array_equal(np.asarray(src.buf).view(np.complex128).reshape(width, pitch), physical)
 
 
-def test_mixed_ct_real_leaf_pairs_cross_roots_with_transposed_output():
+@pytest.mark.parametrize("real_forward", [False, True])
+def test_mixed_ct_leaf_pairs_loads_with_transposed_output(real_forward):
     length, lines, pitch = 48, 3, 5
-    width = length // 2 + 1
+    width = length // 2 + 1 if real_forward else length
     caps = HardwareCapabilities(warp_size=1, supports_packed_u64_io=False, supports_fp64=False)
     spec = TransformSpec(
-        "leaf_c2c", length, real_boundary="packed_r2c_direct", batch_hint=lines,
+        "leaf_c2c", length, real_boundary="packed_r2c_direct" if real_forward else "none", batch_hint=lines,
         input_axis=AxisLayout(lines, length, lines * length),
         output_axis=AxisLayout(lines, pitch, width * pitch, transposed=True),
     )
@@ -193,15 +194,22 @@ def test_mixed_ct_real_leaf_pairs_cross_roots_with_transposed_output():
     assert cfg.io_mode == "scalar"
     artifact = generate_kernel(spec, cfg, caps)
     assert "_wr, _wi = tl.split(tl.load(roots_ptr" in artifact.source
-    data = np.random.default_rng(18).normal(size=(lines, length))
+    rng = np.random.default_rng(18)
+    data = rng.normal(size=(lines, length))
+    if real_forward:
+        expected = np.fft.rfft(data)
+    else:
+        assert "ar_0, ai_0 = tl.split(tl.load(in_ptr" in artifact.source
+        data = data + 1j * rng.normal(size=data.shape)
+        expected = np.fft.fft(data)
     roots = np.exp(-2j * np.pi * np.arange(length) / length)
-    src = _SimPointer(data.ravel().tolist(), "f64")
+    src = _SimPointer(data.ravel().view(np.float64).tolist(), "f64")
     table = _SimPointer(roots.view(np.float64).tolist(), "f64")
     dst = _SimPointer([173.] * (2 * width * pitch), "f64")
     _run_simulated_kernel(artifact.source, artifact.kernel_name, (lines, 1, 1),
                           src, dst, table, lines, 0, 0)
     actual = np.asarray(dst.buf).view(np.complex128).reshape(width, pitch)
-    np.testing.assert_allclose(actual[:, :lines].T, np.fft.rfft(data), atol=2e-5)
+    np.testing.assert_allclose(actual[:, :lines].T, expected, atol=2e-5)
     np.testing.assert_array_equal(actual[:, lines:], 173 + 173j)
 
 

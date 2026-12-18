@@ -420,9 +420,15 @@ class _LeafIO:
             lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
             lines.append(f"    {i} = tl.where({tmp}_reflected, -{i}, {i})")
             return
-        if (cfg.real_boundary == "packed_c2r" and cfg.io_mode == "scalar" and spec.dtype == "complex64"
-                and spec.input_axis is not None and spec.input_axis.transposed):
-            # The pitched spectrum and its reflected bin still contain adjacent complex pairs.
+        paired_spectrum = (cfg.real_boundary == "packed_c2r" and spec.input_axis is not None
+                           and spec.input_axis.transposed)
+        paired_ct_input = (
+            cfg.real_boundary == "none" and cfg.algorithm == "ct2d_register"
+            and cfg.io_layout == "contiguous" and not is_power_of_two(spec.length)
+            and (not spec.input_axis or not spec.input_axis.transposed)
+        )
+        if cfg.io_mode == "scalar" and spec.dtype == "complex64" and (paired_spectrum or paired_ct_input):
+            # Pair the pitched spectrum or contiguous CT input independently of the output store.
             kwargs["io_mode"] = "interleaved_pair"
         lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
         if cfg.real_boundary != "packed_c2r":
