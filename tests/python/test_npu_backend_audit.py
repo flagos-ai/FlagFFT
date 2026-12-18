@@ -24,3 +24,8 @@ def test_ascendc_kernel_and_build_are_rejected(tmp_path):
     p.unlink()
     (tmp_path/'CMakeLists.txt').write_text('ascendc_library(fft STATIC device.cpp)')
     assert not audit.scan_source(tmp_path)['passed']
+
+
+def test_witness_anchors_pass_triton_only_provenance_audit():
+    report = audit.scan_source(PATH.parents[1])
+    assert report["passed"], report["issues"]

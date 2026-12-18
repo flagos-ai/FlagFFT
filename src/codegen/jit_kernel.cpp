@@ -22,7 +22,96 @@
 
 #include "triton_jit/triton_jit_function.h"
 
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+#include <cerrno>
+#include <ctime>
+#include <nlohmann/json.hpp>
+#include <unistd.h>
+#endif
+
 namespace flagfft {
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+namespace jit_witness {
+using json = nlohmann::json;
+
+namespace {
+const char *const invocation = std::getenv("FLAGFFT_JIT_WITNESS");
+std::atomic<uint64_t> next_call{1};
+thread_local uint64_t current_call = 0;
+}
+
+uint64_t new_call() noexcept {
+  return invocation && *invocation ? next_call.fetch_add(1, std::memory_order_relaxed) : 0;
+}
+
+void emit(uint64_t call, const char *event, json data) noexcept {
+  const int saved_errno = errno;
+  try {
+    timespec now{};
+    if (call && clock_gettime(CLOCK_MONOTONIC, &now) == 0) {
+      const auto line = json{
+          {"schema", 1}, {"invocation", invocation}, {"pid", getpid()}, {"call", call},
+          {"event", event}, {"ns", uint64_t(now.tv_sec) * 1000000000 + uint64_t(now.tv_nsec)},
+          {"data", std::move(data)}}.dump(-1, ' ', false, json::error_handler_t::replace);
+      std::fprintf(stderr, "[flagfft-jit-witness] %s\n", line.c_str());
+    }
+  } catch (...) {
+    // A missing record fails receipt validation without failing execution.
+  }
+  errno = saved_errno;
+}
+
+namespace {
+struct Call {
+  const uint64_t id = new_call();
+  const uint64_t previous = current_call;
+
+  Call() { current_call = id; }
+  ~Call() { current_call = previous; }
+
+  template <class Fields>
+  void record(const char *event, Fields fields) const noexcept {
+    if (!id) return;
+    const int saved_errno = errno;
+    try {
+      emit(id, event, fields());
+    } catch (...) {
+    }
+    errno = saved_errno;
+  }
+};
+
+json launch_arguments(std::span<const JitKernelArg> args) {
+  auto values = json::array();
+  for (const auto &arg : args) {
+    switch (arg.kind) {
+      case JitArgKind::DevicePtr: values.push_back({"ptr", arg.device_ptr}); break;
+      case JitArgKind::Int32: values.push_back({"i32", arg.int32_value}); break;
+      case JitArgKind::Int64: values.push_back({"i64", arg.int64_value}); break;
+    }
+  }
+  return values;
+}
+}
+}  // namespace jit_witness
+
+// Optional collector ABI. A recorder called by the compiler or driver can
+// attach an observation to the innermost active call on the same thread.
+extern "C" uint64_t flagfft_jit_witness_call() noexcept {
+  return jit_witness::current_call;
+}
+
+extern "C" void flagfft_jit_witness_record(const char *event, const char *fields) noexcept {
+  const int saved_errno = errno;
+  try {
+    if (jit_witness::current_call)
+      jit_witness::emit(jit_witness::current_call, event, jit_witness::json::parse(fields));
+  } catch (...) {
+  }
+  errno = saved_errno;
+}
+#endif
+
 #if defined(BACKEND_NPU)
 namespace {
 triton_jit::CompileOptions npu_compile_options(const JitKernel &kernel) {
@@ -79,6 +168,16 @@ void JitKernel::compile() {
   if (compiled.load(std::memory_order_relaxed)) return;
   if (warp_size != triton_jit::DefaultBackend::WARP_SIZE)
     throw std::runtime_error("codegen warp size disagrees with launch backend");
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  const jit_witness::Call witness;
+  std::uintptr_t prepared_function = 0;
+  witness.record("compile.begin", [&] {
+    return jit_witness::json{{"kernel", reinterpret_cast<std::uintptr_t>(this)},
+                             {"entry", kernel_name}, {"source_path", module_path},
+                             {"binary_dir", binary_dir}, {"signature", signature},
+                             {"warps", num_warps}, {"stages", num_stages}};
+  });
+#endif
 #if defined(BACKEND_MACA)
   if (binary_dir.empty()) {
     throw std::runtime_error("MACA JIT binary directory is missing");
@@ -87,27 +186,67 @@ void JitKernel::compile() {
   // in a native executable corrupts its FlashAttn teardown. Native loading
   // and dispatch continue to use libtriton_jit's MACA backend and hooks.
   triton_jit::DefaultBackend::ensure_context();
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  prepared_function = reinterpret_cast<std::uintptr_t>(
+      triton_jit::DefaultBackend::load_kernel(binary_dir, kernel_name));
+#else
   triton_jit::DefaultBackend::load_kernel(binary_dir, kernel_name);
+#endif
   jit_function = new triton_jit::TritonKernelImpl<triton_jit::DefaultBackend>(binary_dir, kernel_name);
 #else
   jit_function = &triton_jit::TritonJITFunction::get_instance(module_path, kernel_name);
   auto *function = static_cast<triton_jit::TritonJITFunction *>(jit_function);
 #if defined(BACKEND_NPU)
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  const auto options = npu_compile_options(*this);
+  const auto device = triton_jit::DefaultBackend::get_device_index();
+  witness.record("compile.options", [&] {
+    return jit_witness::json{{"device", device}, {"extra", options.extra},
+                             {"jit", reinterpret_cast<std::uintptr_t>(jit_function)}};
+  });
+  function->compile(signature, options, device);
+#else
   function->compile(signature,npu_compile_options(*this),
                     triton_jit::DefaultBackend::get_device_index());
+#endif
   direct_launch = function->prepare_direct_launch(signature, npu_compile_options(*this));
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  prepared_function = reinterpret_cast<std::uintptr_t>(
+      static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get())->kernel);
+#endif
+#else
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  const auto device = triton_jit::DefaultBackend::get_device_index();
+  witness.record("compile.options", [&] {
+    return jit_witness::json{{"device", device}, {"extra", jit_witness::json::object()},
+                             {"jit", reinterpret_cast<std::uintptr_t>(jit_function)}};
+  });
+  function->compile(signature,
+                    static_cast<unsigned int>(num_warps),
+                    static_cast<unsigned int>(num_stages),
+                    device);
 #else
   function->compile(signature,
                     static_cast<unsigned int>(num_warps),
                     static_cast<unsigned int>(num_stages),
                     triton_jit::DefaultBackend::get_device_index());
+#endif
 #if defined(BACKEND_HCU)
   triton_jit::CompileOptions options;
   options.num_warps = static_cast<int>(num_warps);
   options.num_stages = static_cast<int>(num_stages);
   direct_launch = function->prepare_direct_launch(signature, options);
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  prepared_function = reinterpret_cast<std::uintptr_t>(
+      static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get())->function);
 #endif
 #endif
+#endif
+#endif
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  witness.record("compile.end", [&] {
+    return jit_witness::json{{"prepared_function", prepared_function}};
+  });
 #endif
   compiled.store(true, std::memory_order_release);
 }
@@ -164,12 +303,29 @@ void JitKernel::launch_args(adaptor::StreamHandle stream, std::span<const JitKer
   // end-to-end benchmark results. Disabled unless explicitly requested.
   static const bool profile = env_flag_enabled(std::getenv("FLAGFFT_PROFILE_KERNELS"));
   std::optional<adaptor::EventTimer> timer;
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  const jit_witness::Call witness;
+  std::uintptr_t dispatched_function = 0;
+  witness.record("launch.begin", [&] {
+    return jit_witness::json{
+        {"kernel", reinterpret_cast<std::uintptr_t>(this)}, {"entry", kernel_name},
+        {"stream", reinterpret_cast<std::uintptr_t>(stream)},
+        {"grid", {static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
+                  static_cast<unsigned int>(grid_z)}},
+        {"signature", signature}, {"warps", num_warps},
+        {"args", jit_witness::launch_arguments(kernel_args)},
+        {"scratch_args", num_args - kernel_args.size()}};
+  });
+#endif
   if (profile) {
     timer.emplace();
     timer->start(stream);
   }
 #if defined(BACKEND_NPU)
   auto *direct = static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get());
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  dispatched_function = reinterpret_cast<std::uintptr_t>(direct->kernel);
+#endif
   direct->launch(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
                  static_cast<unsigned int>(grid_x),
                  static_cast<unsigned int>(grid_y),
@@ -194,6 +350,9 @@ void JitKernel::launch_args(adaptor::StreamHandle stream, std::span<const JitKer
   if (prepared_enabled && direct_launch != nullptr && stream != nullptr &&
       !triton_jit::detail::get_launch_hooks_snapshot()) {
     const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get());
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+    dispatched_function = reinterpret_cast<std::uintptr_t>(prepared.function);
+#endif
     prepared.launch(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
         static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
         static_cast<unsigned int>(grid_z), static_cast<unsigned int>(num_warps), args);
@@ -224,6 +383,11 @@ void JitKernel::launch_args(adaptor::StreamHandle stream, std::span<const JitKer
                  static_cast<long long>(grid_z),
                  timer->elapsed_ms());
   }
+#if defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  witness.record("launch.end", [&] {
+    return jit_witness::json{{"direct_function", dispatched_function}};
+  });
+#endif
 }
 
 }  // namespace flagfft
