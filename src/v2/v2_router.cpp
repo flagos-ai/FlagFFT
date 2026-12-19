@@ -4143,9 +4143,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   std::sort(factors.begin(), factors.end(), std::greater<>());
   const int64_t prefix_tile = std::bit_floor(static_cast<uint64_t>(
       std::max(int64_t{1}, local / (8 * bytes * factors.front()))));
-  // Each scratch row owns full FP32 transfer sectors, including its tail.
-  // Splitting a sector between programs can race when vector stores lower
-  // to read/modify/write transactions at row boundaries.
+  // The transposed endpoint needs the compact pass to write the natural
+  // plane layout. Pad that path's scratch rows to whole transfer sectors.
   constexpr int64_t sector_words = 8;
   const auto align = [](int64_t words) { return ceil_div(words, sector_words) * sector_words; };
   int64_t exchange_prefix = 1;
@@ -4154,12 +4153,11 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     const auto remaining = length / (exchange_prefix * radix);
     if (exchange_prefix >= prefix_tile || remaining == 1) break;
     exchange_prefix *= radix;
-    scratch_length = std::max(scratch_length, exchange_prefix * align(remaining));
+    if (transpose_output) scratch_length = std::max(scratch_length, exchange_prefix * align(remaining));
   }
-  const int64_t prefix_pitch = align(exchange_prefix);
+  const int64_t prefix_pitch = transpose_output ? align(exchange_prefix) : exchange_prefix;
   scratch_length = std::max(scratch_length, length / exchange_prefix * prefix_pitch);
-  const bool padded = scratch_length != length || transpose_output;
-  if ((padded && endpoints && !transpose_output) || scratch_length > workspace_budget() / (2 * bytes)) return {};
+  if (scratch_length > workspace_budget() / (2 * bytes)) return {};
   if (transpose_output &&
       endpoints->input.lines > plane_scratch_budget / (2 * scratch_length * bytes + 32)) return {};
   try {
@@ -4172,7 +4170,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
-      if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
+      if (transpose_output) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (radix > 0) {
         const bool first = prefix == 1;
         const bool last = prefix * radix == length;
@@ -4196,7 +4194,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       auto stage = compile(radix, switched ? "prefix" : "sample");
       const auto gx = switched
           ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
-          : prefix * ceil_div(align(remaining), stage.block_size);
+          : prefix * ceil_div(transpose_output ? align(remaining) : remaining, stage.block_size);
       stages.push_back({radix, prefix, std::move(stage), gx});
       const double phase = sign * 2.0 * kPi / (radix * remaining);
       if (remaining > 1) {
@@ -4211,7 +4209,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       }
       prefix *= radix;
     }
-    if (padded) {
+    if (transpose_output) {
       auto compact = compile(0, "compact");
       const auto gx = ceil_div(2 * length + sector_words - 1, compact.block_size);
       stages.push_back({0, prefix, std::move(compact), gx, 0, true});

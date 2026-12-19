@@ -2694,14 +2694,14 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
             f"    dst = j[:, None] * {dst_pitch} + p[None, :]",
             f"    valid = (p[:, None] < {prefix}) & (j[None, :] < {remaining})",
         ]
-        dst_mask = "tl.trans(valid)"
-        if axis:
-            lines.append(f"    dst_valid = (j[:, None] < {remaining}) & (p[None, :] < {dst_pitch})")
-            dst_mask = "dst_valid"
+        # Keep the destination bounds separable for the store lowering.
+        # Transposing the source mask can turn this into an update of the
+        # existing output tile, including lanes owned by other programs.
+        lines.append(f"    dst_valid = (j[:, None] < {remaining}) & (p[None, :] < {dst_pitch})")
         for src_offset, dst_offset in ((0, 0), (src_plane, dst_plane)):
             lines += [
                 f"    part = tl.load(in_ptr + {src_base} + {src_offset} + src, valid, 0.0)",
-                f"    tl.store(out_ptr + {dst_base} + {dst_offset} + dst, tl.trans(part), {dst_mask})",
+                f"    tl.store(out_ptr + {dst_base} + {dst_offset} + dst, tl.trans(part), dst_valid)",
             ]
         return name, "\n".join(lines) + "\n", params, ()
 
