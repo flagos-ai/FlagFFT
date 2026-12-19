@@ -2711,8 +2711,10 @@ class V2StockhamNode final : public CompiledRawNode {
     int64_t grid_x = 0;
     int64_t transpose_grid_y = 0;
     bool compact = false;
+    int64_t compact_plane_lines = 0;
 
     int64_t blocks(int64_t length, int64_t lines) const {
+      if (compact_plane_lines) lines = ceil_div(lines, compact_plane_lines);
       if (grid_x) return lines * grid_x * std::max(int64_t{1}, transpose_grid_y);
       return ceil_div(lines * (length / radix), compiled.block_size);
     }
@@ -2765,7 +2767,11 @@ class V2StockhamNode final : public CompiledRawNode {
     int64_t limit = std::numeric_limits<int32_t>::max() / lines;
     for (const auto &stage : stages_) {
       const auto blocks = stage.blocks(length_, lines);
-      limit = std::min(limit, max_grid_blocks() / blocks);
+      const auto stage_limit = stage.compact_plane_lines
+          ? (max_grid_blocks() / stage.blocks(length_, stage.compact_plane_lines)) *
+              stage.compact_plane_lines / lines
+          : max_grid_blocks() / blocks;
+      limit = std::min(limit, stage_limit);
     }
     return limit;
   }
@@ -2833,11 +2839,11 @@ class V2StockhamNode final : public CompiledRawNode {
         cur_out = scratch[s % 2];
       }
       const int64_t cur_out_dist = last && cur_out == output ? out_dist : length_;
-      const int64_t grid_x = st.compact
+      const int64_t grid_x = st.compact && !st.compact_plane_lines
           ? ceil_div(2 * length_ * batch + (cur_out % 32) / sizeof(float), st.compiled.block_size)
           : st.grid_x ? st.grid_x : st.blocks(length_, batch);
       const int64_t grid_y = st.transpose_grid_y ? st.transpose_grid_y : st.grid_x && !st.compact ? batch : 1;
-      const int64_t grid_z = st.transpose_grid_y ? batch : 1;
+      const int64_t grid_z = st.compact_plane_lines ? batch / st.compact_plane_lines : st.transpose_grid_y ? batch : 1;
       std::vector<JitKernelArg> args;
       args.push_back(JitKernelArg::device(cur_in));
       args.push_back(JitKernelArg::device(cur_out));
@@ -4211,8 +4217,10 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     }
     if (transpose_output) {
       auto compact = compile(0, "compact");
-      const auto gx = ceil_div(2 * length + sector_words - 1, compact.block_size);
-      stages.push_back({0, prefix, std::move(compact), gx, 0, true});
+      const auto tile = compact.tile_size;
+      const auto gx = ceil_div(endpoints->output.lines, tile);
+      const auto gy = (length / exchange_prefix) * ceil_div(exchange_prefix, tile);
+      stages.push_back({0, prefix, std::move(compact), gx, gy, true, endpoints->output.lines});
     }
     if (std::any_of(stages.begin(), stages.end(), [&](const auto &stage) {
           return stage.blocks(length, 1) > max_grid_blocks() || stage.transpose_grid_y > kV2MaxGridYZ;

@@ -2641,6 +2641,35 @@ def _emit_coop_smem_leaf(
     return name, "\n".join(lines) + "\n", params, factors
 
 
+def _emit_vector_dif_transposed_output(spec: TransformSpec, cfg: OptimizationConfig):
+    """Compact padded frequency rows in the same tile that transposes the plane."""
+    n, axis, tile = spec.length, spec.vector_dif_padded_prefix, cfg.tile_size
+    pitch = vector_dif_align(axis)
+    plane = n // axis * pitch
+    rows = spec.output_axis.lines
+    freq_tiles = (axis + tile - 1) // tile
+    name = f"v2_vector_dif_compact_transpose_n{n}_p{axis}_r{rows}_t{tile}"
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    batch = tl.program_id(2).to(tl.int64)",
+        f"    row = tl.program_id(0) * {tile} + tl.arange(0, {tile})",
+        f"    wing = tl.program_id(1) // {freq_tiles}",
+        f"    lane = tl.program_id(1) % {freq_tiles} * {tile} + tl.arange(0, {tile})",
+        f"    src = 2 * (batch * {rows} + row[:, None]) * {plane} + wing * {pitch} + lane[None, :]",
+        f"    valid = (row[:, None] < {rows}) & (lane[None, :] < {axis})",
+        "    real = tl.load(in_ptr + src, valid, 0.0)",
+        f"    imag = tl.load(in_ptr + src + {plane}, valid, 0.0)",
+        f"    paired = tl.reshape(tl.join(tl.trans(real), tl.trans(imag)), ({tile}, {2 * tile}))",
+        f"    word = tl.program_id(0) * {2 * tile} + tl.arange(0, {2 * tile})",
+        f"    dst = 2 * ((batch * {n} + wing * {axis} + lane[:, None]) * {rows}) + word[None, :]",
+        f"    dst_valid = (lane[:, None] < {axis}) & (word[None, :] < {2 * rows})",
+        "    tl.store(out_ptr + dst, paired, dst_valid)",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -2649,6 +2678,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     if layout == "compact":
+        if spec.output_axis:
+            return _emit_vector_dif_transposed_output(spec, cfg)
         plane = n // axis * axis_pitch
         block = cfg.block_size
         name = f"v2_vector_dif_compact_n{n}_p{axis}_b{block}"
@@ -2658,16 +2689,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
             f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
             f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
             f"    valid = (word >= 0) & (word < 2 * nbatch.to(tl.int64) * {n})",
-        ]
-        if spec.output_axis:
-            rows = spec.output_axis.lines
-            lines += [
-                f"    batch = word // {2 * rows * n} * {rows} + (word // 2) % {rows}",
-                f"    freq = (word // {2 * rows}) % {n}",
-            ]
-        else:
-            lines += [f"    batch = word // {2 * n}", f"    freq = (word % {2 * n}) // 2"]
-        lines += [
+            f"    batch = word // {2 * n}",
+            f"    freq = (word % {2 * n}) // 2",
             f"    src = (2 * batch + word % 2) * {plane} + freq // {axis} * {axis_pitch} + freq % {axis}",
             "    value = tl.load(in_ptr + src, valid, 0.0)",
             "    tl.store(out_ptr + word, value, valid)",

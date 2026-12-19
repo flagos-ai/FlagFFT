@@ -2166,7 +2166,7 @@ def select_config(
         if not vector_io_supported(caps, spec):
             raise ValueError("vector DIF requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
-        if spec.vector_dif_layout == "transpose":
+        if spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)
         elif spec.vector_dif_layout == "compact":
