@@ -994,19 +994,7 @@ def validate_config(
 
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
     limit = max(2, min(16, caps.register_file_bytes_per_thread // spec.complex_bytes))
-    return cooperative_radices(spec.prime_axis, limit, fused=(
-        spec.kind == "prime_rader" or spec.prime_axis > MAX_POWER2_LEAF_LENGTH
-    ))
-
-
-def _wide_prime_leaf_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
-    return (spec.kind == "prime_leaf" and caps.warp_size >= 64 and caps.supports_tle_smem
-            and not (spec.input_axis or spec.output_axis)
-            and spec.batch_hint >= 2 * caps.multiprocessor_count
-            and spec.prime_axis * spec.complex_bytes <= min(
-                caps.max_shared_memory_bytes,
-                caps.max_warps_per_block * caps.warp_size * caps.register_file_bytes_per_thread // 2,
-            ))
+    return cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
 
 
 def _vector_real_direct_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
@@ -1048,12 +1036,12 @@ def _validate_prime_config(
             or not is_power_of_two(spec.n2) or spec.n1 * spec.n2 != spec.conv_length
         ):
             raise ValueError("invalid Bluestein FourStep decomposition")
-        if spec.prime_axis > MAX_POWER2_LEAF_LENGTH and not (
-            _wide_prime_leaf_fits(caps, spec) and cfg.algorithm == "coop_smem" and cfg.smem_buffers == 1
-        ):
+        if spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
             raise ValueError("prime FFT axis exceeds the single-CTA bound")
-    if spec.kind == "bluestein_pointwise_col" and cfg.batch_pack != 1:
-        raise ValueError("the pointwise CTA must own exactly one complete column")
+    if spec.kind == "bluestein_pointwise_col" and cfg.batch_pack != 1 and (
+        cfg.algorithm != "dif_register" or spec.n1 % cfg.batch_pack
+    ):
+        raise ValueError("packed pointwise CTAs require complete register columns")
     if spec.kind in PRIME_AXES and spec.kind != "bluestein_pointwise_col" and cfg.batch_pack > spec.n2:
         raise ValueError("prime row packing exceeds the FourStep row grid")
     choices = {("direct", "register_permute")} if direct else {
@@ -1199,7 +1187,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     use_shared_for_exchange = (
         spec.kind in PRIME_AXES and not prefer_cooperative and caps.is_simt
         and caps.supports_tle_smem
-        and (spec.prime_axis >= 8 * caps.warp_size or populated_wide_grid)
+        and (spec.prime_axis >= 8 * caps.warp_size or (packed and populated_wide_grid))
         and axis_bytes <= caps.max_shared_memory_bytes
     )
     # The fused axes exchange the complete tile at every radix. When a wave
@@ -1208,6 +1196,15 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     algorithm = "direct" if direct else "coop_smem" if prefer_cooperative else "dif_register"
     exchange = "tle_smem" if prefer_cooperative else "register_permute"
     packs = (4, 2, 1) if packed else (1,)
+    if (spec.kind == "bluestein_pointwise_col" and not prefer_cooperative and populated_wide_grid
+            and caps.supports_wave_gather and caps.supports_packed_u64_io):
+        # Keep the forward FFT, spectral product, and inverse FFT register
+        # tiles within one wave while reducing independent CTA submissions.
+        resident = caps.warp_size * caps.register_file_bytes_per_thread // (3 * axis_bytes)
+        grid = spec.n1 * spec.batch_hint // (8 * caps.multiprocessor_count)
+        bound = max(1, min(resident, spec.n1, grid))
+        pack = 1 << (bound.bit_length() - 1)
+        packs = (pack, 1) if pack > 1 else packs
     if packed and use_shared_for_exchange and 8 * axis_bytes <= caps.max_shared_memory_bytes:
         packs = (8, *packs)
         # Coalesce a 128-byte row segment with one packed load per sample.
@@ -1221,9 +1218,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         if prefer_cooperative:
             radices = prime_cooperative_radices(caps, spec)
             lanes = pack * next_power_of_two(spec.prime_axis // min(radices))
-            if spec.prime_axis > MAX_POWER2_LEAF_LENGTH and _wide_prime_leaf_fits(caps, spec):
-                wanted = _clamp_warps(caps, math.ceil(lanes / caps.warp_size))
-            elif (spec.kind in ("prime_leaf", "prime_rader")
+            if (spec.kind in ("prime_leaf", "prime_rader")
                     and spec.batch_hint >= 4 * caps.multiprocessor_count):
                 # On a populated grid, size warps to the live tile's register
                 # footprint so more independent prime transforms stay resident.
