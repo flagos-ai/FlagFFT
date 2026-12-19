@@ -67,6 +67,7 @@ KernelKindV2 = Literal[
     "bluestein_finish",
     "real_to_complex",
     "complex_to_real",
+    "prime_pair_unpack",
     "packed_r2c_postprocess",
     "packed_c2r_preprocess",
     "r2c_half_pack",
@@ -336,7 +337,8 @@ def stockham_factor_orders(caps: HardwareCapabilities, spec: TransformSpec) -> t
     orders = []
     # Fill early codelets before paying for another full-tile exchange.
     # A factorization with a smaller tail can reuse the same lane bank.
-    if length > MAX_POWER2_LEAF_LENGTH and radix_limit >= 4:
+    if (length > MAX_POWER2_LEAF_LENGTH and caps.warp_size > 32
+            and spec.real_boundary == "none" and radix_limit >= 4):
         bits, radix_bits = length.bit_length() - 1, radix_limit.bit_length() - 1
         bulk, tail = divmod(bits, radix_bits)
         packed = (1 << radix_bits,) * bulk + ((1 << tail,) if tail else ())
@@ -507,13 +509,16 @@ class TransformSpec:
     preflight_launch: bool = False
     tiled_transpose: bool = False
     tensor_real_forward: bool = False
+    tensor_padded_real: bool = False
 
     def __post_init__(self) -> None:
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
         if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
-                                         or self.n0 < 1 or self.n2 < 2):
-            raise ValueError("compact real output requires a forward volume tensor")
+                                         or self.n2 < 2):
+            raise ValueError("compact real output requires a forward tensor")
+        if self.tensor_padded_real and (not self.tensor_real_forward or self.n0):
+            raise ValueError("padded real tensor input requires an independent plane")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")
         if self.dtype not in ("complex64", "complex128"):
@@ -1035,10 +1040,10 @@ def _validate_prime_config(
     ):
         raise ValueError("prime transform boundary requires a matching direction")
     direct = spec.kind == "prime_direct"
-    if spec.prime_real_pair and (spec.prime_io != "real_inverse"
+    if spec.prime_real_pair and (spec.prime_io == "complex"
                                  or spec.kind not in PRIME_AXES
                                  or spec.input_axis or spec.output_axis):
-        raise ValueError("paired Bluestein needs two contiguous inverse real transforms")
+        raise ValueError("paired Bluestein needs contiguous real transforms")
     if direct:
         if spec.length > PRIME_DIRECT_LIMIT:
             raise ValueError("prime DirectDFT exceeds the single-CTA bound")
@@ -1174,7 +1179,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             and spec.batch_hint >= 2 * caps.multiprocessor_count):
         radix = spec.prime_axis // caps.warp_size
         for pack in reversed(caps.legal_num_warps()):
-            if (pack * caps.warp_size <= min(256, caps.max_threads_per_block)
+            if ((spec.n1 < 2 * caps.warp_size or pack * caps.warp_size <= 256)
                     and spec.n1 % pack == 0 and spec.n1 * spec.batch_hint >= 8 * pack * caps.multiprocessor_count
                     and 3 * radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
                 return OptimizationConfig(
@@ -1655,13 +1660,13 @@ def _select_packed_real_config(
 ) -> OptimizationConfig:
     if cfg.algorithm == "thread_local" or spec.length > MAX_POWER2_LEAF_LENGTH:
         return cfg
+    direct_layout = spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
     native_trig = (
         spec.dtype == "complex64" and caps.supports_fast_trig and caps.warp_size < 64
     )
     if caps.is_simt and is_power_of_two(spec.length) and spec.length >= 4 * caps.warp_size:
         tile_bytes = spec.length * spec.complex_bytes
         wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
-        direct_layout = spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
         populated_forward = (
             spec.real_boundary == "packed_r2c" and spec.batch_hint * 2 >= caps.multiprocessor_count
         )
@@ -2002,7 +2007,7 @@ def _select_plane_axis_config(
             and caps.warp_size > 32 and caps.supports_wave_gather and caps.supports_fast_trig
             and not spec.completion_signal and is_power_of_two(spec.length)
             and caps.warp_size // 2 <= spec.length <= 2 * caps.warp_size
-            and spec.batch_hint <= 4 * caps.multiprocessor_count):
+            and spec.batch_hint <= 8 * caps.multiprocessor_count):
         wave = caps.warp_size
         tile_bytes = spec.length * spec.complex_bytes
         if spec.real_boundary in ("none", "packed_r2c_direct") and spec.length >= wave:
@@ -2254,7 +2259,10 @@ def select_config(
                       twiddle_mode="table" if spec.stage_span > 1 else "compute")
     elif spec.kind == "fused_tensor":
         if caps.is_simt:
-            cfg = next(_simt_tensor_configs(caps, spec), None)
+            planes = spec.tensor_real_forward and not spec.n0
+            cfg = next(_flat_tensor_configs(caps, spec), None) if planes else None
+            if cfg is None:
+                cfg = next(_simt_tensor_configs(caps, spec), None)
             if cfg is None:
                 raise ValueError("tensor does not fit a SIMT fused tile")
         else:

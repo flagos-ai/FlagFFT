@@ -62,7 +62,7 @@ from .config import (
     validate_config,
     vector_ct_factors,
 )
-from .prime import _axis_address, emit_prime
+from .prime import _axis_address, emit_prime, emit_prime_pair_unpack
 from .primitives import (
     arg_signature,
     emit_codelet_call,
@@ -1451,6 +1451,13 @@ def _emit_tensor_real_load(lines, indent, index, r, i):
     ])
 
 
+def _tensor_real_input_index(spec, index):
+    if spec.tensor_padded_real:
+        width = 2 * (spec.n2 // 2 + 1)
+        return f"row * in_dist + ({index}) // {spec.n2} * {width} + ({index}) % {spec.n2}"
+    return f"row * in_dist + {index}"
+
+
 def _emit_tensor_spectrum_store(lines, spec, cfg, index):
     width = spec.n2 // 2 + 1
     lines.append(f"    freq = {index}")
@@ -1586,7 +1593,7 @@ def _emit_flat_tensor(spec, cfg, partitions):
     if cfg.io_mode == "scalar" and not spec.tensor_real_forward and not folded:
         lines.append("    src = 2 * (row * in_dist + source)")
     if partitions == 1 and spec.tensor_real_forward:
-        _emit_tensor_real_load(lines, "    ", "row * in_dist + source", "real", "imag")
+        _emit_tensor_real_load(lines, "    ", _tensor_real_input_index(spec, "source"), "real", "imag")
     elif partitions == 1:
         lines.extend(emit_complex_load(
             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
@@ -1734,7 +1741,8 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     ]
     offset = 0
     if partitions == 1 and spec.tensor_real_forward:
-        _emit_tensor_real_load(lines, "    ", f"row * in_dist + tl.arange(0, {n})", "real", "imag")
+        _emit_tensor_real_load(lines, "    ", _tensor_real_input_index(spec, f"tl.arange(0, {n})"),
+                               "real", "imag")
     elif partitions == 1:
         lines.extend([
             f"    raw = tl.load(in_ptr + row * in_dist * 2 + tl.arange(0, {2 * n}))",
@@ -2312,7 +2320,7 @@ def _emit_stockham_register_stages(
         if caps.warp_size > 32:
             # Wide single-row CTAs can change the lane bank at a shorter
             # radix without padding all earlier exchanges to the tail.
-            if n > MAX_POWER2_LEAF_LENGTH and not interleaved:
+            if (n > MAX_POWER2_LEAF_LENGTH and cfg.real_boundary == "none" and not interleaved):
                 return n // radix
             return max(n // min(factors), 2 * caps.warp_size // pack)
         return max(n // radix, caps.warp_size // pack)
@@ -3652,6 +3660,8 @@ def generate_kernel(
         kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg)
     elif spec.kind in PACKED_FOURSTEP_BOUNDARIES:
         kernel_name, body, params, radices = _emit_packed_fourstep_boundary(spec, cfg)
+    elif spec.kind == "prime_pair_unpack":
+        kernel_name, body, params, radices = emit_prime_pair_unpack(spec, cfg)
     elif spec.kind in ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand"):
         kernel_name, body, params, radices = _emit_real_boundary(spec, cfg)
     else:
@@ -3730,7 +3740,7 @@ def generate_kernel(
         )) else arg_signature(p, spec)
         for p in params
     )
-    if spec.kind in PRIME_KERNELS:
+    if spec.kind in PRIME_KERNELS or spec.kind == "prime_pair_unpack":
         signature = signature.replace(":16", "")
     requires_root_table = "roots_ptr" in params
     recurrence_stride = _fourstep_recurrence_stride(spec, cfg, radices)

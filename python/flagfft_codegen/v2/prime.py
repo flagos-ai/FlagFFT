@@ -68,10 +68,17 @@ def _axis_address(layout, index, distance):
 
 def _load_input(lines, spec, cfg, index, mask):
     if spec.prime_io == "real_forward":
-        lines.extend([
-            f"    real = tl.load(in_ptr + {_axis_address(spec.input_axis, index, 'in_dist')}, {mask}, other=0)",
-            f"    imag = tl.full(real.shape, 0, {spec.real_dtype_str})",
-        ])
+        if spec.prime_real_pair:
+            lines.extend([
+                f"    real = tl.load(in_ptr + 2 * batch * in_dist + {index}, {mask}, other=0)",
+                f"    imag = tl.load(in_ptr + (2 * batch + 1) * in_dist + {index}, "
+                f"({mask}) & (2 * batch + 1 < nbatch), other=0)",
+            ])
+        else:
+            lines.extend([
+                f"    real = tl.load(in_ptr + {_axis_address(spec.input_axis, index, 'in_dist')}, {mask}, other=0)",
+                f"    imag = tl.full(real.shape, 0, {spec.real_dtype_str})",
+            ])
     elif spec.prime_io == "real_inverse":
         n = spec.length
         lines.extend([
@@ -98,7 +105,9 @@ def _store_output(lines, spec, cfg, index, valid):
     extent = spec.length // 2 + 1 if spec.prime_io == "real_forward" else spec.length
     mask = f"({valid}) & ({index} < {extent})"
     dest = _axis_address(spec.output_axis, index, "out_dist")
-    if spec.prime_real_pair:
+    if spec.prime_real_pair and spec.prime_io == "real_forward":
+        _store(lines, spec, cfg, "out_ptr", dest, f"({valid}) & ({index} < {spec.length})", "real", "imag")
+    elif spec.prime_real_pair:
         lines.extend([
             f"    tl.store(out_ptr + 2 * batch * out_dist + {index}, real, {mask})",
             f"    tl.store(out_ptr + (2 * batch + 1) * out_dist + {index}, imag, ({mask}) & (2 * batch + 1 < nbatch))",
@@ -112,6 +121,33 @@ def _store_output(lines, spec, cfg, index, valid):
                 endpoints = f"({endpoints}) | ({index} == {spec.length // 2})"
             lines.append(f"    imag = tl.where({endpoints}, 0.0, imag)")
         _store(lines, spec, cfg, "out_ptr", dest, mask, "real", "imag")
+
+
+def emit_prime_pair_unpack(spec, cfg):
+    n = spec.length
+    block = cfg.block_size
+    name = f"v2_prime_pair_unpack_n{n}_b{block}_{spec.dtype_suffix}"
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    k = tl.program_id(0) * {block} + tl.arange(0, {block})",
+        f"    valid = k < {n // 2 + 1}",
+        "    src = batch * in_dist",
+    ]
+    _load(lines, spec, cfg, "in_ptr", "src + k", "valid", "r", "i")
+    _load(lines, spec, cfg, "in_ptr", f"src + tl.where(k == 0, 0, {n} - k)", "valid", "pr", "pi")
+    lines.extend([
+        "    first_r = 0.5 * (r + pr)",
+        "    first_i = 0.5 * (i - pi)",
+        "    second_r = 0.5 * (i + pi)",
+        "    second_i = 0.5 * (pr - r)",
+    ])
+    _store(lines, spec, cfg, "out_ptr", "2 * batch * out_dist + k", "valid", "first_r", "first_i")
+    _store(lines, spec, cfg, "out_ptr", "(2 * batch + 1) * out_dist + k",
+           "valid & (2 * batch + 1 < nbatch)", "second_r", "second_i")
+    return name, "\n".join(lines) + "\n", params, ()
 
 
 def _natural_register_order(lines, factors, axis):

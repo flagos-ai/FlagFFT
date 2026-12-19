@@ -2163,10 +2163,10 @@ class V2PrimeNode final : public CompiledRawNode {
   V2PrimeNode(int64_t n, int64_t m, int64_t n1, int64_t n2, int64_t batch,
               int64_t elem_bytes, int64_t chunk, FourStepIO io, bool rader,
               std::vector<V2CompiledKernel> stages, PrimeTables tables, bool external_scratch = false,
-              bool real_pair = false)
+              bool real_pair = false, std::optional<V2CompiledKernel> unpack = std::nullopt)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         chunk_(chunk), io_(io), rader_(rader), real_pair_(real_pair), stages_(std::move(stages)), tables_(std::move(tables)),
-        owns_uncached_buffers_(tables_.owns_uncached_buffers()),
+        unpack_(std::move(unpack)), owns_uncached_buffers_(tables_.owns_uncached_buffers()),
         workspace_(!external_scratch && (stages_.size() > 1 || owns_uncached_buffers_),
                    !external_scratch && !owns_uncached_buffers_) {}
 
@@ -2186,8 +2186,8 @@ class V2PrimeNode final : public CompiledRawNode {
         : std::min(kV2MaxGridYZ, max_grid_blocks() / std::max(n1_, n2_));
   }
 
-  int64_t scratch_per_line() const { return stages_.size() == 1 ? 0 : m_ * elem_bytes_; }
-  int64_t launches() const { return static_cast<int64_t>(stages_.size()); }
+  int64_t scratch_per_line() const { return stages_.size() == 1 ? 0 : (m_ + (unpack_ ? n_ : 0)) * elem_bytes_; }
+  int64_t launches() const { return static_cast<int64_t>(stages_.size()) + unpack_.has_value(); }
   std::string axis_source_digest() const {
     auto stages = json::array();
     for (const auto &stage : stages_) stages.push_back(stage.launch_fingerprint());
@@ -2204,7 +2204,14 @@ class V2PrimeNode final : public CompiledRawNode {
       const auto tiles = transform_count(lines);
       launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), tiles, lines, in_dist, out_dist);
       launch(1, stream, scratch, scratch, ceil_div(n1_, pack(1)), tiles, lines, in_dist, out_dist);
-      launch(2, stream, scratch, dst, ceil_div(n2_, pack(2)), tiles, lines, in_dist, out_dist);
+      const auto packed = unpack_ ? scratch + tiles * m_ * elem_bytes_ : dst;
+      launch(2, stream, scratch, packed, ceil_div(n2_, pack(2)), tiles, lines, in_dist,
+             unpack_ ? n_ : out_dist);
+      if (unpack_) {
+        unpack_->kernel->launch(stream, {JitKernelArg::device(packed), JitKernelArg::device(dst),
+            JitKernelArg::i32(static_cast<int32_t>(lines)), JitKernelArg::i64(n_), JitKernelArg::i64(out_dist)},
+            ceil_div(n_ / 2 + 1, unpack_->block_size), tiles, 1);
+      }
     }
   }
 
@@ -2265,7 +2272,7 @@ class V2PrimeNode final : public CompiledRawNode {
       };
       const bool fused = stages_.size() == 1;
       if (fused && !owns_uncached_buffers_) return submit(0);
-      const auto bytes = static_cast<std::size_t>(fused ? 0 : transform_count(chunk_) * m_ * elem_bytes_);
+      const auto bytes = static_cast<std::size_t>(transform_count(chunk_) * scratch_per_line());
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
         result = submit(buffers[0]);
@@ -2284,11 +2291,12 @@ class V2PrimeNode final : public CompiledRawNode {
     out << kind << "(n=" << n_ << ", m=" << m_ << ", factors=" << n1_ << "x" << n2_
         << ", persistent_bytes=" << tables_.bytes()
         << ", batch_chunk=" << chunk_
-        << ", workspace_bytes=" << (stages_.size() > 1 ? transform_count(chunk_) * m_ * elem_bytes_ : 0)
-        << ", launches_per_chunk=" << stages_.size()
-        << ", launches=" << stages_.size() * ceil_div(batch_, chunk_);
+        << ", workspace_bytes=" << transform_count(chunk_) * scratch_per_line()
+        << ", launches_per_chunk=" << launches()
+        << ", launches=" << launches() * ceil_div(batch_, chunk_);
     if (real_pair_) out << ", real_pair=2";
     for (const auto &stage : stages_) out << ", [" << stage.describe() << "]";
+    if (unpack_) out << ", [" << unpack_->describe() << "]";
     out << ")";
     return out.str();
   }
@@ -2310,6 +2318,7 @@ class V2PrimeNode final : public CompiledRawNode {
   bool rader_, real_pair_;
   std::vector<V2CompiledKernel> stages_;
   PrimeTables tables_;
+  std::optional<V2CompiledKernel> unpack_;
   bool owns_uncached_buffers_;
   NodeWorkspace<1> workspace_;
 };
@@ -2399,6 +2408,11 @@ std::shared_ptr<V2PrimeNode> compile_prime(
                          stream.get(), input, output, grid_x, axis ? tiles : 1, count,
                          in_dist, out_dist, true);
     };
+    // Paired forward stages use a full complex scratch output. The
+    // unpaired trial describes the public compact output instead.
+    if (stage.value("prime_real_pair", false) && io == FourStepIO::RealForward) {
+      return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3);
+    }
     return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3, trial);
   };
   std::vector<V2CompiledKernel> stages;
@@ -2436,7 +2450,8 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     }
   }
   bool real_pair = false;
-  if (stages.empty() && !endpoints && io == FourStepIO::RealInverse && dtype == "complex64") {
+  std::optional<V2CompiledKernel> unpack;
+  if (stages.empty() && !endpoints && io != FourStepIO::Complex && dtype == "complex64") {
     const auto caps = json::parse(adaptor::device_capabilities_json());
     const auto wave = caps.value("warp_size", int64_t{32});
     const auto cores = caps.value("multiprocessor_count", int64_t{64});
@@ -2446,6 +2461,16 @@ std::shared_ptr<V2PrimeNode> compile_prime(
         caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
         caps.value("supports_packed_u64_io", false) &&
         m * elem_bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && desc.batch >= 2 * cores;
+    if (io == FourStepIO::RealForward && real_pair) {
+      const auto pair_capacity = budget / ((m + n) * elem_bytes);
+      real_pair = pair_capacity > 0;
+      if (real_pair) {
+        if (pair_capacity < ceil_div(desc.batch, 2)) chunk = std::min(chunk, 2 * pair_capacity);
+        unpack = compile_v2_kernel({{"kind", "prime_pair_unpack"}, {"length", n},
+            {"dtype", dtype}, {"direction", direction}, {"batch_hint", desc.batch}},
+            desc.device_arch, V2Mode::Slice3);
+      }
+    }
     if (real_pair) spec["prime_real_pair"] = true;
   }
   if (stages.empty()) {
@@ -2455,7 +2480,8 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       throw std::invalid_argument("prime convolution exceeds FourStep axis bounds");
     }
     chunk = std::min({chunk, kV2MaxGridYZ, max_grid_blocks() / std::max(n1, n2),
-                      endpoints ? desc.batch : budget / (m * elem_bytes)});
+                      endpoints || unpack ? desc.batch : budget / (m * elem_bytes)});
+    if (unpack && chunk < desc.batch) chunk -= chunk % 2;
     if (chunk < 1) throw std::invalid_argument("prime convolution exceeds workspace or grid budget");
     spec["n1"] = n1;
     spec["n2"] = n2;
@@ -2470,7 +2496,8 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     direct_coefficients(coeffs, init ? &*init : nullptr);
   }
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
-                                      io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr, real_pair);
+                                      io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr,
+                                      real_pair, std::move(unpack));
 }
 
 class V2FusedFourStepNode final : public CompiledRawNode {
@@ -6652,6 +6679,70 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
   return result;
 }
 
+std::optional<V2CompiledPlan> compile_fused_real_planes(const FlagFFTPlanDesc &desc,
+    const std::string &dtype, const json &caps) {
+  const auto [n0, n1, n2] = std::array{desc.n[0], desc.n[1], desc.n[2]};
+  const auto wave = caps.value("warp_size", int64_t{1});
+  const auto cores = caps.value("multiprocessor_count", int64_t{1});
+  const auto reg = caps.value("register_file_bytes_per_thread", int64_t{0});
+  const auto bytes = complex_bytes_for(dtype);
+  if (wave <= 32 || !caps.value("supports_wave_gather", false) ||
+      !caps.value("supports_fast_trig", false) || !caps.value("supports_tle_smem", false) ||
+      n1 > wave || n2 > wave || n1 < wave / 4 || n2 < wave / 4 ||
+      n0 < ceil_div(cores, desc.batch) || n0 > wave || 3 * n1 * n2 * bytes > 4 * wave * reg ||
+      !adaptor::supports_ordered_memory()) return std::nullopt;
+  const auto plane = n1 * n2;
+  const auto w2 = n2 / 2 + 1;
+  const auto spectrum = n1 * w2;
+  const auto input_extent = PlaneSide::checked_product(n0, plane);
+  const auto output_extent = PlaneSide::checked_product(n0, spectrum);
+  const auto padded_extent = PlaneSide::checked_product(2, output_extent);
+  if (desc.idist != input_extent || desc.odist != output_extent) return std::nullopt;
+  const auto workspace = PlaneSide::checked_product(output_extent, bytes);
+  const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes) / Slice4Storage::kSlots;
+  if (workspace > budget) return std::nullopt;
+
+  auto storage = std::make_shared<Slice4Storage>();
+  adaptor::Stream init;
+  const AxisPitch columns{spectrum, spectrum, output_extent, true};
+  auto outer = compile_slice4_axis(n0, {columns, columns}, FourStepIO::Complex,
+                                  "forward", dtype, desc, *storage, init, false);
+  const auto build = [&](bool padded) {
+    auto kernel = compile_v2_kernel(
+        {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", "forward"},
+         {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)},
+         {"tensor_real_forward", true}, {"tensor_padded_real", padded}, {"preflight_launch", true}},
+        desc.device_arch, V2Mode::Slice4);
+    auto roots = std::make_shared<ConstantTable>(build_leaf_roots(kernel, plane, "forward", dtype, &init));
+    if (roots->owns_uncached_buffer()) {
+      storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+    }
+    const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(), max_grid_blocks());
+    if (kernel.blocks_per_transform != 1) {
+      throw std::runtime_error("real-plane fusion requires one CTA per plane");
+    }
+    const auto name = "FusedRealPlane(" + kernel.describe() + ")";
+    const auto digest = kernel.launch_fingerprint().dump();
+    const auto distance = padded ? 2 * spectrum : plane;
+    const auto batch_pitch = padded ? padded_extent : desc.idist;
+    const PlaneLayout layout{
+        {padded ? 2 * w2 : n2, n0 * distance, batch_pitch, bytes / 2},
+        {w2, output_extent, desc.odist, bytes}};
+    Slice4Axis inner{
+        [kernel = std::move(kernel), roots, distance, spectrum](
+            auto stream, auto input, auto, auto output, auto count, auto) {
+          launch_leaf(kernel, *roots, stream, input, output, count, distance, spectrum);
+        }, limit, 0, 1, name, 0, digest};
+    return Slice4Passes(layout, {n0, std::move(inner)}, {spectrum, outer},
+                        workspace, desc.batch, budget);
+  };
+  auto forward = build(false);
+  auto inplace = build(true);
+  init.sync();
+  return V2CompiledPlan{std::make_shared<Slice4TwoDimNode>(
+      std::move(forward), std::move(inplace), desc.batch, storage, true), nullptr, "V2Router(mode=slice4)"};
+}
+
 std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                                   bool planes_only, bool forced) {
   auto output_embed = desc.n;
@@ -6707,6 +6798,9 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     if (desc.batch > max_grid_blocks() / partitions ||
         length > (budget / 2) / (leading / partitions)) return std::nullopt;
     length = PlaneSide::checked_product(length, leading);
+  }
+  if (desc.real_input && dtype == "complex64" && length > budget) {
+    if (auto planes = compile_fused_real_planes(desc, dtype, caps)) return planes;
   }
   if (desc.real_input && length > budget) return std::nullopt;
   const auto out_length = length / desc.n.back() * output_embed.back();
