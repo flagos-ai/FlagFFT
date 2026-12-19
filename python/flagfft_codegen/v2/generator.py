@@ -605,8 +605,7 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c":
             assert peer is not None
             pr, pi = peer
-            if not phase_prepared:
-                self._real_phase(index)
+            self._real_phase(index)
             lines.extend([
                 f"    _dr = {r} - {pr}",
                 f"    _di = {i} + {pi}",
@@ -2653,14 +2652,6 @@ def _emit_coop_smem_leaf(
     )
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
-    fused_real_tail = (
-        cfg.real_boundary == "packed_r2c" and cfg.io_layout == "contiguous"
-        and not (spec.input_axis or spec.output_axis) and caps.warp_size > 32
-        and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "fast_trig"
-        and factors[-1] == 2 and pack == 1 and spec.batch_hint >= caps.multiprocessor_count
-    )
-    if fused_real_tail:
-        layout += "_real_tail_paired"
     if fold_banks:
         layout += "_fold_banks_rolling"
     if phase_ladder:
@@ -2743,8 +2734,6 @@ def _emit_coop_smem_leaf(
         stride_b = a * pow(a, -1, b)
     for stage, radix in enumerate(factors):
         first, last = stage == 0, stage == len(factors) - 1
-        if last and fused_real_tail:
-            break
         m = n // radix
         # Hold the same lane count across a short initial or terminal
         # codelet. The stripes only read or only write the shared tile.
@@ -2907,45 +2896,7 @@ def _emit_coop_smem_leaf(
         if not last or unpack:
             lines.append(emit_smem_barrier())
         span *= radix
-    if fused_real_tail:
-        # Only the nonnegative bins need the terminal butterfly. Compute the
-        # reflected partner from the previous tile without another CTA exchange.
-        lines.extend([
-            f"    idx = tl.arange(0, {span})",
-            "    slot = 0",
-            "    batch = tl.program_id(0).to(tl.int64)",
-            "    mask = batch < nbatch",
-        ])
-        lines.extend(io.bases("batch"))
-        for tag, index in (("z", "idx"), ("p", f"({n} - idx) % {n}")):
-            lines.append(f"    _k = {index}")
-            lines.append(f"    j = _k % {span}")
-            for d in range(2):
-                src = shared_index(f"j + {d * span}", span // factors[-2], factors[-2])
-                for component in "ri":
-                    ptr = smem_ptr(f"smem_{(len(factors) - 2) % buffer_count}_{component}", src)
-                    lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
-            if tag == "z":
-                _emit_stockham_twiddle(lines, spec, cfg, 2, span, 1)
-            else:
-                # W**(span-j) = -conj(W**j) for a nonzero tail coordinate.
-                lines.append("    r1, i1 = _cmul(r1, i1, tl.where(idx == 0, 1.0, -_w1r), _w1i)")
-            for c in "ri":
-                lines.append(f"    {tag}{c} = {c}0 + tl.where(_k < {span}, {c}1, -{c}1)")
-        io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"))
-        lines.append("    _wr = -_wr")
-        io.store(f"{n} - idx", "mask & (idx != 0)", "pr", "pi", "_reflected",
-                 row="batch", peer=("zr", "zi"), may_store_dc=False, phase_prepared=True)
-        # The middle packed bin has itself as the reflected partner.
-        lines.append("    j = tl.full((), 0, tl.int32)")
-        for d in range(2):
-            src = shared_index(f"j + {d * span}", span // factors[-2], factors[-2])
-            for component in "ri":
-                ptr = smem_ptr(f"smem_{(len(factors) - 2) % buffer_count}_{component}", src)
-                lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
-        lines.append("    zr, zi = r0 - r1, i0 - i1")
-        io.store(str(span), "mask", "zr", "zi", "_mid", row="batch", peer=("zr", "zi"), may_store_dc=False)
-    elif unpack:
+    if unpack:
         strided_output = spec.output_axis and spec.output_axis.transposed
         slot = f"lane % {pack}" if strided_output else f"lane // {pitch}"
         idx = f"lane // {pack}" if strided_output else f"lane % {pitch}"
