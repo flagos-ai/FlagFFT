@@ -2183,7 +2183,15 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
         mixed = not is_power_of_two(spec.length)
         tile_bytes = spec.length * spec.complex_bytes
-        if (standalone and spec.real_boundary == "none" and not mixed
+        dense_plane_rows = (
+            spec.input_axis and spec.output_axis and spec.io_layout == "contiguous"
+            and not spec.completion_signal and not spec.input_axis.transposed
+            and not spec.output_axis.transposed and not spec.input_axis.inner_lines
+            and not spec.output_axis.inner_lines
+            and spec.input_axis.row_pitch == spec.output_axis.row_pitch == spec.length
+            and spec.batch_hint >= 8 * caps.multiprocessor_count
+        )
+        if ((standalone or dense_plane_rows) and spec.real_boundary == "none" and not mixed
                 and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
                 and io_mode == "packed_u64" and spec.length >= 8 * caps.warp_size
                 and 2 * tile_bytes <= caps.max_shared_memory_bytes
