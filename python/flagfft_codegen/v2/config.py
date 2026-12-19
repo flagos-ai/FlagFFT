@@ -477,6 +477,7 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
+    vector_dif_layout: Literal["", "sample", "prefix", "transpose"] = ""
     n0: int = 0
     n1: int = 0
     n2: int = 0
@@ -500,6 +501,12 @@ class TransformSpec:
     tensor_real_forward: bool = False
 
     def __post_init__(self) -> None:
+        if self.vector_dif_layout and (
+            self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose")
+            or any(axis and axis.transposed for axis in (self.input_axis, self.output_axis))
+            or (self.stockham_real and self.direction != "forward")
+        ):
+            raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
         if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
@@ -987,6 +994,10 @@ def validate_config(
     elif spec.kind in PRIME_KERNELS:
         _validate_prime_config(caps, spec, cfg)
     elif spec.kind == "stockham_stage":
+        if spec.vector_dif_layout == "transpose":
+            if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
+                raise ValueError("invalid vector DIF transpose extent")
+            return
         if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
         if spec.length % spec.stage_radix != 0:
@@ -2098,6 +2109,21 @@ def select_config(
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
                       else "interleaved_pair" if spec.dtype == "complex128" and spec.perm == "210"
                       else "scalar", num_warps=_clamp_warps(caps, 4))
+    elif spec.vector_dif_layout:
+        if not vector_io_supported(caps, spec):
+            raise ValueError("vector DIF requires vector FP32 IO")
+        cfg = fallback_config(caps, spec)
+        if spec.vector_dif_layout == "transpose":
+            tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
+            cfg = replace(cfg, tile_size=tile, block_size=tile)
+        else:
+            radix, prefix = spec.stage_radix, spec.stage_span
+            remaining = spec.length // (radix * prefix)
+            contiguous = remaining if spec.vector_dif_layout == "sample" else prefix
+            local = caps.max_shared_memory_bytes // (8 * radix * spec.complex_bytes)
+            elements = max(1, min(next_power_of_two(contiguous), local))
+            cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
+                          twiddle_mode="table" if remaining > 1 else "compute")
     elif spec.kind == "stockham_stage" and mode != "fallback":
         radix = spec.stage_radix
         cfg = fallback_config(caps, spec)

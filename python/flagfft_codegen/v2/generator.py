@@ -2648,6 +2648,113 @@ def _emit_coop_smem_leaf(
     return name, "\n".join(lines) + "\n", params, factors
 
 
+def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
+    """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
+    n, prefix = spec.length, spec.stage_span
+    layout = spec.vector_dif_layout
+    if layout == "transpose":
+        tile, remaining = cfg.tile_size, n // prefix
+        name = f"v2_vector_dif_transpose_n{n}_p{prefix}_t{tile}"
+        params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+        lines = [
+            "@triton.jit", f"def {name}({', '.join(params)}):",
+            "    batch = tl.program_id(2).to(tl.int64)",
+            f"    p = tl.program_id(0) * {tile} + tl.arange(0, {tile})",
+            f"    j = tl.program_id(1) * {tile} + tl.arange(0, {tile})",
+            f"    src = p[:, None] * {remaining} + j[None, :]",
+            f"    dst = j[:, None] * {prefix} + p[None, :]",
+            f"    valid = (p[:, None] < {prefix}) & (j[None, :] < {remaining})",
+        ]
+        for offset in (0, n):
+            lines += [
+                f"    part = tl.load(in_ptr + 2 * batch * in_dist + {offset} + src, valid, 0.0)",
+                f"    tl.store(out_ptr + 2 * batch * out_dist + {offset} + dst, tl.trans(part), tl.trans(valid))",
+            ]
+        return name, "\n".join(lines) + "\n", params, ()
+
+    radix, block = spec.stage_radix, cfg.block_size
+    remaining = n // (prefix * radix)
+    early = layout == "sample"
+    first = prefix == 1
+    last = remaining == 1
+    width = remaining if early else prefix
+    tiles = (width + block - 1) // block
+    src_base = spec.input_axis.base("batch") if spec.input_axis else "batch * in_dist"
+    dst_base = spec.output_axis.base("batch") if spec.output_axis else "batch * out_dist"
+    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_{layout}"
+    params = ["in_ptr", "out_ptr"]
+    if remaining > 1:
+        params.append("roots_ptr")
+    params += ["nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        "    program = tl.program_id(0)",
+        f"    lane = program % {tiles} * {block} + tl.arange(0, {block})",
+        f"    group = program // {tiles}",
+        "    p, j = group, lane" if early else "    p, j = lane, group",
+        f"    valid = lane < {width}",
+        f"    src_base = ({src_base})" if first and spec.stockham_real else f"    src_base = 2 * ({src_base})",
+        f"    dst_base = 2 * ({dst_base})",
+    ]
+    for d in range(radix):
+        if first and spec.stockham_real:
+            lines += [
+                f"    r{d} = tl.load(in_ptr + src_base + {d * remaining} + j, valid, 0.0)",
+                f"    i{d} = tl.zeros(({block},), tl.float32)",
+            ]
+        elif first:
+            lines += [
+                f"    q = program % {tiles} * {2 * block} + tl.arange(0, {2 * block})",
+                f"    pair = tl.load(in_ptr + src_base + {2 * d * remaining} + q, q < {2 * remaining}, 0.0)",
+                f"    r{d}, i{d} = tl.split(tl.reshape(pair, ({block}, 2)))",
+            ]
+        else:
+            src = f"p * {radix * remaining} + {d * remaining} + j" if early else (
+                f"({d * remaining} + j) * {prefix} + p"
+            )
+            lines += [
+                f"    src = src_base + {src}",
+                f"    r{d} = tl.load(in_ptr + src, valid, 0.0)",
+                f"    i{d} = tl.load(in_ptr + src + {n}, valid, 0.0)",
+            ]
+    lines.extend(emit_codelet_call("    ", radix, spec.direction,
+                                  [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]))
+    for d in range(radix):
+        if d and remaining > 1:
+            base = 2 * (n - n // prefix + (d - 1) * remaining)
+            mask = ", valid, 0.0" if early else ""
+            lines += [
+                f"    wr = tl.load(roots_ptr + {base} + j{mask})",
+                f"    wi = tl.load(roots_ptr + {base + remaining} + j{mask})",
+                f"    r{d}, i{d} = _cmul(r{d}, i{d}, wr, wi)",
+            ]
+        if last:
+            count = min(prefix, n // 2 + 1 - d * prefix) if spec.stockham_real else prefix
+            if count <= 0:
+                break
+            if d == 0 and spec.stockham_real:
+                endpoints = f"(p == 0) | (p == {n // 2})" if n % 2 == 0 else "p == 0"
+                lines.append(f"    i0 = tl.where({endpoints}, 0.0, i0)")
+            elif spec.stockham_real and n % 2 == 0 and d * prefix <= n // 2 < (d + 1) * prefix:
+                lines.append(f"    i{d} = tl.where(p == {n // 2 - d * prefix}, 0.0, i{d})")
+            lines += [
+                f"    q = program % {tiles} * {2 * block} + tl.arange(0, {2 * block})",
+                f"    pair = tl.reshape(tl.join(r{d}, i{d}), ({2 * block},))",
+                f"    tl.store(out_ptr + dst_base + {2 * d * prefix} + q, pair, q < {2 * count})",
+            ]
+        else:
+            dst = f"({d * prefix} + p) * {remaining} + j" if early else (
+                f"j * {radix * prefix} + {d * prefix} + p"
+            )
+            lines += [
+                f"    dst = dst_base + {dst}",
+                f"    tl.store(out_ptr + dst, r{d}, valid)",
+                f"    tl.store(out_ptr + dst + {n}, i{d}, valid)",
+            ]
+    return name, "\n".join(lines) + "\n", params, (radix,)
+
+
 def _emit_stockham_stage(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -3583,6 +3690,8 @@ def generate_kernel(
             spec, cfg, caps, _emit_dif_register_stages, _power2_radix4_factors,
             _radix_split_lines, _radix_join_expr, _emit_stockham_register_stages,
         )
+    elif spec.vector_dif_layout:
+        kernel_name, body, params, radices = _emit_vector_dif_stage(spec, cfg)
     elif spec.kind == "stockham_stage":
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
     elif spec.kind == "direct_dft":
