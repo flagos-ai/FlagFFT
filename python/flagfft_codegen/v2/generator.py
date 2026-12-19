@@ -2529,6 +2529,13 @@ def _emit_coop_smem_leaf(
     unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
     transpose_row = cfg.swizzle_smem and not is_power_of_two(n)
+    skew_columns = (
+        cfg.io_layout == "fourstep_col" and cfg.swizzle_smem and is_power_of_two(n)
+        and caps.warp_size > 32 and caps.supports_fast_trig and cfg.io_mode == "packed_u64"
+        and n >= 8 * caps.warp_size and pack * spec.complex_bytes >= 64
+    )
+    if skew_columns:
+        name += "_skew_slots"
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     io = _LeafIO(spec, cfg, lines)
     for buf in range(buffer_count):
@@ -2546,9 +2553,9 @@ def _emit_coop_smem_leaf(
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             return f"({index}) * {pack} + slot"
-        if strided_plane and pack > 1 and is_power_of_two(n):
-            # Neighboring rows cross different shared-memory banks when the
-            # final butterfly exchanges the contiguous axis with the line axis.
+        if skew_columns or (strided_plane and pack > 1 and is_power_of_two(n)):
+            # Neighboring FFTs occupy different banks when the output
+            # interleaves their lanes after reading a slot-major tile.
             bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))
             index = f"(({index}) ^ (slot * {bank_skew}))"
         return f"slot * {pitch} + {index}"
