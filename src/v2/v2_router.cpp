@@ -615,16 +615,21 @@ void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta) {
   if (trace) plan_event("preflight.end kernel=%s", compiled.kernel->kernel_name.c_str());
 }
 
-void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const std::string &command) {
+void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const std::string &command,
+                          const json *prepared = nullptr) {
   if (config.at("io_mode") != "interleaved_pair") return;
   // The vector ABI uses sixteen-byte alignment. User pointers and real
   // batch offsets may only be eight-byte aligned. Keep the same launch
   // geometry and tables when substituting the scalar IO variant.
-  auto scalar = config;
-  scalar["io_mode"] = "scalar";
-  const auto meta = json::parse(run_capture_stdout(command + " --overrides-json " + shell_quote(scalar.dump())));
-  auto fallback = load_v2_kernel(meta);
-  warmup_v2_kernel(fallback, meta);
+  json generated;
+  if (!prepared) {
+    auto scalar = config;
+    scalar["io_mode"] = "scalar";
+    generated = json::parse(run_capture_stdout(command + " --overrides-json " + shell_quote(scalar.dump())));
+    prepared = &generated;
+  }
+  auto fallback = load_v2_kernel(*prepared);
+  warmup_v2_kernel(fallback, *prepared);
   compiled.unaligned_kernel = std::move(fallback.kernel);
 }
 
@@ -723,7 +728,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   if (trace) plan_event("codegen.begin id=%s", lock_id.c_str());
   const auto started = TuneClock::now();
   const auto meta = json::parse(run_capture_stdout(
-      autotune == "online" && !probe_fourstep_smem ? command + " --prepare-autotune" : command));
+      autotune == "online" && !probe_fourstep_smem ? command + " --prepare-autotune"
+                                                   : command + " --emit-unaligned"));
   if (trace) plan_event("codegen.end id=%s search=%d hit=%d", lock_id.c_str(),
                         int(meta.contains("autotune_search")), int(meta.value("autotune_cache_hit", false)));
   if (meta.contains("autotune_search")) {
@@ -743,7 +749,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
 #else
   auto result = load_v2_kernel(meta);
 #endif
-  prepare_unaligned_io(result, meta.at("config"), command);
+  prepare_unaligned_io(result, meta.at("config"), command,
+                       meta.contains("unaligned") ? &meta.at("unaligned") : nullptr);
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
     warmup_v2_kernel(result, meta);
   }
