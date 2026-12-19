@@ -3894,7 +3894,11 @@ bool supports_small_packed_real(int64_t length, const std::string &dtype) {
   // A packed radix-4 stage can load one quarter of the half-length tile.
   if (length / 8 * complex_bytes_for(dtype) >= vector_block_bytes) return true;
   const auto caps = json::parse(adaptor::device_capabilities_json());
-  return caps.value("warp_size", int64_t{32}) > 1;
+  if (caps.value("warp_size", int64_t{32}) > 1) return true;
+  // The vector leaf loads a complete paired row, including short transforms
+  // whose individual radix wings would be smaller than a transfer sector.
+  return dtype == "complex64" && !caps.value("supports_packed_u64_io", true) &&
+         is_pow2(length) && length / 2 * complex_bytes_for(dtype) >= vector_block_bytes;
 }
 
 bool use_full_real_forward(int64_t length, const std::string &dtype, bool contiguous = false) {
