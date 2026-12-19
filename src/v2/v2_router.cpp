@@ -3945,6 +3945,17 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     }
   };
   const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
+  if (!inverse && is_pow2(n) && desc.batch == 1 && elem_bytes == sizeof(uint64_t) &&
+      device.value("warp_size", int64_t{1}) > 32 && device.value("supports_tle_smem", false) &&
+      device.value("supports_fast_trig", false) && device.value("supports_wave_gather", false)) {
+    const auto row = int64_t{1} << ((std::bit_width(static_cast<uint64_t>(n)) - 1) / 2);
+    const auto col = n / row;
+    const auto wave = device.value("warp_size", int64_t{1});
+    // Small wave-local axes can fuse the full real boundary into the two passes.
+    if (row >= wave && col <= 2 * wave) {
+      if (auto node = compile({row, col, 0, 0})) return node;
+    }
+  }
   if (launch_bound) {
     if (auto node = compile(split)) return node;
   }
@@ -6028,6 +6039,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         std::fprintf(stderr, "[flagfft-v2] compact vector volume axis unavailable: %s\n", e.what());
       }
     }
+    const bool short_terminal_real = desc.real_input && !reverse && !plane_local &&
+        io == FourStepIO::Complex && compact && is_pow2(length) && length <= wave / 4 &&
+        strided.row_pitch == strided.lines && !strided.inner_lines &&
+        !has_single_cta_leaf(n1) && caps.value("supports_wave_gather", false) &&
+        caps.value("supports_tle_smem", false) && caps.value("supports_fast_trig", false);
+    if (mode == "off" && short_terminal_real) return compile_fused();
+
     if (!compact || wave < 16 || smem < 2 * 16 * 16 * elem_bytes ||
         !strided.transposed || (!plane_local && strided.row_pitch < (64 * 1024) / elem_bytes) ||
         !has_single_cta_leaf(axis_length) || (io != FourStepIO::Complex && length % 2 != 0)) {

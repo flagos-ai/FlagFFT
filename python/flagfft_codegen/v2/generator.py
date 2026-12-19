@@ -38,6 +38,7 @@ from typing import Any
 
 from .capabilities import HardwareCapabilities
 from .config import (
+    MAX_POWER2_LEAF_LENGTH,
     FOURSTEP_COL_LAYOUTS,
     FOURSTEP_ROW_LAYOUTS,
     FOURSTEP_TWIDDLE_GROUP_SIZE,
@@ -2309,6 +2310,10 @@ def _emit_stockham_register_stages(
 
     def lane_block(radix):
         if caps.warp_size > 32:
+            # Wide single-row CTAs can change the lane bank at a shorter
+            # radix without padding all earlier exchanges to the tail.
+            if n > MAX_POWER2_LEAF_LENGTH and not interleaved:
+                return n // radix
             return max(n // min(factors), 2 * caps.warp_size // pack)
         return max(n // radix, caps.warp_size // pack)
 

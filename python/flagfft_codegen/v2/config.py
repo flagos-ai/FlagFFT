@@ -334,6 +334,13 @@ def stockham_factor_orders(caps: HardwareCapabilities, spec: TransformSpec) -> t
     budget = cooperative_register_budget(caps, spec)
     radix_limit = min(16, budget // spec.complex_bytes)
     orders = []
+    # Fill early codelets before paying for another full-tile exchange.
+    # A factorization with a smaller tail can reuse the same lane bank.
+    if length > MAX_POWER2_LEAF_LENGTH and radix_limit >= 4:
+        bits, radix_bits = length.bit_length() - 1, radix_limit.bit_length() - 1
+        bulk, tail = divmod(bits, radix_bits)
+        packed = (1 << radix_bits,) * bulk + ((1 << tail,) if tail else ())
+        orders.append(packed)
     for limit in (radix_limit, min(8, radix_limit), min(4, radix_limit)):
         if limit < 2:
             continue
@@ -1167,7 +1174,8 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             and spec.batch_hint >= 2 * caps.multiprocessor_count):
         radix = spec.prime_axis // caps.warp_size
         for pack in reversed(caps.legal_num_warps()):
-            if (spec.n1 % pack == 0 and spec.n1 * spec.batch_hint >= 8 * pack * caps.multiprocessor_count
+            if (pack * caps.warp_size <= min(256, caps.max_threads_per_block)
+                    and spec.n1 % pack == 0 and spec.n1 * spec.batch_hint >= 8 * pack * caps.multiprocessor_count
                     and 3 * radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
                 return OptimizationConfig(
                     algorithm="wave_dif", exchange="wave_gather", io_mode="packed_u64",
@@ -1542,7 +1550,8 @@ def _select_fourstep_config(
             lanes = next_power_of_two(spec.length // min(factors))
             warps = math.ceil(lanes * pack / caps.warp_size)
             smem = cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers)
-            live = spec.length * pack * spec.complex_bytes * 2
+            # Only one live codelet bank crosses the explicitly shared exchange.
+            live = spec.length * pack * spec.complex_bytes
             if (other >= pack and smem <= caps.max_shared_memory_bytes
                     and warps <= caps.max_warps_per_block
                     and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread):
@@ -1797,6 +1806,17 @@ def _select_packed_real_config(
                     caps.warp_size >= 64 and spec.dtype == "complex128"
                     and spec.batch_hint < 2 * caps.multiprocessor_count
                 )
+                if (direct_layout and spec.real_boundary == "packed_c2r" and caps.warp_size > 32
+                        and caps.supports_wave_gather and caps.supports_fast_trig
+                        and cfg.io_mode == "packed_u64" and spec.batch_hint >= caps.multiprocessor_count):
+                    cta_threads = caps.warp_size * max(caps.legal_num_warps())
+                    pack = min(cta_threads // tile, spec.batch_hint // 4)
+                    if pack >= 2:
+                        pack = 1 << (pack.bit_length() - 1)
+                        return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
+                                       twiddle_mode="table", block_size=tile, batch_pack=pack,
+                                       num_warps=_clamp_warps(caps, math.ceil(pack * tile / caps.warp_size)),
+                                       smem_buffers=1, swizzle_smem=False)
                 return replace(
                     cfg, algorithm="ct2d_register", exchange="register_permute",
                     twiddle_mode="table", block_size=tile,
@@ -1977,6 +1997,33 @@ def _select_plane_axis_config(
                        num_warps=1, wave_radix=0, reorder_output_in_wave=False)
     if cfg.algorithm == "wave_dif" and cfg.twiddle_mode == "compute":
         cfg = replace(cfg, twiddle_mode="table")
+    if (src and dst and not src.inner_lines and not dst.inner_lines
+            and spec.dtype == "complex64" and cfg.io_mode == "packed_u64"
+            and caps.warp_size > 32 and caps.supports_wave_gather and caps.supports_fast_trig
+            and not spec.completion_signal and is_power_of_two(spec.length)
+            and caps.warp_size // 2 <= spec.length <= 2 * caps.warp_size
+            and spec.batch_hint <= 4 * caps.multiprocessor_count):
+        wave = caps.warp_size
+        tile_bytes = spec.length * spec.complex_bytes
+        if spec.real_boundary in ("none", "packed_r2c_direct") and spec.length >= wave:
+            # Keep independent rows in different waves even when a compact
+            # spectrum has a tail. Each row needs at most two values per lane.
+            wanted = min(8, max(4, spec.batch_hint // max(1, caps.multiprocessor_count // 4)))
+            pack = _clamp_warps(caps, wanted)
+            if 2 * tile_bytes <= wave * caps.register_file_bytes_per_thread:
+                return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
+                               twiddle_mode="table", batch_pack=pack, num_warps=pack,
+                               block_size=wave * pack, wave_radix=spec.length // wave,
+                               reorder_output_in_wave=True, swizzle_smem=False)
+        if spec.real_boundary == "packed_r2c":
+            split = choose_ct2d_split(spec.length)
+            if split:
+                lanes = max(map(next_power_of_two, split))
+                pack = min(16, max(4, next_power_of_two(spec.batch_hint) // 8))
+                return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
+                               twiddle_mode="table", batch_pack=pack, block_size=spec.length,
+                               num_warps=_clamp_warps(caps, math.ceil(pack * lanes / wave)),
+                               wave_radix=0, reorder_output_in_wave=False)
     if (src and dst and caps.supports_wave_gather and caps.warp_size > 32
             and spec.real_boundary == "packed_r2c"
             and not src.transposed and not dst.transposed and is_power_of_two(spec.length)
@@ -2304,7 +2351,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 return OptimizationConfig(
                     algorithm="stockham_reg", exchange="register_permute", io_mode=io_mode,
                     twiddle_mode="table_recurrence", num_warps=max(caps.legal_num_warps()),
-                    block_size=spec.length // min(order), stage_radices=order,
+                    block_size=spec.length // order[0], stage_radices=order,
                 )
         short_transform = caps.is_simt and spec.length <= 16 and spec.length < caps.warp_size
         # Scalar complex IO on a populated grid benefits from lanes coalescing
@@ -2317,6 +2364,18 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                  or (standalone and spec.batch_hint == 1 and caps.warp_size >= 64
                      and spec.dtype == "complex128"))
         )
+        if (short_transform and standalone and spec.real_boundary == "none"
+                and io_mode == "packed_u64" and caps.warp_size > 32
+                and caps.supports_wave_gather and caps.supports_fast_trig
+                and is_power_of_two(spec.length) and spec.batch_hint >= caps.multiprocessor_count):
+            # A full CTA operates on a bank of contiguous short transforms.
+            pack = _choose_batch_pack(caps, spec, max_elements_per_block=8 * caps.warp_size,
+                                      max_pack=2 * caps.warp_size // spec.length)
+            return OptimizationConfig(
+                algorithm="dit_register", exchange="register_permute", io_mode=io_mode,
+                twiddle_mode="table", batch_pack=pack, block_size=spec.length,
+                num_warps=_clamp_warps(caps, math.ceil(pack * spec.length / caps.warp_size)),
+            )
         if short_transform and (not parallel_scalar_io or spec.real_boundary != "none"):
             batch_pack = _choose_batch_pack(
                 caps, spec, max_elements_per_block=spec.length * caps.warp_size,
