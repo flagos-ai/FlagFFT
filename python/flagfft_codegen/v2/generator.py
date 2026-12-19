@@ -1241,8 +1241,8 @@ def _emit_dif_register_leaf(
             peer_index = " | ".join(terms)
         if pack == 1 and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem:
             lines.append(f"    _partner = tl.reshape({peer_index}, ({n},))")
-            for component, name in (("real", "_pr"), ("imag", "_pi")):
-                lines.append(f"    {name} = tl.reshape(tl.gather(tl.reshape({component}, ({n},)), "
+            for component, peer_name in (("real", "_pr"), ("imag", "_pi")):
+                lines.append(f"    {peer_name} = tl.reshape(tl.gather(tl.reshape({component}, ({n},)), "
                              f"_partner, axis=0), (1, {n}))")
             peer = "_pr", "_pi"
         else:
