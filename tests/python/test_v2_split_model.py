@@ -89,6 +89,8 @@ int main() {
   assert(probe.row > 0 && probe.row * probe.col == 331500);
   assert(probe_fourstep_split(16384, 16, 1, {128, 128, 0, 0}, caps).row == 0);
   assert(probe_fourstep_split(16384, 16, 64, {128, 128, 0, 0}, caps).row > 0);
+  assert(probe_fourstep_split(524288, 8, 64, {512, 1024, 0, 0}, caps).row > 0);
+  assert(probe_fourstep_split(524288, 16, 64, {512, 1024, 0, 0}, caps).row == 0);
   const auto odd = probe_fourstep_split(46189, 16, 64, {}, caps);
   assert(odd.row * odd.col == 46189);
 

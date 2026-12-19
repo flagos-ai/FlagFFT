@@ -3702,8 +3702,12 @@ FourStepSplit probe_fourstep_split(int64_t n, int64_t bytes, int64_t batch,
     const auto axis = cooperative_axis_cost(length, length, limit);
     constexpr int64_t max_probe_stages = 3;
     const auto threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-    // Permit one bounded, short cooperative codelet sequence per axis.
-    return axis.stages >= 2 && axis.stages <= max_probe_stages &&
+    // Large binary butterflies keep all radix values live through the
+    // exchange. Keep the register path when even one axis would use a
+    // heavy codelet per lane. Mixed axes can still benefit by removing
+    // the global stages or the real-spectrum expansion.
+    const bool binary_register_fit = !is_pow2(n) || axis.largest_radix * bytes <= 2 * registers;
+    return binary_register_fit && axis.stages >= 2 && axis.stages <= max_probe_stages &&
            ceil_power_of_two(length) * bytes <= caps.at("max_dynamic_shared_memory").get<int64_t>() &&
            3 * axis.peak_stage_elements * bytes <= threads * registers;
   };
