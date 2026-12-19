@@ -2820,6 +2820,31 @@ def _emit_four_step_twiddle_transpose(
         f"    mask = (batch < nbatch) & (r < {n1}) & (c < {n2})",
         f"    src_idx = batch * in_dist + r * {n2} + c",
     ]
+    if io_mode == "vector_interleaved":
+        lines.extend([
+            f"    lanes = tl.arange(0, {2 * tile})[None, :]",
+            f"    col_lane = tl.program_id(1) * {2 * tile} + lanes",
+            f"    src = 2 * (batch * in_dist + r * {n2}) + col_lane",
+            f"    src_mask = (batch < nbatch) & (r < {n1}) & (col_lane < {2 * n2})",
+            "    raw = tl.load(in_ptr + src, mask=src_mask, other=0.0)",
+            f"    pairs = tl.reshape(raw, ({tile}, {tile}, 2))",
+        ])
+        if spec.apply_twiddle:
+            step = _fmt_float(sign * math.tau / n_total)
+            lines.append("    xr, xi = tl.split(pairs)")
+            lines.extend(emit_trig(
+                "    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                angle_expr=phase_angle("r * c", step, spec.dtype), cos_var="_wr", sin_var="_wi",
+            ))
+            lines.extend(["    xr, xi = _cmul(xr, xi, _wr, _wi)", "    pairs = tl.join(xr, xi)"])
+        lines.extend([
+            f"    row_lane = tl.program_id(0) * {2 * tile} + lanes",
+            f"    dst = 2 * (batch * out_dist + tl.trans(c) * {n1}) + row_lane",
+            f"    dst_mask = (batch < nbatch) & (tl.trans(c) < {n2}) & (row_lane < {2 * n1})",
+            f"    exchanged = tl.reshape(tl.permute(pairs, (1, 0, 2)), ({tile}, {2 * tile}))",
+            "    tl.store(out_ptr + dst, exchanged, mask=dst_mask)",
+        ])
+        return name, "\n".join(lines) + "\n", params, ()
     lines.extend(
         emit_complex_load(
             "    ",

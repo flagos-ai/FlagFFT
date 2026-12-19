@@ -785,7 +785,8 @@ def validate_config(
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
-            (spec.kind in (*VECTOR_CONVOLUTION_EDGES, "stockham_stage")
+            (spec.kind in (*VECTOR_CONVOLUTION_EDGES, "stockham_stage",
+                           "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
                 and spec.input_axis is None and spec.output_axis is None)
@@ -1762,6 +1763,14 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         and spec.prime_axis ** 2 <= vector_local_elements(caps, spec)
     ):
         return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table")
+    if (vector_io_supported(caps, spec)
+            and spec.kind in ("transpose2d", "four_step_twiddle_transpose")
+            and not spec.tiled_transpose and not (spec.input_axis or spec.output_axis)):
+        tile = cfg.tile_size
+        if (32 ** 2 <= vector_local_elements(caps, spec)
+                and spec.n1 >= 32 and spec.n2 >= 32):
+            tile = 32
+        return replace(cfg, io_mode="vector_interleaved", tile_size=tile, block_size=tile)
     if (vector_io_supported(caps, spec) and cfg.algorithm == "ct2d_register"
             and spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)):
         # Keep full complex pairs while filling each active vector core with
