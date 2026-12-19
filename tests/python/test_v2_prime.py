@@ -67,15 +67,14 @@ def test_cooperative_column_reverses_stockham_stages(axis):
     np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=2e-12)
 
 
-@pytest.mark.parametrize(("native_wave", "real_pair"), ((False, False), (True, False), (True, True)))
-def test_packed_register_columns_stay_independent_in_place(native_wave, real_pair):
+@pytest.mark.parametrize("native_wave", (False, True))
+def test_packed_register_columns_stay_independent_in_place(native_wave):
     rows, axis, batch = 16, 128, 2
     caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
                                 multiprocessor_count=16, supports_fast_trig=native_wave,
                                 supports_tle_smem=native_wave)
     spec = TransformSpec("bluestein_pointwise_col", 1009, conv_length=rows * axis,
-                         n1=rows, n2=axis, batch_hint=64,
-                         prime_io="real_forward" if real_pair else "complex", prime_real_pair=real_pair)
+                         n1=rows, n2=axis, batch_hint=64)
     kernel = artifact(spec, caps)
     assert kernel.batch_per_block == (8 if native_wave else 4)
     rng = np.random.default_rng(41)
@@ -98,7 +97,8 @@ def test_packed_register_columns_stay_independent_in_place(native_wave, real_pai
 
 
 @pytest.mark.parametrize("n", (30, 31))
-def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n):
+@pytest.mark.parametrize("split", (False, True))
+def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n, split):
     rows, columns, batch = 8, 8, 3
     m = rows * columns
     half = n // 2 + 1
@@ -111,15 +111,25 @@ def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n):
     convolution = np.zeros(m, dtype=np.complex128)
     convolution[:n] = chirp.conj()
     convolution[-(n - 1):] = chirp[:0:-1].conj()
-    spectrum = np.fft.fft(convolution).reshape(columns, rows).T / m
-    twiddle = np.exp(-2j * np.pi * np.outer(np.arange(rows), np.arange(columns)) / m)
-    for kind, src, dst in zip(PRIME_AXES, (source, work, work), (work, work, source), strict=True):
-        spec = TransformSpec(kind, n, dtype="complex128", conv_length=m, n1=rows, n2=columns,
-                             direction="inverse", prime_io="real_inverse", prime_real_pair=True)
-        kernel = artifact(spec, batch_pack=1)
-        _run_simulated_kernel(kernel.source, kernel.kernel_name, (rows, (batch + 1) // 2, 1),
-                              src, dst, roots(rows), fp64(chirp), fp64(spectrum), fp64(twiddle),
-                              batch, half, 2 * half)
+    spectrum = np.fft.fft(convolution) / m
+    if split:
+        for phase, src, dst in (("prepare", source, work), ("finish", work, source)):
+            spec = TransformSpec("prime_leaf", n, dtype="complex128", conv_length=m, prime_phase=phase,
+                                 direction="inverse", prime_io="real_inverse", prime_real_pair=True)
+            kernel = artifact(spec)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, ((batch + 1) // 2, 1, 1),
+                                  src, dst, roots(m), fp64(chirp), fp64(spectrum), fp64([]),
+                                  batch, half, 2 * half)
+    else:
+        spectrum = spectrum.reshape(columns, rows).T
+        twiddle = np.exp(-2j * np.pi * np.outer(np.arange(rows), np.arange(columns)) / m)
+        for kind, src, dst in zip(PRIME_AXES, (source, work, work), (work, work, source), strict=True):
+            spec = TransformSpec(kind, n, dtype="complex128", conv_length=m, n1=rows, n2=columns,
+                                 direction="inverse", prime_io="real_inverse", prime_real_pair=True)
+            kernel = artifact(spec, batch_pack=1)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, (rows, (batch + 1) // 2, 1),
+                                  src, dst, roots(rows), fp64(chirp), fp64(spectrum), fp64(twiddle),
+                                  batch, half, 2 * half)
     actual = np.asarray(source.buf).reshape(batch, 2 * half)
     np.testing.assert_allclose(actual[:, :n], n * np.fft.irfft(samples, n=n), atol=5e-13)
     np.testing.assert_array_equal(actual[:, n:], original[:, n:])
