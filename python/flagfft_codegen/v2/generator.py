@@ -2150,7 +2150,7 @@ def _emit_stockham_twiddle(
         lines.extend(
             emit_complex_load(
                 "    ",
-                io_mode=cfg.io_mode,
+                io_mode="interleaved_pair" if cfg.io_mode == "vector_interleaved" else cfg.io_mode,
                 dtype=spec.dtype,
                 ptr_expr="roots_ptr",
                 idx_expr=_root_index(spec, cfg, f"j * {d * stride}"),
@@ -2616,6 +2616,8 @@ def _emit_stockham_stage(
     block = cfg.block_size
     m = n // radix
     use_table = cfg.twiddle_mode == "table"
+    vector = cfg.io_mode == "vector_interleaved"
+    io_mode = "interleaved_pair" if vector else cfg.io_mode
 
     params = ["in_ptr", "out_ptr"]
     if use_table:
@@ -2633,7 +2635,7 @@ def _emit_stockham_stage(
         f"    index = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
         f"    mask = index < nbatch.to(tl.int64) * {m}",
         f"    batch = index // {m}",
-        f"    k = index % {m}",
+        f"    k = (index % {m}).to(tl.int32)" if vector else f"    k = index % {m}",
         f"    j = k % {span}",
         "    in_base = batch * in_dist",
         "    out_base = batch * out_dist",
@@ -2662,7 +2664,7 @@ def _emit_stockham_stage(
             lines.extend(
                 emit_complex_load(
                     "    ",
-                    io_mode=cfg.io_mode,
+                    io_mode=io_mode,
                     dtype=spec.dtype,
                     ptr_expr="in_ptr",
                     idx_expr=src,
@@ -2709,7 +2711,7 @@ def _emit_stockham_stage(
         lines.extend(
             emit_complex_store(
                 "    ",
-                io_mode=cfg.io_mode,
+                io_mode=io_mode,
                 dtype=spec.dtype,
                 ptr_expr="out_ptr",
                 idx_expr=dst,

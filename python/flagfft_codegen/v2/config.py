@@ -785,7 +785,8 @@ def validate_config(
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
-            (spec.kind in VECTOR_CONVOLUTION_EDGES and not (spec.input_axis or spec.output_axis))
+            (spec.kind in (*VECTOR_CONVOLUTION_EDGES, "stockham_stage")
+             and not (spec.input_axis or spec.output_axis))
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
                 and spec.input_axis is None and spec.output_axis is None)
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
@@ -1761,6 +1762,15 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         and spec.prime_axis ** 2 <= vector_local_elements(caps, spec)
     ):
         return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table")
+    if (vector_io_supported(caps, spec) and cfg.algorithm == "ct2d_register"
+            and spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)):
+        # Keep full complex pairs while filling each active vector core with
+        # as many independent padded CT tiles as its local memory permits.
+        resident = vector_local_elements(caps, spec) // cfg.block_size
+        groups = max(1, caps.multiprocessor_count // 2)
+        per_core = (spec.batch_hint + groups - 1) // groups
+        pack = min(1 << (max(1, resident).bit_length() - 1), next_power_of_two(max(1, per_core)))
+        return replace(cfg, batch_pack=pack)
     if (
         not vector_io_supported(caps, spec) or spec.kind != "leaf_c2c"
         or not is_power_of_two(spec.length) or spec.length < 2
@@ -2048,8 +2058,15 @@ def select_config(
         threads = cfg.num_warps * caps.warp_size
         budget = (threads * caps.register_file_bytes_per_thread if caps.is_simt
                   else caps.max_shared_memory_bytes // 4)
-        elements = min(cfg.block_size, max(1, budget // (streams * spec.complex_bytes)))
+        vector = vector_io_supported(caps, spec) and not (spec.input_axis or spec.output_axis)
+        if vector:
+            # Paired loads, local layout exchange and the phase vector share
+            # the same local storage as the butterfly.
+            elements = max(1, budget // ((streams + radix) * spec.complex_bytes))
+        else:
+            elements = min(cfg.block_size, max(1, budget // (streams * spec.complex_bytes)))
         cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
+                      io_mode="vector_interleaved" if vector else cfg.io_mode,
                       twiddle_mode="table" if spec.stage_span > 1 else "compute")
     elif spec.kind == "fused_tensor":
         if caps.is_simt:

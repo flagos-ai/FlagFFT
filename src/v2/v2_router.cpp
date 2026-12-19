@@ -5093,6 +5093,68 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool outer_first = desc.real_output;
     const auto wave = caps.value("warp_size", int64_t{1});
     const auto cores = caps.value("multiprocessor_count", int64_t{1});
+    const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
+    const auto elem_bytes = complex_bytes_for(dtype);
+    const auto real_width = outer_first ? sides.output.row_pitch : sides.input.row_pitch;
+    const auto &spectrum = outer_first ? sides.input : sides.output;
+    const bool dense_vector_real = real && wave == 1 && dtype == "complex64" &&
+        !caps.value("supports_packed_u64_io", true) && !signal &&
+        is_pow2(n0) && n0 > 1 && n0 <= local_bytes / (12 * elem_bytes) &&
+        real_width == n1 && spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
+        (outer_first ? sides.output.batch_pitch : sides.input.batch_pitch) == n0 * n1 &&
+        intermediate <= slot_budget / 2 && desc.batch >= ceil_div(8 * cores, width);
+    if (dense_vector_real) {
+      try {
+        const auto make_rotation = [&](int64_t rows, int64_t cols) {
+          const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
+              {"n1", rows}, {"n2", cols}, {"dtype", dtype}, {"perm", "201"},
+              {"tiled_transpose", true}, {"batch_hint", desc.batch}};
+          auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+          const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
+          return CyclicTranspose{std::move(kernel), blocks, plane, plane};
+        };
+        auto to_columns = make_rotation(n0, width);
+        auto to_rows = make_rotation(width, n0);
+        auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
+            PlaneSide::checked_product(width, desc.batch), direction, dtype,
+            desc.device_arch, local_bytes, *storage, init);
+        const auto grid_batch = std::min({to_columns.batch_limit(), to_rows.batch_limit(),
+            max_grid_blocks() / std::max(to_columns.blocks, to_rows.blocks),
+            columns.line_limit / width});
+        if (grid_batch < 1) throw std::invalid_argument("vector 2D columns exceed grid capacity");
+        const auto digest = json::array({columns.source_digest, to_columns.compiled.launch_fingerprint(),
+                                        to_rows.compiled.launch_fingerprint()}).dump();
+        auto name = columns.description + " + two tiled transposes";
+        Slice4Axis outer{
+            [columns = std::move(columns), to_columns = std::move(to_columns), to_rows = std::move(to_rows),
+             width](auto stream, auto src, auto scratch, auto dst, auto count, auto) {
+              to_columns.launch(stream, src, scratch, count / width);
+              columns.launch(stream, scratch, 0, scratch, count, 0);
+              to_rows.launch(stream, scratch, dst, count / width);
+            }, width * grid_batch, intermediate / width, 3, std::move(name), 0, digest};
+        const auto &real_side = outer_first ? sides.output : sides.input;
+        const auto endpoints = outer_first
+            ? AxisEndpoints{plane_axis(spectrum, n0, false), plane_axis(real_side, n0, false)}
+            : AxisEndpoints{plane_axis(real_side, n0, false), plane_axis(spectrum, n0, false)};
+        const auto io = outer_first ? FourStepIO::RealInverse : FourStepIO::RealForward;
+        auto inner = n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 <= local_bytes / (12 * elem_bytes)
+            ? compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
+                                        direction, dtype, desc.device_arch, local_bytes, *storage, init)
+            : compile_slice4_axis(n1, endpoints, io, direction, dtype, desc, *storage, init, false);
+        tile_plane_axis(inner, endpoints, outer_first ? elem_bytes : elem_bytes / 2,
+                        outer_first ? elem_bytes / 2 : elem_bytes, slot_budget - intermediate);
+        Slice4Passes::Pass row {n0, std::move(inner)};
+        Slice4Passes::Pass col {width, std::move(outer)};
+        return outer_first
+            ? Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget)
+            : Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget);
+      } catch (const std::runtime_error &error) {
+        if (trace_planning()) plan_event("vector real plane unavailable: %s", error.what());
+      } catch (const std::invalid_argument &error) {
+        if (trace_planning()) plan_event("vector real plane unavailable: %s", error.what());
+      }
+    }
+
     const bool compact_real_forward = desc.real_input && wave >= 2 * std::numeric_limits<uint32_t>::digits &&
         is_pow2(n1) && n1 <= 2 * wave && n0 <= 2 * wave;
     const bool packed_short_row = compact_real_forward && n1 <= wave &&
@@ -5767,7 +5829,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
 
   const bool vector_axes = wave == 1 && !caps.value("supports_packed_u64_io", true) &&
       dtype == "complex64" && desc.batch > dispatch_bound / vol &&
-      is_pow2(n0) && is_pow2(n1) && is_pow2(n2) && smem >= 2 * 32 * 32 * elem_bytes;
+      smem >= 2 * 32 * 32 * elem_bytes;
 
   const auto compile_cyclic_axis = [&](
       int64_t length, const AxisEndpoints &fused, const AxisPitch &contiguous,
