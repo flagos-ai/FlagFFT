@@ -1053,7 +1053,8 @@ def _validate_prime_config(
         raise ValueError("prime transform boundary requires a matching direction")
     direct = spec.kind == "prime_direct"
     if spec.prime_phase != "both" and (spec.kind != "prime_leaf"
-            or spec.prime_phase not in ("prepare", "finish") or spec.prime_io != "complex"):
+            or spec.prime_phase not in ("prepare", "finish") or spec.prime_io != "complex"
+            or spec.input_axis or spec.output_axis or cfg.algorithm != "stockham_reg"):
         raise ValueError("split prime leaves require one direction of a complex convolution")
     if spec.prime_real_pair and (spec.prime_io == "complex"
                                  or spec.kind not in PRIME_AXES
@@ -1190,12 +1191,13 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
 
 
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
-    if spec.prime_phase != "both" and spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
+    if spec.prime_phase != "both":
         factors = stockham_factor_orders(caps, spec)
         if not factors:
             raise PrimeCapacityError("split prime leaf exceeds the CTA register budget")
         cfg = OptimizationConfig(
-            algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+            algorithm="stockham_reg", exchange="register_permute",
+            io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar",
             twiddle_mode="table_recurrence", stage_radices=factors[0],
             num_warps=max(caps.legal_num_warps()), block_size=spec.prime_axis // factors[0][0],
         )
@@ -1267,7 +1269,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     )
     # Exchange the middle-axis convolution in shared memory on a dense
     # plane instead of keeping both butterfly directions live in registers.
-    prefer_cooperative |= bool(pitched_leaf or spec.prime_phase != "both")
+    prefer_cooperative |= bool(pitched_leaf)
     populated_wide_grid = (
         caps.warp_size >= 64 and spec.batch_hint >= 2 * caps.multiprocessor_count
         and axis_bytes >= 2 * caps.warp_size * spec.complex_bytes
@@ -1586,9 +1588,6 @@ def _select_fourstep_config(
             smem = cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers)
             # Only one live codelet bank crosses the explicitly shared exchange.
             live = spec.length * pack * spec.complex_bytes
-            if (spec.io_layout == "fourstep_col" and caps.supports_wave_gather and caps.supports_fast_trig
-                    and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread // 2):
-                warps = max(1, warps // 2)
             if (other >= pack and smem <= caps.max_shared_memory_bytes
                     and warps <= caps.max_warps_per_block
                     and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread):

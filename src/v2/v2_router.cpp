@@ -2388,11 +2388,10 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     spec["kind"] = kind;
     auto stage = spec;
     if (endpoints) {
-      const auto phase = stage.value("prime_phase", std::string{"both"});
-      if (phase != "finish" && stage["kind"] != "bluestein_pointwise_col" &&
-          stage["kind"] != "bluestein_finish_row") stage["input_axis"] = axis_spec(endpoints->input);
-      if (phase != "prepare" && stage["kind"] != "bluestein_pointwise_col" &&
-          stage["kind"] != "bluestein_prepare_row") stage["output_axis"] = axis_spec(endpoints->output);
+      if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_finish_row")
+        stage["input_axis"] = axis_spec(endpoints->input);
+      if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_prepare_row")
+        stage["output_axis"] = axis_spec(endpoints->output);
     }
     const bool direct = stage["kind"] == "prime_direct";
     const bool rader = stage["kind"] == "prime_rader";
@@ -2446,24 +2445,18 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     } catch (const PrimeCapacityError &) {
     }
   }
-  if (stages.empty() && io == FourStepIO::Complex && dtype == "complex64" &&
-      autotune_mode_v2() == "off") {
+  if (stages.empty() && !endpoints && io == FourStepIO::Complex && dtype == "complex64" &&
+      m > kMaxPower2LeafLength && autotune_mode_v2() == "off") {
     const auto caps = json::parse(adaptor::device_capabilities_json());
     const auto wave = caps.value("warp_size", int64_t{1});
     const auto cores = caps.value("multiprocessor_count", int64_t{1});
     const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
     const auto threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1}));
     const auto scratch = m * elem_bytes;
-    const auto scratch_budget = endpoints
-        ? workspace_budget(kFusedFourStepWorkspaceBytes) / 4 : budget;
-    const bool enough_parallel_work = endpoints
-        ? desc.batch >= 8 * cores && m <= kMaxPower2LeafLength &&
-          endpoints->input.lines <= scratch_budget / scratch
-        : desc.batch >= 2 * cores && m > kMaxPower2LeafLength;
-    if (wave > 32 && enough_parallel_work && caps.value("supports_wave_gather", false) &&
+    if (wave > 32 && desc.batch >= 2 * cores && caps.value("supports_wave_gather", false) &&
         caps.value("supports_tle_smem", false) && caps.value("supports_fast_trig", false) &&
         caps.value("supports_packed_u64_io", false) &&
-        scratch <= std::min({scratch_budget, caps.value("max_dynamic_shared_memory", int64_t{0}),
+        scratch <= std::min({budget, caps.value("max_dynamic_shared_memory", int64_t{0}),
                             threads * registers / 2})) {
       spec["conv_length"] = m;
       try {
@@ -2473,7 +2466,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
         auto finish = compile("prime_leaf");
         stages.push_back(std::move(prepare));
         stages.push_back(std::move(finish));
-        if (!endpoints) chunk = std::min(chunk, budget / scratch);
+        chunk = std::min(chunk, budget / scratch);
       } catch (const std::runtime_error &error) {
         if (trace_planning()) plan_event("split prime leaf unavailable: %s", error.what());
       }
@@ -2507,7 +2500,6 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       const auto pair_capacity = budget / ((m + n) * elem_bytes);
       real_pair &= pair_capacity > 0;
       if (real_pair) {
-        if (pair_capacity < ceil_div(desc.batch, 2)) chunk = std::min(chunk, 2 * pair_capacity);
         unpack = compile_v2_kernel({{"kind", "prime_pair_unpack"}, {"length", n},
             {"dtype", dtype}, {"direction", direction}, {"batch_hint", desc.batch}},
             desc.device_arch, V2Mode::Slice3);
@@ -2521,9 +2513,16 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     if (n1 < 2 || n2 > kMaxPower2LeafLength) {
       throw std::invalid_argument("prime convolution exceeds FourStep axis bounds");
     }
-    chunk = std::min({chunk, kV2MaxGridYZ, max_grid_blocks() / std::max(n1, n2),
-                      endpoints || unpack ? desc.batch : budget / (m * elem_bytes)});
-    if (unpack && chunk < desc.batch) chunk -= chunk % 2;
+    const auto grid_tiles = std::min(kV2MaxGridYZ, max_grid_blocks() / std::max(n1, n2));
+    if (unpack) {
+      const auto unzip_blocks = ceil_div(n / 2 + 1, unpack->block_size);
+      const auto pairs = std::min({grid_tiles, max_grid_blocks() / unzip_blocks,
+                                  budget / ((m + n) * elem_bytes)});
+      // Chunk boundaries stay even, except for the unpaired final input.
+      chunk = std::min(desc.batch, 2 * pairs);
+    } else {
+      chunk = std::min({chunk, grid_tiles, endpoints ? desc.batch : budget / (m * elem_bytes)});
+    }
     if (chunk < 1) throw std::invalid_argument("prime convolution exceeds workspace or grid budget");
     spec["n1"] = n1;
     spec["n2"] = n2;

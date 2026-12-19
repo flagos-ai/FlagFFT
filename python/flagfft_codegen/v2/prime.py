@@ -758,10 +758,7 @@ def _emit_cooperative(spec, cfg, caps, name):
         _load_input(lines, spec, cfg, "0", "valid")
         lines.append("    original_r, original_i = real, imag")
 
-    if spec.prime_phase != "both":
-        directions = ("forward",) if spec.prime_phase == "prepare" else ("inverse",)
-    else:
-        directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
+    directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
 
     def shared(index, span, radix):
         if cfg.swizzle_smem and not rader:
@@ -820,10 +817,6 @@ def _emit_cooperative(spec, cfg, caps, name):
                     )
                     _load_input(lines, spec, cfg, "pos", "valid")
                     lines.append(f"    {r}, {i} = real, imag")
-                elif spec.prime_phase == "finish":
-                    _load(lines, spec, cfg, "in_ptr", f"batch * {axis} + {index}", "valid", r, i)
-                    _load(lines, spec, cfg, "b_ptr", index, None, "br", "bi")
-                    lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
                 elif leaf or prepare:
                     lines.append(f"    pos = {natural(index)}")
                     mask = f"valid & (pos < {spec.length})"
@@ -859,8 +852,6 @@ def _emit_cooperative(spec, cfg, caps, name):
                         f"    tl.store({smem_ptr(buffer('r', write_buffer), offset)}, {r}{stage_mask})",
                         f"    tl.store({smem_ptr(buffer('i', write_buffer), offset)}, {i}{stage_mask})",
                     ])
-                elif spec.prime_phase == "prepare":
-                    _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + {index}", "valid", r, i)
                 elif prepare or pointwise:
                     lines.append(f"    pos = {natural(index)}")
                     _load(lines, spec, cfg, "tw_ptr", "pos", None, "wr", "wi")
