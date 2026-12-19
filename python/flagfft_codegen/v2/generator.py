@@ -901,6 +901,7 @@ def _emit_wave_dif_leaf(
         and cfg.twiddle_mode == "fast_trig" and cfg.num_warps == pack
         and cfg.io_mode == "packed_u64" and spec.output_axis and spec.output_axis.transposed
         and not spec.output_axis.lines % pack and not spec.output_axis.plane_pitch % pack
+        and not spec.output_axis.group_pitch % pack
         and cfg.real_boundary in ("none", "packed_r2c_direct")
     )
     if chunked_store:

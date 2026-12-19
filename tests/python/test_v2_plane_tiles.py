@@ -145,3 +145,23 @@ def test_plane_tile_limits(schedule):
     assert run(7, 4096)[0] == "1 960 8"
     assert run(8, 512)[0] == "1 1024 4"
     assert run(24, 4096)[0] == "3 1024 4"
+
+
+def test_wave_banked_store_requires_aligned_group_base():
+    from dataclasses import replace
+
+    from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
+    from flagfft_codegen.v2.config import AxisLayout
+
+    caps = HardwareCapabilities(warp_size=64, max_threads_per_block=1024, max_shared_memory_bytes=131072,
+                                register_file_bytes_per_thread=256, multiprocessor_count=16,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    source = AxisLayout(64, 512, 64 * 512, False, 16, 16 * 512)
+    destination = AxisLayout(64, 80, 80 * 512, True, 16, 16)
+    spec = TransformSpec("leaf_c2c", 512, batch_hint=256, input_axis=source, output_axis=destination)
+    for offset in (16, 17):
+        pitched = replace(spec, output_axis=replace(destination, group_pitch=offset))
+        config = select_config(caps, pitched)
+        assert config.algorithm == "wave_dif" and config.batch_pack == 16
+        kernel = generate_kernel(pitched, config, caps)
+        assert ("tl.multiple_of(out_base" in kernel.source) == (offset == 16)
