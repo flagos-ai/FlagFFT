@@ -784,13 +784,13 @@ def _emit_wave_dif_leaf(
     w = n // radix
     w_bits = w.bit_length() - 1
     pack = cfg.leaf_pack
-    grouped_inverse = (
-        cfg.real_boundary == "packed_c2r" and cfg.twiddle_mode == "fast_trig"
+    grouped = (
+        cfg.real_boundary in ("none", "packed_c2r") and cfg.twiddle_mode == "fast_trig"
         and cfg.io_layout == "contiguous" and not spec.input_axis and not spec.output_axis
         and caps.warp_size >= 64 and pack == 1 and 1 < cfg.num_warps <= radix
         and radix % cfg.num_warps == 0
     )
-    groups = cfg.num_warps if grouped_inverse else 1
+    groups = cfg.num_warps if grouped else 1
     radix //= groups
     # Place adjacent strided lines beside each other in the wave.
     adjacent_lines = w < caps.warp_size and pack > 1 and any(
@@ -809,7 +809,7 @@ def _emit_wave_dif_leaf(
         f"v2_wave_dif_{spec.direction}_n{n}_w{w}_r{radix}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}_{reord_tag}_{spec.dtype_suffix}"
     )
-    if grouped_inverse:
+    if grouped:
         name += f"_groups{groups}"
     if bands > 1:
         name += f"_bands{bands}"
@@ -831,9 +831,8 @@ def _emit_wave_dif_leaf(
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
-    if grouped_inverse:
-        # One CTA owns the packed input. Rotate a short leading butterfly
-        # into independent wave-local FFTs of length span.
+    if grouped:
+        # Rotate a short leading butterfly into independent wave-local FFTs.
         span = w * radix
         lines.append(f"    sample = tl.arange(0, {span})[None, :]")
         for g in range(groups):
@@ -1100,7 +1099,7 @@ def _emit_wave_dif_leaf(
         index = f"{k1_expr} * {radix} + {q}"
         if bands > 1:
             index = f"({index}) * {bands} + band"
-        if grouped_inverse:
+        if grouped:
             index = f"({index}) * {groups} + group"
         if fold_bands:
             lines.extend([
@@ -1117,7 +1116,7 @@ def _emit_wave_dif_leaf(
         else:
             io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
-    used_radices = (*((groups,) if grouped_inverse else ()), *((min(radix, 16),) if radix > 1 else ()))
+    used_radices = (*((groups,) if grouped else ()), *((min(radix, 16),) if radix > 1 else ()))
     return name, "\n".join(lines) + "\n", params, used_radices
 
 

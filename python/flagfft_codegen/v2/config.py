@@ -427,7 +427,7 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
     if is_power_of_two(n):
         bands = min(wave // 4, n // wave)
         if (spec.real_boundary == "packed_r2c_direct" and n == 2 * wave * bands
-                and bands * 2 <= caps.register_file_bytes_per_thread // spec.real_bytes):
+                and bands * 2 <= 2 * caps.register_file_bytes_per_thread // spec.complex_bytes):
             # Pair the conjugate bands and keep one output butterfly per lane.
             bands *= 2
         if (bands >= 2 and n // bands in (wave, 2 * wave)
@@ -2605,9 +2605,21 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     and tile_bytes <= 2 * register_bytes_per_wave):
                 radix_limit = min(16, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
             if radix_limit >= 2 and (factors := cooperative_radices(spec.length, radix_limit)):
+                if standalone and len(factors) > 2 and factors[-1] < factors[0]:
+                    factors = (factors[0], factors[-1], *factors[1:-1])
                 work = spec.length // min(factors)
                 warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
                 if standalone and spec.batch_hint >= caps.multiprocessor_count:
+                    radix = spec.length // caps.warp_size
+                    if (tile_bytes >= register_bytes_per_wave and caps.supports_wave_gather
+                            and radix <= 2 * max(WAVE_LOCAL_RADICES) and 4 in caps.legal_num_warps()):
+                        # Separate the first radix across the CTA. Each wave
+                        # then owns a complete short FFT and its output stripe.
+                        return OptimizationConfig(
+                            algorithm="wave_dif", exchange="wave_gather", io_mode=io_mode,
+                            twiddle_mode="fast_trig", num_warps=4, block_size=caps.warp_size,
+                            wave_radix=radix, reorder_output_in_wave=True,
+                        )
                     # Keep stage banks in registers while the tile fits
                     # across a few waves. Use a single root per butterfly.
                     warps = _clamp_warps(caps, math.ceil(work / caps.warp_size))
