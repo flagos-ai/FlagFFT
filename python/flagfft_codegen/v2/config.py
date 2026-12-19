@@ -77,13 +77,16 @@ KernelKindV2 = Literal[
     "prime_direct",
     "prime_leaf",
     "prime_rader",
+    "bluestein_leaf_forward",
+    "bluestein_leaf_inverse",
     "bluestein_prepare_row",
     "bluestein_pointwise_col",
     "bluestein_finish_row",
 ]
 
 PRIME_AXES = ("bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row")
-PRIME_KERNELS = ("prime_direct", "prime_leaf", "prime_rader", *PRIME_AXES)
+PRIME_LEAF_PASSES = ("bluestein_leaf_forward", "bluestein_leaf_inverse")
+PRIME_KERNELS = ("prime_direct", "prime_leaf", "prime_rader", *PRIME_AXES, *PRIME_LEAF_PASSES)
 PRIME_DIRECT_LIMIT = 64
 
 
@@ -540,7 +543,7 @@ class TransformSpec:
     def prime_axis(self) -> int:
         if self.kind == "prime_direct":
             return next_power_of_two(self.length)
-        if self.kind in ("prime_leaf", "prime_rader"):
+        if self.kind in ("prime_leaf", "prime_rader", *PRIME_LEAF_PASSES):
             return self.conv_length
         return self.n2 if self.kind == "bluestein_pointwise_col" else self.n1
 
@@ -999,6 +1002,8 @@ def validate_config(
 
 
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
+    if spec.kind in PRIME_LEAF_PASSES:
+        return factorize_radices(spec.prime_axis)
     limit = max(2, min(16, caps.register_file_bytes_per_thread // spec.complex_bytes))
     return cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
 
@@ -1042,7 +1047,14 @@ def _validate_prime_config(
             or not is_power_of_two(spec.n2) or spec.n1 * spec.n2 != spec.conv_length
         ):
             raise ValueError("invalid Bluestein FourStep decomposition")
-        if spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
+        if spec.kind in PRIME_LEAF_PASSES:
+            size = spec.prime_axis * spec.complex_bytes
+            if (cfg.algorithm != "coop_smem" or cfg.batch_pack != 1 or cfg.smem_buffers != 1
+                    or not caps.supports_tle_smem or not caps.supports_wave_gather
+                    or size > min(caps.max_shared_memory_bytes,
+                                  cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread // 2)):
+                raise PrimeCapacityError("Bluestein leaf pass exceeds the CTA exchange budget")
+        elif spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
             raise ValueError("prime FFT axis exceeds the single-CTA bound")
     if spec.kind == "bluestein_pointwise_col" and cfg.batch_pack != 1 and (
         cfg.algorithm != "dif_register" or caps.warp_size < 64 or not caps.supports_wave_gather
@@ -1145,6 +1157,11 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
 
 
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    if spec.kind in PRIME_LEAF_PASSES:
+        return OptimizationConfig(
+            algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64", twiddle_mode="table",
+            num_warps=max(caps.legal_num_warps()), batch_pack=1, smem_buffers=1, swizzle_smem=True,
+        )
     direct = spec.kind == "prime_direct"
     if _vector_real_direct_fits(caps, spec):
         return OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
@@ -1485,7 +1502,9 @@ def _select_fourstep_config(
             and caps.warp_size >= 64 and spec.length >= 8 * caps.warp_size
             and spec.io_layout in ("fourstep_row", "fourstep_col")
             and not (spec.input_axis or spec.output_axis)
-            and is_power_of_two(spec.length) and spec.batch_hint == other):
+            and is_power_of_two(spec.length)
+            and (spec.batch_hint == other or (
+                caps.supports_fast_trig and spec.batch_hint >= other * caps.warp_size // 2))):
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
         if len(factors) == 2:
             # A whole 128-byte segment reduces transactions across the
@@ -2221,16 +2240,20 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         if spec.length > MAX_POWER2_LEAF_LENGTH and _wide_leaf_fits(caps, spec):
             if (standalone and caps.warp_size >= 64 and caps.supports_tle_smem
                     and caps.supports_fast_trig and io_mode == "packed_u64"
-                    and 2 * spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
-                # Leave shared memory for the compiler's layout conversions.
-                limit = min(16, cooperative_radix_limit(caps, spec))
-                factors = cooperative_radices(spec.length, limit, fused=True)
+                    and spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
+                # Share the full tile across the CTA and reserve the smallest
+                # radix for the boundary with the widest adjacent lanes.
+                factors = factorize_radices(spec.length)
+                if spec.real_boundary == "packed_c2r":
+                    factors = factors[::-1]
                 if factors:
                     work = spec.length // min(factors)
                     return OptimizationConfig(
                         algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
-                        twiddle_mode="fast_trig", stage_radices=factors,
-                        block_size=work, smem_buffers=1, num_warps=max(caps.legal_num_warps()),
+                        twiddle_mode="table_recurrence", stage_radices=factors, block_size=work,
+                        smem_buffers=1, num_warps=_clamp_warps(
+                            caps, math.ceil(spec.length * spec.complex_bytes /
+                                            (caps.warp_size * caps.register_file_bytes_per_thread))),
                         swizzle_smem=caps.supports_smem_swizzle,
                     )
             orders = stockham_factor_orders(caps, spec)

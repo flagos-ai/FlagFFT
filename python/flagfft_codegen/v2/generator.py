@@ -69,6 +69,8 @@ from .primitives import (
     emit_complex_store,
     emit_module_header,
     emit_smem_alloc,
+    emit_smem_bank_store,
+    join_register_bank as _join_register_bank,
     emit_smem_barrier,
     emit_trig,
     phase_angle,
@@ -2263,12 +2265,6 @@ def _emit_stockham_twiddle(
     lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _w{d}r, _w{d}i)")
 
 
-def _join_register_bank(values: list[str]) -> str:
-    if len(values) == 1:
-        return values[0]
-    return f"tl.join({_join_register_bank(values[::2])}, {_join_register_bank(values[1::2])})"
-
-
 def _split_register_bank(lines, bank, values):
     if len(values) == 1:
         lines.append(f"    {values[0]} = {bank}")
@@ -2479,6 +2475,13 @@ def _emit_coop_smem_leaf(
         f"v2_coop_smem_{spec.direction}_n{n}_f{ftag}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}{layout}_{spec.dtype_suffix}"
     )
+    bank_exchange = (
+        caps.warp_size > 32 and caps.supports_fast_trig and cfg.io_mode == "packed_u64"
+        and is_power_of_two(n) and not spec.input_axis and not spec.output_axis
+        and (cfg.io_layout in ("fourstep_row", "fourstep_col") or bool(cfg.stage_radices))
+    )
+    if bank_exchange:
+        name += "_bank"
     recurrence = cfg.twiddle_mode == "table_recurrence"
     use_table = not pfa and cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
     params = _leaf_parameters(spec, cfg, use_table)
@@ -2500,18 +2503,18 @@ def _emit_coop_smem_leaf(
         (spec.output_axis and spec.output_axis.transposed)
     ) and cfg.io_layout == "contiguous"
 
-    def shared_index(index: str, span: int, radix: int) -> str:
+    def shared_index(index: str, span: int, radix: int, slot: str = "slot") -> str:
         if cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
-            return f"({index}) * {pack} + slot"
+            return f"({index}) * {pack} + {slot}"
         if strided_plane and pack > 1 and is_power_of_two(n):
             # Neighboring rows cross different shared-memory banks when the
             # final butterfly exchanges the contiguous axis with the line axis.
             bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))
-            index = f"(({index}) ^ (slot * {bank_skew}))"
-        return f"slot * {pitch} + {index}"
+            index = f"(({index}) ^ ({slot} * {bank_skew}))"
+        return f"{slot} * {pitch} + {index}"
 
     def transposed_index(column: str, lane: str) -> str:
         width = n // factors[0]
@@ -2622,6 +2625,16 @@ def _emit_coop_smem_leaf(
                 io._load_phase("twiddle_ptr", f"{wrap_index} + batch", phase_mask, "_wrap_r", "_wrap_i")
                 if reuse_table:
                     lines.append("    _wrap_i = -_wrap_i")
+        if bank_exchange and (not last or unpack):
+            lines.append(f"    digit = tl.arange(0, {radix})[None, :]")
+            dst_index = shared_index(f"dst[:, None] + digit * {span}", span, radix, "slot[:, None]")
+            for component in "ri":
+                emit_smem_bank_store(lines, f"smem_{stage % buffer_count}_{component}",
+                                     [f"{component}{d}" for d in range(radix)], dst_index,
+                                     pack * lanes, "mask")
+            lines.append(emit_smem_barrier())
+            span *= radix
+            continue
         for d in range(radix):
             index = f"dst + {d * span}"
             if pfa and last:

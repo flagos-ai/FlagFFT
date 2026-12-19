@@ -273,6 +273,20 @@ def emit_complex_store(
     ]
 
 
+def join_register_bank(values: list[str]) -> str:
+    """Join a power-of-two register bank in natural digit order."""
+    if len(values) == 1:
+        return values[0]
+    return f"tl.join({join_register_bank(values[::2])}, {join_register_bank(values[1::2])})"
+
+
+def emit_smem_bank_store(lines, buffer, values, index, lanes, mask):
+    """Issue one shared store for the entire disjoint butterfly bank."""
+    shape = (lanes, len(values))
+    bank = f"tl.reshape({join_register_bank(values)}, {shape})"
+    lines.append(f"    tl.store({smem_ptr(buffer, index)}, {bank}, mask={mask}[:, None])")
+
+
 def emit_smem_alloc(name: str, size: int, dtype: str) -> str:
     if not is_power_of_two(size):
         raise ValueError(f"shared-memory allocation requires a power-of-two extent, got {size}")
