@@ -1039,9 +1039,10 @@ def _validate_prime_config(
         if spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
             raise ValueError("prime FFT axis exceeds the single-CTA bound")
     if spec.kind == "bluestein_pointwise_col" and cfg.batch_pack != 1 and (
-        cfg.algorithm != "dif_register" or spec.n1 % cfg.batch_pack
+        cfg.algorithm != "dif_register" or caps.warp_size < 64 or not caps.supports_wave_gather
+        or cfg.io_mode != "packed_u64" or spec.n1 % cfg.batch_pack
     ):
-        raise ValueError("packed pointwise CTAs require complete register columns")
+        raise ValueError("the pointwise CTA must own one complete column unless aligned wave packing is available")
     if spec.kind in PRIME_AXES and spec.kind != "bluestein_pointwise_col" and cfg.batch_pack > spec.n2:
         raise ValueError("prime row packing exceeds the FourStep row grid")
     choices = {("direct", "register_permute")} if direct else {
@@ -1180,6 +1181,16 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
+    pitched_leaf = (
+        spec.kind == "prime_leaf" and (spec.input_axis or spec.output_axis)
+        and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
+        and spec.batch_hint >= 8 * caps.multiprocessor_count
+        and axis_bytes >= caps.warp_size * caps.register_file_bytes_per_thread
+        and 2 * axis_bytes <= caps.max_shared_memory_bytes
+    )
+    # Exchange the middle-axis convolution in shared memory on a dense
+    # plane instead of keeping both butterfly directions live in registers.
+    prefer_cooperative |= bool(pitched_leaf)
     populated_wide_grid = (
         caps.warp_size >= 64 and spec.batch_hint >= 2 * caps.multiprocessor_count
         and axis_bytes >= 2 * caps.warp_size * spec.complex_bytes
