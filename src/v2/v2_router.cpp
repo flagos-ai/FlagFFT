@@ -4173,7 +4173,9 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const bool mixed_real = n >= 2 * wave && n <= 4 * wave && n / 2 % 2 == 1 && has_single_cta_leaf(n) &&
       n * (2 * complex_bytes_for(dtype)) <= wave * registers &&
       caps.value("supports_tle_smem", false);
-  const bool direct = (wide_wave && mixed_real) ||
+  const bool direct_mixed = mixed_real &&
+      (!inverse || batch < caps.value("multiprocessor_count", int64_t{64}));
+  const bool direct = (wide_wave && direct_mixed) ||
       (!inverse && (use_full_real_forward(n, dtype, true) || (wide_wave && subwave_real)));
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
@@ -4191,7 +4193,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
       batch <= caps.value("multiprocessor_count", int64_t{64}) / 2;
   // A full-wave tail gives each inverse band a compact Hermitian tile.
   const bool sparse_inverse = sparse_binary && n <= wave * (wave / 4);
-  if (wide_wave && (mixed_real || (inverse ? sparse_inverse : sparse_binary))) {
+  if (wide_wave && (direct_mixed || (inverse ? sparse_inverse : sparse_binary))) {
     try {
       auto bands = compile_v2_kernel(
           {{"kind", "leaf_c2c"}, {"length", n}, {"direction", direction}, {"dtype", dtype},

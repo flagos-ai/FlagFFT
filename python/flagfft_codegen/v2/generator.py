@@ -605,7 +605,8 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c":
             assert peer is not None
             pr, pi = peer
-            self._real_phase(index)
+            if not phase_prepared:
+                self._real_phase(index)
             lines.extend([
                 f"    _dr = {r} - {pr}",
                 f"    _di = {i} + {pi}",
@@ -2256,6 +2257,8 @@ def _emit_ct2d_register_leaf(
     params = _leaf_parameters(spec, cfg, use_table)
 
     mapping = "pfa" if pfa else cfg.twiddle_mode
+    if pfa and cfg.twiddle_mode == "fast_trig":
+        mapping += "_fast_trig"
     name = f"v2_ct2d_{spec.direction}_n{n}_{a}x{b}_p{pack}_{cfg.io_mode}_{mapping}_{spec.dtype_suffix}"
     lines = [
         "@triton.jit",
@@ -2548,6 +2551,14 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     tag = "x".join(map(str, factors))
     name = f"v2_stockham_reg_{spec.direction}_n{n}_f{tag}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
     params = _leaf_parameters(spec, cfg, cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1)
+    rolling_phase = (
+        cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle == "fast_trig"
+        and n >= 8 * caps.warp_size and not (spec.input_axis or spec.output_axis)
+        and (spec.fused_packed_inverse_row or
+             (not spec.packed_fourstep_axis and spec.batch_hint == spec.n2))
+    )
+    if rolling_phase:
+        name += "_rolling_phase"
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     io = _LeafIO(spec, cfg, lines)
     bound = "nbatch"
@@ -2575,12 +2586,21 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
 
     def store(block, lanes, reals, imags):
         setup("slot", f" & (k < {lanes})" if block != lanes else "")
+        if rolling_phase:
+            step = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
+            io._compute_phase(f"row * {lanes}", step, "fast_trig")
+            lines.append("    _step_r, _step_i = _wr, _wi")
         for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
             index = f"k + {digit * lanes}"
+            if rolling_phase:
+                if digit % _FOURSTEP_RECURRENCE_INTERVAL == 0:
+                    io._compute_phase(f"({index}) * row", step, "fast_trig")
+                else:
+                    lines.append("    _wr, _wi = _cmul(_wr, _wi, _step_r, _step_i)")
             if io.coalesces_output():
                 io.store_pitched(index, "valid", r, i, block, interleaved=True)
             else:
-                io.store(index, "valid", r, i, f"_out_{digit}")
+                io.store(index, "valid", r, i, f"_out_{digit}", phase_prepared=rolling_phase)
 
     packed_forward = cfg.real_boundary == "packed_r2c"
     _emit_stockham_register_stages(lines, spec, cfg, caps, load=load,
@@ -2640,7 +2660,7 @@ def _emit_coop_smem_leaf(
         and factors[-1] == 2 and pack == 1 and spec.batch_hint >= caps.multiprocessor_count
     )
     if fused_real_tail:
-        layout += "_real_tail"
+        layout += "_real_tail_paired"
     if fold_banks:
         layout += "_fold_banks_rolling"
     if phase_ladder:
@@ -2905,12 +2925,17 @@ def _emit_coop_smem_leaf(
                 for component in "ri":
                     ptr = smem_ptr(f"smem_{(len(factors) - 2) % buffer_count}_{component}", src)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
-            _emit_stockham_twiddle(lines, spec, cfg, 2, span, 1)
+            if tag == "z":
+                _emit_stockham_twiddle(lines, spec, cfg, 2, span, 1)
+            else:
+                # W**(span-j) = -conj(W**j) for a nonzero tail coordinate.
+                lines.append("    r1, i1 = _cmul(r1, i1, tl.where(idx == 0, 1.0, -_w1r), _w1i)")
             for c in "ri":
                 lines.append(f"    {tag}{c} = {c}0 + tl.where(_k < {span}, {c}1, -{c}1)")
         io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"))
+        lines.append("    _wr = -_wr")
         io.store(f"{n} - idx", "mask & (idx != 0)", "pr", "pi", "_reflected",
-                 row="batch", peer=("zr", "zi"), may_store_dc=False)
+                 row="batch", peer=("zr", "zi"), may_store_dc=False, phase_prepared=True)
         # The middle packed bin has itself as the reflected partner.
         lines.append("    j = tl.full((), 0, tl.int32)")
         for d in range(2):

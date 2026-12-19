@@ -1044,8 +1044,10 @@ def validate_config(
         elif cfg.algorithm == "ct2d_register":
             if cfg.exchange != "register_permute":
                 raise ValueError("ct2d_register requires exchange='register_permute'")
-            if cfg.twiddle_mode not in ("compute", "table"):
-                raise ValueError("ct2d_register requires compute or table twiddles")
+            if cfg.twiddle_mode not in ("compute", "table") and not (
+                cfg.twiddle_mode == "fast_trig" and cfg.pfa_active(spec) and caps.supports_fast_trig
+            ):
+                raise ValueError("ct2d_register requires compute, table or native PFA twiddles")
             if choose_ct2d_split(spec.length) is None:
                 raise ValueError(f"ct2d_register cannot tile length={spec.length}")
         elif cfg.algorithm == "direct":
@@ -1931,14 +1933,6 @@ def _select_packed_real_config(
             spec.real_boundary == "packed_r2c" and spec.output_axis is not None
         )
         split = choose_ct2d_split(spec.length) if register_boundary else None
-        if (direct_layout and spec.real_boundary == "packed_c2r" and spec.dtype == "complex64"
-                and caps.warp_size > 32 and caps.supports_fast_trig and caps.supports_wave_gather
-                and cfg.io_mode == "packed_u64" and spec.batch_hint >= caps.multiprocessor_count):
-            factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
-            if cooperative_pfa_active(factors, cfg) and math.ceil(spec.length / min(factors)) <= caps.warp_size:
-                shared = _select_fused_cooperative(caps, replace(spec, batch_hint=1), cfg)
-                if shared.algorithm == "coop_smem":
-                    return replace(shared, twiddle_mode="fast_trig", num_warps=1)
         if split is not None and math.gcd(*split) == 1:
             tile = math.prod(next_power_of_two(axis) for axis in split)
             if tile <= 4 * caps.warp_size:
@@ -1954,7 +1948,7 @@ def _select_packed_real_config(
                     pack = _choose_batch_pack(caps, spec, max_elements_per_block=4 * caps.warp_size,
                                               max_pack=max(1, spec.batch_hint // (4 * caps.multiprocessor_count)))
                     return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
-                                   twiddle_mode="table", block_size=tile, batch_pack=pack,
+                                   twiddle_mode="fast_trig", block_size=tile, batch_pack=pack,
                                    num_warps=_clamp_warps(caps, math.ceil(pack * tile / caps.warp_size)),
                                    smem_buffers=1, swizzle_smem=False)
                 return replace(
