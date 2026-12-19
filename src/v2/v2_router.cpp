@@ -2176,13 +2176,15 @@ class V2PrimeNode final : public CompiledRawNode {
 
   std::string axis_description() const {
     const auto name = m_ == 0 ? "PrimeDirect" : rader_ ? "RaderLeaf" :
+                      stages_.size() == 2 ? "BluesteinSplitLeaf" :
                       n2_ == 1 ? "BluesteinLeaf" : "BluesteinFourStep";
     return std::string(name) + "(n=" + std::to_string(n_) + ")";
   }
 
   int64_t line_limit() const {
-    return stages_.size() == 1
-        ? std::min<int64_t>(std::numeric_limits<int32_t>::max(), max_grid_blocks() * pack(0))
+    return n2_ == 1
+        ? std::min<int64_t>(std::numeric_limits<int32_t>::max(), max_grid_blocks() *
+                           (stages_.size() == 2 ? std::min(pack(0), pack(1)) : pack(0)))
         : std::min(kV2MaxGridYZ, max_grid_blocks() / std::max(n1_, n2_));
   }
 
@@ -2200,6 +2202,9 @@ class V2PrimeNode final : public CompiledRawNode {
                     adaptor::DevicePtr dst, int64_t lines, int64_t in_dist, int64_t out_dist) const {
     if (stages_.size() == 1) {
       launch(0, stream, src, dst, ceil_div(lines, pack(0)), 1, lines, in_dist, out_dist);
+    } else if (stages_.size() == 2) {
+      launch(0, stream, src, scratch, ceil_div(lines, pack(0)), 1, lines, in_dist, m_);
+      launch(1, stream, scratch, dst, ceil_div(lines, pack(1)), 1, lines, m_, out_dist);
     } else {
       const auto tiles = transform_count(lines);
       launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), tiles, lines, in_dist, out_dist);
@@ -2286,6 +2291,7 @@ class V2PrimeNode final : public CompiledRawNode {
 
   std::string describe() const override {
     const auto kind = m_ == 0 ? "V2PrimeDirect" : rader_ ? "V2RaderLeaf" :
+                      stages_.size() == 2 ? "V2BluesteinSplitLeaf" :
                       n2_ == 1 ? "V2BluesteinLeaf" : "V2BluesteinFourStep";
     std::ostringstream out;
     out << kind << "(n=" << n_ << ", m=" << m_ << ", factors=" << n1_ << "x" << n2_
@@ -2382,10 +2388,11 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     spec["kind"] = kind;
     auto stage = spec;
     if (endpoints) {
-      if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_finish_row")
-        stage["input_axis"] = axis_spec(endpoints->input);
-      if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_prepare_row")
-        stage["output_axis"] = axis_spec(endpoints->output);
+      const auto phase = stage.value("prime_phase", std::string{"both"});
+      if (phase != "finish" && stage["kind"] != "bluestein_pointwise_col" &&
+          stage["kind"] != "bluestein_finish_row") stage["input_axis"] = axis_spec(endpoints->input);
+      if (phase != "prepare" && stage["kind"] != "bluestein_pointwise_col" &&
+          stage["kind"] != "bluestein_prepare_row") stage["output_axis"] = axis_spec(endpoints->output);
     }
     const bool direct = stage["kind"] == "prime_direct";
     const bool rader = stage["kind"] == "prime_rader";
@@ -2439,6 +2446,40 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     } catch (const PrimeCapacityError &) {
     }
   }
+  if (stages.empty() && io == FourStepIO::Complex && dtype == "complex64" &&
+      autotune_mode_v2() == "off") {
+    const auto caps = json::parse(adaptor::device_capabilities_json());
+    const auto wave = caps.value("warp_size", int64_t{1});
+    const auto cores = caps.value("multiprocessor_count", int64_t{1});
+    const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
+    const auto threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1}));
+    const auto scratch = m * elem_bytes;
+    const auto scratch_budget = endpoints
+        ? workspace_budget(kFusedFourStepWorkspaceBytes) / 4 : budget;
+    const bool enough_parallel_work = endpoints
+        ? desc.batch >= 8 * cores && m <= kMaxPower2LeafLength &&
+          endpoints->input.lines <= scratch_budget / scratch
+        : desc.batch >= 2 * cores && m > kMaxPower2LeafLength;
+    if (wave > 32 && enough_parallel_work && caps.value("supports_wave_gather", false) &&
+        caps.value("supports_tle_smem", false) && caps.value("supports_fast_trig", false) &&
+        caps.value("supports_packed_u64_io", false) &&
+        scratch <= std::min({scratch_budget, caps.value("max_dynamic_shared_memory", int64_t{0}),
+                            threads * registers / 2})) {
+      spec["conv_length"] = m;
+      try {
+        spec["prime_phase"] = "prepare";
+        auto prepare = compile("prime_leaf");
+        spec["prime_phase"] = "finish";
+        auto finish = compile("prime_leaf");
+        stages.push_back(std::move(prepare));
+        stages.push_back(std::move(finish));
+        if (!endpoints) chunk = std::min(chunk, budget / scratch);
+      } catch (const std::runtime_error &error) {
+        if (trace_planning()) plan_event("split prime leaf unavailable: %s", error.what());
+      }
+      spec.erase("prime_phase");
+    }
+  }
   if (stages.empty()) {
     spec["conv_length"] = m;
     if (m <= kMaxPower2LeafLength) {
@@ -2462,8 +2503,9 @@ std::shared_ptr<V2PrimeNode> compile_prime(
         caps.value("supports_packed_u64_io", false) &&
         m * elem_bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && desc.batch >= 2 * cores;
     if (io == FourStepIO::RealForward && real_pair) {
+      real_pair = autotune_mode_v2() == "off";
       const auto pair_capacity = budget / ((m + n) * elem_bytes);
-      real_pair = pair_capacity > 0;
+      real_pair &= pair_capacity > 0;
       if (real_pair) {
         if (pair_capacity < ceil_div(desc.batch, 2)) chunk = std::min(chunk, 2 * pair_capacity);
         unpack = compile_v2_kernel({{"kind", "prime_pair_unpack"}, {"length", n},
@@ -6799,7 +6841,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
         length > (budget / 2) / (leading / partitions)) return std::nullopt;
     length = PlaneSide::checked_product(length, leading);
   }
-  if (desc.real_input && dtype == "complex64" && length > budget) {
+  if (desc.real_input && dtype == "complex64" && length > budget && autotune_mode_v2() == "off") {
     if (auto planes = compile_fused_real_planes(desc, dtype, caps)) return planes;
   }
   if (desc.real_input && length > budget) return std::nullopt;

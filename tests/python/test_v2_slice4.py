@@ -1383,3 +1383,25 @@ def test_dif_half_plane_store_domain(monkeypatch, a, b, pack, transposed):
     _run_simulated_kernel(artifact.source, artifact.kernel_name, grid, *args, a, n, 0)
     assert sorted(addresses) == sorted(domain)
     np.testing.assert_allclose(dst, expected, rtol=1e-11, atol=1e-11)
+
+
+@pytest.mark.parametrize("padded", (False, True))
+def test_fused_real_plane_respects_row_pitch(padded):
+    rows, cols, batch = 8, 16, 3
+    width = cols // 2 + 1
+    pitch = 2 * width if padded else cols
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
+    spec = TransformSpec("fused_tensor", rows * cols, dtype="complex128", n1=rows, n2=cols,
+                         tensor_real_forward=True, tensor_padded_real=padded)
+    cfg = select_config(caps, spec, mode="slice4")
+    kernel = generate_kernel(spec, cfg, caps)
+    assert kernel.blocks_per_transform == 1
+    signal = np.random.default_rng(126).normal(size=(batch, rows, cols))
+    source = np.pad(signal, ((0, 0), (0, 0), (0, pitch - cols)), constant_values=353.0)
+    src = _SimPointer(source.ravel().tolist(), "f64")
+    dst = _SimPointer([float("nan")] * (2 * batch * rows * width), "f64")
+    roots = _SimPointer(_build_roots_flat(cols, "forward"), "f64")
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch, 1, 1), src, dst, roots,
+                          batch, rows * pitch, rows * width)
+    actual = np.asarray(dst.buf).view(np.complex128).reshape(batch, rows, width)
+    np.testing.assert_allclose(actual, np.fft.rfft2(signal, axes=(-2, -1)), atol=2e-11)

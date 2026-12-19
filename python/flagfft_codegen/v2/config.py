@@ -325,11 +325,18 @@ def _wide_leaf_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
     )
 
 
+def _stockham_axis(spec):
+    if spec.kind == "prime_leaf" and spec.prime_phase != "both":
+        return replace(spec, kind="leaf_c2c", length=spec.conv_length, input_axis=None,
+                       output_axis=None, prime_phase="both")
+    return spec
+
+
 def stockham_factor_orders(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[tuple[int, ...], ...]:
     """Choose a few factorizations with different codelet and exchange costs."""
     length = spec.prime_axis if spec.kind == "prime_leaf" else spec.length
     if not is_power_of_two(length) or length < 2 or (
-        length > MAX_POWER2_LEAF_LENGTH and not _wide_leaf_fits(caps, spec)
+        length > MAX_POWER2_LEAF_LENGTH and not _wide_leaf_fits(caps, _stockham_axis(spec))
     ):
         return ()
     budget = cooperative_register_budget(caps, spec)
@@ -365,7 +372,7 @@ def _validate_stockham_register(caps, spec, cfg):
             or any(radix not in radices or radix * spec.complex_bytes >
                    cooperative_register_budget(caps, spec) for radix in cfg.stage_radices)
             or math.prod(cfg.stage_radices) != axis
-            or (axis > MAX_POWER2_LEAF_LENGTH and not _wide_leaf_fits(caps, spec))
+            or (axis > MAX_POWER2_LEAF_LENGTH and not _wide_leaf_fits(caps, _stockham_axis(spec)))
             or cfg.reorder_output_in_wave or cfg.wave_radix or cfg.swizzle_smem
             or cfg.reuse_fourstep_table or cfg.reverse_fourstep_axis != "none"):
         raise ValueError("unsupported register Stockham factors, twiddles, or exchange")
@@ -373,7 +380,9 @@ def _validate_stockham_register(caps, spec, cfg):
     # The radix stages can reuse registers after consuming a butterfly.
     # Keep the conservative two-tile estimate for analytical selection and
     # let timing decide whether a narrower single-axis CTA spills.
-    live_tiles = 3 if spec.kind == "prime_leaf" else 2 if axis > MAX_POWER2_LEAF_LENGTH else 1
+    live_tiles = 3 if spec.kind == "prime_leaf" and spec.prime_phase == "both" else (
+        2 if axis > MAX_POWER2_LEAF_LENGTH else 1
+    )
     if live_tiles * cfg.leaf_pack * axis * spec.complex_bytes > threads * caps.register_file_bytes_per_thread:
         raise ValueError("register Stockham tile exceeds the CTA register budget")
     if cfg.io_layout != "contiguous":
@@ -494,6 +503,7 @@ class TransformSpec:
     conv_length: int = 0
     prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
     prime_real_pair: bool = False
+    prime_phase: Literal["both", "prepare", "finish"] = "both"
     apply_twiddle: bool = False
     batch_hint: int = 1
     single_outer_batch: bool = False
@@ -1040,6 +1050,9 @@ def _validate_prime_config(
     ):
         raise ValueError("prime transform boundary requires a matching direction")
     direct = spec.kind == "prime_direct"
+    if spec.prime_phase != "both" and (spec.kind != "prime_leaf"
+            or spec.prime_phase not in ("prepare", "finish") or spec.prime_io != "complex"):
+        raise ValueError("split prime leaves require one direction of a complex convolution")
     if spec.prime_real_pair and (spec.prime_io == "complex"
                                  or spec.kind not in PRIME_AXES
                                  or spec.input_axis or spec.output_axis):
@@ -1060,7 +1073,10 @@ def _validate_prime_config(
             or not is_power_of_two(spec.n2) or spec.n1 * spec.n2 != spec.conv_length
         ):
             raise ValueError("invalid Bluestein FourStep decomposition")
-        if spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
+        if spec.prime_axis > MAX_POWER2_LEAF_LENGTH and not (
+            spec.kind == "prime_leaf" and spec.prime_phase != "both"
+            and cfg.algorithm == "stockham_reg" and _wide_leaf_fits(caps, _stockham_axis(spec))
+        ):
             raise ValueError("prime FFT axis exceeds the single-CTA bound")
     if spec.kind == "bluestein_pointwise_col" and cfg.algorithm == "wave_dif":
         radix = spec.prime_axis // caps.warp_size
@@ -1172,6 +1188,17 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
 
 
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    if spec.prime_phase != "both" and spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
+        factors = stockham_factor_orders(caps, spec)
+        if not factors:
+            raise PrimeCapacityError("split prime leaf exceeds the CTA register budget")
+        cfg = OptimizationConfig(
+            algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+            twiddle_mode="table_recurrence", stage_radices=factors[0],
+            num_warps=max(caps.legal_num_warps()), block_size=spec.prime_axis // factors[0][0],
+        )
+        _validate_prime_config(caps, spec, cfg)
+        return cfg
     if (spec.kind == "bluestein_pointwise_col" and caps.is_simt and caps.warp_size > 32
             and caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_tle_smem
             and spec.dtype == "complex64" and caps.supports_packed_u64_io
@@ -1238,7 +1265,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     )
     # Exchange the middle-axis convolution in shared memory on a dense
     # plane instead of keeping both butterfly directions live in registers.
-    prefer_cooperative |= bool(pitched_leaf)
+    prefer_cooperative |= bool(pitched_leaf or spec.prime_phase != "both")
     populated_wide_grid = (
         caps.warp_size >= 64 and spec.batch_hint >= 2 * caps.multiprocessor_count
         and axis_bytes >= 2 * caps.warp_size * spec.complex_bytes

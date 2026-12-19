@@ -499,24 +499,34 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
         f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
         f"    j = tl.arange(0, {axis})[None, :]",
     ]
-    mask = f"(batch < nbatch) & (j < {n})"
-    _load_input(lines, spec, cfg, "j", mask)
-    _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
-    lines.append("    real, imag = _cmul(real, imag, hr, hi)")
-    if cfg.num_warps > 1:
-        lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
-                      "        tl.debug_barrier()"])
+    prepare = spec.prime_phase != "finish"
+    finish = spec.prime_phase != "prepare"
+    if prepare:
+        mask = f"(batch < nbatch) & (j < {n})"
+        _load_input(lines, spec, cfg, "j", mask)
+        _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
+        lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+        if cfg.num_warps > 1 and finish:
+            lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+                          "        tl.debug_barrier()"])
+    else:
+        _load(lines, spec, cfg, "in_ptr", f"batch * {axis} + j", "batch < nbatch", "real", "imag")
     butterfly = replace(spec, length=axis, direction="forward", prime_io="complex",
                         input_axis=None, output_axis=None)
-    stockham_stages(lines, butterfly, cfg, caps)
-    lines.append(f"    j = tl.arange(0, {axis})[None, :]")
-    _load(lines, spec, cfg, "b_ptr", "j", None, "br", "bi")
-    lines.append("    real, imag = _cmul(real, imag, br, bi)")
-    stockham_stages(lines, replace(butterfly, direction="inverse"), cfg, caps, conjugate_roots=True)
-    lines.append(f"    j = tl.arange(0, {axis})[None, :]")
-    _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
-    lines.append("    real, imag = _cmul(real, imag, hr, hi)")
-    _store_output(lines, spec, cfg, "j", "batch < nbatch")
+    if prepare:
+        stockham_stages(lines, butterfly, cfg, caps)
+        lines.append(f"    j = tl.arange(0, {axis})[None, :]")
+    if finish:
+        _load(lines, spec, cfg, "b_ptr", "j", None, "br", "bi")
+        lines.append("    real, imag = _cmul(real, imag, br, bi)")
+        stockham_stages(lines, replace(butterfly, direction="inverse"), cfg, caps, conjugate_roots=True)
+        lines.append(f"    j = tl.arange(0, {axis})[None, :]")
+        _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
+        lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+        _store_output(lines, spec, cfg, "j", "batch < nbatch")
+    else:
+        _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + j", "batch < nbatch", "real", "imag")
+
     return name, "\n".join(lines) + "\n", params, cfg.stage_radices
 
 
@@ -605,6 +615,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
     if spec.prime_real_pair and spec.kind != "bluestein_pointwise_col":
         name += "_paired"
+    if spec.prime_phase != "both":
+        name += "_" + spec.prime_phase
     if spec.kind == "prime_direct":
         if cfg.algorithm == "prefetched_direct":
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
@@ -746,7 +758,10 @@ def _emit_cooperative(spec, cfg, caps, name):
         _load_input(lines, spec, cfg, "0", "valid")
         lines.append("    original_r, original_i = real, imag")
 
-    directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
+    if spec.prime_phase != "both":
+        directions = ("forward",) if spec.prime_phase == "prepare" else ("inverse",)
+    else:
+        directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
 
     def shared(index, span, radix):
         if cfg.swizzle_smem and not rader:
@@ -805,6 +820,10 @@ def _emit_cooperative(spec, cfg, caps, name):
                     )
                     _load_input(lines, spec, cfg, "pos", "valid")
                     lines.append(f"    {r}, {i} = real, imag")
+                elif spec.prime_phase == "finish":
+                    _load(lines, spec, cfg, "in_ptr", f"batch * {axis} + {index}", "valid", r, i)
+                    _load(lines, spec, cfg, "b_ptr", index, None, "br", "bi")
+                    lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
                 elif leaf or prepare:
                     lines.append(f"    pos = {natural(index)}")
                     mask = f"valid & (pos < {spec.length})"
@@ -840,6 +859,8 @@ def _emit_cooperative(spec, cfg, caps, name):
                         f"    tl.store({smem_ptr(buffer('r', write_buffer), offset)}, {r}{stage_mask})",
                         f"    tl.store({smem_ptr(buffer('i', write_buffer), offset)}, {i}{stage_mask})",
                     ])
+                elif spec.prime_phase == "prepare":
+                    _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + {index}", "valid", r, i)
                 elif prepare or pointwise:
                     lines.append(f"    pos = {natural(index)}")
                     _load(lines, spec, cfg, "tw_ptr", "pos", None, "wr", "wi")
