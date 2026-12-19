@@ -516,15 +516,22 @@ class TransformSpec:
     def __post_init__(self) -> None:
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose", "compact")
-            or any(axis and axis.transposed for axis in (self.input_axis, self.output_axis))
+            or (self.input_axis and self.input_axis.transposed)
+            or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
         ):
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         axis = self.vector_dif_padded_prefix
+        compact = self.vector_dif_layout == "compact"
         if (axis and (not self.vector_dif_layout or axis <= 1 or self.length % axis
-                      or self.input_axis or self.output_axis or self.stockham_real)
-                or self.vector_dif_layout == "compact" and not axis):
+                      or self.input_axis or (self.output_axis and not compact) or self.stockham_real)
+                or compact and not axis):
             raise ValueError("padded DIF requires a continuous complex axis exchange")
+        if compact and self.output_axis:
+            out = self.output_axis
+            if (not out.transposed or out.inner_lines or out.row_pitch != out.lines
+                    or out.plane_pitch != out.lines * self.length):
+                raise ValueError("compact DIF requires a dense transposed output plane")
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
         if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
@@ -1823,6 +1830,14 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         if elements > cfg.block_size:
             return replace(cfg, io_mode="vector_interleaved",
                            block_size=1 << (elements.bit_length() - 1))
+    if (spec.kind == "packed_c2r_preprocess" and spec.vector_real_boundary
+            and vector_io_supported(caps, spec) and spec.length % (2 * cfg.block_size) == 0):
+        # Each program owns one aligned packed output window and reads the
+        # reflected partner window in reverse. The half length has no tail.
+        half = spec.length // 2
+        elements = min(8 * cfg.block_size, vector_local_elements(caps, spec), half & -half)
+        return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
+                       block_size=1 << (elements.bit_length() - 1))
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
         return replace(cfg, io_mode="scalar")
     if vector_io_supported(caps, spec) and spec.kind in VECTOR_CONVOLUTION_EDGES:
@@ -1859,7 +1874,9 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         if resident and spec.batch_hint >= caps.multiprocessor_count:
             per_core = (spec.batch_hint + caps.multiprocessor_count - 1) // caps.multiprocessor_count
             pack = min(1 << (resident.bit_length() - 1), next_power_of_two(per_core))
-            return replace(cfg, io_mode="vector_interleaved", batch_pack=pack)
+            # Both permutations are local once the full row uses paired IO.
+            # A coprime split can then omit the inter-axis phase entirely.
+            return replace(cfg, io_mode="vector_interleaved", batch_pack=pack, use_pfa=True)
     if (
         not vector_io_supported(caps, spec) or spec.kind != "leaf_c2c"
         or not is_power_of_two(spec.length) or spec.length < 2

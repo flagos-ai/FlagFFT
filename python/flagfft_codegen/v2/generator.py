@@ -2658,8 +2658,16 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
             f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
             f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
             f"    valid = (word >= 0) & (word < 2 * nbatch.to(tl.int64) * {n})",
-            f"    batch = word // {2 * n}",
-            f"    freq = (word % {2 * n}) // 2",
+        ]
+        if spec.output_axis:
+            rows = spec.output_axis.lines
+            lines += [
+                f"    batch = word // {2 * rows * n} * {rows} + (word // 2) % {rows}",
+                f"    freq = (word // {2 * rows}) % {n}",
+            ]
+        else:
+            lines += [f"    batch = word // {2 * n}", f"    freq = (word % {2 * n}) // 2"]
+        lines += [
             f"    src = (2 * batch + word % 2) * {plane} + freq // {axis} * {axis_pitch} + freq % {axis}",
             "    value = tl.load(in_ptr + src, valid, 0.0)",
             "    tl.store(out_ptr + word, value, valid)",
@@ -2702,7 +2710,10 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     early = layout == "sample"
     first = prefix == 1
     last = remaining == 1 and not axis
-    src_pitch = vector_dif_align(radix * remaining) if early else prefix // axis * axis_pitch if axis else prefix
+    if early:
+        src_pitch = vector_dif_align(radix * remaining) if axis else radix * remaining
+    else:
+        src_pitch = prefix // axis * axis_pitch if axis else prefix
     width = remaining if early else src_pitch
     store_width = vector_dif_align(remaining) if early and axis else width
     src_plane = (prefix * src_pitch if early else radix * remaining * src_pitch) if axis else n
@@ -2746,7 +2757,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    r{d}, i{d} = tl.split(tl.reshape(pair, ({block}, 2)))",
             ]
         else:
-            src = f"p * {src_pitch if axis else radix * remaining} + {d * remaining} + j" if early else (
+            src = f"p * {src_pitch} + {d * remaining} + j" if early else (
                 f"({d * remaining} + j) * {src_pitch} + p"
             )
             lines += [
@@ -3542,11 +3553,43 @@ def _reverse_complex_tile(lines, real, imag, block, name):
     ])
 
 
+def _emit_packed_inverse_windows(spec: TransformSpec, cfg: OptimizationConfig):
+    half, block = spec.length // 2, cfg.block_size
+    name = f"v2_packed_c2r_preprocess_n{spec.length}_b{block}_windows_f32"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    start = tl.program_id(0) * {block}",
+        f"    word = tl.arange(0, {2 * block})",
+        f"    k = start + tl.arange(0, {block})",
+        f"    peer = {half} - start - {block} + 1",
+        "    source = in_ptr + 2 * batch * in_dist",
+        "    a = tl.load(source + 2 * start + word)",
+        "    b = tl.load(source + 2 * peer + word)",
+        "    w = tl.load(roots_ptr + 2 * start + word)",
+        f"    b = tl.gather(b, 2 * ({block - 1} - word // 2) + word % 2, axis=0)",
+        f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
+        f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
+        f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
+        "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
+        "    zr = ar + br - tl.where(k == 0, 0.0, di)",
+        "    zi = ar - br",
+        "    zi = tl.where(k == 0, zi, ai - bi + dr)",
+        f"    value = tl.reshape(tl.join(zr, zi), ({2 * block},))",
+        "    tl.store(out_ptr + 2 * (batch * out_dist + start) + word, value)",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_packed_fourstep_boundary(
     spec: TransformSpec, cfg: OptimizationConfig,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Separate or reconstruct both partners of a packed half-length FFT."""
     inverse = spec.kind == "packed_c2r_preprocess"
+    if inverse and spec.vector_real_boundary and cfg.io_mode == "vector_interleaved":
+        return _emit_packed_inverse_windows(spec, cfg)
     m = spec.length // 2
     block = cfg.block_size
     params = ["in_ptr", "out_ptr"]
