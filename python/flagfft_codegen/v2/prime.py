@@ -753,6 +753,12 @@ def _emit_cooperative(spec, cfg, caps, name):
             if cfg.smem_buffers == 1 and caps.warp_size >= 64 and cfg.swizzle_smem:
                 _emit_reversed_cooperative_column(lines, spec, cfg, radices)
                 return name, "\n".join(lines) + "\n", params, radices
+    if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
+            and spec.prime_io == "complex" and pack == 1 and cfg.smem_buffers == 1
+            and caps.warp_size > 32 and caps.supports_fast_trig and cfg.swizzle_smem):
+        lines.append("    batch = tl.program_id(0).to(tl.int64)")
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+        return name, "\n".join(lines) + "\n", params, radices
     if rader:
         lines.extend(["    batch = tl.program_id(0).to(tl.int64)", "    valid = batch < nbatch"])
         _load_input(lines, spec, cfg, "0", "valid")
@@ -881,6 +887,7 @@ def _emit_cooperative(spec, cfg, caps, name):
 def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
     """Undo the forward Stockham stages in reverse order around the spectrum."""
     axis = spec.prime_axis
+    leaf = spec.kind == "prime_leaf"
     spans = [1]
     for radix in radices[:-1]:
         spans.append(spans[-1] * radix)
@@ -910,7 +917,12 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
         real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"k + {rows * d}"
-            if stage == 0:
+            if stage == 0 and leaf:
+                mask = f"(batch < nbatch) & (({index}) < {spec.length})"
+                _load_input(lines, spec, cfg, f"({index})", mask)
+                _load(lines, spec, cfg, "chirp_ptr", index, mask, "hr", "hi")
+                lines.append(f"    {r}, {i} = _cmul(real, imag, hr, hi)")
+            elif stage == 0:
                 _load(lines, spec, cfg, "in_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
             else:
                 load_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
@@ -925,7 +937,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"start + {span * d}"
             if last:
-                _load(lines, spec, cfg, "b_ptr", f"base + {index}", None, "br", "bi")
+                _load(lines, spec, cfg, "b_ptr", index if leaf else f"base + {index}", None, "br", "bi")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
             else:
                 store_shared(exchange(index, span, radix), r, i)
@@ -957,6 +969,10 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, -wi{d})")
             if stage:
                 store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+            elif leaf:
+                _load(lines, spec, cfg, "chirp_ptr", index, f"({index}) < {spec.length}", "hr", "hi")
+                lines.append(f"    real, imag = _cmul({r}, {i}, hr, hi)")
+                _store_output(lines, spec, cfg, f"({index})", "batch < nbatch")
             else:
                 _load(lines, spec, cfg, "tw_ptr", f"base + {index}", None, "wr", "wi")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, -wi)")

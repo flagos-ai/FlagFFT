@@ -4024,7 +4024,7 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       if (auto node = compile({row, col, 0, 0})) return node;
     }
   }
-  if (inverse && launch_bound && is_pow2(n) && elem_bytes == sizeof(uint64_t) &&
+  if (inverse && desc.batch == 1 && is_pow2(n) && elem_bytes == sizeof(uint64_t) &&
       device.value("warp_size", int64_t{1}) > 32 && device.value("supports_tle_smem", false) &&
       device.value("supports_fast_trig", false) && device.value("supports_wave_gather", false) &&
       device.value("supports_packed_u64_io", false)) {
