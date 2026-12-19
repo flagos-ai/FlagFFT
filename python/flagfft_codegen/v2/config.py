@@ -1897,8 +1897,11 @@ def _select_plane_axis_config(
         if (resident and src.row_pitch == input_width and dst.row_pitch == output_width
                 and src.plane_pitch == src.lines * input_width
                 and dst.plane_pitch == dst.lines * output_width):
-            aligned = math.gcd(src.lines, dst.lines)
-            pack = math.gcd(aligned, 1 << (resident.bit_length() - 1))
+            # Both bases reduce to a dense linear row offset, so a pack
+            # may cross a plane boundary. The row mask handles the final tail.
+            per_core = spec.batch_hint // (2 * caps.multiprocessor_count)
+            available = min(resident, per_core)
+            pack = 1 << (available.bit_length() - 1)
             short, long = vector_ct_factors(spec.length)
             algorithm = "vector_ct2d" if short >= 4 and long >= 16 else "vector_radix4"
             return replace(cfg, algorithm=algorithm, exchange="register_permute",
