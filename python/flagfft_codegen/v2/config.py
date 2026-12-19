@@ -1673,10 +1673,10 @@ def _select_fourstep_config(
                     and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread):
                 cfg = replace(cfg, inner_pack=pack, block_size=lanes * pack,
                               num_warps=_clamp_warps(caps, warps))
+    if spec.fourstep_phase_at_column:
+        return replace(cfg, fourstep_twiddle="fast_trig" if spec.io_layout == "fourstep_col" else "compute")
     twiddle: FourStepTwiddle = "compute"
     if spec.io_layout in FOURSTEP_ROW_LAYOUTS:
-        if spec.fourstep_phase_at_column:
-            return replace(cfg, fourstep_twiddle=twiddle)
         if spec.dtype == "complex64" and caps.supports_fast_trig:
             twiddle = "fast_trig"
         elif not caps.is_simt and is_power_of_two(spec.length):

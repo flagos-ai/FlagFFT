@@ -1748,9 +1748,12 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     spec = TransformSpec("leaf_c2c", length, direction, n1=n1, n2=n2, io_layout=layout,
                                          batch_hint=count, fourstep_phase_at_column=True)
                     cfg = OptimizationConfig(algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64",
-                                             twiddle_mode="fast_trig", io_layout=layout,
+                                             twiddle_mode="table", io_layout=layout,
+                                             fourstep_twiddle="fast_trig" if layout.endswith("col") else "compute",
                                              inner_pack=4, stage_radices=radices, smem_buffers=1, num_warps=1)
                     kernel = generate_kernel(spec, cfg, caps)
+                    if layout.endswith("col"):
+                        self.assertIn("from triton.language.extra import libdevice as ld", kernel.source)
                     grid = ((count + cfg.leaf_pack - 1) // cfg.leaf_pack, 1, 1)
                     self._launch(kernel, spec, src, dst, grid, count, n, n)
                 actual = _unpack_complex_flat(data, 1, n, n)

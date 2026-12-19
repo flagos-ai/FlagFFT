@@ -2763,7 +2763,7 @@ def _emit_coop_smem_leaf(
         cross_phase = first and spec.fourstep_phase_at_column and cfg.io_layout == "fourstep_col"
         if cross_phase:
             phase_scale = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
-            io._compute_phase(f"batch * {m}", phase_scale, "fast_trig")
+            io._compute_phase(f"batch * {m}", phase_scale, cfg.fourstep_twiddle)
             lines.append("    _column_step_r, _column_step_i = _wr, _wi")
         # Keep only the base root and the current power in large FP64
         # butterflies. Exact table entries bound the short dependency chains.
@@ -2778,7 +2778,7 @@ def _emit_coop_smem_leaf(
                 io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
                 if cross_phase:
                     if d % _FOURSTEP_RECURRENCE_INTERVAL == 0:
-                        io._compute_phase(f"({src}) * batch", phase_scale, "fast_trig")
+                        io._compute_phase(f"({src}) * batch", phase_scale, cfg.fourstep_twiddle)
                     else:
                         lines.append("    _wr, _wi = _cmul(_wr, _wi, _column_step_r, _column_step_i)")
                     lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _wr, _wi)")

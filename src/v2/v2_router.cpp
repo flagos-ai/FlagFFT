@@ -4032,7 +4032,7 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
     try {
       return compile_fused_four_step(split, direction, dtype, device_arch, batch, FourStepIO::Complex,
                                      false, nullptr, nullptr, false, false, false, true);
-    } catch (const std::runtime_error &error) {
+    } catch (const std::exception &error) {
       if (trace_planning()) plan_event("column phase candidate unavailable: %s", error.what());
     }
   }
