@@ -221,6 +221,32 @@ def test_pitched_full_real_register_leaf_broadcasts_imaginary_values():
         assert complex(*actual[offset:offset + 2]) == pytest.approx(expected[row][frequency], abs=2e-11)
 
 
+def test_fourstep_row_fuses_the_padded_packed_inverse_boundary():
+    rows, columns, batch = 32, 16, 2
+    half = rows * columns
+    caps = HardwareCapabilities(warp_size=64, supports_fast_trig=True, supports_tle_smem=True)
+    real = np.random.default_rng(121).normal(size=(batch, 2 * half)).astype(np.float32)
+    spectrum = np.fft.rfft(real).astype(np.complex64)
+    source = np.pad(spectrum, ((0, 0), (0, 3)), constant_values=123)
+    scratch = [float("nan")] * (2 * half * batch)
+    padded_output = [777.0] * (2 * (half + 2) * batch)
+    for layout, length, count, inp, dst, idist, odist in (
+        ("fourstep_row", rows, columns, source.view(np.float32).ravel().tolist(),
+         scratch, half + 4, half),
+        ("fourstep_col", columns, rows, scratch, padded_output, half, half + 2),
+    ):
+        spec = TransformSpec("leaf_c2c", length, "inverse", n1=rows, n2=columns,
+                             io_layout=layout, batch_hint=count * batch, packed_fourstep_axis=True,
+                             fused_packed_inverse_row=layout == "fourstep_row")
+        cfg = select_config(caps, spec, mode="slice2")
+        kernel = generate_kernel(spec, cfg, caps)
+        v2_tests.TestV2Slice2Numerical._launch(kernel, spec, inp, dst,
+            (math.ceil(count / kernel.batch_per_block), batch, 1), count, idist, odist)
+    actual = np.asarray(padded_output).reshape(batch, -1)
+    np.testing.assert_allclose(actual[:, :2 * half], real * (2 * half), atol=2e-3, rtol=2e-5)
+    np.testing.assert_array_equal(actual[:, 2 * half:], 777.0)
+
+
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("long_real_axis", [False, True])
 def test_fourstep_axis_compact_real_boundary_and_strided_complex_edge(inverse, long_real_axis):
