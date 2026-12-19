@@ -179,14 +179,17 @@ AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radi
   return best;
 }
 
+bool wide_register_only_exchange(const json &caps) {
+  return caps.value("warp_size", int64_t{32}) > 32 &&
+      !caps.value("supports_tle_smem", false) && !caps.value("supports_wave_gather", false);
+}
+
 int64_t register_ct_codelet_budget(const json &caps) {
   const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
-  const bool wide_register_exchange = caps.value("warp_size", int64_t{32}) > 32 &&
-      !caps.value("supports_tle_smem", false) && !caps.value("supports_wave_gather", false);
   // A wide register-only exchange expands each result of the long axis
   // into separate loads, butterfly temporaries and stores. Bound that
   // expansion independently of the full CTA's padded tile residency.
-  return wide_register_exchange ? registers + registers / 2 : 4 * registers;
+  return wide_register_only_exchange(caps) ? registers + registers / 2 : 4 * registers;
 }
 
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(
@@ -5089,7 +5092,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
                                  signal_axis, full_real);
     };
-    const auto complex_axis = [&](int64_t length, const AxisEndpoints &ends, bool signal_axis) {
+    const auto plane_fft = [&](int64_t length, const AxisEndpoints &ends, FourStepIO io,
+                               bool signal_axis, bool full_real = false) {
       const auto vector_smem = caps.value("max_dynamic_shared_memory", int64_t{0});
       const auto lines = ends.output.lines;
       const auto elem_bytes = complex_bytes_for(dtype);
@@ -5125,11 +5129,14 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           std::fprintf(stderr, "[flagfft-v2] compact vector plane axis unavailable: %s\n", e.what());
         }
       }
-      auto fused = compile_axis(length, ends, FourStepIO::Complex, signal_axis);
+      const bool wide_register_exchange = wide_register_only_exchange(caps);
+      const bool tiled_real_forward = wide_register_exchange && io == FourStepIO::RealForward;
+      const auto output_width = tiled_real_forward ? length / 2 + 1 : length;
+      auto fused = compile_axis(length, ends, io, signal_axis, full_real);
       const auto &strided = ends.output;
       const auto smem = caps.value("max_dynamic_shared_memory", int64_t{0});
       const auto tune_mode = autotune_mode_v2();
-      if (real || !caps.value("is_simt", true) || wave < 16 || !strided.transposed ||
+      if ((real && !tiled_real_forward) || !caps.value("is_simt", true) || wave < 16 || !strided.transposed ||
           strided.row_pitch != lines || ends.input.transposed || length < 16 * wave ||
           strided.row_pitch < (8 * 1024) / elem_bytes || !has_single_cta_leaf(length) ||
           intermediate > slot_budget / 2 || smem < 2 * 16 * 16 * elem_bytes) {
@@ -5152,7 +5159,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       const bool narrow_store = !caps.value("supports_tle_smem", false) &&
           packed_bytes <= sector_bytes / 4;
       const bool analytic_split = is_pow2(length) && (cooperative || narrow_store) &&
-          packed_bytes > 0 && fused_bytes >= split_bytes && plane > dispatch_bound;
+          (packed_bytes > 0 || wide_register_exchange) &&
+          fused_bytes >= split_bytes && plane > dispatch_bound;
       if (tune_mode == "off" && !analytic_split) {
         if (trace_planning()) {
           plan_event("plane_rotation selected=fused fused_bytes=%.0Lf tiled_bytes=%.0Lf", fused_bytes, split_bytes);
@@ -5160,13 +5168,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         return fused;
       }
       const auto spec = json{{"kind", "transpose2d"}, {"length", plane}, {"n1", lines},
-                             {"n2", length}, {"dtype", dtype}, {"tiled_transpose", true},
+                             {"n2", output_width}, {"dtype", dtype}, {"tiled_transpose", true},
                              {"batch_hint", desc.batch}};
       try {
         auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
         const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
-        const AxisPitch compact{lines, length, plane, false};
-        auto plain = compile_axis(length, {ends.input, compact}, FourStepIO::Complex, false);
+        const AxisPitch compact{lines, output_width, plane, false};
+        auto plain = compile_axis(length, {ends.input, compact}, io, false, full_real);
         CyclicTranspose transpose{std::move(kernel), blocks, plane, strided.plane_pitch};
         const auto grid_batch = max_grid_blocks() / blocks;
         const auto batch = std::min({desc.batch, kV2MaxGridYZ, slot_budget / (2 * intermediate),
@@ -5174,20 +5182,29 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         if (batch < 1) return fused;
         const auto fused_batch = std::min({desc.batch, kV2MaxGridYZ, slot_budget / intermediate,
                                            fused.line_limit / lines});
-        const bool no_extra_chunks = fused_batch > 0 &&
-            ceil_div(desc.batch, batch) <= ceil_div(desc.batch, fused_batch);
+        const auto fused_chunks = ceil_div(desc.batch, std::max<int64_t>(1, fused_batch));
+        const auto tiled_chunks = ceil_div(desc.batch, batch);
+        const bool no_extra_chunks = fused_batch > 0 && tiled_chunks <= fused_chunks;
+        // At dense sizes, savings from coalesced stores can pay for the
+        // extra launches caused by a smaller two-buffer workspace chunk.
+        const auto saved_bytes = (fused_bytes - split_bytes) * desc.batch;
+        const auto launch_cost = static_cast<long double>(dispatch_bound) * elem_bytes *
+            (2 * tiled_chunks - fused_chunks);
+        const bool pay_for_chunks = wide_register_exchange && fused_batch > 0 &&
+            tiled_chunks > fused_chunks && saved_bytes > launch_cost;
         const auto measured_tiled = [&] {
-          const auto extent = [&](const AxisPitch &axis) {
-            return TuneEndpoint(length, 2, length, axis_spec(axis)).capacity(lines * batch) * (elem_bytes / 2);
+          const auto extent = [&](const AxisPitch &axis, int64_t n, int64_t components) {
+            return TuneEndpoint(n, components, n, axis_spec(axis)).capacity(lines * batch) * (elem_bytes / 2);
           };
           const auto key = json{2, spec, axis_spec(ends.input), axis_spec(ends.output), direction,
               build_device_json(desc.device_arch), fused.source_digest, plain.source_digest,
               transpose.compiled.source_digest, transpose.compiled.kernel->num_warps,
               transpose.compiled.kernel->num_stages, batch}.dump();
-          return prefer_measured_rotation(key, fused, plain, transpose, lines, batch, extent(ends.input),
-                                          extent(strided), intermediate * batch, false, false, init);
+          return prefer_measured_rotation(key, fused, plain, transpose, lines, batch,
+              extent(ends.input, length, tiled_real_forward ? 1 : 2),
+              extent(strided, output_width, 2), intermediate * batch, false, false, init);
         };
-        const bool use_tiled = tune_mode == "off" ? no_extra_chunks : measured_tiled();
+        const bool use_tiled = tune_mode == "off" ? no_extra_chunks || pay_for_chunks : measured_tiled();
         if (trace_planning()) {
           plan_event("plane_rotation selected=%s fused_bytes=%.0Lf tiled_bytes=%.0Lf "
                      "fused_batch=%lld tiled_batch=%lld tiled_extra_launches=1",
@@ -5212,13 +5229,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     };
     const auto inner_ends = outer_first ? AxisEndpoints{inner_temp, plane_axis(out, n0, false)}
                                        : AxisEndpoints{plane_axis(in, n0, false), inner_temp};
-    auto inner = real ? compile_axis(n1, inner_ends,
-                                     desc.real_input ? FourStepIO::RealForward : FourStepIO::RealInverse,
-                                     signal && outer_first, full_real_forward)
-                      : complex_axis(n1, inner_ends, false);
+    auto inner = desc.real_output
+        ? compile_axis(n1, inner_ends, FourStepIO::RealInverse, signal && outer_first)
+        : plane_fft(n1, inner_ends, desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex,
+                    false, full_real_forward);
     const auto outer_ends = outer_first ? AxisEndpoints{plane_axis(in, width, true), outer_temp}
                                        : AxisEndpoints{outer_temp, plane_axis(out, width, true)};
-    auto outer = complex_axis(n0, outer_ends, signal && !outer_first);
+    auto outer = plane_fft(n0, outer_ends, FourStepIO::Complex, signal && !outer_first);
     const auto bytes = complex_bytes_for(dtype);
     tile_plane_axis(inner, inner_ends, outer_first ? bytes : in.element_bytes,
                     outer_first ? out.element_bytes : bytes, slot_budget - intermediate);
@@ -5819,7 +5836,10 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                            {"n1", dims[1]}, {"n2", dims[2]}, {"dtype", dtype},
                            {"perm", plane_local ? "210" : reverse ? "120" : "201"}, {"tiled_transpose", true},
                            {"batch_hint", std::max<int64_t>(1, chunk)}};
-    auto fused_axis = compile_fused();
+    std::optional<Slice4Axis> fused_axis;
+    const bool tiled_first = mode == "off" && plane_local &&
+        elem_bytes > static_cast<int64_t>(sizeof(uint64_t)) && wide_register_only_exchange(caps);
+    if (!tiled_first) fused_axis.emplace(compile_fused());
     try {
       auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
       const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
@@ -5837,25 +5857,30 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       const TuneEndpoint output{out_len, io == FourStepIO::RealInverse ? 1 : 2,
                                 out_len, axis_spec(fused.output)};
       const auto batch = std::min({chunk, rotation.batch_limit(), max_grid_blocks() / blocks,
-          fused_axis.line_limit / lines, plain_axis.line_limit / lines});
-      if (batch == 0) return fused_axis;
+          fused_axis ? fused_axis->line_limit / lines : chunk, plain_axis.line_limit / lines});
+      if (batch == 0) return fused_axis ? std::move(*fused_axis) : compile_fused();
+      if (mode == "off") {
+        selected = std::move(rotation);
+        return plain_axis;
+      }
       const auto input_bytes = input.capacity(lines * batch) * (elem_bytes / 2);
       const auto output_bytes = output.capacity(lines * batch) * (elem_bytes / 2);
       const auto key = json{2, spec, axis_spec(fused.input), axis_spec(fused.output), direction,
-          build_device_json(desc.device_arch), fused_axis.source_digest,
+          build_device_json(desc.device_arch), fused_axis->source_digest,
           plain_axis.source_digest, rotation.compiled.source_digest,
           rotation.compiled.kernel->num_warps, rotation.compiled.kernel->num_stages, batch, inplace}.dump();
-      if (mode == "off" ||
-          prefer_measured_rotation(key, fused_axis, plain_axis, rotation, lines, batch,
+      if (prefer_measured_rotation(key, *fused_axis, plain_axis, rotation, lines, batch,
                                    input_bytes, output_bytes, reverse || !inplace ? vol_bytes * batch : input_bytes,
                                    reverse, inplace, init, plane_local)) {
         selected = std::move(rotation);
         return plain_axis;
       }
+    } catch (const std::bad_alloc &) {
+      throw;
     } catch (const std::exception &e) {
       std::fprintf(stderr, "[flagfft-v2] cyclic axis alternative unavailable: %s\n", e.what());
     }
-    return fused_axis;
+    return fused_axis ? std::move(*fused_axis) : compile_fused();
   };
 
   const bool plane_local = wave >= 16 && smem >= 2 * 16 * 16 * elem_bytes &&
@@ -5955,12 +5980,18 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                           {plane_01, n1, first_pitch, true, n1, plane_12}},
                       desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex, false);
     const AxisPitch middle_input{plane_20, plane_12, first_pitch, false, n0, n1};
-    auto p1 = compile(n1, plane_20, {middle_input, middle_transposed}, FourStepIO::Complex, false);
+    const auto grouped_middle = [&] {
+      return compile(n1, plane_20, {middle_input, middle_transposed}, FourStepIO::Complex, false);
+    };
+    std::optional<Slice4Axis> p1;
+    const bool tiled_first = mode == "off" && split_grouped_middle &&
+        elem_bytes > static_cast<int64_t>(sizeof(uint64_t)) && wide_register_only_exchange(caps);
+    if (!tiled_first) p1.emplace(grouped_middle());
     // A long grouped axis can exhaust its registers before its stores fill
     // a sector. Transform the compact rows in place and rotate the volume
     // into the second buffer if the saved transactions pay for that pass.
     bool natural_outer_lines = false;
-    if (split_grouped_middle && p1.launches == 1 && p1.line_limit / plane_20 >= chunk) {
+    if (split_grouped_middle && (!p1 || (p1->launches == 1 && p1->line_limit / plane_20 >= chunk))) {
       // Put the contiguous outer-axis rows in their final plane order.
       // This removes the grouped index permutation from the terminal FFT.
       const bool natural_lines = mode == "off" && out.row_pitch == w2 && out.slice_pitch == plane_12 &&
@@ -5980,10 +6011,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
           p1 = std::move(plain);
           natural_outer_lines = natural_lines;
         }
+      } catch (const std::bad_alloc &) {
+        throw;
       } catch (const std::exception &e) {
         std::fprintf(stderr, "[flagfft-v2] grouped axis alternative unavailable: %s\n", e.what());
       }
     }
+    if (!p1) p1.emplace(grouped_middle());
     auto p2 = natural_outer_lines
         ? compile(n0, plane_12, {outer_contiguous, volume_outer_axis(out, n1, w2)},
                   FourStepIO::Complex, signal && !for_inplace)
@@ -5991,7 +6025,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         outer_contiguous, FourStepIO::Complex, direction, signal && !for_inplace, false,
         out.row_pitch == w2 && out.slice_pitch == plane_12, true, buffers, {w2, n1, n0},
         transposes[2], true, transposes[1].has_value());
-    return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(p1)},
+    return Slice4ThreeDimPasses(sides, {plane_01, std::move(p0)}, {plane_20, std::move(*p1)},
                                 {plane_12, std::move(p2)}, Slice4ThreeDimMode::PlaneLocalHybrid,
                                 buffers, vol_bytes, desc.batch, slot_budget, chunk, std::move(transposes));
   };
