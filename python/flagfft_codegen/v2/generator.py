@@ -2076,7 +2076,7 @@ def _emit_ct2d_register_leaf(
     lines.extend(io.bases())
     if vector:
         lines.extend([f"    idx = tl.arange(0, {width})[None, :]", "    valid = row < nbatch"])
-        io.load("idx", "valid", "_row_r", "_row_i", "_in")
+        io.load("idx", f"valid & (idx < {n})", "_row_r", "_row_i", "_in")
     if pfa:
         # Good-Thomas uses additive residues for input and CRT residues for output.
         lines.append(f"    _input_residue_b = ({a} * jb) % {n}")
