@@ -6251,24 +6251,6 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
     };
     if (mode == "off") {
-      // A full sector of neighboring FP64 lines can rotate in the Stockham
-      // store when every side fits in a wave-sized register tile.
-      const auto peak_axis = std::max({n0, n1, w2});
-      const auto shortest_grid = std::min({plane_01, plane_12, plane_20});
-      const bool register_rotation = !real && dtype == "complex128" && wave > 32 &&
-          !caps.value("supports_wave_gather", false) && !caps.value("supports_tle_smem", false) &&
-          terminal_can_rotate && shortest_grid >= wave * wave &&
-          peak_axis <= wave_registers / (sector_pack * elem_bytes) &&
-          std::gcd(std::gcd(n0, n1), w2) % sector_pack == 0;
-      if (register_rotation) {
-        try {
-          return build(Slice4ThreeDimMode::PlaneLocalCyclic);
-        } catch (const std::bad_alloc &) {
-          throw;
-        } catch (const std::exception &e) {
-          if (trace_planning()) plan_event("register volume rotation unavailable: %s", e.what());
-        }
-      }
       return build_analytic_plane_local(
           real && split_grouped_middle && (desc.real_output || terminal_can_rotate),
           hybrid, analytic_default, build, [](const char *message) {
