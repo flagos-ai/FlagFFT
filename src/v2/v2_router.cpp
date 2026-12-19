@@ -638,9 +638,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    V2Mode mode, const TuneLaunch &prime_launch = {},
                                    bool probe_fourstep_smem = false) {
   const auto autotune = autotune_mode_v2();
-  const auto &kind = spec_json.at("kind");
-  const bool analytic = autotune == "off" || kind == "stockham_stage" ||
-                        kind == "bluestein_leaf_forward" || kind == "bluestein_leaf_inverse" ||
+  const bool analytic = autotune == "off" || spec_json.at("kind") == "stockham_stage" ||
                         probe_fourstep_smem;
   const std::string mode_str =
       mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3 ||
@@ -1356,10 +1354,10 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   const auto boundary = spec.value("real_boundary", std::string("none"));
   const auto prime_io = spec.value("prime_io", std::string("complex"));
   const auto kind = spec.at("kind").get<std::string>();
-  const bool prime_prepare = kind == "bluestein_prepare_row" || kind == "bluestein_leaf_forward";
+  const bool prime_prepare = kind == "bluestein_prepare_row";
   const bool prime_pointwise = kind == "bluestein_pointwise_col";
-  const bool prime_finish = kind == "bluestein_finish_row" || kind == "bluestein_leaf_inverse";
-  const bool prime_axis = kind == "bluestein_prepare_row" || kind == "bluestein_finish_row" || prime_pointwise;
+  const bool prime_finish = kind == "bluestein_finish_row";
+  const bool prime_axis = prime_prepare || prime_pointwise || prime_finish;
   const bool cyclic_transpose = spec.value("tiled_transpose", false);
   const bool fourstep = layout != "contiguous";
   const bool row = layout.ends_with("_row");
@@ -2178,7 +2176,6 @@ class V2PrimeNode final : public CompiledRawNode {
 
   std::string axis_description() const {
     const auto name = m_ == 0 ? "PrimeDirect" : rader_ ? "RaderLeaf" :
-                      stages_.size() == 2 ? "BluesteinLeafPasses" :
                       n2_ == 1 ? "BluesteinLeaf" : "BluesteinFourStep";
     return std::string(name) + "(n=" + std::to_string(n_) + ")";
   }
@@ -2186,7 +2183,6 @@ class V2PrimeNode final : public CompiledRawNode {
   int64_t line_limit() const {
     return stages_.size() == 1
         ? std::min<int64_t>(std::numeric_limits<int32_t>::max(), max_grid_blocks() * pack(0))
-        : stages_.size() == 2 ? max_grid_blocks()
         : std::min(kV2MaxGridYZ, max_grid_blocks() / std::max(n1_, n2_));
   }
 
@@ -2204,10 +2200,6 @@ class V2PrimeNode final : public CompiledRawNode {
                     adaptor::DevicePtr dst, int64_t lines, int64_t in_dist, int64_t out_dist) const {
     if (stages_.size() == 1) {
       launch(0, stream, src, dst, ceil_div(lines, pack(0)), 1, lines, in_dist, out_dist);
-    } else if (stages_.size() == 2) {
-      const auto tiles = transform_count(lines);
-      launch(0, stream, src, scratch, tiles, 1, lines, in_dist, out_dist);
-      launch(1, stream, scratch, dst, tiles, 1, lines, in_dist, out_dist);
     } else {
       const auto tiles = transform_count(lines);
       launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), tiles, lines, in_dist, out_dist);
@@ -2287,7 +2279,6 @@ class V2PrimeNode final : public CompiledRawNode {
 
   std::string describe() const override {
     const auto kind = m_ == 0 ? "V2PrimeDirect" : rader_ ? "V2RaderLeaf" :
-                      stages_.size() == 2 ? "V2BluesteinLeafPasses" :
                       n2_ == 1 ? "V2BluesteinLeaf" : "V2BluesteinFourStep";
     std::ostringstream out;
     out << kind << "(n=" << n_ << ", m=" << m_ << ", factors=" << n1_ << "x" << n2_
@@ -2445,35 +2436,17 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     }
   }
   bool real_pair = false;
-  if (stages.empty() && !endpoints && m > kMaxPower2LeafLength && dtype == "complex64") {
+  if (stages.empty() && !endpoints && io == FourStepIO::RealInverse && dtype == "complex64") {
     const auto caps = json::parse(adaptor::device_capabilities_json());
     const auto wave = caps.value("warp_size", int64_t{32});
     const auto cores = caps.value("multiprocessor_count", int64_t{64});
-    const auto threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-    const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
-    const auto bytes = m * elem_bytes;
-    const bool resident = wave > 32 && caps.value("supports_tle_smem", false) &&
-        caps.value("supports_wave_gather", false) && caps.value("supports_packed_u64_io", false) &&
-        bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && bytes <= threads * registers / 2;
-    real_pair = io == FourStepIO::RealInverse && wave > 32 && caps.value("supports_fast_trig", false) &&
+    // Pair rows only when a compact convolution still leaves several
+    // independent column tiles per core after halving the FFT count.
+    real_pair = wave > 32 && caps.value("supports_fast_trig", false) &&
         caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
-        bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && desc.batch >= 2 * cores;
+        caps.value("supports_packed_u64_io", false) &&
+        m * elem_bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && desc.batch >= 2 * cores;
     if (real_pair) spec["prime_real_pair"] = true;
-    if (resident && desc.batch >= ceil_div(cores, 2) && budget >= bytes) {
-      try {
-        auto stage = spec;
-        stage["kind"] = "bluestein_leaf_forward";
-        stage["preflight_launch"] = true;
-        auto prepare = compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3);
-        stage["kind"] = "bluestein_leaf_inverse";
-        auto finish = compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3);
-        chunk = std::min(chunk, budget / bytes);
-        stages.push_back(std::move(prepare));
-        stages.push_back(std::move(finish));
-      } catch (const std::runtime_error &error) {
-        if (trace_planning()) plan_event("bluestein wide leaf unavailable: %s", error.what());
-      }
-    }
   }
   if (stages.empty()) {
     n1 = int64_t{1} << ((std::bit_width(static_cast<uint64_t>(m)) - 1) / 2);

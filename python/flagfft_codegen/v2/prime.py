@@ -17,9 +17,7 @@
 from dataclasses import replace
 import math
 
-from .config import (
-    PRIME_LEAF_PASSES, OptimizationConfig, TransformSpec, next_power_of_two, prime_cooperative_radices,
-)
+from .config import OptimizationConfig, TransformSpec, next_power_of_two, prime_cooperative_radices
 from .primitives import (
     emit_codelet_call,
     emit_complex_load,
@@ -675,9 +673,7 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
 def _emit_cooperative(spec, cfg, caps, name):
     """Stockham codelets exchange natural-order axis stages in one CTA."""
     rader = spec.kind == "prime_rader"
-    whole_pass = spec.kind in PRIME_LEAF_PASSES
-    forward_pass = spec.kind == "bluestein_leaf_forward"
-    leaf = spec.kind in ("prime_leaf", "prime_rader") or whole_pass
+    leaf = spec.kind in ("prime_leaf", "prime_rader")
     prepare = spec.kind == "bluestein_prepare_row"
     pointwise = spec.kind == "bluestein_pointwise_col"
     axis, pack = spec.prime_axis, cfg.batch_pack
@@ -714,10 +710,7 @@ def _emit_cooperative(spec, cfg, caps, name):
         _load_input(lines, spec, cfg, "0", "valid")
         lines.append("    original_r, original_i = real, imag")
 
-    if whole_pass:
-        directions = ("forward",) if forward_pass else ("inverse",)
-    else:
-        directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
+    directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
 
     def shared(index, span, radix):
         if cfg.swizzle_smem and not rader:
@@ -776,10 +769,6 @@ def _emit_cooperative(spec, cfg, caps, name):
                     )
                     _load_input(lines, spec, cfg, "pos", "valid")
                     lines.append(f"    {r}, {i} = real, imag")
-                elif whole_pass and not forward_pass:
-                    _load(lines, spec, cfg, "in_ptr", f"batch * {axis} + {index}", "valid", r, i)
-                    _load(lines, spec, cfg, "b_ptr", index, None, "br", "bi")
-                    lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
                 elif leaf or prepare:
                     lines.append(f"    pos = {natural(index)}")
                     mask = f"valid & (pos < {spec.length})"
@@ -815,8 +804,6 @@ def _emit_cooperative(spec, cfg, caps, name):
                         f"    tl.store({smem_ptr(buffer('r', write_buffer), offset)}, {r}{stage_mask})",
                         f"    tl.store({smem_ptr(buffer('i', write_buffer), offset)}, {i}{stage_mask})",
                     ])
-                elif forward_pass:
-                    _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + {index}", "valid", r, i)
                 elif prepare or pointwise:
                     lines.append(f"    pos = {natural(index)}")
                     _load(lines, spec, cfg, "tw_ptr", "pos", None, "wr", "wi")

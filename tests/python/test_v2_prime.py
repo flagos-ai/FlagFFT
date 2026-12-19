@@ -66,14 +66,16 @@ def test_cooperative_column_reverses_stockham_stages(axis):
     np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=2e-12)
 
 
-def test_packed_register_columns_stay_independent_in_place():
+@pytest.mark.parametrize("native_wave", (False, True))
+def test_packed_register_columns_stay_independent_in_place(native_wave):
     rows, axis, batch = 16, 128, 2
     caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
-                                multiprocessor_count=16)
+                                multiprocessor_count=16, supports_fast_trig=native_wave,
+                                supports_tle_smem=native_wave)
     spec = TransformSpec("bluestein_pointwise_col", 1009, conv_length=rows * axis,
                          n1=rows, n2=axis, batch_hint=64)
     kernel = artifact(spec, caps)
-    assert kernel.batch_per_block == 4
+    assert kernel.batch_per_block == (8 if native_wave else 4)
     rng = np.random.default_rng(41)
     tiles = (rng.normal(size=(batch, rows, axis)) +
              1j * rng.normal(size=(batch, rows, axis))).astype(np.complex64)

@@ -77,16 +77,13 @@ KernelKindV2 = Literal[
     "prime_direct",
     "prime_leaf",
     "prime_rader",
-    "bluestein_leaf_forward",
-    "bluestein_leaf_inverse",
     "bluestein_prepare_row",
     "bluestein_pointwise_col",
     "bluestein_finish_row",
 ]
 
 PRIME_AXES = ("bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row")
-PRIME_LEAF_PASSES = ("bluestein_leaf_forward", "bluestein_leaf_inverse")
-PRIME_KERNELS = ("prime_direct", "prime_leaf", "prime_rader", *PRIME_AXES, *PRIME_LEAF_PASSES)
+PRIME_KERNELS = ("prime_direct", "prime_leaf", "prime_rader", *PRIME_AXES)
 PRIME_DIRECT_LIMIT = 64
 
 
@@ -545,7 +542,7 @@ class TransformSpec:
     def prime_axis(self) -> int:
         if self.kind == "prime_direct":
             return next_power_of_two(self.length)
-        if self.kind in ("prime_leaf", "prime_rader", *PRIME_LEAF_PASSES):
+        if self.kind in ("prime_leaf", "prime_rader"):
             return self.conv_length
         return self.n2 if self.kind == "bluestein_pointwise_col" else self.n1
 
@@ -1004,8 +1001,6 @@ def validate_config(
 
 
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
-    if spec.kind in PRIME_LEAF_PASSES:
-        return factorize_radices(spec.prime_axis)
     limit = max(2, min(16, caps.register_file_bytes_per_thread // spec.complex_bytes))
     return cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
 
@@ -1034,7 +1029,7 @@ def _validate_prime_config(
         raise ValueError("prime transform boundary requires a matching direction")
     direct = spec.kind == "prime_direct"
     if spec.prime_real_pair and (spec.prime_io != "real_inverse"
-                                 or spec.kind not in (*PRIME_AXES, *PRIME_LEAF_PASSES)
+                                 or spec.kind not in PRIME_AXES
                                  or spec.input_axis or spec.output_axis):
         raise ValueError("paired Bluestein needs two contiguous inverse real transforms")
     if direct:
@@ -1053,14 +1048,7 @@ def _validate_prime_config(
             or not is_power_of_two(spec.n2) or spec.n1 * spec.n2 != spec.conv_length
         ):
             raise ValueError("invalid Bluestein FourStep decomposition")
-        if spec.kind in PRIME_LEAF_PASSES:
-            size = spec.prime_axis * spec.complex_bytes
-            if (cfg.algorithm != "coop_smem" or cfg.batch_pack != 1 or cfg.smem_buffers != 1
-                    or not caps.supports_tle_smem or not caps.supports_wave_gather
-                    or size > min(caps.max_shared_memory_bytes,
-                                  cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread // 2)):
-                raise PrimeCapacityError("Bluestein leaf pass exceeds the CTA exchange budget")
-        elif spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
+        if spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
             raise ValueError("prime FFT axis exceeds the single-CTA bound")
     if spec.kind == "bluestein_pointwise_col" and cfg.algorithm == "wave_dif":
         radix = spec.prime_axis // caps.warp_size
@@ -1172,11 +1160,6 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
 
 
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
-    if spec.kind in PRIME_LEAF_PASSES:
-        return OptimizationConfig(
-            algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64", twiddle_mode="table",
-            num_warps=max(caps.legal_num_warps()), batch_pack=1, smem_buffers=1, swizzle_smem=True,
-        )
     if (spec.kind == "bluestein_pointwise_col" and caps.is_simt and caps.warp_size > 32
             and caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_tle_smem
             and spec.dtype == "complex64" and caps.supports_packed_u64_io
@@ -2058,7 +2041,7 @@ def _select_plane_axis_config(
         src and dst and caps.warp_size > 32 and caps.supports_wave_gather
         and caps.supports_fast_trig and caps.supports_tle_smem
         and cfg.io_mode == "packed_u64" and not spec.completion_signal
-        and is_power_of_two(spec.length) and spec.length >= 8 * caps.warp_size
+        and is_power_of_two(spec.length) and 8 <= spec.length // caps.warp_size <= 2 * max(WAVE_LOCAL_RADICES)
         and spec.length * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
         and spec.real_boundary in ("none", "packed_r2c_direct", "packed_c2r")
         and (strided or spec.real_boundary == "packed_c2r")
