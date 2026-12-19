@@ -2553,13 +2553,15 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                       ConstantTable row_roots, ConstantTable col_roots,
                       ConstantTable row_twiddles, FourStepIO io,
                       std::optional<PackedBoundary> boundary, std::optional<V2CompiledKernel> aligned_edge,
-                      bool fold_hermitian_rows, bool external_scratch = false)
+                      bool fold_hermitian_rows, bool external_scratch = false,
+                      bool fused_packed_inverse = false)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
         row_twiddles_(std::move(row_twiddles)), io_(io),
         boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)),
         row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_),
+        fused_packed_inverse_(fused_packed_inverse),
         workspace_(!external_scratch, !external_scratch && !owns_uncached_tables()) {
     if (external_scratch) return;
     chunk_ = std::min({batch_, line_limit(),
@@ -2631,7 +2633,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                         const RawExecutionContext &ctx) const override {
     try {
       const int64_t n = n1_ * n2_;
-      const int64_t length = boundary_ ? 2 * n : n;
+      const int64_t length = boundary_ || fused_packed_inverse_ ? 2 * n : n;
       const bool real_input = io_ == FourStepIO::RealForward;
       const bool real_output = io_ == FourStepIO::RealInverse;
       const int64_t half = length / 2 + 1;
@@ -2665,7 +2667,8 @@ class V2FusedFourStepNode final : public CompiledRawNode {
             launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, packed, dst,
                         pair_count(), n, out_dist, count);
           } else {
-            launch_axes(ctx.stream, src, scratch, dst, in_dist, out_dist, count);
+            launch_axes(ctx.stream, src, scratch, dst, in_dist,
+                        fused_packed_inverse_ ? out_dist / 2 : out_dist, count);
           }
         }
       });
@@ -2680,9 +2683,9 @@ class V2FusedFourStepNode final : public CompiledRawNode {
     const int64_t launches = boundary_ ? 3 : 2;
     const int64_t n = n1_ * n2_;
     std::ostringstream oss;
-    const char *kind = boundary_ ? "V2PackedRealFourStep" :
+    const char *kind = boundary_ || fused_packed_inverse_ ? "V2PackedRealFourStep" :
                        io_ == FourStepIO::Complex ? "V2FusedFourStep" : "V2DirectRealFourStep";
-    oss << kind << "(n=" << (boundary_ ? 2 * n : n)
+    oss << kind << "(n=" << (boundary_ || fused_packed_inverse_ ? 2 * n : n)
         << (io_ == FourStepIO::Complex ? "=" : ", factors=") << n1_ << "x" << n2_
         << ", input=j1*n2+j2, scratch=k1*n2+j2, output=k2*n1+k1"
         << ", row=[" << row_.describe() << "], col=[" << col_.describe() << "]";
@@ -2715,6 +2718,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   std::optional<PackedBoundary> boundary_;
   std::optional<V2CompiledKernel> aligned_edge_;
   int64_t row_count_;
+  bool fused_packed_inverse_;
   int64_t chunk_ = 0;
   NodeWorkspace<2> workspace_;
 };
@@ -3649,7 +3653,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
-    bool probe_fourstep_smem = false, bool preflight_vector = false) {
+    bool probe_fourstep_smem = false, bool preflight_vector = false, bool fused_packed_inverse = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
@@ -3673,6 +3677,10 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                               {"fold_hermitian_rows", fold_hermitian_rows},
                               {"cooperative_register_budget", budget}};
     if (preflight) spec["preflight_launch"] = true;
+    if (fused_packed_inverse && std::string_view(layout) == "fourstep_row") {
+      spec["fused_packed_inverse_row"] = true;
+      spec["preflight_launch"] = true;
+    }
     if (endpoints) {
       if (length == n1 && std::string_view(layout).ends_with("_row")) {
         spec["input_axis"] = axis_spec(endpoints->input);
@@ -3711,7 +3719,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                        : build_fourstep_twiddles<float>(n1, n2, group, stride, crt_step, direction, init);
   }
   std::optional<V2FusedFourStepNode::PackedBoundary> boundary;
-  if (packed) {
+  if (packed && !fused_packed_inverse) {
     const int64_t half = n1 * n2;
     auto kernel = compile_v2_kernel(
         {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"},
@@ -3724,7 +3732,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   return std::make_shared<V2FusedFourStepNode>(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
       std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary),
-      std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr);
+      std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr, fused_packed_inverse);
 }
 
 bool can_probe_fourstep_smem(const json &caps) {
@@ -4002,11 +4010,11 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     }
   }
   const auto compile = [&](FourStepSplit split, bool packed = false,
-                           bool probe = false) -> std::shared_ptr<CompiledRawNode> {
+                           bool probe = false, bool fused_inverse = false) -> std::shared_ptr<CompiledRawNode> {
     if (split.row == 0) return {};
     try {
       return compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch, io,
-                                    packed, nullptr, nullptr, probe);
+                                    packed, nullptr, nullptr, probe, false, fused_inverse);
     } catch (const std::runtime_error &error) {
       std::fprintf(stderr, "[flagfft-v2] fused real axis unavailable: %s\n", error.what());
       return {};
@@ -4040,6 +4048,14 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   }
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
+    if (inverse && is_pow2(n) && packed.row > 0 && desc.batch > 1 &&
+        packed.row >= device.value("warp_size", int64_t{1}) &&
+        packed.col >= device.value("warp_size", int64_t{1}) &&
+        elem_bytes == sizeof(uint64_t) && device.value("warp_size", int64_t{1}) > 32 &&
+        device.value("supports_tle_smem", false) && device.value("supports_fast_trig", false) &&
+        device.value("supports_wave_gather", false) && device.value("supports_packed_u64_io", false)) {
+      if (auto node = compile(packed, true, false, true)) return node;
+    }
     const auto shared = probe_fourstep_split(n / 2, elem_bytes, desc.batch, packed, device);
     if (auto node = compile(shared, true, true)) return node;
     if (auto node = compile(packed, true)) return node;

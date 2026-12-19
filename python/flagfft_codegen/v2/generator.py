@@ -394,6 +394,18 @@ class _LeafIO:
             ])
             self._unpack_hermitian_pairs(index, r, i)
             return
+        if spec.fused_packed_inverse_row:
+            n = spec.n1 * spec.n2
+            k = f"{tmp}_frequency"
+            lines.append(f"    {k} = {self.row} + ({index}) * {spec.n2}")
+            lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
+            lines.extend(emit_complex_load(
+                "    ", idx_expr=f"outer * in_dist + {n} - {k}",
+                r_var="_peer_r", i_var="_peer_i", pair_var="_peer", **kwargs,
+            ))
+            self._compute_phase(k, math.pi / n, "fast_trig")
+            self._combine_hermitian_pairs(k, r, i)
+            return
         if cfg.io_layout == "fourstep_hermitian_row":
             n = spec.n1 * spec.n2
             pointer = "in_ptr" if spec.single_outer_batch else "hermitian_ptr"
@@ -448,6 +460,9 @@ class _LeafIO:
 
     def _unpack_hermitian_pairs(self, index: str, r: str, i: str) -> None:
         self._real_phase(index)
+        self._combine_hermitian_pairs(index, r, i)
+
+    def _combine_hermitian_pairs(self, index: str, r: str, i: str) -> None:
         self.lines.extend([
             f"    _dr = {r} - _peer_r",
             f"    _di = {i} + _peer_i",
@@ -3674,6 +3689,8 @@ def generate_kernel(
     if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
         outer_tag = "_one_outer" if spec.single_outer_batch else ""
         alignment_tag = "_unaligned" if spec.packed_fourstep_axis else ""
+        if spec.fused_packed_inverse_row:
+            alignment_tag += "_packed_inverse"
         if spec.aligned_complex_edge:
             alignment_tag = "_aligned"
         fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"

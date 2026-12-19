@@ -508,6 +508,7 @@ class TransformSpec:
     batch_hint: int = 1
     single_outer_batch: bool = False
     packed_fourstep_axis: bool = False
+    fused_packed_inverse_row: bool = False
     aligned_complex_edge: bool = False
     fold_hermitian_rows: bool = False
     cooperative_register_budget: int = 0
@@ -764,6 +765,11 @@ def validate_config(
             raise ValueError("Hermitian input and real-output layouts require an inverse FFT")
     elif cfg.inner_pack != 1:
         raise ValueError("inner packing requires a FourStep axis")
+    if spec.fused_packed_inverse_row and (
+        cfg.io_layout != "fourstep_row" or not spec.packed_fourstep_axis or spec.direction != "inverse"
+        or spec.input_axis or spec.output_axis or not caps.supports_fast_trig or cfg.io_mode != "packed_u64"
+    ):
+        raise ValueError("fused packed inverse requires a contiguous packed FourStep input")
     if cfg.real_boundary == "packed_r2c_direct" and spec.length % 2:
         raise ValueError("full-length real input requires an even transform")
     if cfg.real_boundary != "none":
