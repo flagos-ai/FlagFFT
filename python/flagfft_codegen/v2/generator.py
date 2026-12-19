@@ -58,6 +58,7 @@ from .config import (
     grouped_pitched_axis,
     is_power_of_two,
     next_power_of_two,
+    real_band_factors,
     tensor_axes,
     validate_config,
     vector_ct_factors,
@@ -355,6 +356,18 @@ class _LeafIO:
                 f"    {i} = tl.zeros({r}.shape, dtype={spec.real_dtype_str})",
             ])
             return
+        if cfg.real_boundary == "c2r_direct":
+            n = spec.length
+            lines.extend([
+                f"    _k = {index}",
+                f"    _negative = _k > {n // 2}",
+                f"    _src_k = tl.where(_negative, {n} - _k, _k)",
+            ])
+            lines.extend(emit_complex_load("    ", idx_expr=self.input_index("_src_k"),
+                                          r_var=r, i_var=i, pair_var=tmp, **kwargs))
+            lines.append(f"    {i} = tl.where((_k == 0) | (_k == {n // 2}), 0.0,"
+                         f" tl.where(_negative, -{i}, {i}))")
+            return
         if cfg.io_mode == "vector_interleaved" and cfg.io_layout == "contiguous" and index == "idx" and (
             not spec.input_axis or not spec.input_axis.transposed
         ) and cfg.real_boundary != "packed_c2r":
@@ -529,6 +542,9 @@ class _LeafIO:
             not spec.output_axis or not spec.output_axis.transposed
         )
         contiguous = linear_row and cfg.io_mode == "vector_interleaved"
+        if cfg.real_boundary == "c2r_direct":
+            lines.append(f"    tl.store(out_ptr + {self.output_index(index)}, {r}, mask={mask})")
+            return
         if cfg.real_boundary == "packed_c2r":
             axis = spec.output_axis
             padded = axis is not None and (
@@ -683,13 +699,85 @@ class _LeafIO:
         return "_pr", "_pi"
 
 
+def _emit_selected_bin(lines, spec, cfg, values, frequency, name):
+    """Evaluate one small DFT bin, combining symmetric input positions."""
+    radix = len(values)
+    r, i = f"{name}r", f"{name}i"
+    lines.append(f"    {r}, {i} = {values[0][0]}, {values[0][1]}")
+    for j in range(1, (radix + 1) // 2):
+        ar, ai = values[j]
+        br, bi = values[-j]
+        phase = phase_angle(f"({frequency} * {j}) % {radix}",
+                            _fmt_float(-math.tau / radix), spec.dtype)
+        lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                               angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+        lines.extend([
+            f"    {r} = {r} + _wr * ({ar} + {br}) - _wi * ({ai} - {bi})",
+            f"    {i} = {i} + _wr * ({ai} + {bi}) + _wi * ({ar} - {br})",
+        ])
+    if radix % 2 == 0:
+        ar, ai = values[radix // 2]
+        lines.extend([
+            f"    _edge = tl.where(({frequency} & 1) == 0, 1.0, -1.0)",
+            f"    {r} = {r} + _edge * {ar}",
+            f"    {i} = {i} + _edge * {ai}",
+        ])
+    return r, i
+
+
+def _emit_real_band_leaf(spec, cfg, caps):
+    bands, *axes = real_band_factors(caps, spec)
+    if len(axes) == 1:
+        return _emit_wave_dif_leaf(spec, cfg, caps, bands=bands)
+    a, b = axes
+    n, width = spec.length, next_power_of_two(a * b)
+    blocks = bands // 2 + 1
+    name = f"v2_real_band_pfa_n{n}_{bands}x{a}x{b}"
+    params = _leaf_parameters(spec, cfg)
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    pid = tl.program_id(0)",
+        f"    band = pid % {blocks}",
+        f"    row = (pid // {blocks}).to(tl.int64)",
+        f"    lane = tl.arange(0, {width})",
+        f"    p = tl.where(lane < {a * b}, lane // {b}, {a - 1})",
+        f"    q = lane % {b}",
+        f"    valid = (row < nbatch) & (lane < {a * b})",
+    ]
+    io = _LeafIO(spec, cfg, lines)
+    lines.extend(io.bases())
+    values = [(f"r{j}", f"i{j}") for j in range(bands)]
+    for j, (r, i) in enumerate(values):
+        source = f"(p * {n // a} + q * {n // b} + {j * (n // bands)}) % {n}"
+        io.load(source, "valid", r, i, f"_input{j}")
+    r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_band_")
+    for radix, stride, base, coordinate in ((a, b, "q", "p"), (b, 1, f"p * {b}", "q")):
+        gathered = [(f"r{j}", f"i{j}") for j in range(radix)]
+        for j, (ar, ai) in enumerate(gathered):
+            index = f"{base} + {j * stride}"
+            lines.extend([f"    {ar} = tl.gather({r}, {index}, 0)",
+                          f"    {ai} = tl.gather({i}, {index}, 0)"])
+        r, i = _emit_selected_bin(lines, spec, cfg, gathered, coordinate, "_axis_")
+    crt_band, crt_a, crt_b = ((n // d) * pow(n // d, -1, d) for d in (bands, a, b))
+    lines.extend([
+        f"    frequency = (band * {crt_band} + p * {crt_a} + q * {crt_b}) % {n}",
+        f"    negative = frequency > {n // 2}",
+        f"    valid = valid & ((frequency <= {n // 2}) | (band != 0))",
+        f"    frequency = tl.where(negative, {n} - frequency, frequency)",
+        f"    {i} = tl.where(negative, -{i}, {i})",
+    ])
+    io.store("frequency", "valid", r, i, "_out")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_wave_dif_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
     caps: HardwareCapabilities,
+    *, bands: int = 1,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Warp/wavefront-local register DIF FFT parameterized over ``caps.warp_size``."""
-    n = spec.length
+    n = spec.length // bands
     radix = cfg.wave_radix or (n // caps.warp_size)
     w = n // radix
     w_bits = w.bit_length() - 1
@@ -721,6 +809,8 @@ def _emit_wave_dif_leaf(
     )
     if grouped_inverse:
         name += f"_groups{groups}"
+    if bands > 1:
+        name += f"_bands{bands}"
 
     lines = [
         "@triton.jit",
@@ -729,6 +819,11 @@ def _emit_wave_dif_leaf(
         f"    lane = tl.arange(0, {w})[{lane_dims}]",
         "    valid = row < nbatch",
     ]
+    if bands > 1:
+        lines[2:3] = [
+            f"    band = tl.program_id(0) % {bands}",
+            f"    row = (tl.program_id(0) // {bands}).to(tl.int64) + tl.arange(0, 1)[:, None]",
+        ]
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
@@ -770,7 +865,17 @@ def _emit_wave_dif_leaf(
         lines.append(f"    group = tl.arange(0, {groups})[:, None]")
     else:
         for q in range(radix):
-            io.load(f"{q * w} + lane", "valid", f"r{q}", f"i{q}", f"_in_pair_{q}")
+            if bands == 1:
+                io.load(f"{q * w} + lane", "valid", f"r{q}", f"i{q}", f"_in_pair_{q}")
+                continue
+            values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
+            for j, (r, i) in enumerate(values):
+                io.load(f"{q * w + n * j} + lane", "valid", r, i, f"_in_band_{j}")
+            r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_")
+            phase = phase_angle(f"({q * w} + lane) * band", _fmt_float(-math.tau / spec.length), spec.dtype)
+            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                   angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+            lines.append(f"    r{q}, i{q} = _cmul({r}, {i}, _wr, _wi)")
 
     # Step 2: Local radix-R DFT across the R register elements in each lane
     if radix == 32:
@@ -989,6 +1094,8 @@ def _emit_wave_dif_leaf(
             peer_q = (-q) % radix
             peer = io.gather_pair(f"r{peer_q}", f"i{peer_q}", peer_lane, shape, axis)
         index = f"{k1_expr} * {radix} + {q}"
+        if bands > 1:
+            index = f"({index}) * {bands} + band"
         if grouped_inverse:
             index = f"({index}) * {groups} + group"
         if (io.coalesces_output() and not adjacent_lines and not cfg.reorder_output_in_wave
@@ -3694,6 +3801,10 @@ def generate_kernel(
             kernel_name, body, params, radices = _emit_stockham_register_leaf(spec, cfg, caps)
         elif cfg.algorithm == "coop_smem":
             kernel_name, body, params, radices = _emit_coop_smem_leaf(spec, cfg, caps)
+        elif cfg.algorithm == "real_band":
+            kernel_name, body, params, radices = _emit_real_band_leaf(spec, cfg, caps)
+            bands, *axes = real_band_factors(caps, spec)
+            partitions = bands if len(axes) == 1 else bands // 2 + 1
         elif cfg.algorithm == "wave_dif":
             kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)
         elif cfg.algorithm == "dif_register":

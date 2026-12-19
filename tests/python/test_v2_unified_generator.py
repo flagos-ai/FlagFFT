@@ -1889,6 +1889,30 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     self.assertLess(_max_rel_error(actual, expected), 4e-6)
                     self.assertEqual(output[2 * half:dist], tail)
 
+    def test_disjoint_real_output_bands_respect_padded_distances(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    supports_fast_trig=True, supports_wave_gather=True,
+                                    supports_packed_u64_io=True)
+        batch, sentinel = 3, 172.25
+        for n in (210, 1024, 2048):
+            with self.subTest(n=n):
+                spec = TransformSpec("leaf_c2c", n, batch_hint=batch,
+                                     real_boundary="packed_r2c_direct", disjoint_real_bands=True)
+                kernel = generate_kernel(spec, select_config(caps, spec), caps)
+                rows = [[z.real for z in row] for row in _random_complex_batch(batch, n)]
+                bins = n // 2 + 1
+                expected = [_naive_dft_1d(row, "forward")[:bins] for row in rows]
+                in_dist, out_dist = n + 3, bins + 2
+                data = [v for row in rows for v in (*row, sentinel, sentinel, sentinel)]
+                output = [sentinel] * (batch * out_dist * 2)
+                self._launch(kernel, spec, data, output, (batch * kernel.blocks_per_transform, 1, 1),
+                             batch, in_dist, out_dist)
+                actual = _unpack_complex_flat(output, batch, bins, out_dist)
+                self.assertLess(_max_rel_error(actual, expected), 4e-6)
+                for row in range(batch):
+                    self.assertEqual(output[2 * (row * out_dist + bins):2 * (row + 1) * out_dist],
+                                     [sentinel] * 4)
+
     def test_packed_real_independent_oracles_and_padded_inplace(self):
         batch = 3
         for n, dtype, shared in itertools.product(

@@ -91,7 +91,7 @@ PRIME_DIRECT_LIMIT = 64
 AlgorithmMode = Literal[
     "stockham", "dit_register", "dif_register", "wave_dif", "ct2d_register",
     "thread_local", "coop_smem", "stockham_reg", "direct", "dense_direct",
-    "vector_radix4", "vector_ct2d", "fused_tensor", "prefetched_direct",
+    "vector_radix4", "vector_ct2d", "fused_tensor", "prefetched_direct", "real_band",
 ]
 ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
 IoMode = Literal["scalar", "packed_u64", "vector_interleaved", "interleaved_pair"]
@@ -415,6 +415,32 @@ def cooperative_pfa_active(factors: tuple[int, ...], cfg: OptimizationConfig) ->
     return fused and cfg.use_pfa and len(factors) == 2 and math.gcd(*factors) == 1
 
 @lru_cache(maxsize=1024)
+def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
+    """Compose independent output bands from the resources of one wave."""
+    n, wave = spec.length, caps.warp_size
+    if (not spec.disjoint_real_bands or spec.kind != "leaf_c2c"
+            or spec.real_boundary != "packed_r2c_direct" or spec.io_layout != "contiguous"
+            or spec.input_axis or spec.output_axis or wave <= 32 or spec.dtype != "complex64"
+            or not (caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_packed_u64_io)):
+        return ()
+    if is_power_of_two(n):
+        bands = min(wave // 4, n // wave)
+        if (bands >= 2 and n // bands in (wave, 2 * wave)
+                and 2 * spec.batch_hint <= caps.multiprocessor_count):
+            return bands, n // bands
+        return ()
+    if n > 4 * wave:
+        return ()
+    for bands in reversed(SUPPORTED_CODELET_RADICES):
+        if (bands % 2 == 0 or n % bands or not wave // 4 <= n // bands <= wave
+                or math.gcd(bands, n // bands) != 1):
+            continue
+        axes = cooperative_radices(n // bands, 8)
+        if len(axes) == 2 and math.gcd(*axes) == 1:
+            return bands, *axes
+    return ()
+
+
 def choose_ct2d_split(length: int) -> tuple[int, int] | None:
     """Choose a factorizable pair with the smallest padded register tile."""
     if length > MAX_CT2D_ELEMENTS:
@@ -440,7 +466,7 @@ IoLayout = Literal[
 FOURSTEP_ROW_LAYOUTS = ("fourstep_row", "fourstep_real_row", "fourstep_hermitian_row")
 FOURSTEP_COL_LAYOUTS = ("fourstep_col", "fourstep_r2c_col", "fourstep_c2r_col")
 PACKED_FOURSTEP_BOUNDARIES = ("packed_r2c_postprocess", "packed_c2r_preprocess")
-RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct"]
+RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct", "c2r_direct"]
 
 
 @dataclass(frozen=True)
@@ -522,6 +548,7 @@ class TransformSpec:
     tensor_real_forward: bool = False
     tensor_volume_plane: bool = False
     tensor_padded_real: bool = False
+    disjoint_real_bands: bool = False
 
     def __post_init__(self) -> None:
         if self.stockham_real and self.kind != "stockham_stage":
@@ -744,7 +771,7 @@ def validate_config(
         raise ValueError("complex128 requested on hardware without FP64 support")
     if cfg.io_layout not in ("contiguous", *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS):
         raise ValueError(f"invalid IO layout: {cfg.io_layout}")
-    if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r", "packed_r2c_direct"):
+    if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r", "packed_r2c_direct", "c2r_direct"):
         raise ValueError(f"invalid real boundary: {cfg.real_boundary}")
     if spec.input_axis or spec.output_axis:
         if spec.single_outer_batch:
@@ -771,10 +798,10 @@ def validate_config(
         or spec.input_axis or spec.output_axis or not caps.supports_fast_trig or cfg.io_mode != "packed_u64"
     ):
         raise ValueError("fused packed inverse requires a contiguous packed FourStep input")
-    if cfg.real_boundary == "packed_r2c_direct" and spec.length % 2:
+    if cfg.real_boundary in ("packed_r2c_direct", "c2r_direct") and spec.length % 2:
         raise ValueError("full-length real input requires an even transform")
     if cfg.real_boundary != "none":
-        direction = "inverse" if cfg.real_boundary == "packed_c2r" else "forward"
+        direction = "inverse" if cfg.real_boundary in ("packed_c2r", "c2r_direct") else "forward"
         if spec.kind != "leaf_c2c" or spec.direction != direction:
             raise ValueError("packed real boundary requires a leaf with matching direction")
     if cfg.algorithm == "direct" and (cfg.io_layout != "contiguous" or cfg.real_boundary != "none"):
@@ -983,6 +1010,11 @@ def validate_config(
             )
             if lanes != caps.warp_size and not subwave_tile:
                 raise ValueError("wave_dif requires a full wave or a wave-filling subwave tile")
+        elif cfg.algorithm == "real_band":
+            if (not real_band_factors(caps, spec) or cfg.num_warps != 1 or cfg.batch_pack != 1
+                    or cfg.exchange != "wave_gather" or cfg.io_mode != "packed_u64"
+                    or cfg.twiddle_mode != "fast_trig"):
+                raise ValueError("real output bands require a disjoint single-wave transform")
         elif cfg.algorithm == "dif_register":
             if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > MAX_POWER2_LEAF_LENGTH:
                 raise ValueError(
@@ -1588,13 +1620,18 @@ def _select_fourstep_config(
                 cfg = _fit_fourstep_register_tile(caps, spec, replace(cfg, inner_pack=pack))
     elif cfg.batch_pack != 1:
         cfg = replace(cfg, inner_pack=cfg.batch_pack, batch_pack=1)
+    packed_forward = spec.packed_fourstep_axis and spec.direction == "forward"
+    sparse_complex = (not spec.packed_fourstep_axis and spec.batch_hint == other
+                      and spec.length >= 8 * caps.warp_size)
     if (cfg.algorithm == "coop_smem" and cfg.io_mode == "packed_u64"
             and caps.warp_size > 32 and caps.supports_fast_trig and caps.supports_wave_gather
             and spec.io_layout in ("fourstep_row", "fourstep_col")
-            and not (spec.input_axis or spec.output_axis or spec.packed_fourstep_axis)
-            and is_power_of_two(spec.length) and spec.batch_hint >= other * caps.warp_size // 2):
+            and not (spec.input_axis or spec.output_axis)
+            and (not spec.packed_fourstep_axis or packed_forward)
+            and is_power_of_two(spec.length)
+            and (sparse_complex or spec.batch_hint >= other * caps.warp_size // 2)):
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
-        pack = 128 // spec.complex_bytes
+        pack = (64 if sparse_complex else 128) // spec.complex_bytes
         if len(factors) == 2 and math.gcd(other, pack) == pack:
             live = spec.length * pack * spec.complex_bytes
             work = spec.length // min(factors) * pack
@@ -1728,7 +1765,7 @@ def _select_packed_real_config(
     if cfg.algorithm == "thread_local" or spec.length > MAX_POWER2_LEAF_LENGTH:
         return cfg
     direct_layout = spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
-    if (direct_layout and spec.real_boundary == "packed_r2c_direct" and cfg.io_mode == "packed_u64"
+    if (direct_layout and spec.real_boundary in ("packed_r2c_direct", "c2r_direct") and cfg.io_mode == "packed_u64"
             and caps.warp_size > 32 and caps.supports_wave_gather and caps.supports_fast_trig):
         # The direct short real leaf has no final Hermitian exchange.
         return cfg
@@ -1756,7 +1793,7 @@ def _select_packed_real_config(
             and 2 * tile_bytes <= wave_bytes <= 4 * tile_bytes
             and tile_bytes <= caps.max_shared_memory_bytes
         ):
-            if direct_layout:
+            if direct_layout and spec.length <= caps.warp_size * 8:
                 # The final radix places the conjugate bins in one wave.
                 # Finish with shuffles of its codelet outputs.
                 tail = spec.length // caps.warp_size
@@ -2339,7 +2376,12 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if spec.tiled_transpose:
+    if spec.disjoint_real_bands:
+        if not real_band_factors(caps, spec):
+            raise ValueError("real output bands exceed the wave budget")
+        cfg = OptimizationConfig(algorithm="real_band", exchange="wave_gather", io_mode="packed_u64",
+                                 twiddle_mode="fast_trig", num_warps=1, block_size=caps.warp_size)
+    elif spec.tiled_transpose:
         tile = 32 if (spec.dtype == "complex64" and
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,

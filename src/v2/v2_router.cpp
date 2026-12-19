@@ -1394,9 +1394,9 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     real_input = true;
     out_length = length / n2 * (n2 / 2 + 1);
   } else if (boundary != "none") {
-    real_input = boundary != "packed_c2r";
+    real_input = boundary != "packed_c2r" && boundary != "c2r_direct";
     real_output = !real_input;
-    const auto real_length = boundary == "packed_r2c_direct" ? length : 2 * length;
+    const auto real_length = boundary.ends_with("_direct") ? length : 2 * length;
     in_length = real_input ? real_length : real_length / 2 + 1;
     out_length = real_output ? real_length : real_length / 2 + 1;
   }
@@ -2752,12 +2752,15 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 class V2PackedRealLeaf final : public CompiledRawNode {
  public:
   V2PackedRealLeaf(int64_t length, int64_t batch, int64_t scalar_bytes, bool inverse,
-                   V2CompiledKernel compiled, ConstantTable roots)
+                   V2CompiledKernel compiled, ConstantTable roots,
+                   std::optional<V2CompiledKernel> disjoint = std::nullopt)
       : length_(length), batch_(batch), scalar_bytes_(scalar_bytes), inverse_(inverse),
-        compiled_(std::move(compiled)), roots_(std::move(roots)), workspace_(roots_.owns_uncached_buffer()) {
+        compiled_(std::move(compiled)), roots_(std::move(roots)), disjoint_(std::move(disjoint)),
+        workspace_(roots_.owns_uncached_buffer()) {
     const int64_t pack = compiled_.kernel->batch_per_block;
     const int64_t max_batch = std::numeric_limits<int32_t>::max();
     chunk_ = std::min({batch_, max_batch, std::min(max_grid_blocks(), max_batch) * pack});
+    if (disjoint_) chunk_ = std::min(chunk_, max_grid_blocks() / disjoint_->blocks_per_transform);
   }
 
   ~V2PackedRealLeaf() override {
@@ -2778,9 +2781,17 @@ class V2PackedRealLeaf final : public CompiledRawNode {
       }
       const int64_t in_bytes = scalar_bytes_ * (inverse_ ? 2 : 1);
       const int64_t out_bytes = scalar_bytes_ * (inverse_ ? 1 : 2);
+      const auto before = [&](uint64_t gap, int64_t bytes, int64_t extent, int64_t distance) {
+        const auto available = gap / bytes;
+        return available >= static_cast<uint64_t>(extent) &&
+            static_cast<uint64_t>(ctx.batch - 1) <= (available - extent) / distance;
+      };
+      const auto &kernel = disjoint_ &&
+          (input < output ? before(output - input, in_bytes, length_, in_dist) :
+           output < input && before(input - output, out_bytes, half_spec, out_dist)) ? *disjoint_ : compiled_;
       workspace_.submit(ctx.stream, {}, [&](const auto &) {
         for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
-          launch_leaf(compiled_, roots_, ctx.stream, input + offset * in_dist * in_bytes,
+          launch_leaf(kernel, roots_, ctx.stream, input + offset * in_dist * in_bytes,
                       output + offset * out_dist * out_bytes, std::min(chunk_, ctx.batch - offset),
                       in_dist, out_dist);
         }
@@ -2795,8 +2806,9 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   std::string describe() const override {
     std::ostringstream oss;
     oss << "V2PackedRealLeaf(n=" << length_ << ", half=" << length_ / 2
-        << ", axis=[" << compiled_.describe() << "]"
-        << ", batch_chunk=" << chunk_ << ", workspace_bytes=0, launches_per_chunk=1, launches="
+        << ", axis=[" << compiled_.describe() << "]";
+    if (disjoint_) oss << ", disjoint_axis=[" << disjoint_->describe() << "]";
+    oss << ", batch_chunk=" << chunk_ << ", workspace_bytes=0, launches_per_chunk=1, launches="
         << ceil_div(batch_, chunk_) << ")";
     return oss.str();
   }
@@ -2810,6 +2822,7 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   bool inverse_;
   V2CompiledKernel compiled_;
   ConstantTable roots_;
+  std::optional<V2CompiledKernel> disjoint_;
   NodeWorkspace<0> workspace_;
   int64_t chunk_;
 };
@@ -4159,11 +4172,12 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const bool mixed_real = n / 2 % 2 == 1 && !is_pow2(n) && has_single_cta_leaf(n) &&
       n * (2 * complex_bytes_for(dtype)) <= wave * registers &&
       caps.value("supports_tle_smem", false);
-  const bool direct = !inverse && (use_full_real_forward(n, dtype, true) ||
-                                    (wide_wave && (subwave_real || mixed_real)));
+  const bool direct = (wide_wave && mixed_real) ||
+      (!inverse && (use_full_real_forward(n, dtype, true) || (wide_wave && subwave_real)));
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
-  const char *boundary = inverse ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
+  const char *boundary = inverse ? (direct ? "c2r_direct" : "packed_c2r")
+                                 : (direct ? "packed_r2c_direct" : "packed_r2c");
   auto compiled = compile_v2_kernel(
       {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
        {"factors", factorize_v2(length)}, {"batch_hint", batch},
@@ -4171,8 +4185,22 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
       device_arch, V2Mode::Slice2);
   ConstantTable roots;
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
+  std::optional<V2CompiledKernel> disjoint;
+  const bool sparse_binary = is_pow2(n) && n >= 2 * wave && n <= wave * wave / 2 &&
+      batch <= caps.value("multiprocessor_count", int64_t{64}) / 2;
+  if (!inverse && wide_wave && (sparse_binary || mixed_real)) {
+    try {
+      auto bands = compile_v2_kernel(
+          {{"kind", "leaf_c2c"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
+           {"batch_hint", batch}, {"real_boundary", "packed_r2c_direct"},
+           {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
+      if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("real band candidate unavailable: %s", error.what());
+    }
+  }
   return std::make_shared<V2PackedRealLeaf>(n, batch, real_bytes_for(dtype), inverse,
-                                            std::move(compiled), std::move(roots));
+                                            std::move(compiled), std::move(roots), std::move(disjoint));
 }
 
 std::shared_ptr<V2StockhamNode> compile_stockham_1d(int64_t length, const std::string &direction,
