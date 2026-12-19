@@ -976,7 +976,11 @@ def _emit_wave_dif_leaf(
         index = f"{k1_expr} * {radix} + {q}"
         if grouped_inverse:
             index = f"({index}) * {groups} + group"
-        io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
+        if (io.coalesces_output() and not adjacent_lines and not cfg.reorder_output_in_wave
+                and n <= 2 * caps.warp_size and cfg.num_warps == pack and cfg.twiddle_mode == "fast_trig"):
+            io.store_pitched(index, "valid", f"r{q}", f"i{q}", w)
+        else:
+            io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
     used_radices = (*((groups,) if grouped_inverse else ()), *((min(radix, 16),) if radix > 1 else ()))
     return name, "\n".join(lines) + "\n", params, used_radices

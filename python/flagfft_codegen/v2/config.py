@@ -2049,9 +2049,9 @@ def _select_plane_axis_config(
             pack = _clamp_warps(caps, wanted)
             if 2 * tile_bytes <= wave * caps.register_file_bytes_per_thread:
                 return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
-                               twiddle_mode="table", batch_pack=pack, num_warps=pack,
+                               twiddle_mode="fast_trig", batch_pack=pack, num_warps=pack,
                                block_size=wave * pack, wave_radix=spec.length // wave,
-                               reorder_output_in_wave=True, swizzle_smem=False)
+                               reorder_output_in_wave=not dst.transposed, swizzle_smem=False)
         if spec.real_boundary == "packed_r2c":
             split = choose_ct2d_split(spec.length)
             if split:
