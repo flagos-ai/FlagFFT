@@ -3630,17 +3630,24 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr);
 }
 
+bool can_probe_fourstep_smem(const json &caps) {
+  const auto wave = caps.value("warp_size", int64_t{1});
+  // Standalone compilation can run before the generated configuration is
+  // inspected. Admit only the native JIT on devices without wave exchange.
+  return wave >= 16 && wave <= 32 &&
+         !caps.value("supports_tle_smem", false) &&
+         !caps.value("supports_wave_gather", false) &&
+         caps.value("standalone_compile_backend", std::string{}).empty() &&
+         caps.value("max_dynamic_shared_memory", int64_t{0}) >=
+             2 * wave * caps.value("register_file_bytes_per_thread", int64_t{128});
+}
+
 FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch,
                                   bool probe_fourstep_smem = false) {
   if (factorize_v2(n).empty()) return {};
   auto caps = json::parse(adaptor::device_capabilities_json());
   if (probe_fourstep_smem) {
-    const auto wave = caps.value("warp_size", int64_t{32});
-    const auto shared = caps.value("max_dynamic_shared_memory", int64_t{49152});
-    // Only try mixed axes whose exchange tile can use at least two waves.
-    // The compiler and native launch must validate the capability separately.
-    if (wave < 16 || wave > 32 || is_pow2(n) ||
-        shared < 2 * wave * caps.value("register_file_bytes_per_thread", int64_t{128})) return {};
+    if (!can_probe_fourstep_smem(caps)) return {};
     caps["supports_tle_smem"] = true;
   }
   auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes, 32, false, &caps);
@@ -3696,6 +3703,38 @@ FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch,
     if (low_row != 0) return {low_row, low_col, budget, budget};
   }
   return {row, col, 0, 0};
+}
+
+FourStepSplit probe_fourstep_split(int64_t n, int64_t bytes, int64_t batch,
+                                      FourStepSplit fallback, const json &caps) {
+  if (!can_probe_fourstep_smem(caps) || n <= kMaxPower2LeafLength ||
+      n > workspace_budget() / bytes) return {};
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto units = caps.value("multiprocessor_count", int64_t{1});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const bool dense = batch >= ceil_div(units, wave);
+  const bool register_pressure = fallback.row == 0 ||
+      ceil_power_of_two(std::max(fallback.row, fallback.col)) * bytes > wave * registers;
+  if (is_pow2(n) ? !dense : (!dense && !register_pressure)) return {};
+
+  const auto shared = fused_fourstep_split(n, bytes, batch, true);
+  if (!shared.row) return {};
+  const auto fits = [&](int64_t length, int64_t budget) {
+    const auto limit = budget ? std::clamp(4 * budget / bytes, int64_t{2}, int64_t{32}) : 32;
+    const auto axis = cooperative_axis_cost(length, length, limit);
+    constexpr int64_t max_probe_stages = 3;
+    const auto threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
+    // Large binary butterflies keep all radix values live through the
+    // exchange. Keep the register path when even one axis would use a
+    // heavy codelet per lane. Mixed axes can still benefit by removing
+    // the global stages or the real-spectrum expansion.
+    const bool binary_register_fit = !is_pow2(n) || axis.largest_radix * bytes <= 2 * registers;
+    return binary_register_fit && axis.stages >= 2 && axis.stages <= max_probe_stages &&
+           ceil_power_of_two(length) * bytes <= caps.at("max_dynamic_shared_memory").get<int64_t>() &&
+           3 * axis.peak_stage_elements * bytes <= threads * registers;
+  };
+  return fits(shared.row, shared.row_register_budget) && fits(shared.col, shared.col_register_budget)
+             ? shared : FourStepSplit{};
 }
 
 FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
@@ -3794,18 +3833,6 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   const auto units = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
   const bool register_pressure =
       ceil_power_of_two(std::max(split.row, split.col)) * bytes > wave * registers;
-  if (wave > 1 && !caps.value("supports_tle_smem", false) && !is_pow2(length) &&
-      register_pressure && length <= workspace_budget() / bytes) {
-    const auto shared = fused_fourstep_split(length, bytes, batch, true);
-    if (shared.row != 0) {
-      try {
-        return compile_fused_four_step(shared, direction, dtype, device_arch, batch,
-                                      FourStepIO::Complex, false, nullptr, nullptr, true);
-      } catch (const std::runtime_error &error) {
-        if (trace_planning()) plan_event("fourstep.smem_probe_rejected %s", error.what());
-      }
-    }
-  }
   if (wave > 1 && !is_pow2(length) && !caps.value("supports_tle_smem", false) &&
       batch >= ceil_div(units, wave) && length <= workspace_budget() / (2 * bytes) &&
       register_pressure) {
@@ -3876,12 +3903,12 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   }
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
-    if (packed.row == 0 && !device.value("supports_tle_smem", false)) {
-      const auto shared = fused_fourstep_split(n / 2, elem_bytes, desc.batch, true);
-      if (auto node = compile(shared, true, true)) return node;
-    }
+    const auto shared = probe_fourstep_split(n / 2, elem_bytes, desc.batch, packed, device);
+    if (auto node = compile(shared, true, true)) return node;
     if (auto node = compile(packed, true)) return node;
   }
+  const auto shared = probe_fourstep_split(n, elem_bytes, desc.batch, split, device);
+  if (auto node = compile(shared, false, true)) return node;
   if (!launch_bound) {
     if (auto node = compile(split)) return node;
   }
@@ -6654,6 +6681,20 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       const auto elem_bytes = complex_bytes_for(dtype);
       const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
+      const auto caps = json::parse(adaptor::device_capabilities_json());
+      const auto shared = probe_fourstep_split(n, elem_bytes, desc.batch, split, caps);
+      if (shared.row) {
+        try {
+          out.forward = compile_fused_four_step(shared, "forward", dtype, desc.device_arch,
+                                               desc.batch, FourStepIO::Complex, false, nullptr, nullptr, true);
+          out.inverse = compile_fused_four_step(shared, "inverse", dtype, desc.device_arch,
+                                               desc.batch, FourStepIO::Complex, false, nullptr, nullptr, true);
+          return out;
+        } catch (const std::runtime_error &error) {
+          out.forward.reset();
+          if (trace_planning()) plan_event("fourstep.smem_probe_rejected %s", error.what());
+        }
+      }
       if (split.row != 0) {
         try {
           out.forward = compile_fused_four_step(split, "forward", dtype, desc.device_arch, desc.batch);
