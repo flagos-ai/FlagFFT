@@ -23,7 +23,7 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-from dataclasses import asdict, dataclass, replace
+from dataclasses import asdict, dataclass, field, replace
 from itertools import zip_longest
 from functools import lru_cache
 from typing import Any, Literal, Mapping
@@ -489,6 +489,9 @@ class TransformSpec:
     stockham_real: bool = False
     vector_dif_layout: Literal["", "sample", "prefix", "transpose", "compact"] = ""
     vector_dif_padded_prefix: int = 0
+    vector_dif_inverse_real: bool = field(default=False, repr=False)
+    vector_hermitian_padded: bool = field(default=False, repr=False)
+    vector_dif_flat_output: bool = field(default=False, repr=False)
     n0: int = 0
     n1: int = 0
     n2: int = 0
@@ -496,6 +499,7 @@ class TransformSpec:
     conv_length: int = 0
     bluestein_chirp_table: bool = False
     vector_real_boundary: bool = False
+    vector_row_scratch: bool = field(default=False, repr=False)
     prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
     apply_twiddle: bool = False
     batch_hint: int = 1
@@ -516,7 +520,7 @@ class TransformSpec:
     def __post_init__(self) -> None:
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose", "compact")
-            or (self.input_axis and self.input_axis.transposed)
+            or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
         ):
@@ -524,9 +528,17 @@ class TransformSpec:
         axis = self.vector_dif_padded_prefix
         compact = self.vector_dif_layout == "compact"
         if (axis and (not self.vector_dif_layout or axis <= 1 or self.length % axis
-                      or self.input_axis or (self.output_axis and not compact) or self.stockham_real)
+                      or (self.input_axis and self.stage_span != 1)
+                      or (self.output_axis and not compact) or self.stockham_real)
                 or compact and not axis):
             raise ValueError("padded DIF requires a continuous complex axis exchange")
+        if self.vector_dif_inverse_real and (not compact or not axis or self.direction != "inverse"):
+            raise ValueError("real inverse DIF requires a padded inverse compact stage")
+        if self.vector_hermitian_padded and (self.kind != "c2r_hermitian_expand"
+                or self.input_axis or self.output_axis):
+            raise ValueError("Hermitian expansion requires continuous scratch rows")
+        if self.vector_dif_flat_output and not (compact and (self.output_axis or self.vector_dif_inverse_real)):
+            raise ValueError("flat DIF compaction requires a transposed or real output")
         if compact and self.output_axis:
             out = self.output_axis
             if (not out.transposed or out.inner_lines or out.row_pitch != out.lines
@@ -820,7 +832,7 @@ def validate_config(
             (spec.kind in (*VECTOR_CONVOLUTION_EDGES, *VECTOR_REAL_EDGES, "stockham_stage",
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
-            or (spec.kind == "packed_c2r_preprocess" and spec.vector_real_boundary
+            or (spec.kind in PACKED_FOURSTEP_BOUNDARIES and spec.vector_real_boundary
                 and not (spec.input_axis or spec.output_axis) and cfg.twiddle_mode == "table"
                 and spec.length % (2 * cfg.block_size) == 0)
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
@@ -1825,6 +1837,13 @@ def _packed_scalar_axis(spec: TransformSpec) -> AxisLayout | None:
 
 
 def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig) -> OptimizationConfig:
+    if spec.vector_hermitian_padded:
+        if not vector_io_supported(caps, spec):
+            raise ValueError("padded Hermitian expansion requires vector FP32 IO")
+        elements = min(vector_local_elements(caps, spec) // 4, next_power_of_two(spec.length))
+        if elements < VECTOR_DIF_SECTOR_WORDS:
+            raise ValueError("padded Hermitian expansion exceeds the local tile budget")
+        return replace(cfg, io_mode="vector_interleaved", block_size=1 << (elements.bit_length() - 1))
     if (spec.vector_real_boundary and vector_io_supported(caps, spec) and spec.kind in VECTOR_REAL_EDGES
             and not (spec.input_axis or spec.output_axis) and spec.length >= 8 * cfg.block_size):
         resident = vector_local_elements(caps, spec)
@@ -1833,7 +1852,7 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         if elements > cfg.block_size:
             return replace(cfg, io_mode="vector_interleaved",
                            block_size=1 << (elements.bit_length() - 1))
-    if (spec.kind == "packed_c2r_preprocess" and spec.vector_real_boundary
+    if (spec.kind in PACKED_FOURSTEP_BOUNDARIES and spec.vector_real_boundary
             and vector_io_supported(caps, spec) and not (spec.input_axis or spec.output_axis)
             and spec.length % (2 * cfg.block_size) == 0):
         # Each program owns one aligned packed output window and reads the
@@ -1851,8 +1870,19 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         parallel = (extent * spec.batch_hint + 4 * caps.multiprocessor_count - 1) // (
             4 * caps.multiprocessor_count
         )
-        elements = min(vector_local_elements(caps, spec), parallel)
-        block = 1 << (max(cfg.block_size, elements).bit_length() - 1)
+        resident = vector_local_elements(caps, spec)
+        if spec.prime_io == "real_inverse":
+            # Reflected loads and the flat output gather keep more address
+            # vectors live than either ordinary convolution edge.
+            resident //= 8
+            if resident < VECTOR_DIF_SECTOR_WORDS:
+                raise ValueError("inverse chirp exceeds the local tile budget")
+        elements = min(resident, parallel)
+        if spec.prime_io == "real_inverse":
+            elements = min(resident, max(cfg.block_size, elements))
+        else:
+            elements = max(cfg.block_size, elements)
+        block = 1 << (elements.bit_length() - 1)
         return replace(cfg, io_mode="vector_interleaved", block_size=block,
                        twiddle_mode="table" if spec.bluestein_chirp_table else cfg.twiddle_mode)
     if (
@@ -1910,6 +1940,11 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     # Splitting an axis that already fits one butterfly only adds a phase
     # multiply and a layout exchange. Use the balanced tile for more stages.
     algorithm = "vector_ct2d" if short_axis >= 4 and long_axis > 4 else "vector_radix4"
+    if (spec.vector_row_scratch and spec.io_layout == "fourstep_row"
+            and pack * spec.complex_bytes == 4 * VECTOR_DIF_SECTOR_WORDS):
+        # Carry a full sector of adjacent FFTs through the row codelet.
+        # The native radix path can store the scratch tile without a transpose.
+        algorithm = "vector_radix4"
     return replace(
         cfg, algorithm=algorithm, exchange="register_permute", io_mode="vector_interleaved",
         twiddle_mode="table", block_size=spec.length, batch_pack=1 if fourstep else pack,
@@ -2166,7 +2201,7 @@ def select_config(
         if not vector_io_supported(caps, spec):
             raise ValueError("vector DIF requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
-        if spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis):
+        if spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)
         elif spec.vector_dif_layout == "compact":

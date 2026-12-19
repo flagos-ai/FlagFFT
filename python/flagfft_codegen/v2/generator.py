@@ -2670,6 +2670,21 @@ def _emit_vector_dif_transposed_output(spec: TransformSpec, cfg: OptimizationCon
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_hermitian_pair(lines, n, block, batch_base, start, r, i, *, mask="True"):
+    """Read each complex pair once, conjugating the reflected half-spectrum."""
+    width = n // 2 + 1
+    lines += [
+        f"    _k = ({start}) + tl.arange(0, {block})",
+        f"    _reflected = _k >= {width}",
+        f"    _source = tl.where(_reflected, {n} - _k, _k)",
+        f"    _offset = 2 * ({batch_base} + _source)",
+        f"    _valid = ({mask}) & (_k < {n})",
+        f"    {r}, {i} = tl.split(tl.load(in_ptr + _offset[:, None] + tl.arange(0, 2)[None, :],"
+        " _valid[:, None], 0.0))",
+        f"    {i} = tl.where(_reflected, -{i}, {i})",
+        f"    {i} = tl.where((_k == 0)" + (f" | (_k == {n // 2})" if n % 2 == 0 else "") + f", 0.0, {i})",
+    ]
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -2678,11 +2693,38 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     if layout == "compact":
-        if spec.output_axis:
+        if spec.output_axis and not spec.vector_dif_flat_output:
             return _emit_vector_dif_transposed_output(spec, cfg)
         plane = n // axis * axis_pitch
         block = cfg.block_size
         name = f"v2_vector_dif_compact_n{n}_p{axis}_b{block}"
+        if spec.vector_dif_flat_output:
+            real = spec.vector_dif_inverse_real
+            rows = spec.output_axis.lines if spec.output_axis else 1
+            words = 1 if real else 2
+            name += f"_flat_r{rows}_w{words}"
+            lines = [
+                "@triton.jit", f"def {name}({', '.join(params)}):",
+                "    if nbatch == 0:", "        return",
+                f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
+                f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
+                f"    valid = (word >= 0) & (word < {words * n} * nbatch.to(tl.int64))",
+                f"    index = word // {words}",
+            ]
+            if spec.output_axis:
+                lines += [
+                    f"    batch = index // {n * rows} * {rows} + index % {rows}",
+                    f"    freq = index // {rows} % {n}",
+                ]
+            else:
+                lines += [f"    batch = index // {n}", f"    freq = index % {n}"]
+            component = "0" if real else "word % 2"
+            lines += [
+                f"    src = (2 * batch + {component}) * {plane} + freq // {axis} * {axis_pitch} + freq % {axis}",
+                "    value = tl.load(in_ptr + src, valid, 0.0)",
+                "    tl.store(out_ptr + word, value, valid)",
+            ]
+            return name, "\n".join(lines) + "\n", params, ()
         lines = [
             "@triton.jit", f"def {name}({', '.join(params)}):",
             "    if nbatch == 0:", "        return",
@@ -2751,6 +2793,9 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_{layout}"
     if axis:
         name += f"_padded{axis}"
+    strided_edge = first and spec.input_axis and spec.input_axis.transposed
+    if strided_edge:
+        name += f"_stride{spec.input_axis.row_pitch}"
     params = ["in_ptr", "out_ptr"]
     if remaining > 1:
         params.append("roots_ptr")
@@ -2768,7 +2813,14 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         f"    dst_base = 2 * ({dst_base})",
     ]
     for d in range(radix):
-        if first and spec.stockham_real:
+        if strided_edge:
+            stride = spec.input_axis.row_pitch
+            lines += [
+                f"    src = src_base + 2 * ({d * remaining} + j) * {stride}",
+                f"    r{d} = tl.load(in_ptr + src, valid, 0.0)",
+                f"    i{d} = tl.load(in_ptr + src + 1, valid, 0.0)",
+            ]
+        elif first and spec.stockham_real:
             lines += [
                 f"    r{d} = tl.load(in_ptr + src_base + {d * remaining} + j, valid, 0.0)",
                 f"    i{d} = tl.zeros(({block},), tl.float32)",
@@ -3328,13 +3380,14 @@ def _emit_bluestein_prepare(
     sign = _sign(spec.direction)
     step = _fmt_float(sign * math.pi / n)
     real = spec.prime_io == "real_forward"
+    inverse_real = spec.prime_io == "real_inverse"
     params = ["in_ptr", "out_ptr"]
     if spec.bluestein_chirp_table:
         params.append("roots_ptr")
     params.extend(["nbatch", "in_dist", "out_dist"])
     name = f"v2_bluestein_prepare_{spec.direction}_n{n}_m{m}_b{block}_{spec.dtype_suffix}"
 
-    if real:
+    if real or inverse_real:
         name += "_real"
     if spec.bluestein_chirp_table:
         name += "_chirp_table"
@@ -3359,6 +3412,9 @@ def _emit_bluestein_prepare(
             "    xr = tl.load(in_ptr + src_idx, in_mask, 0.0)",
             f"    xi = tl.zeros(({block},), {spec.real_dtype_str})",
         ]
+    elif inverse_real:
+        _emit_hermitian_pair(lines, n, block, "batch * in_dist",
+                             f"tl.program_id(0) * {block}", "xr", "xi", mask="batch < nbatch")
     elif not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
         lines.extend(emit_complex_load(
             "    ",
@@ -3491,6 +3547,7 @@ def _emit_bluestein_finish(
     step = _fmt_float(sign * math.pi / n)
     inv_m = _fmt_float(1.0 / m)
     real = spec.prime_io == "real_forward"
+    inverse_real = spec.prime_io == "real_inverse"
     width = n // 2 + 1 if real else n
     params = ["in_ptr", "out_ptr"]
     if spec.bluestein_chirp_table:
@@ -3498,7 +3555,7 @@ def _emit_bluestein_finish(
     params.extend(["nbatch", "in_dist", "out_dist"])
     name = f"v2_bluestein_finish_{spec.direction}_n{n}_m{m}_b{block}_{spec.dtype_suffix}"
 
-    if real:
+    if real or inverse_real:
         name += "_real"
     if spec.bluestein_chirp_table:
         name += "_chirp_table"
@@ -3512,7 +3569,18 @@ def _emit_bluestein_finish(
         "    src_idx = batch * in_dist + k",
         f"    dst_idx = {_axis_address(spec.output_axis, 'k', 'out_dist')}",
     ]
-    if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", width, "xr", "xi"):
+    if inverse_real:
+        # Store consecutive scalar sectors across the full batch, including
+        # the tile that straddles an odd-length row boundary.
+        lines[2:] = [
+            f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
+            f"    offset = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
+            f"    mask = (offset >= 0) & (offset < nbatch.to(tl.int64) * {n})",
+            f"    batch, k = offset // {n}, offset % {n}",
+            "    src_idx = batch * in_dist + k",
+            "    dst_idx = offset",
+        ]
+    if inverse_real or not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", width, "xr", "xi"):
         lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
@@ -3524,7 +3592,7 @@ def _emit_bluestein_finish(
             i_var="xi",
             pair_var="_in_pair",
         ))
-    if not (spec.bluestein_chirp_table and _convolution_pair_io(
+    if inverse_real or not (spec.bluestein_chirp_table and _convolution_pair_io(
         lines, cfg, "roots_ptr", None, width, "_wr", "_wi"
     )):
         if spec.bluestein_chirp_table:
@@ -3554,7 +3622,9 @@ def _emit_bluestein_finish(
     if real:
         edge = f"(k == 0) | (k == {n // 2})" if n % 2 == 0 else "k == 0"
         lines.append(f"    yi = tl.where({edge}, 0.0, yi)")
-    if not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", width, "yr", "yi", store=True):
+    if inverse_real:
+        lines.append("    tl.store(out_ptr + dst_idx, yr, mask)")
+    elif not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", width, "yr", "yi", store=True):
         lines.extend(emit_complex_store(
             "    ",
             io_mode=cfg.io_mode,
@@ -3606,13 +3676,59 @@ def _emit_packed_inverse_windows(spec: TransformSpec, cfg: OptimizationConfig):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_packed_forward_windows(spec: TransformSpec, cfg: OptimizationConfig):
+    half, block = spec.length // 2, cfg.block_size
+    width = half + 1
+    name = f"v2_packed_r2c_postprocess_n{spec.length}_b{block}_windows_f32"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 8",
+        f"    start = tl.program_id(0).to(tl.int64) * {block} - lead",
+        f"    lane = tl.arange(0, {2 * block})",
+        "    word = 2 * start + lane",
+        "    index = word // 2",
+        f"    valid = (index >= 0) & (index < nbatch.to(tl.int64) * {width})",
+        f"    batch = start // {width}",
+        f"    low = (start % {width}).to(tl.int32)",
+        f"    k = (index % {width}).to(tl.int32)",
+        f"    if (low > 0) & (low + {block} <= {half}) & (start >= 0) & (batch < nbatch):",
+        "        row_ptr = in_ptr + 2 * batch * in_dist",
+        "        a = tl.load(row_ptr + 2 * low + lane)",
+        f"        b = tl.load(row_ptr + 2 * ({half} - low - {block - 1}) + lane)",
+        f"        b = tl.gather(b, 2 * ({block - 1} - lane // 2) + lane % 2, axis=0)",
+        "        w = tl.load(roots_ptr + 2 * low + lane)",
+        "    else:",
+        f"        lane_ptrs = in_ptr + 2 * (index // {width}) * in_dist",
+        f"        local = k % {half}",
+        "        a = tl.load(lane_ptrs + 2 * local + lane % 2, valid, 0.0)",
+        f"        peer = ({half} - local) % {half}",
+        "        b = tl.load(lane_ptrs + 2 * peer + lane % 2, valid, 0.0)",
+        "        w = tl.load(roots_ptr + 2 * local + lane % 2, valid, 0.0)",
+        f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
+        f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
+        f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
+        f"    k = ((start + tl.arange(0, {block})) % {width}).to(tl.int32)",
+        "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
+        "    xr = 0.5 * (ar + br + di)",
+        "    xi = 0.5 * (ai - bi - dr)",
+        "    xr = tl.where(k == 0, ar + ai, xr)",
+        f"    xr = tl.where(k == {half}, ar - ai, xr)",
+        f"    xi = tl.where((k == 0) | (k == {half}), 0.0, xi)",
+        f"    value = tl.reshape(tl.join(xr, xi), ({2 * block},))",
+        "    tl.store(out_ptr + word, value, valid)",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_packed_fourstep_boundary(
     spec: TransformSpec, cfg: OptimizationConfig,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Separate or reconstruct both partners of a packed half-length FFT."""
     inverse = spec.kind == "packed_c2r_preprocess"
-    if inverse and spec.vector_real_boundary and cfg.io_mode == "vector_interleaved":
-        return _emit_packed_inverse_windows(spec, cfg)
+    if spec.vector_real_boundary and cfg.io_mode == "vector_interleaved":
+        return _emit_packed_inverse_windows(spec, cfg) if inverse else _emit_packed_forward_windows(spec, cfg)
     m = spec.length // 2
     block = cfg.block_size
     params = ["in_ptr", "out_ptr"]
@@ -3678,6 +3794,25 @@ def _emit_packed_fourstep_boundary(
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_padded_hermitian_expansion(spec: TransformSpec, cfg: OptimizationConfig):
+    n, block = spec.length, cfg.block_size
+    name = f"v2_c2r_hermitian_expand_n{n}_b{block}_padded_f32"
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    row = tl.program_id(1).to(tl.int64)",
+        f"    start = tl.program_id(0) * {block}",
+    ]
+    _emit_hermitian_pair(lines, n, block, "row * in_dist", "start", "real", "imag")
+    lines += [
+        f"    word = 2 * start + tl.arange(0, {2 * block})",
+        f"    value = tl.reshape(tl.join(real, imag), ({2 * block},))",
+        f"    tl.store(out_ptr + 2 * row * out_dist + word, value, word < {2 * n})",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_real_boundary(spec: TransformSpec, cfg: OptimizationConfig):
     n, block = spec.length, cfg.block_size
     half = n // 2 + 1
@@ -3722,6 +3857,8 @@ def _emit_real_boundary(
     cfg: OptimizationConfig,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Universal real/Hermitian boundary conversion kernels for 1D/2D/3D R2C & C2R."""
+    if spec.vector_hermitian_padded:
+        return _emit_padded_hermitian_expansion(spec, cfg)
     if cfg.io_mode == "vector_interleaved":
         return _emit_vector_real_boundary(spec, cfg)
     n = spec.length
