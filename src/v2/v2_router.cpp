@@ -5181,25 +5181,39 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         real_width == n1 && spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
         (outer_first ? sides.output.batch_pitch : sides.input.batch_pitch) == n0 * n1 &&
         intermediate <= slot_budget / 2 && desc.batch >= ceil_div(8 * cores, width);
-    if (dense_vector_real) {
+    constexpr int64_t sector = 64;
+    const auto column_bytes = std::gcd(width, sector / elem_bytes) * elem_bytes;
+    // Compact odd spectra expose only a fraction of a sector to a strided leaf
+    // on each edge. Tiled rotations pay for an extra plane with coalesced IO.
+    const bool tiled_register_inverse = outer_first && !signal && wide_register_only_exchange(caps) &&
+        is_pow2(n0) && n0 >= 16 * wave && has_single_cta_leaf(n0) &&
+        spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
+        intermediate <= slot_budget / 2 && plane > dispatch_bound &&
+        column_bytes <= sector / 4 && local_bytes >= 2 * 16 * 16 * elem_bytes;
+    if (dense_vector_real || tiled_register_inverse) {
       try {
         const auto make_rotation = [&](int64_t rows, int64_t cols) {
-          const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
-              {"n1", rows}, {"n2", cols}, {"dtype", dtype}, {"perm", "201"},
+          auto spec = json{{"kind", "transpose2d"}, {"length", plane},
+              {"n1", rows}, {"n2", cols}, {"dtype", dtype},
               {"tiled_transpose", true}, {"batch_hint", desc.batch}};
+          if (dense_vector_real) spec.update({{"kind", "transpose3d"}, {"n0", 1}, {"perm", "201"}});
           auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
           return CyclicTranspose{std::move(kernel), blocks, plane, plane};
         };
         auto to_columns = make_rotation(n0, width);
         auto to_rows = make_rotation(width, n0);
-        auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
-            PlaneSide::checked_product(width, desc.batch), direction, dtype,
-            desc.device_arch, local_bytes, *storage, init);
+        const AxisPitch compact_columns{width, n0, plane, false};
+        auto columns = dense_vector_real
+            ? compile_slice4_vector_axis(n0, FourStepIO::Complex,
+                PlaneSide::checked_product(width, desc.batch), direction, dtype,
+                desc.device_arch, local_bytes, *storage, init)
+            : compile_slice4_axis(n0, {compact_columns, compact_columns}, FourStepIO::Complex,
+                                  direction, dtype, desc, *storage, init, false);
         const auto grid_batch = std::min({to_columns.batch_limit(), to_rows.batch_limit(),
             max_grid_blocks() / std::max(to_columns.blocks, to_rows.blocks),
             columns.line_limit / width});
-        if (grid_batch < 1) throw std::invalid_argument("vector 2D columns exceed grid capacity");
+        if (grid_batch < 1) throw std::invalid_argument("tiled 2D columns exceed grid capacity");
         const auto digest = json::array({columns.source_digest, to_columns.compiled.launch_fingerprint(),
                                         to_rows.compiled.launch_fingerprint()}).dump();
         auto name = columns.description + " + two tiled transposes";
@@ -5215,7 +5229,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
             ? AxisEndpoints{plane_axis(spectrum, n0, false), plane_axis(real_side, n0, false)}
             : AxisEndpoints{plane_axis(real_side, n0, false), plane_axis(spectrum, n0, false)};
         const auto io = outer_first ? FourStepIO::RealInverse : FourStepIO::RealForward;
-        auto inner = n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 <= local_bytes / (12 * elem_bytes)
+        auto inner = dense_vector_real && n1 % 2 == 0 && is_pow2(n1 / 2) &&
+            n1 / 2 <= local_bytes / (12 * elem_bytes)
             ? compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
                                         direction, dtype, desc.device_arch, local_bytes, *storage, init)
             : compile_slice4_axis(n1, endpoints, io, direction, dtype, desc, *storage, init, false);
@@ -5227,9 +5242,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
             ? Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget)
             : Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget);
       } catch (const std::runtime_error &error) {
-        if (trace_planning()) plan_event("vector real plane unavailable: %s", error.what());
+        if (trace_planning()) plan_event("tiled real plane unavailable: %s", error.what());
       } catch (const std::invalid_argument &error) {
-        if (trace_planning()) plan_event("vector real plane unavailable: %s", error.what());
+        if (trace_planning()) plan_event("tiled real plane unavailable: %s", error.what());
       }
     }
 
