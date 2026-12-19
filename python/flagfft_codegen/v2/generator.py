@@ -2629,10 +2629,14 @@ def _emit_coop_smem_leaf(
         and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
         and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
     )
+    wide_real_stripes = phase_ladder and min(factors) <= 4 < max(factors)
+    pair_from_stage = wide_real_stripes and cfg.real_boundary == "packed_r2c" and factors[-1] <= 4
     if fold_banks:
         layout += "_fold_banks"
     if phase_ladder:
         layout += "_phase_ladder"
+    if wide_real_stripes:
+        layout += "_stripes"
     if reuse_table:
         layout += "_reuse"
     if phase_recurrence:
@@ -2648,7 +2652,7 @@ def _emit_coop_smem_leaf(
     pitch = cooperative_smem_pitch(spec, pack)
     allocation_size = pack * next_power_of_two(n)
     pair_in_wave = cfg.real_pair_exchange == "wave"
-    unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
+    unpack = cfg.real_boundary == "packed_r2c" and not (pair_in_wave or pair_from_stage)
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
     transpose_row = cfg.swizzle_smem and not is_power_of_two(n)
     skew_columns = (
@@ -2710,10 +2714,11 @@ def _emit_coop_smem_leaf(
     for stage, radix in enumerate(factors):
         first, last = stage == 0, stage == len(factors) - 1
         m = n // radix
-        # Keep the same physical lanes during the short terminal codelet.
-        # Each stripe reads shared memory and writes only to global output.
-        lanes = n // factors[0] if fold_banks and last else next_power_of_two(m)
-        stripes = m // lanes if fold_banks and last else 1
+        # Hold the same lane count across a short initial or terminal
+        # codelet. The stripes only read or only write the shared tile.
+        stripe_edge = (fold_banks and last) or (wide_real_stripes and (first or last))
+        lanes = n // max(factors) if stripe_edge else next_power_of_two(m)
+        stripes = m // lanes if stripe_edge else 1
         stripe_start = len(lines)
         strided_edge = ((first and spec.input_axis and spec.input_axis.transposed) or
                         (last and spec.output_axis and spec.output_axis.transposed))
@@ -2791,6 +2796,25 @@ def _emit_coop_smem_leaf(
         lines.extend(emit_codelet_call(
             "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
         ))
+        if pair_from_stage and last:
+            # The final radix is short. Evaluate the reflected butterfly
+            # directly from the preceding bank and skip a full CTA exchange.
+            lines.append(f"    peer_j = ({span} - j) % {span}")
+            prev_radix = factors[stage - 1]
+            peer_r = [f"mirror_r{d}" for d in range(radix)]
+            peer_i = [f"mirror_i{d}" for d in range(radix)]
+            for d, (r, i) in enumerate(zip(peer_r, peer_i, strict=True)):
+                index = shared_index(f"peer_j + {d * m}", span // prev_radix, prev_radix)
+                for component, value in (("r", r), ("i", i)):
+                    ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", index)
+                    lines.append(f"    {value} = tl.load({ptr}, mask=mask, other=0.0)")
+                if d:
+                    phase = _fmt_float(_sign(spec.direction) * math.tau * d / n)
+                    lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                           angle_expr=phase_angle("peer_j", phase, spec.dtype),
+                                           cos_var="_pr", sin_var="_pi"))
+                    lines.append(f"    {r}, {i} = _cmul({r}, {i}, _pr, _pi)")
+            lines.extend(emit_codelet_call("    ", radix, spec.direction, peer_r, peer_i))
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
         if pair_in_wave and last:
             # For a nonzero residue j, -(j + d*span) has residue span-j
@@ -2851,6 +2875,11 @@ def _emit_coop_smem_leaf(
                             f"tl.gather({c}{mirrored}, peer_lane, axis=0))"
                         )
                     peer = ("peer_r", "peer_i")
+                elif pair_from_stage:
+                    mirrored = radix - 1 - d
+                    same_lane = (-d) % radix
+                    peer = (f"tl.where(j == 0, r{same_lane}, {peer_r[mirrored]})",
+                            f"tl.where(j == 0, i{same_lane}, {peer_i[mirrored]})")
                 if io.coalesces_output():
                     io.store_pitched(index, "mask", f"r{d}", f"i{d}", lanes, interleaved=inner_first)
                 else:
@@ -2861,11 +2890,11 @@ def _emit_coop_smem_leaf(
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                     lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
-        if not last or unpack:
-            lines.append(emit_smem_barrier())
         if stripes > 1:
             lines[stripe_start:] = [f"    for stripe in tl.static_range({stripes}):",
                                     *("    " + line for line in lines[stripe_start:])]
+        if not last or unpack:
+            lines.append(emit_smem_barrier())
         span *= radix
     if unpack:
         strided_output = spec.output_axis and spec.output_axis.transposed

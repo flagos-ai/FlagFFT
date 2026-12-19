@@ -1621,17 +1621,15 @@ def _select_fourstep_config(
     elif cfg.batch_pack != 1:
         cfg = replace(cfg, inner_pack=cfg.batch_pack, batch_pack=1)
     packed_forward = spec.packed_fourstep_axis and spec.direction == "forward"
-    sparse_complex = (not spec.packed_fourstep_axis and spec.batch_hint == other
-                      and spec.length >= 8 * caps.warp_size)
     if (cfg.algorithm == "coop_smem" and cfg.io_mode == "packed_u64"
             and caps.warp_size > 32 and caps.supports_fast_trig and caps.supports_wave_gather
             and spec.io_layout in ("fourstep_row", "fourstep_col")
             and not (spec.input_axis or spec.output_axis)
             and (not spec.packed_fourstep_axis or packed_forward)
             and is_power_of_two(spec.length)
-            and (sparse_complex or spec.batch_hint >= other * caps.warp_size // 2)):
+            and spec.batch_hint >= other * caps.warp_size // 2):
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
-        pack = (64 if sparse_complex else 128) // spec.complex_bytes
+        pack = 128 // spec.complex_bytes
         if len(factors) == 2 and math.gcd(other, pack) == pack:
             live = spec.length * pack * spec.complex_bytes
             work = spec.length // min(factors) * pack
@@ -1793,7 +1791,7 @@ def _select_packed_real_config(
             and 2 * tile_bytes <= wave_bytes <= 4 * tile_bytes
             and tile_bytes <= caps.max_shared_memory_bytes
         ):
-            if direct_layout and spec.length <= caps.warp_size * 8:
+            if direct_layout and spec.length <= caps.warp_size * 8 and not populated_forward:
                 # The final radix places the conjugate bins in one wave.
                 # Finish with shuffles of its codelet outputs.
                 tail = spec.length // caps.warp_size
@@ -2498,16 +2496,22 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         * spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
                 limit = min(16, cooperative_radix_limit(caps, spec))
                 factors = cooperative_radices(spec.length, limit, fused=True)
+                warps = max(caps.legal_num_warps())
+                bulk, tail = divmod(spec.length.bit_length() - 1, limit.bit_length() - 1)
                 if spec.real_boundary == "none":
-                    bulk, tail = divmod(spec.length.bit_length() - 1, limit.bit_length() - 1)
                     factors = (limit,) * bulk + ((1 << tail,) if tail else ())
+                elif 0 < tail <= 2 and bulk >= 2:
+                    short = 1 << tail
+                    wide = (limit,) * bulk
+                    factors = (short, *wide) if spec.real_boundary == "packed_c2r" else (*wide, short)
+                    warps = _clamp_warps(caps, math.ceil(spec.length / (limit * caps.warp_size)))
                 if factors:
                     work = spec.length // min(factors)
                     return OptimizationConfig(
                         algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
                         twiddle_mode="table_recurrence" if spec.real_boundary == "none" else "fast_trig",
                         stage_radices=factors, block_size=work, smem_buffers=1,
-                        num_warps=max(caps.legal_num_warps()),
+                        num_warps=warps,
                         swizzle_smem=caps.supports_smem_swizzle,
                     )
             orders = stockham_factor_orders(caps, spec)
