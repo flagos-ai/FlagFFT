@@ -473,7 +473,16 @@ class _LeafIO:
                 f"    _wi = tl.full((), {_fmt_float(math.sin(angle))}, {self.spec.real_dtype_str})",
             ])
         elif self.cfg.uses_real_roots(self.spec):
-            self._load_phase("roots_ptr", index, f"({index}) < {self.spec.length}", "_wr", "_wi")
+            if self.cfg.io_mode == "vector_interleaved" and index == "idx" and is_power_of_two(self.spec.length):
+                # Load the interleaved root row as a contiguous vector. Two
+                # stride-two loads require independent sub-sector transfers.
+                n = self.spec.length
+                self.lines.extend([
+                    f"    _phase = tl.load(roots_ptr + tl.arange(0, {2 * n}))",
+                    f"    _wr, _wi = tl.split(tl.reshape(_phase, (1, {n}, 2)))",
+                ])
+            else:
+                self._load_phase("roots_ptr", index, f"({index}) < {self.spec.length}", "_wr", "_wi")
         else:
             self._compute_phase(index, step, self.cfg.twiddle_mode)
 
