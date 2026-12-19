@@ -486,6 +486,7 @@ class TransformSpec:
     perm: str = ""
     conv_length: int = 0
     bluestein_chirp_table: bool = False
+    vector_real_boundary: bool = False
     prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
     apply_twiddle: bool = False
     batch_hint: int = 1
@@ -1798,7 +1799,7 @@ def _packed_scalar_axis(spec: TransformSpec) -> AxisLayout | None:
 
 
 def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig) -> OptimizationConfig:
-    if (vector_io_supported(caps, spec) and spec.kind in VECTOR_REAL_EDGES
+    if (spec.vector_real_boundary and vector_io_supported(caps, spec) and spec.kind in VECTOR_REAL_EDGES
             and not (spec.input_axis or spec.output_axis) and spec.length >= 8 * cfg.block_size):
         resident = vector_local_elements(caps, spec)
         work = math.ceil(spec.length * spec.batch_hint / (4 * caps.multiprocessor_count))

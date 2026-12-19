@@ -3676,7 +3676,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const int64_t half = n1 * n2;
     auto kernel = compile_v2_kernel(
         {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"},
-         {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch}},
+         {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch},
+         {"vector_real_boundary", inverse}},
         device_arch, V2Mode::Slice2);
     ConstantTable roots;
     if (kernel.requires_root_table) roots = build_root_table(2 * half, direction, dtype, half, init);
@@ -4367,7 +4368,10 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
   const auto boundary = [&](const char *kind) {
     json spec = {{"kind", kind}, {"length", length}, {"direction", dir},
                  {"dtype", dtype}, {"batch_hint", batch_hint}};
-    if (staged_fourstep) spec["preflight_launch"] = true;
+    if (staged_fourstep) {
+      spec["preflight_launch"] = true;
+      spec["vector_real_boundary"] = true;
+    }
     return compile_v2_kernel(spec, device_arch, mode);
   };
   auto pre = boundary(inverse ? "c2r_hermitian_expand" : "real_to_complex");
