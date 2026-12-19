@@ -4653,14 +4653,29 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
               kernel.kernel->launch(stream, args, ceil_div(count, kernel.block_size), 1, 1);
             }, limit, 0, 1, name, 0, std::move(digest)};
   }
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto cores = caps.value("multiprocessor_count", int64_t{64});
+  const auto register_bytes = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto aligned_lines = std::gcd(
+      endpoints.input.inner_lines ? endpoints.input.inner_lines : endpoints.input.lines,
+      endpoints.output.inner_lines ? endpoints.output.inner_lines : endpoints.output.lines);
+  // For densely packed volume rows a full real-input butterfly avoids the
+  // Hermitian partner exchange while keeping the rotated stores coalesced.
+  const bool dense_real_wave = io == FourStepIO::RealForward && !signal &&
+      desc.rank == 3 && wave > 32 && dtype == "complex64" && is_pow2(length) &&
+      length >= wave * 2 && length <= wave * register_bytes / (4 * elem_bytes) &&
+      lines >= wave * cores && aligned_lines % (64 / elem_bytes) == 0 &&
+      !endpoints.input.transposed && endpoints.output.transposed &&
+      caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
+      caps.value("supports_tle_smem", false) && caps.value("supports_packed_u64_io", false);
   const char *boundary = "none";
   int64_t leaf_length = length;
   if (io != FourStepIO::Complex && length % 2 == 0 && has_single_cta_leaf(length / 2)) {
-    const bool direct = !dir && (full_real_forward || use_full_real_forward(length, dtype));
+    const bool direct = !dir && (full_real_forward || dense_real_wave || use_full_real_forward(length, dtype));
     leaf_length = direct ? length : length / 2;
     boundary = dir ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
   }
-  const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{49152});
   const auto vector_limit = local_bytes / (16 * elem_bytes);
   const bool budgeted = caps.value("warp_size", int64_t{32}) > 1 ||
