@@ -1599,8 +1599,15 @@ def _select_packed_real_config(
             spec.real_boundary == "packed_r2c" and spec.batch_hint * 2 >= caps.multiprocessor_count
         )
         inverse_exchange = spec.real_boundary == "packed_c2r" and 2 * tile_bytes >= wave_bytes
+        pitched_forward = (
+            spec.input_axis and spec.output_axis and spec.io_layout == "contiguous"
+            and not spec.input_axis.transposed and not spec.input_axis.inner_lines
+            and not spec.output_axis.inner_lines and spec.input_axis.row_pitch % 2 == 0
+            and spec.input_axis.plane_pitch % 2 == 0
+            and spec.batch_hint >= 8 * caps.multiprocessor_count
+        )
         if (
-            direct_layout and spec.real_boundary == "packed_r2c"
+            (direct_layout or pitched_forward) and spec.real_boundary == "packed_r2c"
             and (populated_forward or spec.batch_hint == 1) and cfg.io_mode == "packed_u64"
             and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
             and 2 * tile_bytes <= wave_bytes <= 4 * tile_bytes

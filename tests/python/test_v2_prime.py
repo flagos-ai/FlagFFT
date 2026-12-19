@@ -66,6 +66,33 @@ def test_cooperative_column_reverses_stockham_stages(axis):
     np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=2e-12)
 
 
+def test_packed_register_columns_stay_independent_in_place():
+    rows, axis, batch = 16, 128, 2
+    caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
+                                multiprocessor_count=16)
+    spec = TransformSpec("bluestein_pointwise_col", 1009, conv_length=rows * axis,
+                         n1=rows, n2=axis, batch_hint=64)
+    kernel = artifact(spec, caps)
+    assert kernel.batch_per_block == 4
+    rng = np.random.default_rng(41)
+    tiles = (rng.normal(size=(batch, rows, axis)) +
+             1j * rng.normal(size=(batch, rows, axis))).astype(np.complex64)
+    spectrum = rng.normal(size=(rows, axis)) + 1j * rng.normal(size=(rows, axis))
+    phase = np.exp(-2j * np.pi * np.outer(np.arange(rows), np.arange(axis)) / (rows * axis))
+
+    def fp32(values):
+        return _SimPointer(np.asarray(values, dtype=np.complex64).ravel().view(np.float32).tolist())
+
+    work = fp32(tiles)
+    root_table = fp32(np.exp(-2j * np.pi * np.arange(axis) / axis))
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (rows // kernel.batch_per_block, batch, 1),
+                          work, work, root_table, fp32([]), fp32(spectrum), fp32(phase),
+                          batch, rows * axis, rows * axis)
+    actual = np.asarray(work.buf, dtype=np.float32).view(np.complex64).reshape(tiles.shape)
+    expected = np.fft.ifft(np.fft.fft(tiles) * spectrum) * axis * phase.conj()
+    np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=2e-6)
+
+
 @pytest.mark.parametrize(("n", "impl", "n1", "n2", "shared"), [
     (17, "prime_direct", 0, 1, False),
     (31, "prime_direct", 0, 1, False),
