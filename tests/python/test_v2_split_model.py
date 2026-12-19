@@ -80,8 +80,9 @@ int main() {
   // a wide register-only wave's budget. A smaller decomposition remains
   // available when the individual axis codelets fit.
   assert(fused_fourstep_split(185640, 16, 64).row == 0);
-  const auto guarded = fused_fourstep_split(185640, 8, 64);
-  assert(guarded.row * guarded.col == 185640);
+  assert(fused_fourstep_split(185640, 8, 64).row == 0);
+  const auto guarded = fused_fourstep_split(185640 / 2, 8, 64);
+  assert(guarded.row * guarded.col == 185640 / 2);
   assert(register_ct_split(guarded.row).second * 8 <= register_ct_codelet_budget(caps));
   assert(register_ct_split(guarded.col).second * 8 <= register_ct_codelet_budget(caps));
   assert(fused_fourstep_split(663000, 8, 64).row == 0);

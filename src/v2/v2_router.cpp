@@ -186,7 +186,7 @@ int64_t register_ct_codelet_budget(const json &caps) {
   // A wide register-only exchange expands each result of the long axis
   // into separate loads, butterfly temporaries and stores. Bound that
   // expansion independently of the full CTA's padded tile residency.
-  return (wide_register_exchange ? 2 : 4) * registers;
+  return wide_register_exchange ? registers + registers / 2 : 4 * registers;
 }
 
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(
