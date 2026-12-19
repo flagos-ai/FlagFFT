@@ -966,13 +966,15 @@ def validate_config(
             if not is_power_of_two(spec.length) or (radix not in WAVE_LOCAL_RADICES and not wide_codelet) or radix > spec.length:
                 raise ValueError("wave_dif requires a power-of-two length and a legal wave radix")
             lanes = spec.length // radix
-            pitched_subwave = (
-                spec.input_axis and spec.output_axis
+            independent_rows = (spec.io_layout == "contiguous" and spec.real_boundary == "none"
+                                and not spec.input_axis and not spec.output_axis and lanes == spec.length)
+            subwave_tile = (
+                ((spec.input_axis and spec.output_axis) or independent_rows)
                 and caps.warp_size // 4 <= lanes < caps.warp_size
                 and lanes * cfg.leaf_pack == caps.warp_size * cfg.num_warps
             )
-            if lanes != caps.warp_size and not pitched_subwave:
-                raise ValueError("wave_dif requires a full wave or a wave-filling pitched subwave tile")
+            if lanes != caps.warp_size and not subwave_tile:
+                raise ValueError("wave_dif requires a full wave or a wave-filling subwave tile")
         elif cfg.algorithm == "dif_register":
             if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > MAX_POWER2_LEAF_LENGTH:
                 raise ValueError(
@@ -1584,6 +1586,9 @@ def _select_fourstep_config(
             smem = cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers)
             # Only one live codelet bank crosses the explicitly shared exchange.
             live = spec.length * pack * spec.complex_bytes
+            if (spec.io_layout == "fourstep_col" and caps.supports_wave_gather and caps.supports_fast_trig
+                    and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread // 2):
+                warps = max(1, warps // 2)
             if (other >= pack and smem <= caps.max_shared_memory_bytes
                     and warps <= caps.max_warps_per_block
                     and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread):
@@ -1841,14 +1846,14 @@ def _select_packed_real_config(
                 if (direct_layout and spec.real_boundary == "packed_c2r" and caps.warp_size > 32
                         and caps.supports_wave_gather and caps.supports_fast_trig
                         and cfg.io_mode == "packed_u64" and spec.batch_hint >= caps.multiprocessor_count):
-                    cta_threads = caps.warp_size * max(caps.legal_num_warps())
-                    pack = min(cta_threads // tile, spec.batch_hint // 4)
-                    if pack >= 2:
-                        pack = 1 << (pack.bit_length() - 1)
-                        return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
-                                       twiddle_mode="table", block_size=tile, batch_pack=pack,
-                                       num_warps=_clamp_warps(caps, math.ceil(pack * tile / caps.warp_size)),
-                                       smem_buffers=1, swizzle_smem=False)
+                    # Keep a separate CTA for each small PFA tile when the
+                    # grid can feed several blocks per compute unit.
+                    pack = _choose_batch_pack(caps, spec, max_elements_per_block=4 * caps.warp_size,
+                                              max_pack=max(1, spec.batch_hint // (4 * caps.multiprocessor_count)))
+                    return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
+                                   twiddle_mode="table", block_size=tile, batch_pack=pack,
+                                   num_warps=_clamp_warps(caps, math.ceil(pack * tile / caps.warp_size)),
+                                   smem_buffers=1, swizzle_smem=False)
                 return replace(
                     cfg, algorithm="ct2d_register", exchange="register_permute",
                     twiddle_mode="table", block_size=tile,
@@ -2403,14 +2408,17 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 and io_mode == "packed_u64" and caps.warp_size > 32
                 and caps.supports_wave_gather and caps.supports_fast_trig
                 and is_power_of_two(spec.length) and spec.batch_hint >= caps.multiprocessor_count):
-            # A full CTA operates on a bank of contiguous short transforms.
-            pack = _choose_batch_pack(caps, spec, max_elements_per_block=8 * caps.warp_size,
-                                      max_pack=2 * caps.warp_size // spec.length)
-            return OptimizationConfig(
-                algorithm="dit_register", exchange="register_permute", io_mode=io_mode,
-                twiddle_mode="table", batch_pack=pack, block_size=spec.length,
-                num_warps=_clamp_warps(caps, math.ceil(pack * spec.length / caps.warp_size)),
-            )
+            lanes = spec.length
+            if lanes >= caps.warp_size // 4:
+                # Map each independent FFT to a subwave and keep its
+                # permutation local even when the CTA owns several waves.
+                warps = _clamp_warps(caps, min(8, max(1, spec.batch_hint * lanes // (2 * caps.warp_size))))
+                pack = warps * caps.warp_size // lanes
+                return OptimizationConfig(
+                    algorithm="wave_dif", exchange="wave_gather", io_mode=io_mode,
+                    twiddle_mode="table", batch_pack=pack, block_size=warps * caps.warp_size,
+                    num_warps=warps, wave_radix=1, reorder_output_in_wave=True,
+                )
         if short_transform and (not parallel_scalar_io or spec.real_boundary != "none"):
             batch_pack = _choose_batch_pack(
                 caps, spec, max_elements_per_block=spec.length * caps.warp_size,
