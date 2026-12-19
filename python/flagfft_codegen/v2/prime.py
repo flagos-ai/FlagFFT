@@ -501,8 +501,9 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
     ]
     prepare = spec.prime_phase != "finish"
     finish = spec.prime_phase != "prepare"
+    valid = "2 * batch < nbatch" if spec.prime_real_pair else "batch < nbatch"
     if prepare:
-        mask = f"(batch < nbatch) & (j < {n})"
+        mask = f"({valid}) & (j < {n})"
         _load_input(lines, spec, cfg, "j", mask)
         _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
         lines.append("    real, imag = _cmul(real, imag, hr, hi)")
@@ -510,7 +511,7 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
             lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
                           "        tl.debug_barrier()"])
     else:
-        _load(lines, spec, cfg, "in_ptr", f"batch * {axis} + j", "batch < nbatch", "real", "imag")
+        _load(lines, spec, cfg, "in_ptr", f"batch * {axis} + j", valid, "real", "imag")
     butterfly = replace(spec, length=axis, direction="forward", prime_io="complex",
                         input_axis=None, output_axis=None)
     if prepare:
@@ -523,9 +524,9 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
         lines.append(f"    j = tl.arange(0, {axis})[None, :]")
         _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
         lines.append("    real, imag = _cmul(real, imag, hr, hi)")
-        _store_output(lines, spec, cfg, "j", "batch < nbatch")
+        _store_output(lines, spec, cfg, "j", valid)
     else:
-        _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + j", "batch < nbatch", "real", "imag")
+        _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + j", valid, "real", "imag")
 
     return name, "\n".join(lines) + "\n", params, cfg.stage_radices
 

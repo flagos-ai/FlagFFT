@@ -2202,21 +2202,23 @@ class V2PrimeNode final : public CompiledRawNode {
                     adaptor::DevicePtr dst, int64_t lines, int64_t in_dist, int64_t out_dist) const {
     if (stages_.size() == 1) {
       launch(0, stream, src, dst, ceil_div(lines, pack(0)), 1, lines, in_dist, out_dist);
-    } else if (stages_.size() == 2) {
-      launch(0, stream, src, scratch, ceil_div(lines, pack(0)), 1, lines, in_dist, m_);
-      launch(1, stream, scratch, dst, ceil_div(lines, pack(1)), 1, lines, m_, out_dist);
+      return;
+    }
+    const auto tiles = transform_count(lines);
+    const auto packed = unpack_ ? scratch + tiles * m_ * elem_bytes_ : dst;
+    const auto packed_dist = unpack_ ? n_ : out_dist;
+    if (stages_.size() == 2) {
+      launch(0, stream, src, scratch, ceil_div(tiles, pack(0)), 1, lines, in_dist, m_);
+      launch(1, stream, scratch, packed, ceil_div(tiles, pack(1)), 1, lines, m_, packed_dist);
     } else {
-      const auto tiles = transform_count(lines);
       launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), tiles, lines, in_dist, out_dist);
       launch(1, stream, scratch, scratch, ceil_div(n1_, pack(1)), tiles, lines, in_dist, out_dist);
-      const auto packed = unpack_ ? scratch + tiles * m_ * elem_bytes_ : dst;
-      launch(2, stream, scratch, packed, ceil_div(n2_, pack(2)), tiles, lines, in_dist,
-             unpack_ ? n_ : out_dist);
-      if (unpack_) {
-        unpack_->kernel->launch(stream, {JitKernelArg::device(packed), JitKernelArg::device(dst),
-            JitKernelArg::i32(static_cast<int32_t>(lines)), JitKernelArg::i64(n_), JitKernelArg::i64(out_dist)},
-            ceil_div(n_ / 2 + 1, unpack_->block_size), tiles, 1);
-      }
+      launch(2, stream, scratch, packed, ceil_div(n2_, pack(2)), tiles, lines, in_dist, packed_dist);
+    }
+    if (unpack_) {
+      unpack_->kernel->launch(stream, {JitKernelArg::device(packed), JitKernelArg::device(dst),
+          JitKernelArg::i32(static_cast<int32_t>(lines)), JitKernelArg::i64(n_), JitKernelArg::i64(out_dist)},
+          ceil_div(n_ / 2 + 1, unpack_->block_size), tiles, 1);
     }
   }
 
@@ -2505,7 +2507,31 @@ std::shared_ptr<V2PrimeNode> compile_prime(
             desc.device_arch, V2Mode::Slice3);
       }
     }
-    if (real_pair) spec["prime_real_pair"] = true;
+    if (real_pair) {
+      spec["prime_real_pair"] = true;
+      const auto threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1}));
+      const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
+      const auto tile_bytes = (m + (unpack ? n : 0)) * elem_bytes;
+      const auto unpack_blocks = unpack ? ceil_div(n / 2 + 1, unpack->block_size) : int64_t{1};
+      const auto pairs = std::min({budget / tile_bytes, max_grid_blocks() / unpack_blocks, kV2MaxGridYZ});
+      if (pairs > 0 && autotune_mode_v2() == "off" &&
+          m * elem_bytes <= threads * registers / 2) {
+        try {
+          spec["preflight_launch"] = true;
+          spec["prime_phase"] = "prepare";
+          auto prepare = compile("prime_leaf");
+          spec["prime_phase"] = "finish";
+          auto finish = compile("prime_leaf");
+          stages.push_back(std::move(prepare));
+          stages.push_back(std::move(finish));
+          chunk = std::min(desc.batch, 2 * pairs);
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("paired split prime leaf unavailable: %s", error.what());
+        }
+        spec.erase("prime_phase");
+        spec.erase("preflight_launch");
+      }
+    }
   }
   if (stages.empty()) {
     n1 = int64_t{1} << ((std::bit_width(static_cast<uint64_t>(m)) - 1) / 2);

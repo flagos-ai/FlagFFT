@@ -1060,11 +1060,12 @@ def _validate_prime_config(
         raise ValueError("prime transform boundary requires a matching direction")
     direct = spec.kind == "prime_direct"
     if spec.prime_phase != "both" and (spec.kind != "prime_leaf"
-            or spec.prime_phase not in ("prepare", "finish") or spec.prime_io != "complex"
+            or spec.prime_phase not in ("prepare", "finish")
+            or (spec.prime_io != "complex" and not spec.prime_real_pair)
             or spec.input_axis or spec.output_axis or cfg.algorithm != "stockham_reg"):
         raise ValueError("split prime leaves require one direction of a complex convolution")
     if spec.prime_real_pair and (spec.prime_io == "complex"
-                                 or spec.kind not in PRIME_AXES
+                                 or (spec.kind not in PRIME_AXES and spec.prime_phase == "both")
                                  or spec.input_axis or spec.output_axis):
         raise ValueError("paired Bluestein needs contiguous real transforms")
     if direct:
@@ -2411,18 +2412,11 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 limit = min(16, cooperative_radix_limit(caps, spec))
                 factors = cooperative_radices(spec.length, limit, fused=True)
                 if factors:
-                    warps = max(caps.legal_num_warps())
-                    if spec.real_boundary == "packed_r2c":
-                        bits, bits_per_radix = spec.length.bit_length() - 1, limit.bit_length() - 1
-                        full, tail = divmod(bits, bits_per_radix)
-                        if tail and full + 1 == len(factors):
-                            factors = (1 << bits_per_radix,) * full + (1 << tail,)
-                            warps = _clamp_warps(caps, math.ceil(spec.length / (factors[0] * caps.warp_size)))
                     work = spec.length // min(factors)
                     return OptimizationConfig(
                         algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
                         twiddle_mode="fast_trig", stage_radices=factors,
-                        block_size=work, smem_buffers=1, num_warps=warps,
+                        block_size=work, smem_buffers=1, num_warps=max(caps.legal_num_warps()),
                         swizzle_smem=caps.supports_smem_swizzle,
                     )
             orders = stockham_factor_orders(caps, spec)
