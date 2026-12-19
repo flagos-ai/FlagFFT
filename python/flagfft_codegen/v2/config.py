@@ -2077,6 +2077,75 @@ def _select_plane_axis_config(
     return cfg
 
 
+def _select_register_exchange_tile(caps, spec, cfg):
+    """Budget short codelets and adjacent lines when explicit exchanges are unavailable."""
+    if (not caps.is_simt or caps.warp_size <= 32 or caps.supports_tle_smem
+            or caps.supports_wave_gather or spec.kind != "leaf_c2c"
+            or spec.completion_signal):
+        return cfg
+
+    wave = caps.warp_size
+    wave_bytes = wave * caps.register_file_bytes_per_thread
+    cta_warps = min(8, max(caps.legal_num_warps()))
+    src, dst = spec.input_axis, spec.output_axis
+    fourstep = spec.io_layout in ("fourstep_row", "fourstep_col")
+    dense = spec.batch_hint >= 8 * caps.multiprocessor_count
+    line_bytes = spec.length * spec.complex_bytes
+    if not is_power_of_two(spec.length):
+        if not (fourstep and dense and cfg.algorithm == "ct2d_register"):
+            return cfg
+        lines = spec.n2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
+        tile_bytes = _fourstep_register_tile_bytes(spec, cfg)
+        limit = min(64 // spec.complex_bytes, lines, cta_warps * wave_bytes // tile_bytes)
+        pack = 1 << (max(1, limit).bit_length() - 1)
+        return _fit_fourstep_register_tile(caps, spec, replace(cfg, inner_pack=pack))
+
+    standalone = src is None and dst is None and spec.io_layout == "contiguous"
+    if fourstep:
+        if not dense:
+            return cfg
+        lines = spec.n2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
+        pack_limit = min(64 // spec.complex_bytes, lines)
+    elif standalone:
+        if line_bytes * 2 < wave_bytes or spec.length < 8 * wave:
+            return cfg
+        pack_limit = 1
+    elif src and dst and dense:
+        compact_spectrum = spec.length >= 8 * wave and min(src.lines, dst.lines) == spec.length // 2 + 1
+        paired_volume = (spec.dtype == "complex128" and spec.length <= 4 * wave
+                         and min(src.lines, dst.lines) >= wave * wave)
+        if not (spec.real_boundary != "none" or compact_spectrum or paired_volume):
+            return cfg
+        pack_limit = min(64 // spec.complex_bytes, src.lines, dst.lines) if paired_volume else 1
+    else:
+        return cfg
+
+    # Bound the whole live tile and codelet size independently. Bigger
+    # radices with a strided edge also keep more offsets and phases live.
+    if spec.length < wave or line_bytes > cta_warps * wave_bytes // 2:
+        return cfg
+    pack_limit = min(pack_limit, cta_warps * wave_bytes // (2 * line_bytes))
+    pack = 1 << (pack_limit.bit_length() - 1)
+    radix_limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
+    order = cooperative_radices(spec.length, radix_limit)
+    if len(order) < 2:
+        return cfg
+    # Place the narrowest butterfly at the end to minimize the live phase
+    # state at the strided store.
+    order = tuple(sorted(order, reverse=True))
+    work = spec.length // min(order) * pack
+    warps = _clamp_warps(caps, min(cta_warps, max(
+        math.ceil(2 * line_bytes * pack / wave_bytes), math.ceil(work / wave),
+    )))
+    return replace(
+        cfg, algorithm="stockham_reg", exchange="register_permute", twiddle_mode="table_recurrence",
+        stage_radices=order, num_warps=warps, block_size=work,
+        batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
+        smem_buffers=1, swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
+        reuse_fourstep_table=False, reverse_fourstep_axis="none",
+    )
+
+
 def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
@@ -2143,6 +2212,7 @@ def select_config(
     if spec.kind == "leaf_c2c" and (spec.input_axis or spec.output_axis):
         cfg = _select_plane_axis_config(caps, spec, cfg)
     if mode != "fallback":
+        cfg = _select_register_exchange_tile(caps, spec, cfg)
         cfg = _select_vector_config(caps, spec, cfg)
     if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous":
         pack = cfg.leaf_pack
@@ -2159,7 +2229,7 @@ def select_config(
                 else:
                     cfg = replace(cfg, block_size=lanes * pack,
                                   num_warps=_clamp_warps(caps, math.ceil(lanes * pack / caps.warp_size)))
-            elif cfg.algorithm in ("thread_local", "coop_smem"):
+            elif cfg.algorithm in ("thread_local", "coop_smem", "stockham_reg"):
                 cfg = replace(cfg, block_size=cfg.block_size // cfg.leaf_pack * pack)
             cfg = replace(cfg, batch_pack=pack)
     if (prefer_paired_io and mode != "fallback" and spec.kind == "leaf_c2c"

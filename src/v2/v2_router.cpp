@@ -3978,7 +3978,14 @@ bool use_full_real_forward(int64_t length, const std::string &dtype, bool contig
     return false;
   }
   // A full real-input FFT avoids the partner-bin gather of packed R2C.
-  if (!device.value("supports_wave_gather", true) && !device.value("supports_tle_smem", true)) return true;
+  if (!device.value("supports_wave_gather", true) && !device.value("supports_tle_smem", true)) {
+    const auto wave = device.value("warp_size", int64_t{32});
+    const auto wave_bytes = wave * device.value("register_file_bytes_per_thread", int64_t{128});
+    const auto half_tile = (length / 2) * complex_bytes_for(dtype);
+    // For a register-heavy binary FFT, halving the butterfly work pays for
+    // the partner exchange. Keep the direct path for short and mixed axes.
+    return !(wave > 32 && is_pow2(length) && length >= 16 * wave && 2 * half_tile >= wave_bytes);
+  }
   if (dtype != "complex128" || is_pow2(length) || length / 2 <= 16) return false;
   const auto full = cooperative_axis_cost(length, length, 32);
   const auto half = cooperative_axis_cost(length / 2, length / 2, 32);
