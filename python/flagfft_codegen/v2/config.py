@@ -99,8 +99,7 @@ FourStepTwiddle = Literal["compute", "fast_trig", "recurrence", "table"]
 FOURSTEP_TWIDDLE_GROUP_SIZE = 16
 VECTOR_LEAVES = ("vector_radix4", "vector_ct2d")
 VECTOR_CONVOLUTION_EDGES = ("bluestein_prepare", "bluestein_pointwise", "bluestein_finish")
-VECTOR_REAL_EDGES = ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand",
-                     "packed_c2r_preprocess")
+VECTOR_REAL_EDGES = ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand")
 
 
 def vector_local_elements(caps: HardwareCapabilities, spec: TransformSpec) -> int:

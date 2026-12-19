@@ -3676,8 +3676,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const int64_t half = n1 * n2;
     auto kernel = compile_v2_kernel(
         {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"},
-         {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch},
-         {"vector_real_boundary", inverse}},
+         {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch}},
         device_arch, V2Mode::Slice2);
     ConstantTable roots;
     if (kernel.requires_root_table) roots = build_root_table(2 * half, direction, dtype, half, init);

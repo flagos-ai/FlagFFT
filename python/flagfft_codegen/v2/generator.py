@@ -3498,50 +3498,11 @@ def _reverse_complex_tile(lines, real, imag, block, name):
     ])
 
 
-def _emit_vector_packed_inverse(spec: TransformSpec, cfg: OptimizationConfig):
-    m, block = spec.length // 2, cfg.block_size
-    name = f"v2_packed_c2r_preprocess_n{spec.length}_b{block}_vector_f32"
-    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    if nbatch == 0:",
-        "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
-        f"    lane = tl.arange(0, {2 * block})",
-        f"    k = tl.program_id(0) * {block} + tl.arange(0, {block})",
-        f"    forward_lane = tl.program_id(0) * {2 * block} + lane",
-        f"    reverse_lane = 2 * ({m} - (tl.program_id(0) + 1) * {block} + 1) + lane",
-        "    in_base = 2 * batch * in_dist",
-        "    out_base = 2 * batch * out_dist",
-        "    valid = forward_lane < 2 * nbatch",
-        f"    peer_valid = (reverse_lane >= 2 * ({m} - nbatch + 1)) & (reverse_lane < {2 * (m + 1)})",
-        "    a = tl.load(in_ptr + in_base + forward_lane, valid, 0.0)",
-        "    b = tl.load(in_ptr + in_base + reverse_lane, peer_valid, 0.0)",
-        "    w = tl.load(roots_ptr + forward_lane, valid, 0.0)",
-        f"    b = tl.gather(b, 2 * ({block - 1} - lane // 2) + lane % 2, axis=0)",
-        f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
-        f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
-        f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
-        "    cr, ci = ar + br, ai - bi",
-        "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
-        "    zr = tl.where(k == 0, cr, cr - di)",
-        "    zi = tl.where(k == 0, ar - br, ci + dr)",
-        f"    paired = tl.reshape(tl.join(zr, zi), ({2 * block},))",
-        "    tl.store(out_ptr + out_base + forward_lane, paired, valid)",
-    ]
-    _reverse_complex_tile(lines, "cr + di", "dr - ci", block, "reflected")
-    lines.append(f"    tl.store(out_ptr + out_base + reverse_lane, reflected,"
-                 f" peer_valid & (reverse_lane >= {2 * (m // 2 + 1)}) & (reverse_lane < {2 * m}))")
-    return name, "\n".join(lines) + "\n", params, ()
-
-
 def _emit_packed_fourstep_boundary(
     spec: TransformSpec, cfg: OptimizationConfig,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Separate or reconstruct both partners of a packed half-length FFT."""
     inverse = spec.kind == "packed_c2r_preprocess"
-    if inverse and cfg.io_mode == "vector_interleaved" and cfg.twiddle_mode == "table":
-        return _emit_vector_packed_inverse(spec, cfg)
     m = spec.length // 2
     block = cfg.block_size
     params = ["in_ptr", "out_ptr"]
