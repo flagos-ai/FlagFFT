@@ -2514,10 +2514,18 @@ def _emit_coop_smem_leaf(
     fold_banks = (
         cfg.swizzle_smem and cfg.io_layout == "contiguous" and n > MAX_POWER2_LEAF_LENGTH
         and not (spec.input_axis or spec.output_axis) and caps.warp_size > 32
-        and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "table_recurrence"
+        and cfg.io_mode == "packed_u64" and cfg.real_boundary == "none"
+        and cfg.twiddle_mode == "table_recurrence"
+    )
+    phase_ladder = (
+        cfg.real_boundary in ("packed_r2c", "packed_c2r") and cfg.io_layout == "contiguous"
+        and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
+        and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
     )
     if fold_banks:
         layout += "_fold_banks"
+    if phase_ladder:
+        layout += "_phase_ladder"
     if reuse_table:
         layout += "_reuse"
     if phase_recurrence:
@@ -2595,7 +2603,11 @@ def _emit_coop_smem_leaf(
     for stage, radix in enumerate(factors):
         first, last = stage == 0, stage == len(factors) - 1
         m = n // radix
-        lanes = next_power_of_two(m)
+        # Keep the same physical lanes during the short terminal codelet.
+        # Each stripe reads shared memory and writes only to global output.
+        lanes = n // factors[0] if fold_banks and last else next_power_of_two(m)
+        stripes = m // lanes if fold_banks and last else 1
+        stripe_start = len(lines)
         strided_edge = ((first and spec.input_axis and spec.input_axis.transposed) or
                         (last and spec.output_axis and spec.output_axis.transposed))
         inner_first = strided_edge or (
@@ -2608,6 +2620,7 @@ def _emit_coop_smem_leaf(
             f"    lane = tl.arange(0, {pack * lanes})",
             f"    slot = {slot}",
             f"    k = {k}",
+            *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
             f"    j = k % {span}",
         ])
         if group_outer:
@@ -2644,7 +2657,15 @@ def _emit_coop_smem_leaf(
                     ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
             if not pfa and d > 0 and span > 1:
-                if recurrence:
+                if phase_ladder:
+                    if d == 1:
+                        _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
+                        lines.append("    wr1, wi1 = _w1r, _w1i")
+                    else:
+                        a = d // 2
+                        lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{d-a}, wi{d-a})")
+                        lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, wr{d}, wi{d})")
+                elif recurrence:
                     if d == 1 or (short_recurrence and (d - 1) % 8 == 0):
                         lines.extend(emit_complex_load(
                             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
@@ -2735,6 +2756,9 @@ def _emit_coop_smem_leaf(
                     lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
         if not last or unpack:
             lines.append(emit_smem_barrier())
+        if stripes > 1:
+            lines[stripe_start:] = [f"    for stripe in tl.static_range({stripes}):",
+                                    *("    " + line for line in lines[stripe_start:])]
         span *= radix
     if unpack:
         strided_output = spec.output_axis and spec.output_axis.transposed

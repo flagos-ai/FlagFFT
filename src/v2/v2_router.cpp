@@ -4148,7 +4148,19 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   if (n < 2 || n % 2 != 0) {
     throw std::invalid_argument("Packed real FFT requires a positive even length");
   }
-  const bool direct = !inverse && use_full_real_forward(n, dtype, true);
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const bool wide_wave = wave > 32 && dtype == "complex64" &&
+      caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
+      caps.value("supports_packed_u64_io", false);
+  const bool subwave_real = n >= wave / 4 && n < wave && is_pow2(n) &&
+      batch >= caps.value("multiprocessor_count", int64_t{64});
+  const bool mixed_real = n / 2 % 2 == 1 && !is_pow2(n) && has_single_cta_leaf(n) &&
+      n * (2 * complex_bytes_for(dtype)) <= wave * registers &&
+      caps.value("supports_tle_smem", false);
+  const bool direct = !inverse && (use_full_real_forward(n, dtype, true) ||
+                                    (wide_wave && (subwave_real || mixed_real)));
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
   const char *boundary = inverse ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
