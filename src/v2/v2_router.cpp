@@ -4343,7 +4343,9 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
   std::shared_ptr<CompiledRawNode> complex_fft;
   int64_t limit = kV2MaxGridYZ;
   if (staged_fourstep) {
-    if (auto dif = try_vector_dif(length, dir, dtype, device_arch, mode)) {
+    if (auto dif = try_vector_dif(length, dir, dtype, device_arch, mode);
+        dif && length <= workspace_budget() / (3 * complex_bytes_for(dtype))) {
+      limit = workspace_budget() / (3 * length * complex_bytes_for(dtype));
       complex_fft = std::move(dif);
     } else if (auto staged = try_staged_four_step(length, dir, dtype, device_arch, batch_hint, mode, true)) {
       limit = staged->chunk_limit();

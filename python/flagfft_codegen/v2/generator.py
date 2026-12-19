@@ -2658,6 +2658,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
         lines = [
             "@triton.jit", f"def {name}({', '.join(params)}):",
+            "    if nbatch == 0:", "        return",
             "    batch = tl.program_id(2).to(tl.int64)",
             f"    p = tl.program_id(0) * {tile} + tl.arange(0, {tile})",
             f"    j = tl.program_id(1) * {tile} + tl.arange(0, {tile})",
@@ -2688,6 +2689,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     params += ["nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
         "    batch = tl.program_id(1).to(tl.int64)",
         "    program = tl.program_id(0)",
         f"    lane = program % {tiles} * {block} + tl.arange(0, {block})",
