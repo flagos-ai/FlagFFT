@@ -4195,7 +4195,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
            {"batch_hint", batch}, {"real_boundary", "packed_r2c_direct"},
            {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
-    } catch (const std::runtime_error &error) {
+    } catch (const std::exception &error) {
       if (trace_planning()) plan_event("real band candidate unavailable: %s", error.what());
     }
   }
