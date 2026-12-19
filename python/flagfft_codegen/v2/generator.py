@@ -1238,7 +1238,14 @@ def _emit_dif_register_leaf(
                 pos += bits
             lines.append(f"    _negative_k = {peer_index}")
             peer_index = " | ".join(terms)
-        peer = io.gather_pair("real", "imag", peer_index, (pack, n))
+        if pack == 1 and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem:
+            lines.append(f"    _partner = tl.reshape({peer_index}, ({n},))")
+            for component, name in (("real", "_pr"), ("imag", "_pi")):
+                lines.append(f"    {name} = tl.reshape(tl.gather(tl.reshape({component}, ({n},)), "
+                             f"_partner, axis=0), (1, {n}))")
+            peer = "_pr", "_pi"
+        else:
+            peer = io.gather_pair("real", "imag", peer_index, (pack, n))
     if (cfg.io_layout == "fourstep_r2c_col" and spec.output_axis is not None
             and dst_idx_expr == "idx" and spec.n1 % pack == 0):
         _store_dif_half_plane(io)

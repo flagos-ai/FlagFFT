@@ -2107,7 +2107,7 @@ def _select_register_exchange_tile(caps, spec, cfg):
         lines = spec.n2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
         pack_limit = min(64 // spec.complex_bytes, lines)
     elif standalone:
-        if line_bytes * 2 < wave_bytes or spec.length < 8 * wave:
+        if 2 * line_bytes <= wave_bytes or spec.length < 8 * wave:
             return cfg
         pack_limit = 1
     elif src and dst and dense:
@@ -2124,6 +2124,12 @@ def _select_register_exchange_tile(caps, spec, cfg):
     # radices with a strided edge also keep more offsets and phases live.
     if spec.length < wave or line_bytes > cta_warps * wave_bytes // 2:
         return cfg
+    if spec.real_boundary == "packed_r2c":
+        warps = _clamp_warps(caps, max(4, math.ceil(2 * line_bytes / wave_bytes)))
+        return replace(cfg, algorithm="dif_register", exchange="register_permute",
+                       twiddle_mode="table", num_warps=warps, batch_pack=1,
+                       block_size=spec.length, swizzle_smem=False, wave_radix=0,
+                       reorder_output_in_wave=False)
     pack_limit = min(pack_limit, cta_warps * wave_bytes // (2 * line_bytes))
     pack = 1 << (pack_limit.bit_length() - 1)
     radix_limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
