@@ -44,6 +44,7 @@ from .config import (
     PACKED_FOURSTEP_BOUNDARIES,
     PRIME_KERNELS,
     SUPPORTED_CODELET_RADICES,
+    VECTOR_DIF_SECTOR_WORDS,
     VECTOR_LEAVES,
     OptimizationConfig,
     TransformSpec,
@@ -60,6 +61,7 @@ from .config import (
     tensor_axes,
     validate_config,
     vector_ct_factors,
+    vector_dif_align,
 )
 from .prime import _axis_address, emit_prime
 from .primitives import (
@@ -2643,24 +2645,55 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
     layout = spec.vector_dif_layout
+    axis = spec.vector_dif_padded_prefix
+    axis_pitch = vector_dif_align(axis) if axis else 0
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    if layout == "compact":
+        plane = n // axis * axis_pitch
+        block = cfg.block_size
+        name = f"v2_vector_dif_compact_n{n}_p{axis}_b{block}"
+        lines = [
+            "@triton.jit", f"def {name}({', '.join(params)}):",
+            "    if nbatch == 0:", "        return",
+            f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
+            f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
+            f"    valid = (word >= 0) & (word < 2 * nbatch.to(tl.int64) * {n})",
+            f"    batch = word // {2 * n}",
+            f"    freq = (word % {2 * n}) // 2",
+            f"    src = (2 * batch + word % 2) * {plane} + freq // {axis} * {axis_pitch} + freq % {axis}",
+            "    value = tl.load(in_ptr + src, valid, 0.0)",
+            "    tl.store(out_ptr + word, value, valid)",
+        ]
+        return name, "\n".join(lines) + "\n", params, ()
     if layout == "transpose":
         tile, remaining = cfg.tile_size, n // prefix
         name = f"v2_vector_dif_transpose_n{n}_p{prefix}_t{tile}"
-        params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+        if axis:
+            name += "_padded"
+        src_pitch = vector_dif_align(remaining) if axis else remaining
+        dst_pitch = axis_pitch if axis else prefix
+        src_plane = prefix * src_pitch
+        dst_plane = remaining * dst_pitch
+        src_base = f"2 * batch * {src_plane}" if axis else "2 * batch * in_dist"
+        dst_base = f"2 * batch * {dst_plane}" if axis else "2 * batch * out_dist"
         lines = [
             "@triton.jit", f"def {name}({', '.join(params)}):",
             "    if nbatch == 0:", "        return",
             "    batch = tl.program_id(2).to(tl.int64)",
             f"    p = tl.program_id(0) * {tile} + tl.arange(0, {tile})",
             f"    j = tl.program_id(1) * {tile} + tl.arange(0, {tile})",
-            f"    src = p[:, None] * {remaining} + j[None, :]",
-            f"    dst = j[:, None] * {prefix} + p[None, :]",
+            f"    src = p[:, None] * {src_pitch} + j[None, :]",
+            f"    dst = j[:, None] * {dst_pitch} + p[None, :]",
             f"    valid = (p[:, None] < {prefix}) & (j[None, :] < {remaining})",
         ]
-        for offset in (0, n):
+        dst_mask = "tl.trans(valid)"
+        if axis:
+            lines.append(f"    dst_valid = (j[:, None] < {remaining}) & (p[None, :] < {dst_pitch})")
+            dst_mask = "dst_valid"
+        for src_offset, dst_offset in ((0, 0), (src_plane, dst_plane)):
             lines += [
-                f"    part = tl.load(in_ptr + 2 * batch * in_dist + {offset} + src, valid, 0.0)",
-                f"    tl.store(out_ptr + 2 * batch * out_dist + {offset} + dst, tl.trans(part), tl.trans(valid))",
+                f"    part = tl.load(in_ptr + {src_base} + {src_offset} + src, valid, 0.0)",
+                f"    tl.store(out_ptr + {dst_base} + {dst_offset} + dst, tl.trans(part), {dst_mask})",
             ]
         return name, "\n".join(lines) + "\n", params, ()
 
@@ -2668,12 +2701,22 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     remaining = n // (prefix * radix)
     early = layout == "sample"
     first = prefix == 1
-    last = remaining == 1
-    width = remaining if early else prefix
-    tiles = (width + block - 1) // block
+    last = remaining == 1 and not axis
+    src_pitch = vector_dif_align(radix * remaining) if early else prefix // axis * axis_pitch if axis else prefix
+    width = remaining if early else src_pitch
+    store_width = vector_dif_align(remaining) if early and axis else width
+    src_plane = (prefix * src_pitch if early else radix * remaining * src_pitch) if axis else n
+    dst_plane = (radix * prefix if early else radix * remaining) * store_width if axis else n
+    tiles = (store_width + block - 1) // block
     src_base = spec.input_axis.base("batch") if spec.input_axis else "batch * in_dist"
     dst_base = spec.output_axis.base("batch") if spec.output_axis else "batch * out_dist"
+    if axis:
+        if not first:
+            src_base = f"batch * {src_plane}"
+        dst_base = f"batch * {dst_plane}"
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_{layout}"
+    if axis:
+        name += f"_padded{axis}"
     params = ["in_ptr", "out_ptr"]
     if remaining > 1:
         params.append("roots_ptr")
@@ -2703,13 +2746,13 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    r{d}, i{d} = tl.split(tl.reshape(pair, ({block}, 2)))",
             ]
         else:
-            src = f"p * {radix * remaining} + {d * remaining} + j" if early else (
-                f"({d * remaining} + j) * {prefix} + p"
+            src = f"p * {src_pitch if axis else radix * remaining} + {d * remaining} + j" if early else (
+                f"({d * remaining} + j) * {src_pitch} + p"
             )
             lines += [
                 f"    src = src_base + {src}",
                 f"    r{d} = tl.load(in_ptr + src, valid, 0.0)",
-                f"    i{d} = tl.load(in_ptr + src + {n}, valid, 0.0)",
+                f"    i{d} = tl.load(in_ptr + src + {src_plane}, valid, 0.0)",
             ]
     lines.extend(emit_codelet_call("    ", radix, spec.direction,
                                   [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]))
@@ -2737,13 +2780,14 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    tl.store(out_ptr + dst_base + {2 * d * prefix} + q, pair, q < {2 * count})",
             ]
         else:
-            dst = f"({d * prefix} + p) * {remaining} + j" if early else (
-                f"j * {radix * prefix} + {d * prefix} + p"
+            dst = f"({d * prefix} + p) * {store_width} + j" if early else (
+                f"j * {radix * store_width} + {d * store_width} + p"
             )
+            mask = f"lane < {store_width}" if store_width != width else "valid"
             lines += [
                 f"    dst = dst_base + {dst}",
-                f"    tl.store(out_ptr + dst, r{d}, valid)",
-                f"    tl.store(out_ptr + dst + {n}, i{d}, valid)",
+                f"    tl.store(out_ptr + dst, r{d}, {mask})",
+                f"    tl.store(out_ptr + dst + {dst_plane}, i{d}, {mask})",
             ]
     return name, "\n".join(lines) + "\n", params, (radix,)
 

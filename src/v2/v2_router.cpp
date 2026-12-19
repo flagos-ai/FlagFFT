@@ -2707,6 +2707,7 @@ class V2StockhamNode final : public CompiledRawNode {
     V2CompiledKernel compiled;
     int64_t grid_x = 0;
     int64_t transpose_grid_y = 0;
+    bool compact = false;
 
     int64_t blocks(int64_t length, int64_t lines) const {
       if (grid_x) return lines * grid_x * std::max(int64_t{1}, transpose_grid_y);
@@ -2714,8 +2715,10 @@ class V2StockhamNode final : public CompiledRawNode {
     }
   };
 
-  V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, ConstantTable roots)
+  V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, ConstantTable roots,
+                 int64_t scratch_length = 0)
       : length_(length),
+        scratch_length_(scratch_length ? scratch_length : length),
         dtype_(std::move(dtype)),
         stages_(std::move(stages)),
         roots_(std::move(roots)), workspace_(true, !roots_.owns_uncached_buffer()) {}
@@ -2737,8 +2740,8 @@ class V2StockhamNode final : public CompiledRawNode {
             stage.blocks(length_, 1));
       }
       const auto batch_limit = stages_.front().grid_x ? kV2MaxGridYZ : std::numeric_limits<int32_t>::max();
-      const auto chunk = fallback_chunk_limit(2 * length_ * elem_bytes, blocks_per_batch, batch_limit);
-      const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, chunk) * length_ * elem_bytes);
+      const auto chunk = fallback_chunk_limit(2 * scratch_length_ * elem_bytes, blocks_per_batch, batch_limit);
+      const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, chunk) * scratch_length_ * elem_bytes);
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes : 0}, [&](const auto &buffers) {
         result = execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
@@ -2784,6 +2787,8 @@ class V2StockhamNode final : public CompiledRawNode {
     });
   }
 
+  int64_t scratch_length() const { return scratch_length_; }
+
   int64_t launches() const { return static_cast<int64_t>(stages_.size()); }
 
   std::string source_digest() const {
@@ -2799,6 +2804,7 @@ class V2StockhamNode final : public CompiledRawNode {
     for (const auto &stage : stages_) {
       oss << ", radix=" << stage.radix << " span=" << stage.span;
       if (stage.grid_x) oss << " grid_per_line=" << stage.blocks(length_, 1);
+      if (stage.compact) oss << " compact";
       oss << " [" << stage.compiled.describe() << "]";
     }
     oss << ")";
@@ -2815,16 +2821,18 @@ class V2StockhamNode final : public CompiledRawNode {
     int64_t cur_in_dist = in_dist;
     for (std::size_t s = 0; s < stages_.size(); ++s) {
       const bool last = (s + 1 == stages_.size());
-      adaptor::DevicePtr cur_out =
-          last ? output : scratch[s % 2];
-      if (last && cur_out == cur_in) {
-        // Ensure out-of-place stage when single-stage in-place
-        cur_out = scratch[0];
+      const auto &st = stages_[s];
+      auto cur_out = last ? output : scratch[s % 2];
+      if (last && (cur_out == cur_in || (st.compact && out_dist != length_))) {
+        // The compact pass owns consecutive output sectors. Copy a dense
+        // temporary to each destination row when the output has a pitch.
+        cur_out = scratch[s % 2];
       }
       const int64_t cur_out_dist = last && cur_out == output ? out_dist : length_;
-      const auto &st = stages_[s];
-      const int64_t grid_x = st.grid_x ? st.grid_x : st.blocks(length_, batch);
-      const int64_t grid_y = st.transpose_grid_y ? st.transpose_grid_y : st.grid_x ? batch : 1;
+      const int64_t grid_x = st.compact
+          ? ceil_div(2 * length_ * batch + (cur_out % 32) / sizeof(float), st.compiled.block_size)
+          : st.grid_x ? st.grid_x : st.blocks(length_, batch);
+      const int64_t grid_y = st.transpose_grid_y ? st.transpose_grid_y : st.grid_x && !st.compact ? batch : 1;
       const int64_t grid_z = st.transpose_grid_y ? batch : 1;
       std::vector<JitKernelArg> args;
       args.push_back(JitKernelArg::device(cur_in));
@@ -2856,6 +2864,7 @@ class V2StockhamNode final : public CompiledRawNode {
   }
 
   int64_t length_;
+  int64_t scratch_length_;
   std::string dtype_;
   std::vector<Stage> stages_;
   ConstantTable roots_;
@@ -4116,6 +4125,23 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   std::sort(factors.begin(), factors.end(), std::greater<>());
   const int64_t prefix_tile = std::bit_floor(static_cast<uint64_t>(
       std::max(int64_t{1}, local / (8 * bytes * factors.front()))));
+  // Each scratch row owns full FP32 transfer sectors, including its tail.
+  // Splitting a sector between programs can race when vector stores lower
+  // to read/modify/write transactions at row boundaries.
+  constexpr int64_t sector_words = 8;
+  const auto align = [](int64_t words) { return ceil_div(words, sector_words) * sector_words; };
+  int64_t exchange_prefix = 1;
+  int64_t scratch_length = length;
+  for (const auto radix : factors) {
+    const auto remaining = length / (exchange_prefix * radix);
+    if (exchange_prefix >= prefix_tile || remaining == 1) break;
+    exchange_prefix *= radix;
+    scratch_length = std::max(scratch_length, exchange_prefix * align(remaining));
+  }
+  const int64_t prefix_pitch = align(exchange_prefix);
+  scratch_length = std::max(scratch_length, length / exchange_prefix * prefix_pitch);
+  const bool padded = scratch_length != length;
+  if ((padded && endpoints) || scratch_length > workspace_budget() / (2 * bytes)) return {};
   try {
     std::vector<V2StockhamNode::Stage> stages;
     std::vector<float> roots;
@@ -4126,6 +4152,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
+      if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (radix > 0) {
         const bool first = prefix == 1;
         const bool last = prefix * radix == length;
@@ -4138,16 +4165,17 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     const double sign = direction == "inverse" ? 1.0 : -1.0;
     for (const auto radix : factors) {
       const auto remaining = length / (prefix * radix);
-      if (!switched && (prefix >= prefix_tile || remaining == 1)) {
+      if (!switched && prefix == exchange_prefix) {
         auto transpose = compile(0, "transpose");
-        const auto gx = ceil_div(prefix, transpose.tile_size);
+        const auto gx = ceil_div(prefix_pitch, transpose.tile_size);
         const auto gy = ceil_div(length / prefix, transpose.tile_size);
         stages.push_back({0, prefix, std::move(transpose), gx, gy});
         switched = true;
       }
       auto stage = compile(radix, switched ? "prefix" : "sample");
-      const auto gx = switched ? remaining * ceil_div(prefix, stage.block_size)
-                               : prefix * ceil_div(remaining, stage.block_size);
+      const auto gx = switched
+          ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
+          : prefix * ceil_div(align(remaining), stage.block_size);
       stages.push_back({radix, prefix, std::move(stage), gx});
       const double phase = sign * 2.0 * kPi / (radix * remaining);
       if (remaining > 1) {
@@ -4162,13 +4190,18 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       }
       prefix *= radix;
     }
+    if (padded) {
+      auto compact = compile(0, "compact");
+      const auto gx = ceil_div(2 * length + sector_words - 1, compact.block_size);
+      stages.push_back({0, prefix, std::move(compact), gx, 0, true});
+    }
     if (std::any_of(stages.begin(), stages.end(), [&](const auto &stage) {
           return stage.blocks(length, 1) > max_grid_blocks() || stage.transpose_grid_y > kV2MaxGridYZ;
         })) return {};
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
-    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table));
+    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), scratch_length);
   } catch (const std::runtime_error &error) {
     if (trace_planning()) plan_event("vector DIF unavailable: %s", error.what());
     return {};
@@ -4378,8 +4411,8 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_real(int64_t length,
   int64_t limit = kV2MaxGridYZ;
   if (staged_fourstep) {
     if (auto dif = try_vector_dif(length, dir, dtype, device_arch, mode);
-        dif && length <= workspace_budget() / (3 * complex_bytes_for(dtype))) {
-      limit = workspace_budget() / (3 * length * complex_bytes_for(dtype));
+        dif && length + 2 * dif->scratch_length() <= workspace_budget() / complex_bytes_for(dtype)) {
+      limit = workspace_budget() / ((length + 2 * dif->scratch_length()) * complex_bytes_for(dtype));
       complex_fft = std::move(dif);
     } else if (auto staged = try_staged_four_step(length, dir, dtype, device_arch, batch_hint, mode, true)) {
       limit = staged->chunk_limit();

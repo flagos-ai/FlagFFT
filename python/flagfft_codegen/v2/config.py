@@ -235,6 +235,15 @@ def is_power_of_two(value: int) -> bool:
     return value > 0 and (value & (value - 1)) == 0
 
 
+# One transfer sector holds eight FP32 components on the vector DIF path.
+VECTOR_DIF_SECTOR_WORDS = 8
+
+
+def vector_dif_align(count: int) -> int:
+    return ((count + VECTOR_DIF_SECTOR_WORDS - 1) // VECTOR_DIF_SECTOR_WORDS
+            * VECTOR_DIF_SECTOR_WORDS)
+
+
 def next_power_of_two(value: int) -> int:
     if value <= 1:
         return 1
@@ -478,7 +487,8 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "prefix", "transpose"] = ""
+    vector_dif_layout: Literal["", "sample", "prefix", "transpose", "compact"] = ""
+    vector_dif_padded_prefix: int = 0
     n0: int = 0
     n1: int = 0
     n2: int = 0
@@ -505,11 +515,16 @@ class TransformSpec:
 
     def __post_init__(self) -> None:
         if self.vector_dif_layout and (
-            self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose")
+            self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose", "compact")
             or any(axis and axis.transposed for axis in (self.input_axis, self.output_axis))
             or (self.stockham_real and self.direction != "forward")
         ):
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
+        axis = self.vector_dif_padded_prefix
+        if (axis and (not self.vector_dif_layout or axis <= 1 or self.length % axis
+                      or self.input_axis or self.output_axis or self.stockham_real)
+                or self.vector_dif_layout == "compact" and not axis):
+            raise ValueError("padded DIF requires a continuous complex axis exchange")
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
         if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
@@ -997,6 +1012,8 @@ def validate_config(
     elif spec.kind in PRIME_KERNELS:
         _validate_prime_config(caps, spec, cfg)
     elif spec.kind == "stockham_stage":
+        if spec.vector_dif_layout == "compact":
+            return
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
@@ -2131,10 +2148,16 @@ def select_config(
         if spec.vector_dif_layout == "transpose":
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)
+        elif spec.vector_dif_layout == "compact":
+            cfg = replace(cfg, block_size=max(8, min(512, cfg.block_size * 4)))
         else:
             radix, prefix = spec.stage_radix, spec.stage_span
             remaining = spec.length // (radix * prefix)
             contiguous = remaining if spec.vector_dif_layout == "sample" else prefix
+            if spec.vector_dif_padded_prefix:
+                axis = spec.vector_dif_padded_prefix
+                contiguous = (vector_dif_align(remaining) if spec.vector_dif_layout == "sample"
+                              else prefix // axis * vector_dif_align(axis))
             local = caps.max_shared_memory_bytes // (8 * radix * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
