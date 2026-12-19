@@ -2475,6 +2475,16 @@ class V2FusedFourStepNode final : public CompiledRawNode {
     launch_leaf(col, col_roots_, stream, scratch, output, n1_, scratch_dist, out_dist, count);
   }
 
+  int64_t outer_limit(int64_t lines) const { return line_limit() / lines; }
+
+  flagfftResult execute_borrowed(adaptor::DevicePtr &data, adaptor::DevicePtr &spare,
+                                const RawExecutionContext &ctx) const {
+    workspace_.submit(ctx.stream, {0, 0}, [&](const auto &) {
+      launch_axes(ctx.stream, data, spare, data, ctx.input_distance, ctx.output_distance, ctx.batch);
+    });
+    return FLAGFFT_SUCCESS;
+  }
+
   std::string axis_description() const {
     return "factors=" + std::to_string(n1_) + "x" + std::to_string(n2_) +
            ", row=[" + row_.describe() + "], col=[" + col_.describe() + "]";
@@ -3140,7 +3150,7 @@ class V2BluesteinNode final : public CompiledRawNode {
   }
 
  private:
-  static constexpr bool staged = std::is_same_v<Axis, V2StockhamNode>;
+  static constexpr bool staged = !std::is_same_v<Axis, CompiledRawNode>;
   static constexpr int64_t planes = staged ? 2 : 1;
   int64_t max_edge_blocks() const { return *std::max_element(edge_blocks_.begin(), edge_blocks_.end()); }
   int64_t length_;
@@ -3531,12 +3541,12 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
-    bool probe_fourstep_smem = false) {
+    bool probe_fourstep_smem = false, bool preflight_vector = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
   const auto caps = json::parse(adaptor::device_capabilities_json());
-  const bool preflight = probe_fourstep_smem ||
+  const bool preflight = preflight_vector || probe_fourstep_smem ||
                          (!caps.value("supports_tle_smem", false) &&
                           caps.value("warp_size", int64_t{32}) > 1);
   const bool single_outer_batch = !endpoints && batch == 1 && dtype == "complex128";
@@ -4183,7 +4193,15 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
   const auto m = ceil_power_of_two(2 * n - 1);
   const bool real = io != FourStepIO::Complex;
   const auto bytes = (2 * m + (real ? n : 0)) * complex_bytes_for(dtype);
-  const auto budget = workspace_budget();
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto split = [&] {
+    if (caps.value("warp_size", int64_t{32}) != 1 ||
+        caps.value("supports_packed_u64_io", true) || dtype != "complex64") {
+      return FourStepSplit{};
+    }
+    return fused_fourstep_split(m, complex_bytes_for(dtype), desc.batch);
+  }();
+  auto budget = workspace_budget();
   auto limit = std::min(desc.batch, budget / bytes);
   if (limit < 1) throw std::runtime_error("staged Bluestein exceeds workspace budget");
 
@@ -4196,11 +4214,37 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
   auto prepare = edge("bluestein_prepare", n, m);
   auto product = edge("bluestein_pointwise", m, m);
   auto finish = edge("bluestein_finish", n, m);
-  auto forward = compile_stockham_1d(m, "forward", dtype, desc.device_arch, mode, true);
-  auto inverse = compile_stockham_1d(m, "inverse", dtype, desc.device_arch, mode, true);
-  auto child = std::make_shared<V2BluesteinNode<V2StockhamNode>>(
-      n, m, direction, dtype, std::move(forward), std::move(inverse),
-      std::move(prepare), std::move(product), std::move(finish), limit);
+  std::shared_ptr<CompiledRawNode> convolution;
+  if (split.row != 0) {
+    // Two UB-resident Fourier axes replace the global Stockham stages.
+    // Both directions reuse the same pair of convolution workspace planes.
+    try {
+      const auto build = [&](const char *sign) {
+        return compile_fused_four_step(split, sign, dtype, desc.device_arch, desc.batch,
+                                       FourStepIO::Complex, false, nullptr, nullptr, false, true);
+      };
+      auto forward = build("forward");
+      auto inverse = build("inverse");
+      const auto fused_budget = workspace_budget(kFusedFourStepWorkspaceBytes);
+      auto child = std::make_shared<V2BluesteinNode<V2FusedFourStepNode>>(
+          n, m, direction, dtype, std::move(forward), std::move(inverse),
+          prepare, product, finish, std::min(desc.batch, fused_budget / bytes));
+      limit = child->chunk_limit();
+      budget = fused_budget;
+      convolution = std::move(child);
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("vector convolution unavailable: %s", error.what());
+    }
+  }
+  if (!convolution) {
+    auto forward = compile_stockham_1d(m, "forward", dtype, desc.device_arch, mode, true);
+    auto inverse = compile_stockham_1d(m, "inverse", dtype, desc.device_arch, mode, true);
+    auto child = std::make_shared<V2BluesteinNode<V2StockhamNode>>(
+        n, m, direction, dtype, std::move(forward), std::move(inverse),
+        std::move(prepare), std::move(product), std::move(finish), limit);
+    limit = child->chunk_limit();
+    convolution = std::move(child);
+  }
   const auto trace_chunk = [&](int64_t chunk) {
     if (trace_planning())
       plan_event("bluestein.chunk n=%ld m=%ld batch=%ld chunk=%ld live_bytes_per_batch=%ld budget=%ld grid_blocks=%ld",
@@ -4208,17 +4252,17 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
                  long(max_grid_blocks()));
   };
   if (!real) {
-    trace_chunk(child->chunk_limit());
-    return child;
+    trace_chunk(limit);
+    return convolution;
   }
   const bool reverse = io == FourStepIO::RealInverse;
   auto pre = edge(reverse ? "c2r_hermitian_expand" : "real_to_complex", n, 0);
   auto post = edge(reverse ? "complex_to_real" : "r2c_half_pack", n, 0);
   const auto blocks = std::max(ceil_div(n, pre.block_size), ceil_div(reverse ? n : n / 2 + 1, post.block_size));
-  limit = std::min(child->chunk_limit(), max_grid_blocks() / blocks);
+  limit = std::min(limit, max_grid_blocks() / blocks);
   if (limit < 1) throw std::runtime_error("real Bluestein exceeds grid capacity");
   trace_chunk(limit);
-  return std::make_shared<V2Real1DNode>(n, reverse, dtype, std::move(pre), std::move(child),
+  return std::make_shared<V2Real1DNode>(n, reverse, dtype, std::move(pre), std::move(convolution),
                                         std::move(post), limit);
 }
 

@@ -1746,7 +1746,15 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
         return replace(cfg, io_mode="scalar")
     if vector_io_supported(caps, spec) and spec.kind in VECTOR_CONVOLUTION_EDGES:
-        return replace(cfg, io_mode="vector_interleaved")
+        # Keep several vector blocks per core while increasing contiguous
+        # work per program within the local tile budget.
+        extent = max(spec.length, spec.conv_length or 0)
+        parallel = (extent * spec.batch_hint + 4 * caps.multiprocessor_count - 1) // (
+            4 * caps.multiprocessor_count
+        )
+        elements = min(vector_local_elements(caps, spec), parallel)
+        block = 1 << (max(cfg.block_size, elements).bit_length() - 1)
+        return replace(cfg, io_mode="vector_interleaved", block_size=block)
     if (
         vector_io_supported(caps, spec) and spec.kind == "prime_direct" and spec.prime_io == "complex"
         and not (spec.input_axis or spec.output_axis)
