@@ -4189,11 +4189,12 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   std::optional<V2CompiledKernel> disjoint;
   const bool sparse_binary = is_pow2(n) && n >= 2 * wave && n <= wave * wave / 2 &&
       batch <= caps.value("multiprocessor_count", int64_t{64}) / 2;
-  if (!inverse && wide_wave && (sparse_binary || mixed_real)) {
+  const bool sparse_inverse = sparse_binary && 2 * length * complex_bytes_for(dtype) <= wave * registers;
+  if (wide_wave && (mixed_real || (inverse ? sparse_inverse : sparse_binary))) {
     try {
       auto bands = compile_v2_kernel(
-          {{"kind", "leaf_c2c"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
-           {"batch_hint", batch}, {"real_boundary", "packed_r2c_direct"},
+          {{"kind", "leaf_c2c"}, {"length", inverse ? length : n}, {"direction", direction}, {"dtype", dtype},
+           {"batch_hint", batch}, {"real_boundary", inverse ? boundary : "packed_r2c_direct"},
            {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
     } catch (const std::exception &error) {
