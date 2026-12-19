@@ -1997,6 +1997,18 @@ def _select_plane_axis_config(
             spec.dtype == "complex64" and pack > 2 and
             caps.max_shared_memory_bytes <= pack * tile_bytes
         )
+        if (resident_pack_limited and src and dst and caps.warp_size >= 64
+                and caps.supports_wave_gather and caps.supports_fast_trig
+                and not src.inner_lines and not dst.inner_lines
+                and spec.length >= 16 * caps.warp_size
+                and pack * spec.complex_bytes >= 64 and pack * tile_bytes <= caps.max_shared_memory_bytes
+                and spec.batch_hint >= 4 * pack * caps.multiprocessor_count):
+            # A populated plane can spend one CTA's shared budget to coalesce
+            # every transposed sector. Give each work lane its own registers
+            # where the launch geometry allows it.
+            work = next_power_of_two(spec.length // min(factors)) * pack
+            return replace(candidate, batch_pack=pack, block_size=work, twiddle_mode="fast_trig",
+                           num_warps=_clamp_warps(caps, math.ceil(work / caps.warp_size)))
         if resident_pack_limited:
             # Reserve room for a second resident CTA when the packed tile
             # would occupy the compute unit's entire shared memory.
@@ -2158,6 +2170,23 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
 
         register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
         mixed = not is_power_of_two(spec.length)
+        tile_bytes = spec.length * spec.complex_bytes
+        if (standalone and spec.real_boundary == "none" and not mixed
+                and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
+                and io_mode == "packed_u64" and spec.length >= 8 * caps.warp_size
+                and 2 * tile_bytes <= caps.max_shared_memory_bytes
+                and spec.batch_hint >= caps.multiprocessor_count):
+            # Small cooperative butterflies bound live registers and use
+            # native phases while each CTA owns a single contiguous row.
+            radix_limit = min(8, caps.register_file_bytes_per_thread // (4 * spec.complex_bytes))
+            if radix_limit >= 2 and (factors := cooperative_radices(spec.length, radix_limit)):
+                work = spec.length // min(factors)
+                warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
+                return OptimizationConfig(
+                    algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode, twiddle_mode="fast_trig",
+                    block_size=work, num_warps=warps, stage_radices=factors, smem_buffers=1,
+                    swizzle_smem=caps.supports_smem_swizzle,
+                )
         # Compare the live tile to a 256-thread CTA register budget. On a
         # sparse grid, cooperative stages can trade shared memory for registers.
         cta_register_budget = min(256, caps.max_threads_per_block) * caps.register_file_bytes_per_thread
