@@ -5139,8 +5139,12 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false);
       const bool narrow_store = !caps.value("supports_tle_smem", false) &&
           packed_bytes <= sector_bytes / 4;
+      // At equal traffic a wide-wave cooperative store also saves the extra
+      // launch and the temporary plane used by a standalone transpose.
+      const bool split_saves_traffic = fused_bytes > split_bytes ||
+          (fused_bytes == split_bytes && (!cooperative || wave <= 32));
       const bool analytic_split = is_pow2(length) && (cooperative || narrow_store) &&
-          packed_bytes > 0 && fused_bytes >= split_bytes && plane > dispatch_bound;
+          packed_bytes > 0 && split_saves_traffic && plane > dispatch_bound;
       if (tune_mode == "off" && !analytic_split) {
         if (trace_planning()) {
           plan_event("plane_rotation selected=fused fused_bytes=%.0Lf tiled_bytes=%.0Lf", fused_bytes, split_bytes);
