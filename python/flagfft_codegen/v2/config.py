@@ -549,7 +549,6 @@ class TransformSpec:
     tensor_volume_plane: bool = False
     tensor_padded_real: bool = False
     disjoint_real_bands: bool = False
-    fourstep_phase_at_column: bool = False
 
     def __post_init__(self) -> None:
         if self.stockham_real and self.kind != "stockham_stage":
@@ -577,12 +576,6 @@ class TransformSpec:
             raise ValueError("Hermitian row folding requires a direct inverse FourStep")
         if self.cooperative_register_budget < 0:
             raise ValueError("the cooperative register budget must be nonnegative")
-        if self.fourstep_phase_at_column and (
-            self.io_layout not in ("fourstep_row", "fourstep_col") or self.packed_fourstep_axis
-            or self.input_axis or self.output_axis or self.single_outer_batch
-            or not (is_power_of_two(self.n1) and is_power_of_two(self.n2))
-        ):
-            raise ValueError("column phases require standalone complex FourStep axes")
         if self.kind == "transpose3d" and self.perm not in VALID_PERM_3D:
             raise ValueError(f"invalid 3D permutation: {self.perm!r}")
         if self.tiled_transpose:
@@ -817,8 +810,6 @@ def validate_config(
         raise ValueError(
             f"illegal num_warps={cfg.num_warps} for legal_num_warps={caps.legal_num_warps()}"
         )
-    if spec.fourstep_phase_at_column and (cfg.algorithm != "coop_smem" or not caps.supports_fast_trig):
-        raise ValueError("column phases require a cooperative fast-phase kernel")
     if cfg.batch_pack < 1 or not is_power_of_two(cfg.batch_pack):
         raise ValueError(f"batch_pack must be a positive power of two, got {cfg.batch_pack}")
     if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous" and any(
@@ -1673,8 +1664,6 @@ def _select_fourstep_config(
                     and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread):
                 cfg = replace(cfg, inner_pack=pack, block_size=lanes * pack,
                               num_warps=_clamp_warps(caps, warps))
-    if spec.fourstep_phase_at_column:
-        return replace(cfg, fourstep_twiddle="fast_trig" if spec.io_layout == "fourstep_col" else "compute")
     twiddle: FourStepTwiddle = "compute"
     if spec.io_layout in FOURSTEP_ROW_LAYOUTS:
         if spec.dtype == "complex64" and caps.supports_fast_trig:

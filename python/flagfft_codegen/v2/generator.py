@@ -289,13 +289,11 @@ class _LeafIO:
                 f"    out_base = {row}",
             ]
         in_base = f"outer * in_dist + {row}"
-        if cfg.io_layout in FOURSTEP_COL_LAYOUTS and not spec.fourstep_phase_at_column:
+        if cfg.io_layout in FOURSTEP_COL_LAYOUTS:
             in_base += f" * {input_pitch}"
         if spec.input_axis:
             in_base = spec.input_axis.base("outer")
         out_base = spec.output_axis.base("outer") if spec.output_axis else f"outer * out_dist + {row}"
-        if spec.fourstep_phase_at_column and cfg.io_layout == "fourstep_row":
-            out_base = f"outer * out_dist + {row} * {spec.n1}"
         return [
             *(["    outer = tl.program_id(1).to(tl.int64)"]
               if _fourstep_outer_pack(spec, cfg) == 1 else []),
@@ -311,8 +309,6 @@ class _LeafIO:
                 index = f"{self.row} + ({index}) * {self.spec.n2}"
             return f"in_base + {self.spec.input_axis.offset(index)}"
         scale = f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS else ""
-        if self.spec.fourstep_phase_at_column and self.cfg.io_layout == "fourstep_col":
-            scale = f" * {self.spec.n1}"
         return f"in_base + ({index}){scale}"
 
     def output_index(self, index: str) -> str:
@@ -325,8 +321,6 @@ class _LeafIO:
         )
         if self.spec.fold_hermitian_rows and self.cfg.io_layout == "fourstep_hermitian_row":
             scale = self.spec.n2 // 2 + 1
-        if self.spec.fourstep_phase_at_column and self.cfg.io_layout == "fourstep_row":
-            scale = 1
         return f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
 
     def load_contiguous_pairs(self, real: str, imag: str, *, scalar_base: bool = False) -> None:
@@ -603,7 +597,7 @@ class _LeafIO:
                 idx_expr=offset, mask_expr=valid, r_expr=real, i_expr=imag, tmp_prefix=tmp,
             ))
 
-        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS and not spec.fourstep_phase_at_column:
+        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             if not phase_prepared:
                 self._fourstep_phase(index, row, mask)
             lines.append(f"    _fr, _fi = _cmul({r}, {i}, _wr, _wi)")
@@ -2643,8 +2637,6 @@ def _emit_coop_smem_leaf(
         layout += "_phase_ladder"
     if wide_real_stripes:
         layout += "_stripes"
-    if spec.fourstep_phase_at_column:
-        layout += "_column_phase"
     if reuse_table:
         layout += "_reuse"
     if phase_recurrence:
@@ -2689,9 +2681,9 @@ def _emit_coop_smem_leaf(
         elif cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
-        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS and not spec.fourstep_phase_at_column:
+        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             return f"({index}) * {pack} + slot"
-        if skew_columns or spec.fourstep_phase_at_column or (strided_plane and pack > 1 and is_power_of_two(n)):
+        if skew_columns or (strided_plane and pack > 1 and is_power_of_two(n)):
             # Neighboring FFTs occupy different banks when the output
             # interleaves their lanes after reading a slot-major tile.
             bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))
@@ -2734,8 +2726,6 @@ def _emit_coop_smem_leaf(
             not group_outer and (cfg.io_layout in FOURSTEP_ROW_LAYOUTS or
                                  (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS))
         )
-        if spec.fourstep_phase_at_column and not group_outer:
-            inner_first = first or cfg.io_layout == "fourstep_col"
         slot = f"lane % {pack}" if inner_first else f"lane // {lanes}"
         k = f"lane // {pack}" if inner_first else f"lane % {lanes}"
         lines.extend([
@@ -2760,11 +2750,6 @@ def _emit_coop_smem_leaf(
             lines.extend(io.bases("batch"))
         if pfa and last:
             lines.append(f"    frequency = (k * {stride_a}) % {n}")
-        cross_phase = first and spec.fourstep_phase_at_column and cfg.io_layout == "fourstep_col"
-        if cross_phase:
-            phase_scale = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
-            io._compute_phase(f"batch * {m}", phase_scale, cfg.fourstep_twiddle)
-            lines.append("    _column_step_r, _column_step_i = _wr, _wi")
         # Keep only the base root and the current power in large FP64
         # butterflies. Exact table entries bound the short dependency chains.
         short_recurrence = (spec.dtype == "complex128" and caps.warp_size >= 64
@@ -2776,12 +2761,6 @@ def _emit_coop_smem_leaf(
                 src = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if first:
                 io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
-                if cross_phase:
-                    if d % _FOURSTEP_RECURRENCE_INTERVAL == 0:
-                        io._compute_phase(f"({src}) * batch", phase_scale, cfg.fourstep_twiddle)
-                    else:
-                        lines.append("    _wr, _wi = _cmul(_wr, _wi, _column_step_r, _column_step_i)")
-                    lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _wr, _wi)")
             else:
                 prev_radix = factors[stage - 1]
                 src_index = (transposed_index("k", str(d)) if transpose_row else
