@@ -771,6 +771,8 @@ def validate_config(
         raise ValueError("complex128 requested on hardware without FP64 support")
     if cfg.io_layout not in ("contiguous", *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS):
         raise ValueError(f"invalid IO layout: {cfg.io_layout}")
+    if spec.disjoint_real_bands and cfg.algorithm != "real_band":
+        raise ValueError("disjoint real bands require their own launch grid")
     if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r", "packed_r2c_direct", "c2r_direct"):
         raise ValueError(f"invalid real boundary: {cfg.real_boundary}")
     if spec.input_axis or spec.output_axis:
