@@ -1215,7 +1215,9 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         grid = spec.n1 * spec.batch_hint // (8 * caps.multiprocessor_count)
         bound = max(1, min(resident, spec.n1, grid))
         pack = 1 << (bound.bit_length() - 1)
-        packs = (pack, 1) if pack > 1 else packs
+        # Two-column tiles do not amortize the inter-column layout
+        # conversions on the three-register-tile pointwise kernel.
+        packs = (pack, 1) if pack >= 4 else packs
     if packed and use_shared_for_exchange and 8 * axis_bytes <= caps.max_shared_memory_bytes:
         packs = (8, *packs)
         # Coalesce a 128-byte row segment with one packed load per sample.
