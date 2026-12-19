@@ -586,62 +586,18 @@ def _emit_wave_column(spec, cfg, caps, name):
                     f"    {r}, {i} = tl.where(high, dr, sr), tl.where(high, di, si)",
                 ])
 
-    def wave_radix_four(span, inverse):
-        quarter = span // 4
-        sign = 1 if inverse else -1
-        lines.extend([
-            f"    digit = (lane // {quarter}) % 4",
-            f"    phase = (lane % {quarter}) * digit * {sign * math.tau / span:.17g}",
-            f"    origin = lane ^ (digit * {quarter})",
-            "    odd = (digit & 1) != 0",
-            "    high = digit >= 2",
-        ])
-        lines.extend(emit_trig("    ", twiddle_mode="fast_trig", dtype=spec.dtype,
-                               angle_expr="phase", cos_var="wr", sin_var="wi"))
-        for r, i in zip(reals, imags):
-            if inverse:
-                lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, wi)")
-            for q in range(4):
-                lines.extend([
-                    f"    peer = tl.broadcast_to(origin + {q * quarter}, ({pack}, {width}))",
-                    f"    ar{q} = tl.gather({r}, peer, axis=1)",
-                    f"    ai{q} = tl.gather({i}, peer, axis=1)",
-                ])
-            lines.extend([
-                "    u = ar0 + tl.where(odd, -ar2, ar2)",
-                "    v = ai0 + tl.where(odd, -ai2, ai2)",
-                f"    x = tl.where(odd, {-sign}.0 * (ai1 - ai3), ar1 + ar3)",
-                f"    y = tl.where(odd, {sign}.0 * (ar1 - ar3), ai1 + ai3)",
-                f"    {r} = u + tl.where(high, -x, x)",
-                f"    {i} = v + tl.where(high, -y, y)",
-            ])
-            if not inverse:
-                lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, wi)")
-
     lines.extend(emit_codelet_call("    ", radix, "forward", reals, imags))
     cross_phase("forward")
     bits = width.bit_length() - 1
-    factors = ((4,) * (bits // 2) + (2,) * (bits % 2)
-               if spec.prime_real_pair else (2,) * bits)
-    span = width
-    for factor in factors:
-        if factor == 4:
-            wave_radix_four(span, inverse=False)
-        else:
-            wave_stage(span // 2, inverse=False)
-        span //= factor
-    reverse = _frequency(factors, "lane")
+    for b in reversed(range(bits)):
+        wave_stage(1 << b, inverse=False)
+    reverse = _frequency((2,) * bits, "lane")
     lines.append(f"    k = column * {spec.n2} + ({reverse}) * {radix}")
     for q, (r, i) in enumerate(zip(reals, imags)):
         _load(lines, spec, cfg, "b_ptr", f"k + {q}", None, "br", "bi")
         lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
-    span = 1
-    for factor in reversed(factors):
-        span *= factor
-        if factor == 4:
-            wave_radix_four(span, inverse=True)
-        else:
-            wave_stage(span // 2, inverse=True)
+    for b in range(bits):
+        wave_stage(1 << b, inverse=True)
     cross_phase("inverse")
     lines.extend(emit_codelet_call("    ", radix, "inverse", reals, imags))
     for q, (r, i) in enumerate(zip(reals, imags)):
