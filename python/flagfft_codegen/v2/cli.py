@@ -226,6 +226,7 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "slice3", "slice4", "fallback"), default="auto")
     parser.add_argument("--overrides-json", default="", help="Optional JSON OptimizationConfig overrides")
     parser.add_argument("--compile-script", default="", help="Optional standalone compile script")
+    parser.add_argument("--emit-unaligned", action="store_true", help="Emit the scalar IO sibling if needed")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--prepare-autotune", action="store_true")
     actions.add_argument("--save-autotune-json")
@@ -264,6 +265,16 @@ def main(argv: list[str] | None = None) -> None:
             compile_script=compile_script,
             prepare_autotune=args.prepare_autotune,
         )
+        if (args.emit_unaligned and compile_script and caps.warp_size > 32
+                and not caps.supports_wave_gather and not caps.supports_tle_smem
+                and metadata.get("config", {}).get("io_mode") == "interleaved_pair"):
+            # Both variants use the same compiler target and launch layout.
+            # Reuse interpreter and backend initialization for the second build.
+            scalar = dict(metadata["config"], io_mode="scalar")
+            metadata["unaligned"] = emit_v2_artifact(
+                spec=spec, caps=caps, out_dir=args.out_dir, mode=args.mode,
+                overrides=scalar, compile_script=compile_script,
+            )
     except PrimeCapacityError as exc:
         metadata = {"prime_capacity_error": str(exc)}
     print(json.dumps(metadata, sort_keys=True))
