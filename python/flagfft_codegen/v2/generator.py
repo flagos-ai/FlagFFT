@@ -289,11 +289,13 @@ class _LeafIO:
                 f"    out_base = {row}",
             ]
         in_base = f"outer * in_dist + {row}"
-        if cfg.io_layout in FOURSTEP_COL_LAYOUTS:
+        if cfg.io_layout in FOURSTEP_COL_LAYOUTS and not spec.fourstep_phase_at_column:
             in_base += f" * {input_pitch}"
         if spec.input_axis:
             in_base = spec.input_axis.base("outer")
         out_base = spec.output_axis.base("outer") if spec.output_axis else f"outer * out_dist + {row}"
+        if spec.fourstep_phase_at_column and cfg.io_layout == "fourstep_row":
+            out_base = f"outer * out_dist + {row} * {spec.n1}"
         return [
             *(["    outer = tl.program_id(1).to(tl.int64)"]
               if _fourstep_outer_pack(spec, cfg) == 1 else []),
@@ -309,6 +311,8 @@ class _LeafIO:
                 index = f"{self.row} + ({index}) * {self.spec.n2}"
             return f"in_base + {self.spec.input_axis.offset(index)}"
         scale = f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS else ""
+        if self.spec.fourstep_phase_at_column and self.cfg.io_layout == "fourstep_col":
+            scale = f" * {self.spec.n1}"
         return f"in_base + ({index}){scale}"
 
     def output_index(self, index: str) -> str:
@@ -321,6 +325,8 @@ class _LeafIO:
         )
         if self.spec.fold_hermitian_rows and self.cfg.io_layout == "fourstep_hermitian_row":
             scale = self.spec.n2 // 2 + 1
+        if self.spec.fourstep_phase_at_column and self.cfg.io_layout == "fourstep_row":
+            scale = 1
         return f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
 
     def load_contiguous_pairs(self, real: str, imag: str, *, scalar_base: bool = False) -> None:
@@ -597,7 +603,7 @@ class _LeafIO:
                 idx_expr=offset, mask_expr=valid, r_expr=real, i_expr=imag, tmp_prefix=tmp,
             ))
 
-        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
+        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS and not spec.fourstep_phase_at_column:
             if not phase_prepared:
                 self._fourstep_phase(index, row, mask)
             lines.append(f"    _fr, _fi = _cmul({r}, {i}, _wr, _wi)")
@@ -2629,14 +2635,16 @@ def _emit_coop_smem_leaf(
         and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
         and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
     )
-    wide_real_stripes = phase_ladder and min(factors) <= 4 < max(factors)
-    pair_from_stage = wide_real_stripes and cfg.real_boundary == "packed_r2c" and factors[-1] <= 4
+    wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
+                         and factors[0] <= 4 < max(factors))
     if fold_banks:
         layout += "_fold_banks"
     if phase_ladder:
         layout += "_phase_ladder"
     if wide_real_stripes:
         layout += "_stripes"
+    if spec.fourstep_phase_at_column:
+        layout += "_column_phase"
     if reuse_table:
         layout += "_reuse"
     if phase_recurrence:
@@ -2652,7 +2660,7 @@ def _emit_coop_smem_leaf(
     pitch = cooperative_smem_pitch(spec, pack)
     allocation_size = pack * next_power_of_two(n)
     pair_in_wave = cfg.real_pair_exchange == "wave"
-    unpack = cfg.real_boundary == "packed_r2c" and not (pair_in_wave or pair_from_stage)
+    unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
     transpose_row = cfg.swizzle_smem and not is_power_of_two(n)
     skew_columns = (
@@ -2681,9 +2689,9 @@ def _emit_coop_smem_leaf(
         elif cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
-        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
+        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS and not spec.fourstep_phase_at_column:
             return f"({index}) * {pack} + slot"
-        if skew_columns or (strided_plane and pack > 1 and is_power_of_two(n)):
+        if skew_columns or spec.fourstep_phase_at_column or (strided_plane and pack > 1 and is_power_of_two(n)):
             # Neighboring FFTs occupy different banks when the output
             # interleaves their lanes after reading a slot-major tile.
             bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))
@@ -2726,6 +2734,8 @@ def _emit_coop_smem_leaf(
             not group_outer and (cfg.io_layout in FOURSTEP_ROW_LAYOUTS or
                                  (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS))
         )
+        if spec.fourstep_phase_at_column and not group_outer:
+            inner_first = first or cfg.io_layout == "fourstep_col"
         slot = f"lane % {pack}" if inner_first else f"lane // {lanes}"
         k = f"lane // {pack}" if inner_first else f"lane % {lanes}"
         lines.extend([
@@ -2750,6 +2760,11 @@ def _emit_coop_smem_leaf(
             lines.extend(io.bases("batch"))
         if pfa and last:
             lines.append(f"    frequency = (k * {stride_a}) % {n}")
+        cross_phase = first and spec.fourstep_phase_at_column and cfg.io_layout == "fourstep_col"
+        if cross_phase:
+            phase_scale = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
+            io._compute_phase(f"batch * {m}", phase_scale, "fast_trig")
+            lines.append("    _column_step_r, _column_step_i = _wr, _wi")
         # Keep only the base root and the current power in large FP64
         # butterflies. Exact table entries bound the short dependency chains.
         short_recurrence = (spec.dtype == "complex128" and caps.warp_size >= 64
@@ -2761,6 +2776,12 @@ def _emit_coop_smem_leaf(
                 src = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if first:
                 io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
+                if cross_phase:
+                    if d % _FOURSTEP_RECURRENCE_INTERVAL == 0:
+                        io._compute_phase(f"({src}) * batch", phase_scale, "fast_trig")
+                    else:
+                        lines.append("    _wr, _wi = _cmul(_wr, _wi, _column_step_r, _column_step_i)")
+                    lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, _wr, _wi)")
             else:
                 prev_radix = factors[stage - 1]
                 src_index = (transposed_index("k", str(d)) if transpose_row else
@@ -2796,25 +2817,6 @@ def _emit_coop_smem_leaf(
         lines.extend(emit_codelet_call(
             "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
         ))
-        if pair_from_stage and last:
-            # The final radix is short. Evaluate the reflected butterfly
-            # directly from the preceding bank and skip a full CTA exchange.
-            lines.append(f"    peer_j = ({span} - j) % {span}")
-            prev_radix = factors[stage - 1]
-            peer_r = [f"mirror_r{d}" for d in range(radix)]
-            peer_i = [f"mirror_i{d}" for d in range(radix)]
-            for d, (r, i) in enumerate(zip(peer_r, peer_i, strict=True)):
-                index = shared_index(f"peer_j + {d * m}", span // prev_radix, prev_radix)
-                for component, value in (("r", r), ("i", i)):
-                    ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", index)
-                    lines.append(f"    {value} = tl.load({ptr}, mask=mask, other=0.0)")
-                if d:
-                    phase = _fmt_float(_sign(spec.direction) * math.tau * d / n)
-                    lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
-                                           angle_expr=phase_angle("peer_j", phase, spec.dtype),
-                                           cos_var="_pr", sin_var="_pi"))
-                    lines.append(f"    {r}, {i} = _cmul({r}, {i}, _pr, _pi)")
-            lines.extend(emit_codelet_call("    ", radix, spec.direction, peer_r, peer_i))
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
         if pair_in_wave and last:
             # For a nonzero residue j, -(j + d*span) has residue span-j
@@ -2875,11 +2877,6 @@ def _emit_coop_smem_leaf(
                             f"tl.gather({c}{mirrored}, peer_lane, axis=0))"
                         )
                     peer = ("peer_r", "peer_i")
-                elif pair_from_stage:
-                    mirrored = radix - 1 - d
-                    same_lane = (-d) % radix
-                    peer = (f"tl.where(j == 0, r{same_lane}, {peer_r[mirrored]})",
-                            f"tl.where(j == 0, i{same_lane}, {peer_i[mirrored]})")
                 if io.coalesces_output():
                     io.store_pitched(index, "mask", f"r{d}", f"i{d}", lanes, interleaved=inner_first)
                 else:

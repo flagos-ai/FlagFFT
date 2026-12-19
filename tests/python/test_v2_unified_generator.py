@@ -1732,6 +1732,30 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     self.assertLess(_max_rel_error(_unpack_complex_flat(dst, batch, n, n), expected),
                                     2e-6 if dtype == "complex64" else 2e-12)
 
+    def test_fourstep_transposed_scratch_with_column_phase(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_fast_trig=True)
+        n1, n2 = 32, 16
+        n = n1 * n2
+        for direction in ("forward", "inverse"):
+            with self.subTest(direction=direction):
+                values = _random_complex_batch(1, n)
+                expected = [_naive_dft_1d(values[0], direction)]
+                data = _pack_complex_flat(values, n)
+                scratch = [0.0] * (2 * n)
+                axes = ((n1, n2, "fourstep_row", (8, 4), data, scratch),
+                        (n2, n1, "fourstep_col", (4, 4), scratch, data))
+                for length, count, layout, radices, src, dst in axes:
+                    spec = TransformSpec("leaf_c2c", length, direction, n1=n1, n2=n2, io_layout=layout,
+                                         batch_hint=count, fourstep_phase_at_column=True)
+                    cfg = OptimizationConfig(algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64",
+                                             twiddle_mode="fast_trig", io_layout=layout,
+                                             inner_pack=4, stage_radices=radices, smem_buffers=1, num_warps=1)
+                    kernel = generate_kernel(spec, cfg, caps)
+                    grid = ((count + cfg.leaf_pack - 1) // cfg.leaf_pack, 1, 1)
+                    self._launch(kernel, spec, src, dst, grid, count, n, n)
+                actual = _unpack_complex_flat(data, 1, n, n)
+                self.assertLess(_max_rel_error(actual, expected), 2e-6)
+
     def test_fourstep_uses_the_plan_register_budget(self):
         caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
         for length, inner, layout, radices, pack in (
