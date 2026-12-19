@@ -483,6 +483,7 @@ class TransformSpec:
     n2: int = 0
     perm: str = ""
     conv_length: int = 0
+    bluestein_chirp_table: bool = False
     prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
     apply_twiddle: bool = False
     batch_hint: int = 1
@@ -1806,7 +1807,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         )
         elements = min(vector_local_elements(caps, spec), parallel)
         block = 1 << (max(cfg.block_size, elements).bit_length() - 1)
-        return replace(cfg, io_mode="vector_interleaved", block_size=block)
+        return replace(cfg, io_mode="vector_interleaved", block_size=block,
+                       twiddle_mode="table" if spec.bluestein_chirp_table else cfg.twiddle_mode)
     if (
         vector_io_supported(caps, spec) and spec.kind == "prime_direct" and spec.prime_io == "complex"
         and not (spec.input_axis or spec.output_axis)

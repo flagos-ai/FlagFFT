@@ -3050,9 +3050,12 @@ class V2BluesteinNode final : public CompiledRawNode {
                   std::shared_ptr<Axis> child_inv,
                   V2CompiledKernel prepare,
                   V2CompiledKernel pointwise,
-                  V2CompiledKernel finish, int64_t limit = kBluesteinMaxBatchChunk)
+                  V2CompiledKernel finish, int64_t limit = kBluesteinMaxBatchChunk,
+                  bool real_forward = false)
       : length_(length),
         conv_length_(conv_length),
+        output_length_(real_forward ? length / 2 + 1 : length),
+        real_forward_(real_forward),
         dtype_(std::move(dtype)),
         child_fwd_(std::move(child_fwd)),
         child_inv_(std::move(child_inv)),
@@ -3061,7 +3064,7 @@ class V2BluesteinNode final : public CompiledRawNode {
         finish_(std::move(finish)),
         edge_blocks_{ceil_div(conv_length_, prepare_.block_size),
                      ceil_div(conv_length_, pointwise_.block_size),
-                     ceil_div(length_, finish_.block_size)},
+                     ceil_div(output_length_, finish_.block_size)},
         limit_(limit), workspace_(true) {
     if constexpr (staged) {
       // Both convolution FFTs alternate over the same pair of dense planes.
@@ -3075,12 +3078,25 @@ class V2BluesteinNode final : public CompiledRawNode {
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     b_fft_ = bluestein_spectrum(length_, conv_length_, direction, dtype_, init ? &*init : nullptr);
+    if (prepare_.requires_root_table || finish_.requires_root_table) {
+      const auto sign = direction == "inverse" ? 1 : -1;
+      std::vector<float> chirp(2 * length_);
+      for (int64_t k = 0; k < length_; ++k) {
+        const auto value = prime_phase((k * k) % (2 * length_), length_, sign);
+        chirp[2 * k] = static_cast<float>(value.real());
+        chirp[2 * k + 1] = static_cast<float>(value.imag());
+      }
+      chirp_ = upload_table(chirp, init ? &*init : nullptr);
+    }
   }
 
   int64_t chunk_limit() const { return limit_; }
 
   ~V2BluesteinNode() override {
-    workspace_.retire([this](auto stream) { b_fft_.release_ordered(stream); });
+    workspace_.retire([this](auto stream) {
+      b_fft_.release_ordered(stream);
+      chirp_.release_ordered(stream);
+    });
   }
 
   flagfftResult execute(adaptor::DevicePtr input,
@@ -3089,7 +3105,9 @@ class V2BluesteinNode final : public CompiledRawNode {
     try {
       const int64_t elem_bytes = complex_bytes_for(dtype_);
       const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance : length_;
-      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : length_;
+      const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : output_length_;
+      const int64_t input_bytes = real_forward_ ? elem_bytes / 2 : elem_bytes;
+      const bool reverse_chunks = real_forward_ && input == output && out_dist > in_dist / 2;
       const int64_t chunk_max = std::min(ctx.batch, staged ? limit_ : fallback_chunk_limit(
           planes * conv_length_ * elem_bytes, max_edge_blocks(), limit_));
       const std::size_t buf_bytes = static_cast<std::size_t>(chunk_max * conv_length_ * elem_bytes);
@@ -3106,8 +3124,9 @@ class V2BluesteinNode final : public CompiledRawNode {
         if (trace) plan_event("bluestein.workspace.end");
         std::optional<adaptor::EventTimer> timer;
         if (progress == "event") timer.emplace();
-        for (int64_t offset = 0; offset < ctx.batch; offset += chunk_max) {
-          const int64_t chunk = std::min(chunk_max, ctx.batch - offset);
+        for (int64_t processed = 0; processed < ctx.batch; processed += chunk_max) {
+          const int64_t chunk = std::min(chunk_max, ctx.batch - processed);
+          const int64_t offset = reverse_chunks ? ctx.batch - processed - chunk : processed;
           const auto run = [&](const char *phase, const auto &submit) {
             mark(phase, "begin", offset, chunk);
             if (timer) timer->start(ctx.stream);
@@ -3120,20 +3139,23 @@ class V2BluesteinNode final : public CompiledRawNode {
                          phase, long(offset), long(chunk), double(ms));
             }
           };
-          const adaptor::DevicePtr in_ptr = input + offset * in_dist * elem_bytes;
+          const adaptor::DevicePtr in_ptr = input + offset * in_dist * input_bytes;
           const adaptor::DevicePtr out_ptr = output + offset * out_dist * elem_bytes;
           auto scratch = buffers[0];
           auto spare = scratch + buf_bytes;
+          const auto edge_args = [&](const V2CompiledKernel &edge, adaptor::DevicePtr src,
+                                     adaptor::DevicePtr dst, int64_t source_dist, int64_t target_dist) {
+            std::vector<JitKernelArg> args{JitKernelArg::device(src), JitKernelArg::device(dst)};
+            if (edge.requires_root_table) args.push_back(JitKernelArg::device(chirp_.get()));
+            args.push_back(JitKernelArg::i32(static_cast<int32_t>(chunk)));
+            args.push_back(JitKernelArg::i64(source_dist));
+            args.push_back(JitKernelArg::i64(target_dist));
+            return args;
+          };
           // 1. Prepare padded chirped sequence
           run("prepare", [&] {
-            std::vector<JitKernelArg> args = {
-                JitKernelArg::device(in_ptr),
-                JitKernelArg::device(scratch),
-                JitKernelArg::i32(static_cast<int32_t>(chunk)),
-                JitKernelArg::i64(in_dist),
-                JitKernelArg::i64(conv_length_),
-            };
-            prepare_.kernel->launch(ctx.stream, args, edge_blocks_[0], chunk, 1);
+            prepare_.kernel->launch(ctx.stream, edge_args(prepare_, in_ptr, scratch, in_dist, conv_length_),
+                                    edge_blocks_[0], chunk, 1);
           });
           // 2. Forward FFT of length M
           run("forward", [&] {
@@ -3161,14 +3183,8 @@ class V2BluesteinNode final : public CompiledRawNode {
           if (result != FLAGFFT_SUCCESS) return;
           // 5. Finish (scale 1/M and multiply chirp)
           run("finish", [&] {
-            std::vector<JitKernelArg> args = {
-                JitKernelArg::device(scratch),
-                JitKernelArg::device(out_ptr),
-                JitKernelArg::i32(static_cast<int32_t>(chunk)),
-                JitKernelArg::i64(conv_length_),
-                JitKernelArg::i64(out_dist),
-            };
-            finish_.kernel->launch(ctx.stream, args, edge_blocks_[2], chunk, 1);
+            finish_.kernel->launch(ctx.stream, edge_args(finish_, scratch, out_ptr, conv_length_, out_dist),
+                                    edge_blocks_[2], chunk, 1);
           });
         }
       });
@@ -3181,7 +3197,7 @@ class V2BluesteinNode final : public CompiledRawNode {
 
   std::string describe() const override {
     std::ostringstream oss;
-    oss << "V2Bluestein(n=" << length_ << ", conv=" << conv_length_;
+    oss << (real_forward_ ? "V2RealForwardBluestein(n=" : "V2Bluestein(n=") << length_ << ", conv=" << conv_length_;
     if constexpr (staged) {
       oss << ", batch_chunk=" << limit_ << ", planes=" << planes
           << ", workspace_bytes=" << limit_ * planes * conv_length_ * complex_bytes_for(dtype_)
@@ -3199,6 +3215,8 @@ class V2BluesteinNode final : public CompiledRawNode {
   int64_t max_edge_blocks() const { return *std::max_element(edge_blocks_.begin(), edge_blocks_.end()); }
   int64_t length_;
   int64_t conv_length_;
+  int64_t output_length_;
+  bool real_forward_;
   std::string dtype_;
   std::shared_ptr<Axis> child_fwd_;
   std::shared_ptr<Axis> child_inv_;
@@ -3208,6 +3226,7 @@ class V2BluesteinNode final : public CompiledRawNode {
   std::array<int64_t, 3> edge_blocks_;
   int64_t limit_;
   ConstantTable b_fft_;
+  ConstantTable chirp_;
   mutable NodeWorkspace<1> workspace_;
 };
 
@@ -3979,12 +3998,18 @@ bool valid_1d_embed(const std::vector<int64_t> &embed, int64_t distance, int64_t
   return embed.size() == 1 && embed[0] >= extent && embed[0] <= distance;
 }
 
-bool supports_small_packed_real(int64_t length, const std::string &dtype) {
+bool supports_small_packed_real(int64_t length, const std::string &dtype, bool inverse, int64_t batch) {
   constexpr int64_t vector_block_bytes = 32;
   // A packed radix-4 stage can load one quarter of the half-length tile.
   if (length / 8 * complex_bytes_for(dtype) >= vector_block_bytes) return true;
   const auto caps = json::parse(adaptor::device_capabilities_json());
   if (caps.value("warp_size", int64_t{32}) > 1) return true;
+  // Sparse tiles cannot fill a transfer sector per radix wing. Forward
+  // recombination also needs a reflected vector and a separate endpoint
+  // write, so use the full-length FFT with explicit real boundary passes.
+  if (!inverse && batch <= std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}) / 2)) {
+    return false;
+  }
   // The vector leaf loads a complete paired row, including short transforms
   // whose individual radix wings would be smaller than a transfer sector.
   return dtype == "complex64" && !caps.value("supports_packed_u64_io", true) &&
@@ -4369,7 +4394,7 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
   const auto n = desc.n[0];
   const auto m = ceil_power_of_two(2 * n - 1);
   const bool real = io != FourStepIO::Complex;
-  const auto bytes = (2 * m + (real ? n : 0)) * complex_bytes_for(dtype);
+  const auto elem_bytes = complex_bytes_for(dtype);
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto split = [&] {
     if (caps.value("warp_size", int64_t{32}) != 1 ||
@@ -4378,19 +4403,38 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
     }
     return fused_fourstep_split(m, complex_bytes_for(dtype), desc.batch);
   }();
+  bool fused_real = io == FourStepIO::RealForward && split.row != 0 &&
+      n <= caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes;
+  const auto edge = [&](const char *kind, int64_t length, int64_t convolution, bool fuse = false) {
+    json spec = {{"kind", kind}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+                 {"batch_hint", desc.batch}, {"preflight_launch", true}};
+    if (convolution) spec["conv_length"] = convolution;
+    if (fuse) {
+      spec["prime_io"] = "real_forward";
+      spec["bluestein_chirp_table"] = true;
+    }
+    return compile_v2_kernel(spec, desc.device_arch, mode);
+  };
+  V2CompiledKernel prepare, finish;
+  if (fused_real) {
+    try {
+      prepare = edge("bluestein_prepare", n, m, true);
+      finish = edge("bluestein_finish", n, m, true);
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("fused real chirp edges unavailable: %s", error.what());
+      fused_real = false;
+    }
+  }
+  if (!fused_real) {
+    prepare = edge("bluestein_prepare", n, m);
+    finish = edge("bluestein_finish", n, m);
+  }
+  const auto bytes = (2 * m + (real && !fused_real ? n : 0)) * elem_bytes;
   auto budget = workspace_budget();
   auto limit = std::min(desc.batch, budget / bytes);
   if (limit < 1) throw std::runtime_error("staged Bluestein exceeds workspace budget");
 
-  const auto edge = [&](const char *kind, int64_t length, int64_t convolution) {
-    json spec = {{"kind", kind}, {"length", length}, {"direction", direction}, {"dtype", dtype},
-                 {"batch_hint", desc.batch}, {"preflight_launch", true}};
-    if (convolution) spec["conv_length"] = convolution;
-    return compile_v2_kernel(spec, desc.device_arch, mode);
-  };
-  auto prepare = edge("bluestein_prepare", n, m);
   auto product = edge("bluestein_pointwise", m, m);
-  auto finish = edge("bluestein_finish", n, m);
   std::shared_ptr<CompiledRawNode> convolution;
   if (split.row != 0) {
     // Two UB-resident Fourier axes replace the global Stockham stages.
@@ -4405,7 +4449,7 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
       const auto fused_budget = workspace_budget(kFusedFourStepWorkspaceBytes);
       auto child = std::make_shared<V2BluesteinNode<V2FusedFourStepNode>>(
           n, m, direction, dtype, std::move(forward), std::move(inverse),
-          prepare, product, finish, std::min(desc.batch, fused_budget / bytes));
+          prepare, product, finish, std::min(desc.batch, fused_budget / bytes), fused_real);
       limit = child->chunk_limit();
       budget = fused_budget;
       convolution = std::move(child);
@@ -4418,7 +4462,7 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
     auto inverse = compile_stockham_1d(m, "inverse", dtype, desc.device_arch, mode, true);
     auto child = std::make_shared<V2BluesteinNode<V2StockhamNode>>(
         n, m, direction, dtype, std::move(forward), std::move(inverse),
-        std::move(prepare), std::move(product), std::move(finish), limit);
+        std::move(prepare), std::move(product), std::move(finish), limit, fused_real);
     limit = child->chunk_limit();
     convolution = std::move(child);
   }
@@ -4428,7 +4472,7 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
                  long(n), long(m), long(desc.batch), long(chunk), long(bytes), long(budget),
                  long(max_grid_blocks()));
   };
-  if (!real) {
+  if (!real || fused_real) {
     trace_chunk(limit);
     return convolution;
   }
@@ -6936,7 +6980,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         if (!valid_1d_embed(desc.inembed, desc.idist, real_fwd ? n : half) ||
             !valid_1d_embed(desc.onembed, desc.odist, real_inv ? n : half)) return std::nullopt;
         if (n == 1 || n % 2 != 0 || !has_single_cta_leaf(n / 2) ||
-            !supports_small_packed_real(n, dtype)) {
+            !supports_small_packed_real(n, dtype, real_inv, desc.batch)) {
           node = compile_v2_1d_real(n, real_inv, dtype, desc.device_arch, desc.batch, mode);
         } else {
           node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);

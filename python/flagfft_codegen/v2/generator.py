@@ -473,16 +473,7 @@ class _LeafIO:
                 f"    _wi = tl.full((), {_fmt_float(math.sin(angle))}, {self.spec.real_dtype_str})",
             ])
         elif self.cfg.uses_real_roots(self.spec):
-            if self.cfg.io_mode == "vector_interleaved" and index == "idx" and is_power_of_two(self.spec.length):
-                # Load the interleaved root row as a contiguous vector. Two
-                # stride-two loads require independent sub-sector transfers.
-                n = self.spec.length
-                self.lines.extend([
-                    f"    _phase = tl.load(roots_ptr + tl.arange(0, {2 * n}))",
-                    f"    _wr, _wi = tl.split(tl.reshape(_phase, (1, {n}, 2)))",
-                ])
-            else:
-                self._load_phase("roots_ptr", index, f"({index}) < {self.spec.length}", "_wr", "_wi")
+            self._load_phase("roots_ptr", index, f"({index}) < {self.spec.length}", "_wr", "_wi")
         else:
             self._compute_phase(index, step, self.cfg.twiddle_mode)
 
@@ -3258,8 +3249,17 @@ def _emit_bluestein_prepare(
     block = cfg.block_size
     sign = _sign(spec.direction)
     step = _fmt_float(sign * math.pi / n)
-    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    real = spec.prime_io == "real_forward"
+    params = ["in_ptr", "out_ptr"]
+    if spec.bluestein_chirp_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
     name = f"v2_bluestein_prepare_{spec.direction}_n{n}_m{m}_b{block}_{spec.dtype_suffix}"
+
+    if real:
+        name += "_real"
+    if spec.bluestein_chirp_table:
+        name += "_chirp_table"
 
     lines = [
         "@triton.jit",
@@ -3276,7 +3276,12 @@ def _emit_bluestein_prepare(
     input_tiles = (n + block - 1) // block
     split_padding = m // block >= 2 * input_tiles
     work_begin = len(lines)
-    if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
+    if real:
+        lines += [
+            "    xr = tl.load(in_ptr + src_idx, in_mask, 0.0)",
+            f"    xi = tl.zeros(({block},), {spec.real_dtype_str})",
+        ]
+    elif not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
         lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
@@ -3288,17 +3293,26 @@ def _emit_bluestein_prepare(
             i_var="xi",
             pair_var="_in_pair",
         ))
-    lines.append(f"    _k2 = (k * k) % {2 * n}")
-    lines.extend(
-        emit_trig(
-            "    ",
-            twiddle_mode=cfg.twiddle_mode,
-            dtype=spec.dtype,
-            angle_expr=phase_angle("_k2", step, spec.dtype),
-            cos_var="_wr",
-            sin_var="_wi",
-        )
-    )
+    if not (spec.bluestein_chirp_table and _convolution_pair_io(
+        lines, cfg, "roots_ptr", None, n, "_wr", "_wi"
+    )):
+        if spec.bluestein_chirp_table:
+            lines.extend(emit_complex_load(
+                "    ", io_mode="interleaved_pair", dtype=spec.dtype, ptr_expr="roots_ptr",
+                idx_expr="k", mask_expr="in_mask", r_var="_wr", i_var="_wi", pair_var="_chirp",
+            ))
+        else:
+            lines.append(f"    _k2 = (k * k) % {2 * n}")
+            lines.extend(
+                emit_trig(
+                    "    ",
+                    twiddle_mode=cfg.twiddle_mode,
+                    dtype=spec.dtype,
+                    angle_expr=phase_angle("_k2", step, spec.dtype),
+                    cos_var="_wr",
+                    sin_var="_wi",
+                )
+            )
     lines.extend(
         [
             "    yr, yi = _cmul(xr, xi, _wr, _wi)",
@@ -3398,19 +3412,29 @@ def _emit_bluestein_finish(
     sign = _sign(spec.direction)
     step = _fmt_float(sign * math.pi / n)
     inv_m = _fmt_float(1.0 / m)
-    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    real = spec.prime_io == "real_forward"
+    width = n // 2 + 1 if real else n
+    params = ["in_ptr", "out_ptr"]
+    if spec.bluestein_chirp_table:
+        params.append("roots_ptr")
+    params.extend(["nbatch", "in_dist", "out_dist"])
     name = f"v2_bluestein_finish_{spec.direction}_n{n}_m{m}_b{block}_{spec.dtype_suffix}"
+
+    if real:
+        name += "_real"
+    if spec.bluestein_chirp_table:
+        name += "_chirp_table"
 
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
         f"    k = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
         "    batch = tl.program_id(1).to(tl.int64)",
-        f"    mask = (batch < nbatch) & (k < {n})",
+        f"    mask = (batch < nbatch) & (k < {width})",
         "    src_idx = batch * in_dist + k",
         f"    dst_idx = {_axis_address(spec.output_axis, 'k', 'out_dist')}",
     ]
-    if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
+    if not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", width, "xr", "xi"):
         lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
@@ -3422,17 +3446,26 @@ def _emit_bluestein_finish(
             i_var="xi",
             pair_var="_in_pair",
         ))
-    lines.append(f"    _k2 = (k * k) % {2 * n}")
-    lines.extend(
-        emit_trig(
-            "    ",
-            twiddle_mode=cfg.twiddle_mode,
-            dtype=spec.dtype,
-            angle_expr=phase_angle("_k2", step, spec.dtype),
-            cos_var="_wr",
-            sin_var="_wi",
-        )
-    )
+    if not (spec.bluestein_chirp_table and _convolution_pair_io(
+        lines, cfg, "roots_ptr", None, width, "_wr", "_wi"
+    )):
+        if spec.bluestein_chirp_table:
+            lines.extend(emit_complex_load(
+                "    ", io_mode="interleaved_pair", dtype=spec.dtype, ptr_expr="roots_ptr",
+                idx_expr="k", mask_expr="mask", r_var="_wr", i_var="_wi", pair_var="_chirp",
+            ))
+        else:
+            lines.append(f"    _k2 = (k * k) % {2 * n}")
+            lines.extend(
+                emit_trig(
+                    "    ",
+                    twiddle_mode=cfg.twiddle_mode,
+                    dtype=spec.dtype,
+                    angle_expr=phase_angle("_k2", step, spec.dtype),
+                    cos_var="_wr",
+                    sin_var="_wi",
+                )
+            )
     lines.extend(
         [
             "    yr, yi = _cmul(xr, xi, _wr, _wi)",
@@ -3440,7 +3473,10 @@ def _emit_bluestein_finish(
             f"    yi = yi * {inv_m}",
         ]
     )
-    if not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", n, "yr", "yi", store=True):
+    if real:
+        edge = f"(k == 0) | (k == {n // 2})" if n % 2 == 0 else "k == 0"
+        lines.append(f"    yi = tl.where({edge}, 0.0, yi)")
+    if not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", width, "yr", "yi", store=True):
         lines.extend(emit_complex_store(
             "    ",
             io_mode=cfg.io_mode,

@@ -134,6 +134,7 @@ DevicePtr Memory::get() const noexcept { return ptr_; }
 std::size_t Memory::size() const noexcept { return bytes_; }
 void Memory::copy_from_host(const void *, std::size_t) { unexpected_device_operation(); }
 void Memory::copy_to_host(void *, std::size_t) const { unexpected_device_operation(); }
+void copy_device_to_device(DevicePtr, DevicePtr, std::size_t, StreamHandle) { unexpected_device_operation(); }
 
 CompletionEvent::CompletionEvent() = default;
 CompletionEvent::~CompletionEvent() = default;
