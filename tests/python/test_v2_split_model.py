@@ -76,8 +76,15 @@ int main() {
   caps["warp_size"] = 64;
   profile = caps.dump();
   assert(fused_fourstep_split(663000, 16, 64).row == 0);
-  const auto guarded = fused_fourstep_split(185640, 16, 64);
-  assert(guarded.row == 357 && guarded.col == 520);
+  // A tile can fit the CTA while its scalar codelet expansion exceeds
+  // a wide register-only wave's budget. A smaller decomposition remains
+  // available when the individual axis codelets fit.
+  assert(fused_fourstep_split(185640, 16, 64).row == 0);
+  const auto guarded = fused_fourstep_split(185640, 8, 64);
+  assert(guarded.row * guarded.col == 185640);
+  assert(register_ct_split(guarded.row).second * 8 <= register_ct_codelet_budget(caps));
+  assert(register_ct_split(guarded.col).second * 8 <= register_ct_codelet_budget(caps));
+  assert(fused_fourstep_split(663000, 8, 64).row == 0);
   assert(fused_fourstep_split(331500, 16, 64, true).row == 0);
 
   caps["warp_size"] = 32;

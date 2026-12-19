@@ -179,6 +179,16 @@ AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radi
   return best;
 }
 
+int64_t register_ct_codelet_budget(const json &caps) {
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const bool wide_register_exchange = caps.value("warp_size", int64_t{32}) > 32 &&
+      !caps.value("supports_tle_smem", false) && !caps.value("supports_wave_gather", false);
+  // A wide register-only exchange expands each result of the long axis
+  // into separate loads, butterfly temporaries and stores. Bound that
+  // expansion independently of the full CTA's padded tile residency.
+  return (wide_register_exchange ? 2 : 4) * registers;
+}
+
 std::pair<int64_t, int64_t> choose_balanced_four_step_split(
     int64_t n, bool fused = false, int64_t elem_bytes = 8, int64_t radix_limit = 32,
     bool prefer_balanced_grid = false, const json *caps = nullptr) {
@@ -231,9 +241,10 @@ std::pair<int64_t, int64_t> choose_balanced_four_step_split(
           if (a == 0) return length <= kMaxThreadLocalMixedLength;
           // The CT register emitter expands the long subaxis as scalar
           // codelet calls. Its live values and generated IR grow with b.
-          if (b * elem_bytes > 4 * registers) {
+          const auto codelet_budget = register_ct_codelet_budget(*caps);
+          if (b * elem_bytes > codelet_budget) {
             if (trace) plan_event("axis length=%ld reject=codelet bytes=%ld limit=%ld",
-                                  long(length), long(b * elem_bytes), long(4 * registers));
+                                  long(length), long(b * elem_bytes), long(codelet_budget));
             return false;
           }
           const auto ct_tile = ceil_power_of_two(a) * ceil_power_of_two(b) * elem_bytes;
@@ -3633,9 +3644,10 @@ FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch,
     const auto threads = std::min(caps.value("max_threads_per_block", int64_t{1024}), 16 * wave);
     const auto units = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
     const auto sector = 32 / elem_bytes;
+    const auto codelet_budget = register_ct_codelet_budget(caps);
     const auto axis_time = [&](int64_t axis, int64_t lines, bool column) {
       const auto [a, b] = register_ct_split(axis);
-      if (a == 0 || b * elem_bytes > 4 * registers) return std::numeric_limits<double>::infinity();
+      if (a == 0 || b * elem_bytes > codelet_budget) return std::numeric_limits<double>::infinity();
       const auto tile = ceil_power_of_two(a) * ceil_power_of_two(b);
       const auto af = factorize_v2(a);
       const auto bf = factorize_v2(b);

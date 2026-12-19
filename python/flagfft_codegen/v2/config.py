@@ -1442,6 +1442,10 @@ def _select_fourstep_config(
             tile_bytes = _fourstep_register_tile_bytes(spec, cfg)
             max_pack = min(32 // spec.complex_bytes, spec.batch_hint // caps.multiprocessor_count,
                            max(4, cfg.num_warps) * wave_bytes // tile_bytes, other)
+            if caps.warp_size > 32 and not caps.supports_wave_gather:
+                # Wider register-only waves need enough tiles to keep the
+                # strided edge resident while other tiles exchange registers.
+                max_pack = min(max_pack, spec.batch_hint // (2 * caps.multiprocessor_count))
             if max_pack > cfg.inner_pack:
                 pack = 1 << (max_pack.bit_length() - 1)
                 cfg = _fit_fourstep_register_tile(caps, spec, replace(cfg, inner_pack=pack))
