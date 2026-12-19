@@ -419,7 +419,8 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
     """Compose independent output bands from the resources of one wave."""
     n, wave = spec.length, caps.warp_size
     if (not spec.disjoint_real_bands or spec.kind != "leaf_c2c"
-            or spec.real_boundary != "packed_r2c_direct" or spec.io_layout != "contiguous"
+            or spec.real_boundary not in ("packed_r2c_direct", "packed_c2r", "c2r_direct")
+            or spec.io_layout != "contiguous"
             or spec.input_axis or spec.output_axis or wave <= 32 or spec.dtype != "complex64"
             or not (caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_packed_u64_io)):
         return ()
@@ -1623,13 +1624,17 @@ def _select_fourstep_config(
     elif cfg.batch_pack != 1:
         cfg = replace(cfg, inner_pack=cfg.batch_pack, batch_pack=1)
     packed_forward = spec.packed_fourstep_axis and spec.direction == "forward"
+    dense_packed_inverse = (spec.packed_fourstep_axis and spec.direction == "inverse"
+                            and spec.batch_hint >= other * caps.warp_size // 2)
+    sparse_complex = not spec.packed_fourstep_axis and spec.batch_hint == other
     if (cfg.algorithm == "coop_smem" and cfg.io_mode == "packed_u64"
             and caps.warp_size > 32 and caps.supports_fast_trig and caps.supports_wave_gather
             and spec.io_layout in ("fourstep_row", "fourstep_col")
             and not (spec.input_axis or spec.output_axis)
-            and (not spec.packed_fourstep_axis or packed_forward)
             and is_power_of_two(spec.length)
-            and spec.batch_hint >= other * caps.warp_size // 2):
+            and (sparse_complex or dense_packed_inverse or
+                 ((not spec.packed_fourstep_axis or packed_forward)
+                  and spec.batch_hint >= other * caps.warp_size // 2))):
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
         pack = 128 // spec.complex_bytes
         if len(factors) == 2 and math.gcd(other, pack) == pack:
@@ -1638,7 +1643,9 @@ def _select_fourstep_config(
             warps = _clamp_warps(caps, math.ceil(live / (caps.warp_size * caps.register_file_bytes_per_thread)))
             if (live <= warps * caps.warp_size * caps.register_file_bytes_per_thread
                     and live <= caps.max_shared_memory_bytes
-                    and max(factors) * spec.complex_bytes <= cooperative_register_budget(caps, spec)):
+                    and max(factors) * spec.complex_bytes <= (
+                        caps.register_file_bytes_per_thread if sparse_complex or dense_packed_inverse
+                        else cooperative_register_budget(caps, spec))):
                 return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
                                stage_radices=factors, twiddle_mode="fast_trig", smem_buffers=1,
                                swizzle_smem=False, inner_pack=pack, block_size=work, num_warps=warps,
@@ -2502,6 +2509,9 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 bulk, tail = divmod(spec.length.bit_length() - 1, limit.bit_length() - 1)
                 if spec.real_boundary == "none":
                     factors = (limit,) * bulk + ((1 << tail,) if tail else ())
+                elif spec.real_boundary == "packed_r2c" and tail == 1 and bulk >= 2:
+                    factors = (limit,) * bulk + (2,)
+                    warps = _clamp_warps(caps, math.ceil(spec.length / (limit * caps.warp_size)))
                 elif spec.real_boundary == "packed_c2r" and 0 < tail <= 2 and bulk >= 2:
                     short = 1 << tail
                     wide = (limit,) * bulk
@@ -2511,7 +2521,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     work = spec.length // min(factors)
                     return OptimizationConfig(
                         algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
-                        twiddle_mode="table_recurrence" if spec.real_boundary == "none" else "fast_trig",
+                        twiddle_mode="table" if spec.real_boundary == "none" else "fast_trig",
                         stage_radices=factors, block_size=work, smem_buffers=1,
                         num_warps=warps,
                         swizzle_smem=caps.supports_smem_swizzle,
@@ -2615,6 +2625,19 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             and spec.length * spec.complex_bytes >= cta_register_budget
             and 4 * spec.batch_hint < caps.multiprocessor_count
         )
+        if (mixed and standalone and spec.real_boundary == "none"
+                and caps.warp_size > 32 and caps.supports_wave_gather
+                and caps.supports_fast_trig and io_mode == "packed_u64"
+                and spec.length <= 4 * caps.warp_size):
+            split = choose_ct2d_split(spec.length)
+            if split and math.gcd(*split) == 1:
+                tile = math.prod(map(next_power_of_two, split))
+                if 4 * tile * spec.complex_bytes <= register_bytes_per_wave:
+                    return OptimizationConfig(
+                        algorithm="ct2d_register", exchange="register_permute",
+                        io_mode=io_mode, twiddle_mode="table", use_pfa=True,
+                        block_size=tile, num_warps=1,
+                    )
         if caps.is_simt and caps.supports_tle_smem and (mixed or register_pressure):
             factors = cooperative_radices(spec.length)
             if factors:

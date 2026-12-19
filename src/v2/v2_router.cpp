@@ -2787,8 +2787,9 @@ class V2PackedRealLeaf final : public CompiledRawNode {
             static_cast<uint64_t>(ctx.batch - 1) <= (available - extent) / distance;
       };
       const auto &kernel = disjoint_ &&
-          (input < output ? before(output - input, in_bytes, length_, in_dist) :
-           output < input && before(input - output, out_bytes, half_spec, out_dist)) ? *disjoint_ : compiled_;
+          (input < output ? before(output - input, in_bytes, inverse_ ? half_spec : length_, in_dist) :
+           output < input && before(input - output, out_bytes, inverse_ ? length_ : half_spec, out_dist))
+          ? *disjoint_ : compiled_;
       workspace_.submit(ctx.stream, {}, [&](const auto &) {
         for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
           launch_leaf(kernel, roots_, ctx.stream, input + offset * in_dist * in_bytes,
