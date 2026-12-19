@@ -2400,11 +2400,25 @@ std::shared_ptr<V2PrimeNode> compile_prime(
   }
   if (stages.empty()) {
     spec["conv_length"] = m;
-    if (m <= kMaxPower2LeafLength) {
+    bool wide_leaf = false;
+    if (m > kMaxPower2LeafLength && !endpoints) {
+      const auto caps = json::parse(adaptor::device_capabilities_json());
+      const auto wave = caps.value("warp_size", int64_t{32});
+      const auto threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
+      const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+      wide_leaf = wave >= 64 && caps.value("supports_tle_smem", false) &&
+          desc.batch >= 2 * caps.value("multiprocessor_count", int64_t{64}) &&
+          m <= caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes &&
+          m <= threads * registers / (2 * elem_bytes);
+    }
+    if (m <= kMaxPower2LeafLength || wide_leaf) {
       try {
         stages.push_back(compile("prime_leaf"));
       } catch (const PrimeCapacityError &) {
         // Split the convolution into independently budgeted CTA axes.
+      } catch (const std::runtime_error &error) {
+        if (!wide_leaf) throw;
+        if (trace_planning()) plan_event("wide prime leaf unavailable: %s", error.what());
       }
     }
   }
