@@ -757,16 +757,29 @@ def _emit_wave_dif_leaf(
             io.load(f"{q * w} + lane", "valid", f"r{q}", f"i{q}", f"_in_pair_{q}")
 
     # Step 2: Local radix-R DFT across the R register elements in each lane
-    if radix > 1:
-        lines.extend(
-            emit_codelet_call(
-                "    ",
-                radix,
-                spec.direction,
-                [f"r{q}" for q in range(radix)],
-                [f"i{q}" for q in range(radix)],
-            )
-        )
+    if radix == 32:
+        half = radix // 2
+        # Split the codelet by input parity and combine its two natural spectra.
+        for parity in range(2):
+            lines.extend(emit_codelet_call(
+                "    ", half, spec.direction,
+                [f"r{q}" for q in range(parity, radix, 2)],
+                [f"i{q}" for q in range(parity, radix, 2)],
+                out_r_vars=[f"_r{parity}_{q}" for q in range(half)],
+                out_i_vars=[f"_i{parity}_{q}" for q in range(half)],
+            ))
+        for q in range(half):
+            angle = sign * math.tau * q / radix
+            lines.extend([
+                f"    _or, _oi = _cmul(_r1_{q}, _i1_{q}, {_fmt_float(math.cos(angle))}, {_fmt_float(math.sin(angle))})",
+                f"    r{q}, i{q} = _r0_{q} + _or, _i0_{q} + _oi",
+                f"    r{q+half}, i{q+half} = _r0_{q} - _or, _i0_{q} - _oi",
+            ])
+    elif radix > 1:
+        lines.extend(emit_codelet_call(
+            "    ", radix, spec.direction, [f"r{q}" for q in range(radix)],
+            [f"i{q}" for q in range(radix)],
+        ))
 
     # Step 3: Inter-stage twiddle multiply W_N^{sign * lane * q} for q = 1..R-1
     if radix > 1:
@@ -883,6 +896,47 @@ def _emit_wave_dif_leaf(
         lines.append(f"    _k1 = {rev_expr}")
         k1_expr = "_k1"
 
+    chunked_store = (
+        not adjacent_lines and not cfg.reorder_output_in_wave and radix >= 8
+        and cfg.twiddle_mode == "fast_trig" and cfg.num_warps == pack
+        and cfg.io_mode == "packed_u64" and spec.output_axis and spec.output_axis.transposed
+        and not spec.output_axis.lines % pack and not spec.output_axis.plane_pitch % pack
+        and cfg.real_boundary in ("none", "packed_r2c_direct")
+    )
+    if chunked_store:
+        # Convert a small bank at a time to the layout of the destination.
+        # Bit reversal stays in the address, so no additional wave gather is needed.
+        bank = min(radix, 4)
+        lines.extend([
+            "    out_base = tl.trans(out_base)",
+            "    valid = tl.trans(valid)",
+            f"    out_base = tl.max_contiguous(tl.multiple_of(out_base, (1, {pack})), (1, {pack}))",
+            f"    store_lane = tl.arange(0, {w * bank})[:, None]",
+            f"    store_wave = {_bit_reverse_expr(f'(store_lane // {bank})', w_bits)}",
+        ])
+        for start in range(0, radix, bank):
+            values = []
+            for q in range(start, start + bank):
+                lines.extend([
+                    f"    _lo = tl.cast(tl.cast(r{q}, tl.uint32, bitcast=True), tl.uint64)",
+                    f"    _hi = tl.cast(tl.cast(i{q}, tl.uint32, bitcast=True), tl.uint64)",
+                    f"    _pair{q} = _lo | (_hi << 32)",
+                ])
+                values.append(f"_pair{q}")
+            lines.extend([
+                f"    _packed = tl.trans(tl.reshape({_join_register_bank(values)}, ({pack}, {w * bank})))",
+                f"    _idx = store_wave * {radix} + store_lane % {bank} + {start}",
+            ])
+            mask = "valid"
+            if cfg.real_boundary == "packed_r2c_direct":
+                mask = f"valid & (_idx <= {n // 2})"
+                lines.append(f"    _packed = tl.where((_idx == 0) | (_idx == {n // 2}), _packed & 0xffffffff, _packed)")
+            lines.append(
+                f"    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + "
+                f"({io.output_index('_idx')}), _packed, mask={mask})"
+            )
+        return name, "\n".join(lines) + "\n", params, (radix if radix <= 16 else radix // 2,)
+
     if io.coalesces_output() and not adjacent_lines and cfg.reorder_output_in_wave:
         for component in ("r", "i"):
             bank = _join_register_bank([f"{component}{q}" for q in range(radix)])
@@ -922,7 +976,7 @@ def _emit_wave_dif_leaf(
             index = f"({index}) * {groups} + group"
         io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
-    used_radices = (*((groups,) if grouped_inverse else ()), *((radix,) if radix > 1 else ()))
+    used_radices = (*((groups,) if grouped_inverse else ()), *((min(radix, 16),) if radix > 1 else ()))
     return name, "\n".join(lines) + "\n", params, used_radices
 
 

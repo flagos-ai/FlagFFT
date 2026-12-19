@@ -938,7 +938,8 @@ def validate_config(
             if cfg.exchange != "wave_gather":
                 raise ValueError("wave_dif requires exchange='wave_gather'")
             radix = cfg.wave_radix or (spec.length // caps.warp_size)
-            if not is_power_of_two(spec.length) or radix not in WAVE_LOCAL_RADICES or radix > spec.length:
+            wide_codelet = radix == 2 * max(WAVE_LOCAL_RADICES) and cfg.wave_radix == radix
+            if not is_power_of_two(spec.length) or (radix not in WAVE_LOCAL_RADICES and not wide_codelet) or radix > spec.length:
                 raise ValueError("wave_dif requires a power-of-two length and a legal wave radix")
             lanes = spec.length // radix
             pitched_subwave = (
@@ -1988,6 +1989,28 @@ def _select_plane_axis_config(
                                twiddle_mode=phase, batch_pack=pack, block_size=pack * lanes,
                                num_warps=pack // 2, smem_buffers=1, swizzle_smem=False,
                                wave_radix=radix, reorder_output_in_wave=True)
+    if (
+        src and dst and caps.warp_size > 32 and caps.supports_wave_gather
+        and caps.supports_fast_trig and caps.supports_tle_smem
+        and cfg.io_mode == "packed_u64" and not spec.completion_signal
+        and is_power_of_two(spec.length) and spec.length >= 8 * caps.warp_size
+        and spec.length * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
+        and spec.real_boundary in ("none", "packed_r2c_direct", "packed_c2r")
+        and not (src.inner_lines or dst.inner_lines)
+        and (strided or spec.real_boundary == "packed_c2r")
+    ):
+        # A row lives in a single wave. Exchange only a register bank at
+        # a time for strided stores, and retain enough CTAs per plane.
+        radix = spec.length // caps.warp_size
+        bank_bytes = min(radix, 4) * caps.warp_size * spec.complex_bytes
+        aligned = math.gcd(src.lines, dst.lines)
+        for pack in reversed(caps.legal_num_warps()):
+            if (aligned % pack == 0 and pack * bank_bytes <= caps.max_shared_memory_bytes // 2
+                    and spec.batch_hint >= pack * caps.multiprocessor_count):
+                return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
+                               twiddle_mode="fast_trig", batch_pack=pack, num_warps=pack,
+                               block_size=pack * caps.warp_size, smem_buffers=1, swizzle_smem=False,
+                               wave_radix=radix, reorder_output_in_wave=False)
     short_complex = spec.real_boundary == "none" and (
         (spec.dtype == "complex64" and spec.length <= 2 * caps.warp_size
          and spec.batch_hint <= 16 * caps.multiprocessor_count)

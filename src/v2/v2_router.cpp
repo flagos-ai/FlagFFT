@@ -5167,6 +5167,22 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
     const auto elem_bytes = complex_bytes_for(dtype);
     const auto real_width = outer_first ? sides.output.row_pitch : sides.input.row_pitch;
+    const auto register_bytes = caps.value("register_file_bytes_per_thread", int64_t{0});
+    const auto fits_wave = [&](int64_t n) {
+      return n >= 8 * wave && n <= 32 * wave && is_pow2(n) && n <= wave * register_bytes / elem_bytes;
+    };
+    const bool wave_axes = !signal && wave > 32 && dtype == "complex64" &&
+        caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
+        caps.value("supports_fast_trig", false) && caps.value("supports_packed_u64_io", false);
+    const auto padding = std::max<int64_t>(1, 128 / elem_bytes);
+    const bool padded_rotation = wave_axes && !outer_first && fits_wave(n0) && fits_wave(n1) &&
+        n0 % padding == 0 && (real || n1 % padding == 0) &&
+        n0 >= padding * cores && (real || n1 >= padding * cores) &&
+        PlaneSide::checked_product(n0 + padding, width) <= slot_budget / elem_bytes;
+    const auto rotation_pitch = padded_rotation ? n0 + padding : n0;
+    const auto live_intermediate = padded_rotation
+        ? PlaneSide::checked_product(PlaneSide::checked_product(rotation_pitch, width), elem_bytes)
+        : intermediate;
     const auto &spectrum = outer_first ? sides.input : sides.output;
     const bool dense_vector_real = real && wave == 1 && dtype == "complex64" &&
         !caps.value("supports_packed_u64_io", true) && !signal &&
@@ -5230,7 +5246,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         is_pow2(n1) && n1 <= 2 * wave && n0 <= 2 * wave;
     const bool packed_short_row = compact_real_forward && n1 <= wave &&
         (dtype == "complex128" || desc.batch > cores / n0);
-    const bool full_real_forward = compact_real_forward && !packed_short_row;
+    const bool full_real_forward = (compact_real_forward && !packed_short_row) ||
+        (padded_rotation && desc.real_input);
     const bool transpose_inverse = outer_first && dtype == "complex64" &&
         wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave &&
         desc.batch > 2 * cores / n0;
@@ -5245,8 +5262,10 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool transposed = transpose_inverse || (!row_major_spectrum && !row_major_complex && !outer_first &&
         (n1 == 1 || has_single_cta_leaf(n1) ||
         (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2))));
-    AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
-    AxisPitch outer_temp {width, transposed ? n0 : width, plane, !transposed};
+    const auto intermediate_pitch = transposed ? rotation_pitch : width;
+    const auto intermediate_elements = live_intermediate / elem_bytes;
+    AxisPitch inner_temp {n0, intermediate_pitch, intermediate_elements, transposed};
+    AxisPitch outer_temp {width, intermediate_pitch, intermediate_elements, !transposed};
     const auto &in = sides.input;
     const auto &out = sides.output;
     const auto compile_axis = [&](int64_t length, const AxisEndpoints &ends, FourStepIO io,
@@ -5295,6 +5314,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       const bool tiled_real_forward = wide_register_exchange && io == FourStepIO::RealForward;
       const auto output_width = tiled_real_forward ? length / 2 + 1 : length;
       auto fused = compile_axis(length, ends, io, signal_axis, full_real);
+      if (padded_rotation) return fused;
       const auto &strided = ends.output;
       const auto smem = caps.value("max_dynamic_shared_memory", int64_t{0});
       const auto tune_mode = autotune_mode_v2();
@@ -5400,13 +5420,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     auto outer = plane_fft(n0, outer_ends, FourStepIO::Complex, signal && !outer_first);
     const auto bytes = complex_bytes_for(dtype);
     tile_plane_axis(inner, inner_ends, outer_first ? bytes : in.element_bytes,
-                    outer_first ? out.element_bytes : bytes, slot_budget - intermediate);
-    tile_plane_axis(outer, outer_ends, bytes, bytes, slot_budget - intermediate);
+                    outer_first ? out.element_bytes : bytes, slot_budget - live_intermediate);
+    tile_plane_axis(outer, outer_ends, bytes, bytes, slot_budget - live_intermediate);
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
     return outer_first
-        ? Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget)
-        : Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget);
+        ? Slice4Passes(sides, std::move(col), std::move(row), live_intermediate, desc.batch, slot_budget)
+        : Slice4Passes(sides, std::move(row), std::move(col), live_intermediate, desc.batch, slot_budget);
   };
   const auto build = [&](bool inverse) {
     std::optional<Slice4Passes> inplace;
