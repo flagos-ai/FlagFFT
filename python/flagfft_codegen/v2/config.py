@@ -1765,7 +1765,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table")
     if (vector_io_supported(caps, spec)
             and spec.kind in ("transpose2d", "four_step_twiddle_transpose")
-            and not spec.tiled_transpose and not (spec.input_axis or spec.output_axis)):
+            and not spec.tiled_transpose and not (spec.input_axis or spec.output_axis)
+            and spec.length * spec.batch_hint >= caps.multiprocessor_count * cfg.tile_size ** 2):
         tile = cfg.tile_size
         if (32 ** 2 <= vector_local_elements(caps, spec)
                 and spec.n1 >= 32 and spec.n2 >= 32):
