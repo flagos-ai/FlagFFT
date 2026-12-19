@@ -1234,8 +1234,13 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             except PrimeCapacityError:
                 continue
         raise PrimeCapacityError("the gather-free DirectDFT exceeds the CTA register budget")
+    short_real_inverse = (direct and spec.prime_io == "real_inverse" and spec.dtype == "complex64"
+                          and not (spec.input_axis or spec.output_axis) and caps.warp_size > 32
+                          and caps.supports_wave_gather and caps.supports_fast_trig
+                          and caps.supports_packed_u64_io and caps.supports_tle_smem)
     packed = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") or (
-        direct and caps.is_simt and spec.batch_hint >= 4 * caps.multiprocessor_count
+        direct and not short_real_inverse and caps.is_simt
+        and spec.batch_hint >= 4 * caps.multiprocessor_count
     )
     computed_direct = (
         direct and spec.prime_io == "complex" and (not caps.is_simt or (
@@ -1252,10 +1257,20 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         bluestein_axis = next_power_of_two(2 * spec.length - 1)
         # Rader changes the boundary to indexed IO and exchanges mixed radices
         # in shared memory. Keep the binary leaf when its register tile fits.
-        if not _prime_prefers_cooperative(caps, bluestein_axis, spec.complex_bytes):
-            raise PrimeCapacityError("the binary convolution fits the register FFT")
-        if not caps.is_simt or not prime_cooperative_radices(caps, spec):
+        radices = prime_cooperative_radices(caps, spec)
+        if not caps.is_simt or not caps.supports_tle_smem or not radices:
             raise PrimeCapacityError("Rader factors do not fit the cooperative register engine")
+        # Prefer the shorter convolution on a populated grid when the
+        # smooth axis needs fewer exchanges than the binary convolution.
+        smooth_batch = (
+            caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_packed_u64_io
+            and spec.dtype == "complex64" and not (spec.input_axis or spec.output_axis)
+            and spec.batch_hint >= caps.multiprocessor_count
+            and 2 * next_power_of_two(spec.prime_axis) <= bluestein_axis
+            and len(radices) < bluestein_axis.bit_length() - 1
+        )
+        if not smooth_batch and not _prime_prefers_cooperative(caps, bluestein_axis, spec.complex_bytes):
+            raise PrimeCapacityError("the binary convolution fits the register FFT")
     prefer_cooperative = rader or (
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
@@ -2022,6 +2037,19 @@ def _select_plane_axis_config(
             if pack > cfg.leaf_pack:
                 return replace(cfg, batch_pack=pack)
     both_strided = src and dst and src.transposed and dst.transposed
+    if (both_strided and src == dst and not src.inner_lines
+            and cfg.io_mode == "packed_u64" and caps.warp_size > 32
+            and caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_tle_smem
+            and not spec.completion_signal and spec.real_boundary == "none"
+            and is_power_of_two(spec.length) and caps.warp_size // 2 <= spec.length <= caps.warp_size
+            and src.row_pitch == src.lines and src.lines >= spec.length ** 2):
+        # Cooperating register lanes share each column FFT and retain a
+        # contiguous segment of columns at both volume edges.
+        pack = math.gcd(src.lines, 128 // spec.complex_bytes)
+        warps = _clamp_warps(caps, math.ceil(spec.length * pack / (2 * caps.warp_size)))
+        return replace(cfg, algorithm="dit_register", exchange="register_permute",
+                       twiddle_mode="table", block_size=spec.length, batch_pack=pack,
+                       num_warps=warps, wave_radix=0, reorder_output_in_wave=False)
     if spec.length == 1 or (both_strided and spec.real_boundary == "none" and
             spec.batch_hint >= caps.warp_size * caps.multiprocessor_count and
             spec.length <= caps.warp_size and 2 * spec.length * spec.complex_bytes <=
@@ -2453,6 +2481,9 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             # Small cooperative butterflies bound live registers and use
             # native phases while each CTA owns a single contiguous row.
             radix_limit = min(8, caps.register_file_bytes_per_thread // (4 * spec.complex_bytes))
+            if (standalone and spec.batch_hint >= caps.multiprocessor_count
+                    and tile_bytes <= 2 * register_bytes_per_wave):
+                radix_limit = min(16, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
             if radix_limit >= 2 and (factors := cooperative_radices(spec.length, radix_limit)):
                 work = spec.length // min(factors)
                 warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
