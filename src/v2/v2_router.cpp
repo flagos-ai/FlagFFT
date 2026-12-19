@@ -4002,15 +4002,8 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   // exchange before spending a whole CTA on a single transform. A wide
   // leaf that only fits its two banks can lose to two smaller resident axes.
   const auto max_threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-  const bool wide_leaf = prefer_wide_wave_leaf(length, bytes, batch, caps, FourStepIO::Complex);
-  const auto shared = caps.value("max_dynamic_shared_memory", int64_t{0});
-  // A full-size shared exchange admits a single resident tile. Split a
-  // populated grid over two smaller axes when each axis fits within a wave bank.
-  const bool split_resident_tiles = wide_leaf && length * bytes >= shared &&
-      std::max(split.row, split.col) * bytes <= wave * registers / 2;
-  if (!split_resident_tiles &&
-      (wide_leaf ||
-       (length <= max_threads * registers / (4 * bytes) && wide_cta_leaf(length, bytes, batch, caps)))) {
+  if (prefer_wide_wave_leaf(length, bytes, batch, caps, FourStepIO::Complex) ||
+      (length <= max_threads * registers / (4 * bytes) && wide_cta_leaf(length, bytes, batch, caps))) {
     try {
       auto kernel = compile_v2_kernel(
           {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction},

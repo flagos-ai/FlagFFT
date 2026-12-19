@@ -2515,9 +2515,6 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 bulk, tail = divmod(spec.length.bit_length() - 1, limit.bit_length() - 1)
                 if spec.real_boundary == "none":
                     factors = (limit,) * bulk + ((1 << tail,) if tail else ())
-                elif spec.real_boundary == "packed_r2c" and tail == 1 and bulk >= 2:
-                    factors = (limit,) * bulk + (2,)
-                    warps = _clamp_warps(caps, math.ceil(spec.length / (limit * caps.warp_size)))
                 elif spec.real_boundary == "packed_c2r" and 0 < tail <= 2 and bulk >= 2:
                     short = 1 << tail
                     wide = (limit,) * bulk

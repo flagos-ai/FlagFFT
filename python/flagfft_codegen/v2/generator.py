@@ -1105,7 +1105,7 @@ def _emit_wave_dif_leaf(
             lines.extend([
                 f"    frequency = {index}",
                 f"    negative = frequency > {spec.length // 2}",
-                f"    active = valid & (~negative | ((band != 0) & (band != {bands // 2})))",
+                f"    active = valid & ((negative == 0) | ((band != 0) & (band != {bands // 2})))",
                 f"    frequency = tl.where(negative, {spec.length} - frequency, frequency)",
                 f"    imag = tl.where(negative, -i{q}, i{q})",
             ])
@@ -2662,8 +2662,9 @@ def _emit_coop_smem_leaf(
     )
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
-    if fold_banks:
-        layout += "_fold_banks"
+    transpose_digits = fold_banks or (phase_ladder and cfg.real_boundary == "packed_r2c")
+    if transpose_digits:
+        layout += "_transpose_digits"
     if phase_ladder:
         layout += "_phase_ladder"
     if wide_real_stripes:
@@ -2705,9 +2706,14 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if fold_banks:
-            # Fold the bank-line number into the lane index on every edge.
-            # This permutation is bijective over the power-of-two tile.
+        if transpose_digits:
+            # Put the already transformed frequency digits outside the
+            # untransformed time coordinate. Every completed codelet then
+            # writes one contiguous lane vector per result digit.
+            frequencies = span * radix
+            rows = n // frequencies
+            if rows > 1:
+                index = f"((({index}) % {frequencies}) * {rows} + ({index}) // {frequencies})"
             index = f"(({index}) ^ (({index}) // {caps.warp_size // 2}))"
         elif cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
@@ -2764,6 +2770,8 @@ def _emit_coop_smem_leaf(
             f"    slot = {slot}",
             f"    k = {k}",
             *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
+            *([f"    k = k // {m // span} + (k % {m // span}) * {span}"]
+              if transpose_digits and span > 1 and span < m else []),
             f"    j = k % {span}",
         ])
         if group_outer:
