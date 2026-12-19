@@ -2107,7 +2107,8 @@ def _select_register_exchange_tile(caps, spec, cfg):
         lines = spec.n2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
         pack_limit = min(64 // spec.complex_bytes, lines)
     elif standalone:
-        if 2 * line_bytes <= wave_bytes or spec.length < 8 * wave:
+        if (spec.real_boundary == "packed_r2c_direct" or 2 * line_bytes <= wave_bytes
+                or spec.length < 8 * wave):
             return cfg
         pack_limit = 1
     elif src and dst and dense:
@@ -2132,7 +2133,9 @@ def _select_register_exchange_tile(caps, spec, cfg):
                        reorder_output_in_wave=False)
     pack_limit = min(pack_limit, cta_warps * wave_bytes // (2 * line_bytes))
     pack = 1 << (pack_limit.bit_length() - 1)
-    radix_limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
+    radix_limit = min(8, cooperative_register_budget(caps, spec) // (2 * spec.complex_bytes))
+    if radix_limit < 2:
+        return cfg
     order = cooperative_radices(spec.length, radix_limit)
     if len(order) < 2:
         return cfg
@@ -2140,8 +2143,9 @@ def _select_register_exchange_tile(caps, spec, cfg):
     # state at the strided store.
     order = tuple(sorted(order, reverse=True))
     work = spec.length // min(order) * pack
+    lanes_per_thread = 2 if standalone else 1
     warps = _clamp_warps(caps, min(cta_warps, max(
-        math.ceil(2 * line_bytes * pack / wave_bytes), math.ceil(work / wave),
+        math.ceil(2 * line_bytes * pack / wave_bytes), math.ceil(work / (lanes_per_thread * wave)),
     )))
     return replace(
         cfg, algorithm="stockham_reg", exchange="register_permute", twiddle_mode="table_recurrence",

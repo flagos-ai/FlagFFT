@@ -3562,7 +3562,7 @@ def generate_kernel(
         elif cfg.algorithm == "wave_dif":
             kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)
         elif cfg.algorithm == "dif_register":
-            kernel_name, body, params, radices = _emit_dif_register_leaf(spec, cfg)
+            kernel_name, body, params, radices = _emit_dif_register_leaf(spec, cfg, caps)
         elif cfg.algorithm == "dit_register":
             if is_power_of_two(spec.length):
                 kernel_name, body, params, radices = _emit_dit_register_power2_leaf(spec, cfg)
