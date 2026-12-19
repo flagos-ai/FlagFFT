@@ -80,9 +80,18 @@ def _load_input(lines, spec, cfg, index, mask):
             f"    reflect = {index} > {n // 2}",
             f"    compact_k = tl.where(reflect, {n} - {index}, {index})",
         ])
-        _load(lines, spec, cfg, "in_ptr", _axis_address(spec.input_axis, "compact_k", "in_dist"), mask, "real", "imag")
+        offset = "2 * batch * in_dist + compact_k" if spec.prime_real_pair else _axis_address(
+            spec.input_axis, "compact_k", "in_dist")
+        _load(lines, spec, cfg, "in_ptr", offset, mask, "real", "imag")
         endpoints = "compact_k == 0" if n % 2 else f"(compact_k == 0) | (compact_k == {n // 2})"
         lines.append(f"    imag = tl.where({endpoints}, 0.0, tl.where(reflect, -imag, imag))")
+        if spec.prime_real_pair:
+            _load(lines, spec, cfg, "in_ptr", "(2 * batch + 1) * in_dist + compact_k",
+                  f"({mask}) & (2 * batch + 1 < nbatch)", "second_r", "second_i")
+            lines.extend([
+                f"    second_i = tl.where({endpoints}, 0.0, tl.where(reflect, -second_i, second_i))",
+                "    real, imag = real - second_i, imag + second_r",
+            ])
     else:
         _load(lines, spec, cfg, "in_ptr", _axis_address(spec.input_axis, index, "in_dist"), mask, "real", "imag")
 
@@ -91,7 +100,12 @@ def _store_output(lines, spec, cfg, index, valid):
     extent = spec.length // 2 + 1 if spec.prime_io == "real_forward" else spec.length
     mask = f"({valid}) & ({index} < {extent})"
     dest = _axis_address(spec.output_axis, index, "out_dist")
-    if spec.prime_io == "real_inverse":
+    if spec.prime_real_pair:
+        lines.extend([
+            f"    tl.store(out_ptr + 2 * batch * out_dist + {index}, real, {mask})",
+            f"    tl.store(out_ptr + (2 * batch + 1) * out_dist + {index}, imag, ({mask}) & (2 * batch + 1 < nbatch))",
+        ])
+    elif spec.prime_io == "real_inverse":
         lines.append(f"    tl.store(out_ptr + {dest}, real, {mask})")
     else:
         if spec.prime_io == "real_forward":
@@ -555,6 +569,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     """Fuse the prime boundary around whole CTA register FFTs."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
+    if spec.prime_real_pair and spec.kind != "bluestein_pointwise_col":
+        name += "_paired"
     if spec.kind == "prime_direct":
         if cfg.algorithm == "prefetched_direct":
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")

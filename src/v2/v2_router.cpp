@@ -2164,9 +2164,10 @@ class V2PrimeNode final : public CompiledRawNode {
  public:
   V2PrimeNode(int64_t n, int64_t m, int64_t n1, int64_t n2, int64_t batch,
               int64_t elem_bytes, int64_t chunk, FourStepIO io, bool rader,
-              std::vector<V2CompiledKernel> stages, PrimeTables tables, bool external_scratch = false)
+              std::vector<V2CompiledKernel> stages, PrimeTables tables, bool external_scratch = false,
+              bool real_pair = false)
       : n_(n), m_(m), n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
-        chunk_(chunk), io_(io), rader_(rader), stages_(std::move(stages)), tables_(std::move(tables)),
+        chunk_(chunk), io_(io), rader_(rader), real_pair_(real_pair), stages_(std::move(stages)), tables_(std::move(tables)),
         owns_uncached_buffers_(tables_.owns_uncached_buffers()),
         workspace_(!external_scratch && (stages_.size() > 1 || owns_uncached_buffers_),
                    !external_scratch && !owns_uncached_buffers_) {}
@@ -2204,12 +2205,14 @@ class V2PrimeNode final : public CompiledRawNode {
     if (stages_.size() == 1) {
       launch(0, stream, src, dst, ceil_div(lines, pack(0)), 1, lines, in_dist, out_dist);
     } else if (stages_.size() == 2) {
-      launch(0, stream, src, scratch, lines, 1, lines, in_dist, out_dist);
-      launch(1, stream, scratch, dst, lines, 1, lines, in_dist, out_dist);
+      const auto tiles = transform_count(lines);
+      launch(0, stream, src, scratch, tiles, 1, lines, in_dist, out_dist);
+      launch(1, stream, scratch, dst, tiles, 1, lines, in_dist, out_dist);
     } else {
-      launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), lines, lines, in_dist, out_dist);
-      launch(1, stream, scratch, scratch, ceil_div(n1_, pack(1)), lines, lines, in_dist, out_dist);
-      launch(2, stream, scratch, dst, ceil_div(n2_, pack(2)), lines, lines, in_dist, out_dist);
+      const auto tiles = transform_count(lines);
+      launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), tiles, lines, in_dist, out_dist);
+      launch(1, stream, scratch, scratch, ceil_div(n1_, pack(1)), tiles, lines, in_dist, out_dist);
+      launch(2, stream, scratch, dst, ceil_div(n2_, pack(2)), tiles, lines, in_dist, out_dist);
     }
   }
 
@@ -2270,7 +2273,7 @@ class V2PrimeNode final : public CompiledRawNode {
       };
       const bool fused = stages_.size() == 1;
       if (fused && !owns_uncached_buffers_) return submit(0);
-      const auto bytes = static_cast<std::size_t>(fused ? 0 : chunk_ * m_ * elem_bytes_);
+      const auto bytes = static_cast<std::size_t>(fused ? 0 : transform_count(chunk_) * m_ * elem_bytes_);
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
         result = submit(buffers[0]);
@@ -2290,15 +2293,18 @@ class V2PrimeNode final : public CompiledRawNode {
     out << kind << "(n=" << n_ << ", m=" << m_ << ", factors=" << n1_ << "x" << n2_
         << ", persistent_bytes=" << tables_.bytes()
         << ", batch_chunk=" << chunk_
-        << ", workspace_bytes=" << (stages_.size() > 1 ? chunk_ * m_ * elem_bytes_ : 0)
+        << ", workspace_bytes=" << (stages_.size() > 1 ? transform_count(chunk_) * m_ * elem_bytes_ : 0)
         << ", launches_per_chunk=" << stages_.size()
         << ", launches=" << stages_.size() * ceil_div(batch_, chunk_);
+    if (real_pair_) out << ", real_pair=2";
     for (const auto &stage : stages_) out << ", [" << stage.describe() << "]";
     out << ")";
     return out.str();
   }
 
  private:
+  int64_t transform_count(int64_t lines) const { return real_pair_ ? ceil_div(lines, 2) : lines; }
+
   int64_t pack(std::size_t stage) const { return stages_[stage].kernel->batch_per_block; }
 
   void launch(std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
@@ -2310,7 +2316,7 @@ class V2PrimeNode final : public CompiledRawNode {
 
   int64_t n_, m_, n1_, n2_, batch_, elem_bytes_, chunk_;
   FourStepIO io_;
-  bool rader_;
+  bool rader_, real_pair_;
   std::vector<V2CompiledKernel> stages_;
   PrimeTables tables_;
   bool owns_uncached_buffers_;
@@ -2397,8 +2403,9 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       }
       const bool axis = prepare || pointwise || finish;
       const auto grid_x = ceil_div(pointwise ? n1 : axis ? n2 : count, compiled.kernel->batch_per_block);
+      const auto tiles = stage.value("prime_real_pair", false) ? ceil_div(count, 2) : count;
       launch_prime_stage(compiled, coeffs, direct, pointwise ? 1 : finish ? 2 : 0,
-                         stream.get(), input, output, grid_x, axis ? count : 1, count,
+                         stream.get(), input, output, grid_x, axis ? tiles : 1, count,
                          in_dist, out_dist, true);
     };
     return compile_v2_kernel(stage, desc.device_arch, V2Mode::Slice3, trial);
@@ -2437,6 +2444,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       }
     }
   }
+  bool real_pair = false;
   if (stages.empty() && !endpoints && m > kMaxPower2LeafLength && dtype == "complex64") {
     const auto caps = json::parse(adaptor::device_capabilities_json());
     const auto wave = caps.value("warp_size", int64_t{32});
@@ -2447,6 +2455,10 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     const bool resident = wave > 32 && caps.value("supports_tle_smem", false) &&
         caps.value("supports_wave_gather", false) && caps.value("supports_packed_u64_io", false) &&
         bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && bytes <= threads * registers / 2;
+    real_pair = io == FourStepIO::RealInverse && wave > 32 && caps.value("supports_fast_trig", false) &&
+        caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
+        bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && desc.batch >= 2 * cores;
+    if (real_pair) spec["prime_real_pair"] = true;
     if (resident && desc.batch >= ceil_div(cores, 2) && budget >= bytes) {
       try {
         auto stage = spec;
@@ -2485,7 +2497,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     direct_coefficients(coeffs, init ? &*init : nullptr);
   }
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
-                                      io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr);
+                                      io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr, real_pair);
 }
 
 class V2FusedFourStepNode final : public CompiledRawNode {

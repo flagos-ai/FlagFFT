@@ -487,6 +487,7 @@ class TransformSpec:
     perm: str = ""
     conv_length: int = 0
     prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
+    prime_real_pair: bool = False
     apply_twiddle: bool = False
     batch_hint: int = 1
     single_outer_batch: bool = False
@@ -1032,6 +1033,10 @@ def _validate_prime_config(
     ):
         raise ValueError("prime transform boundary requires a matching direction")
     direct = spec.kind == "prime_direct"
+    if spec.prime_real_pair and (spec.prime_io != "real_inverse"
+                                 or spec.kind not in (*PRIME_AXES, *PRIME_LEAF_PASSES)
+                                 or spec.input_axis or spec.output_axis):
+        raise ValueError("paired Bluestein needs two contiguous inverse real transforms")
     if direct:
         if spec.length > PRIME_DIRECT_LIMIT:
             raise ValueError("prime DirectDFT exceeds the single-CTA bound")

@@ -93,6 +93,34 @@ def test_packed_register_columns_stay_independent_in_place():
     np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=2e-6)
 
 
+@pytest.mark.parametrize("n", (30, 31))
+def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n):
+    rows, columns, batch = 8, 8, 3
+    m = rows * columns
+    half = n // 2 + 1
+    rng = np.random.default_rng(41)
+    samples = rng.normal(size=(batch, half)) + 1j * rng.normal(size=(batch, half))
+    source = fp64(samples)
+    original = np.asarray(source.buf).reshape(batch, 2 * half).copy()
+    work = fp64(np.full(((batch + 1) // 2) * m, complex(np.nan, np.nan)))
+    chirp = np.exp(1j * np.pi * np.arange(n)**2 / n)
+    convolution = np.zeros(m, dtype=np.complex128)
+    convolution[:n] = chirp.conj()
+    convolution[-(n - 1):] = chirp[:0:-1].conj()
+    spectrum = np.fft.fft(convolution).reshape(columns, rows).T / m
+    twiddle = np.exp(-2j * np.pi * np.outer(np.arange(rows), np.arange(columns)) / m)
+    for kind, src, dst in zip(PRIME_AXES, (source, work, work), (work, work, source), strict=True):
+        spec = TransformSpec(kind, n, dtype="complex128", conv_length=m, n1=rows, n2=columns,
+                             direction="inverse", prime_io="real_inverse", prime_real_pair=True)
+        kernel = artifact(spec, batch_pack=1)
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (rows, (batch + 1) // 2, 1),
+                              src, dst, roots(rows), fp64(chirp), fp64(spectrum), fp64(twiddle),
+                              batch, half, 2 * half)
+    actual = np.asarray(source.buf).reshape(batch, 2 * half)
+    np.testing.assert_allclose(actual[:, :n], n * np.fft.irfft(samples, n=n), atol=5e-13)
+    np.testing.assert_array_equal(actual[:, n:], original[:, n:])
+
+
 @pytest.mark.parametrize(("n", "impl", "n1", "n2", "shared"), [
     (17, "prime_direct", 0, 1, False),
     (31, "prime_direct", 0, 1, False),
