@@ -2243,12 +2243,15 @@ def select_config(
                 cfg = replace(cfg, block_size=cfg.block_size // cfg.leaf_pack * pack)
             cfg = replace(cfg, batch_pack=pack)
     if (prefer_paired_io and mode != "fallback" and spec.kind == "leaf_c2c"
-            and _interleaved_pair_supported(caps, spec, cfg)
-            and any(axis and axis.lines >= 4 * caps.warp_size
-                    and axis.plane_pitch * spec.complex_bytes > caps.max_shared_memory_bytes
-                    for axis in (spec.input_axis, spec.output_axis))):
-        # Pair adjacent FP64 components when the pitched plane fills many waves.
-        cfg = replace(cfg, io_mode="interleaved_pair")
+            and _interleaved_pair_supported(caps, spec, cfg)):
+        dense_plane = any(axis and axis.lines >= 4 * caps.warp_size
+                          and axis.plane_pitch * spec.complex_bytes > caps.max_shared_memory_bytes
+                          for axis in (spec.input_axis, spec.output_axis))
+        packed_columns = cfg.io_layout in ("fourstep_row", "fourstep_col") and (
+            cfg.inner_pack * spec.complex_bytes >= 64
+        )
+        if dense_plane or packed_columns:
+            cfg = replace(cfg, io_mode="interleaved_pair")
     if mode != "fallback" and spec.kind != "completion_wait" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
@@ -2573,6 +2576,10 @@ def _interleaved_pair_supported(caps, spec, cfg):
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
     if spec.tiled_transpose or spec.kind == "fused_tensor":
+        return True
+    if (spec.kind == "leaf_c2c" and cfg.algorithm == "stockham_reg"
+            and cfg.io_layout in ("fourstep_row", "fourstep_col")
+            and not (spec.input_axis or spec.output_axis or spec.packed_fourstep_axis)):
         return True
     return (spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
             and cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
