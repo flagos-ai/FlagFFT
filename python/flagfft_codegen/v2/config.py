@@ -2135,14 +2135,16 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         )
         if spec.length > MAX_POWER2_LEAF_LENGTH and _wide_leaf_fits(caps, spec):
             if (standalone and caps.warp_size >= 64 and caps.supports_tle_smem
-                    and io_mode == "packed_u64"
-                    and spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
-                factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+                    and caps.supports_fast_trig and io_mode == "packed_u64"
+                    and 2 * spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
+                # Leave shared memory for the compiler's layout conversions.
+                limit = min(16, cooperative_radix_limit(caps, spec))
+                factors = cooperative_radices(spec.length, limit, fused=True)
                 if factors:
                     work = spec.length // min(factors)
                     return OptimizationConfig(
                         algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
-                        twiddle_mode="table_recurrence", stage_radices=factors,
+                        twiddle_mode="fast_trig", stage_radices=factors,
                         block_size=work, smem_buffers=1, num_warps=max(caps.legal_num_warps()),
                         swizzle_smem=caps.supports_smem_swizzle,
                     )

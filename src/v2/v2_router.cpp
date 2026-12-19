@@ -3757,11 +3757,14 @@ bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json
   return fits;
 }
 
-bool wide_cooperative_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
+bool prefer_wide_wave_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
                            FourStepIO io) {
+  const auto tiles = io == FourStepIO::Complex ? 1 : 2;
   return caps.value("warp_size", int64_t{32}) >= 64 &&
       caps.value("supports_tle_smem", false) && caps.value("supports_packed_u64_io", false) &&
-      elem_bytes == 8 && length <= caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes &&
+      caps.value("supports_fast_trig", false) && elem_bytes == 8 &&
+      batch >= 4 * caps.value("multiprocessor_count", int64_t{64}) &&
+      length <= caps.value("max_dynamic_shared_memory", int64_t{0}) / (tiles * elem_bytes) &&
       wide_cta_leaf(length, elem_bytes, batch, caps, io);
 }
 
@@ -3805,7 +3808,7 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   // exchange before spending a whole CTA on a single transform. A wide
   // leaf that only fits its two banks can lose to two smaller resident axes.
   const auto max_threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-  if (wide_cooperative_leaf(length, bytes, batch, caps, FourStepIO::Complex) ||
+  if (prefer_wide_wave_leaf(length, bytes, batch, caps, FourStepIO::Complex) ||
       (length <= max_threads * registers / (4 * bytes) && wide_cta_leaf(length, bytes, batch, caps))) {
     try {
       auto kernel = compile_v2_kernel(
@@ -3845,7 +3848,7 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
   const bool launch_bound = desc.batch <= launch_latency_elements / n;
-  if (n % 2 == 0 && real_dist % 2 == 0 && wide_cooperative_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
+  if (n % 2 == 0 && real_dist % 2 == 0 && prefer_wide_wave_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
     try {
       return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
     } catch (const std::runtime_error &error) {
