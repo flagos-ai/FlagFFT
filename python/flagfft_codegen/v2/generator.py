@@ -832,7 +832,8 @@ def _emit_wave_dif_leaf(
     lines.extend(io.bases())
 
     if grouped_inverse:
-        # Rotate a short leading butterfly into independent wave-local FFTs.
+        # One CTA owns the packed input. Rotate a short leading butterfly
+        # into independent wave-local FFTs of length span.
         span = w * radix
         lines.append(f"    sample = tl.arange(0, {span})[None, :]")
         for g in range(groups):
@@ -2660,14 +2661,13 @@ def _emit_coop_smem_leaf(
     )
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
-    transpose_digits = fold_banks or (phase_ladder and cfg.real_boundary == "packed_r2c")
     short_phase_ladder = (
         cfg.real_boundary == "packed_r2c" and cfg.smem_buffers == 2
         and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
         and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
     )
-    if transpose_digits:
-        layout += "_transpose_digits"
+    if fold_banks:
+        layout += "_fold_banks"
     if phase_ladder or short_phase_ladder:
         layout += "_phase_ladder"
     if wide_real_stripes:
@@ -2709,14 +2709,9 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if transpose_digits:
-            # Put the already transformed frequency digits outside the
-            # untransformed time coordinate. Every completed codelet then
-            # writes one contiguous lane vector per result digit.
-            frequencies = span * radix
-            rows = n // frequencies
-            if rows > 1:
-                index = f"((({index}) % {frequencies}) * {rows} + ({index}) // {frequencies})"
+        if fold_banks:
+            # Fold the bank-line number into the lane index on every edge.
+            # This permutation is bijective over the power-of-two tile.
             index = f"(({index}) ^ (({index}) // {caps.warp_size // 2}))"
         elif cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
@@ -2773,8 +2768,6 @@ def _emit_coop_smem_leaf(
             f"    slot = {slot}",
             f"    k = {k}",
             *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
-            *([f"    k = k // {m // span} + (k % {m // span}) * {span}"]
-              if transpose_digits and span > 1 and span < m else []),
             f"    j = k % {span}",
         ])
         if group_outer:
