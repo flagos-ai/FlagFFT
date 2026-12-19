@@ -5875,12 +5875,20 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     return fused_axis;
   };
 
-  const bool plane_local = wave >= 16 && smem >= 2 * 16 * 16 * elem_bytes &&
+  // Give a compact middle convolution contiguous input and localize the
+  // terminal rotation to the adjacent outer lines.
+  const bool compact_prime_middle = mode == "off" && wave >= 64 &&
+      caps.value("supports_tle_smem", false) && caps.value("supports_wave_gather", false) &&
+      n0 <= wave && n2 <= 2 * wave && n1 > wave &&
+      n1 <= (kMaxPower2LeafLength + 1) / 2 && factorize_v2(n1).empty() &&
+      ceil_power_of_two(2 * n1 - 1) <= smem / (2 * elem_bytes) &&
+      plane_20 >= 4 * caps.value("multiprocessor_count", int64_t{1});
+  const bool plane_local = compact_prime_middle || (wave >= 16 && smem >= 2 * 16 * 16 * elem_bytes &&
       vol_bytes >= 8 * 1024 * 1024 &&
       (std::max({plane_01, plane_20, plane_12}) > smem / elem_bytes ||
        std::min({plane_01, plane_20, plane_12}) > 4 * std::max({n0, n1, w2})) &&
       has_single_cta_leaf(n0) && has_single_cta_leaf(n1) &&
-      (real ? n2 % 2 == 0 && has_single_cta_leaf(n2 / 2) : has_single_cta_leaf(n2));
+      (real ? n2 % 2 == 0 && has_single_cta_leaf(n2 / 2) : has_single_cta_leaf(n2)));
 
   constexpr int64_t sector_bytes = 64;
   const auto align = std::gcd(n0, sector_bytes / elem_bytes);
@@ -6033,6 +6041,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
     };
     if (mode == "off") {
+      if (compact_prime_middle) return build(hybrid);
       return build_analytic_plane_local(
           real && split_grouped_middle && (desc.real_output || terminal_can_rotate),
           hybrid, analytic_default, build, [](const char *message) {

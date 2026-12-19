@@ -1592,7 +1592,8 @@ def _select_packed_real_config(
         )
         inverse_exchange = spec.real_boundary == "packed_c2r" and 2 * tile_bytes >= wave_bytes
         if (
-            direct_layout and populated_forward and cfg.io_mode == "packed_u64"
+            direct_layout and spec.real_boundary == "packed_r2c"
+            and (populated_forward or spec.batch_hint == 1) and cfg.io_mode == "packed_u64"
             and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
             and 2 * tile_bytes <= wave_bytes <= 4 * tile_bytes
             and tile_bytes <= caps.max_shared_memory_bytes
@@ -2191,7 +2192,8 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
                 and io_mode == "packed_u64" and spec.length >= 8 * caps.warp_size
                 and 2 * tile_bytes <= caps.max_shared_memory_bytes
-                and spec.batch_hint >= caps.multiprocessor_count):
+                and (spec.batch_hint >= caps.multiprocessor_count or
+                     (spec.batch_hint == 1 and spec.length >= 16 * caps.warp_size))):
             # Small cooperative butterflies bound live registers and use
             # native phases while each CTA owns a single contiguous row.
             radix_limit = min(8, caps.register_file_bytes_per_thread // (4 * spec.complex_bytes))
