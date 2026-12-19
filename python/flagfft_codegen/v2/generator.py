@@ -821,10 +821,12 @@ def _emit_wave_dif_leaf(
         f"    lane = tl.arange(0, {w})[{lane_dims}]",
         "    valid = row < nbatch",
     ]
+    fold_bands = cfg.real_boundary == "packed_r2c_direct" and bands > caps.warp_size // 4
     if bands > 1:
+        blocks = bands // 2 + 1 if fold_bands else bands
         lines[2:3] = [
-            f"    band = tl.program_id(0) % {bands}",
-            f"    row = (tl.program_id(0) // {bands}).to(tl.int64) + tl.arange(0, 1)[:, None]",
+            f"    band = tl.program_id(0) % {blocks}",
+            f"    row = (tl.program_id(0) // {blocks}).to(tl.int64) + tl.arange(0, 1)[:, None]",
         ]
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
@@ -1100,7 +1102,16 @@ def _emit_wave_dif_leaf(
             index = f"({index}) * {bands} + band"
         if grouped_inverse:
             index = f"({index}) * {groups} + group"
-        if (io.coalesces_output() and not adjacent_lines and not cfg.reorder_output_in_wave
+        if fold_bands:
+            lines.extend([
+                f"    frequency = {index}",
+                f"    negative = frequency > {spec.length // 2}",
+                f"    active = valid & (~negative | ((band != 0) & (band != {bands // 2})))",
+                f"    frequency = tl.where(negative, {spec.length} - frequency, frequency)",
+                f"    imag = tl.where(negative, -i{q}, i{q})",
+            ])
+            io.store("frequency", "active", f"r{q}", "imag", f"_out_{q}")
+        elif (io.coalesces_output() and not adjacent_lines and not cfg.reorder_output_in_wave
                 and n <= 2 * caps.warp_size and cfg.num_warps == pack and cfg.twiddle_mode == "fast_trig"):
             io.store_pitched(index, "valid", f"r{q}", f"i{q}", w)
         else:
@@ -2653,7 +2664,7 @@ def _emit_coop_smem_leaf(
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
     if fold_banks:
-        layout += "_fold_banks_rolling"
+        layout += "_fold_banks"
     if phase_ladder:
         layout += "_phase_ladder"
     if wide_real_stripes:
@@ -2806,10 +2817,7 @@ def _emit_coop_smem_leaf(
                             mask_expr="mask", r_var=f"wr{d}", i_var=f"wi{d}", pair_var="_tw",
                         ))
                     else:
-                        # Keep the base and current power live in full-width
-                        # tiles, where every lane has a large radix bank.
-                        rolling = short_recurrence or fold_banks
-                        a, b = (1, d - 1) if rolling else (d // 2, d - d // 2)
+                        a, b = (1, d - 1) if short_recurrence else (d // 2, d - d // 2)
                         lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
                     lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, wr{d}, wi{d})")
                 else:
@@ -3833,7 +3841,8 @@ def generate_kernel(
         elif cfg.algorithm == "real_band":
             kernel_name, body, params, radices = _emit_real_band_leaf(spec, cfg, caps)
             bands, *axes = real_band_factors(caps, spec)
-            partitions = bands if len(axes) == 1 or spec.direction == "inverse" else bands // 2 + 1
+            folded = len(axes) != 1 or bands > caps.warp_size // 4
+            partitions = bands // 2 + 1 if folded and spec.direction == "forward" else bands
         elif cfg.algorithm == "wave_dif":
             kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)
         elif cfg.algorithm == "dif_register":

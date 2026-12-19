@@ -426,6 +426,10 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
         return ()
     if is_power_of_two(n):
         bands = min(wave // 4, n // wave)
+        if (spec.real_boundary == "packed_r2c_direct" and n == 2 * wave * bands
+                and bands * 2 <= caps.register_file_bytes_per_thread // spec.real_bytes):
+            # Pair the conjugate bands and keep one output butterfly per lane.
+            bands *= 2
         if (bands >= 2 and n // bands in (wave, 2 * wave)
                 and 2 * spec.batch_hint <= caps.multiprocessor_count):
             return bands, n // bands
@@ -2636,16 +2640,19 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         caps, spec, max_elements_per_block=spec.length * max_pack,
                         max_pack=max_pack,
                     )
-                    if (mixed and standalone and spec.real_boundary == "none" and caps.warp_size >= 64
-                            and spec.batch_hint >= 2 * caps.multiprocessor_count
-                            and next_power_of_two(spec.length // min(factors)) <= caps.warp_size):
+                    wave_local_batch = (
+                        mixed and standalone and spec.real_boundary == "none"
+                        and caps.warp_size >= 64 and spec.batch_hint >= 2 * caps.multiprocessor_count
+                        and next_power_of_two(spec.length // min(factors)) <= caps.warp_size
+                    )
+                    if wave_local_batch:
                         # Each padded butterfly occupies one wave at most.
                         # Reserve at least one packed CTA per compute unit.
                         waves = min(max_pack, spec.batch_hint // caps.multiprocessor_count)
                         batch_pack = 1 << (waves.bit_length() - 1)
                     work = max(next_power_of_two(spec.length // r) for r in factors) * batch_pack
                     lanes_per_thread = 1 if mixed and (
-                        spec.batch_hint < caps.multiprocessor_count or batch_pack > 1
+                        spec.batch_hint < caps.multiprocessor_count or wave_local_batch
                     ) else 2
                     num_warps = _clamp_warps(
                         caps, math.ceil(work / (lanes_per_thread * caps.warp_size)),
