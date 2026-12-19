@@ -1858,6 +1858,14 @@ def _select_packed_real_config(
             spec.real_boundary == "packed_r2c" and spec.output_axis is not None
         )
         split = choose_ct2d_split(spec.length) if register_boundary else None
+        if (direct_layout and spec.real_boundary == "packed_c2r" and spec.dtype == "complex64"
+                and caps.warp_size > 32 and caps.supports_fast_trig and caps.supports_wave_gather
+                and cfg.io_mode == "packed_u64" and spec.batch_hint >= caps.multiprocessor_count):
+            factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+            if cooperative_pfa_active(factors, cfg) and math.ceil(spec.length / min(factors)) <= caps.warp_size:
+                shared = _select_fused_cooperative(caps, replace(spec, batch_hint=1), cfg)
+                if shared.algorithm == "coop_smem":
+                    return replace(shared, twiddle_mode="fast_trig", num_warps=1)
         if split is not None and math.gcd(*split) == 1:
             tile = math.prod(next_power_of_two(axis) for axis in split)
             if tile <= 4 * caps.warp_size:

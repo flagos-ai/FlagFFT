@@ -2502,12 +2502,19 @@ def _emit_coop_smem_leaf(
     phase_stride = _fourstep_recurrence_stride(spec, cfg, factors)
     reuse_table = (cfg.reuse_fourstep_table and cfg.io_layout in FOURSTEP_ROW_LAYOUTS
                    and cfg.fourstep_twiddle == "table")
+    phase_recurrence = (
+        cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle == "fast_trig"
+        and not pfa and caps.warp_size > 32 and cfg.io_mode == "packed_u64"
+        and n >= 8 * caps.warp_size and pack * spec.complex_bytes >= 64
+    )
     ftag = "x".join(str(r) for r in factors)
     layout = "_b1" if cfg.smem_buffers == 1 else ""
     if cfg.swizzle_smem:
         layout += "_swizzle"
     if reuse_table:
         layout += "_reuse"
+    if phase_recurrence:
+        layout += "_phase_recurrence"
     name = (
         f"v2_coop_smem_{spec.direction}_n{n}_f{ftag}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}{layout}_{spec.dtype_suffix}"
@@ -2643,8 +2650,12 @@ def _emit_coop_smem_leaf(
             # For a nonzero residue j, -(j + d*span) has residue span-j
             # and quotient radix-1-d. At j=0 the partner stays in this lane.
             lines.append(f"    peer_lane = slot * {lanes} + ({span} - j) % {span}")
-        phase_prepared = last and (phase_stride != 0 or reuse_table)
-        if phase_prepared:
+        phase_prepared = last and (phase_stride != 0 or reuse_table or phase_recurrence)
+        if last and phase_recurrence:
+            phase_scale = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
+            io._compute_phase(f"batch * {span}", phase_scale, "fast_trig")
+            lines.append("    _step_r, _step_i = _wr, _wi")
+        elif phase_prepared:
             step_index = (stride_b if pfa else span) * spec.n2 if reuse_table else 0
             # The grouped grid assigns a valid inner line to the whole CTA.
             # Its shared phase anchors are scalar even when some outer lanes are masked.
@@ -2666,7 +2677,9 @@ def _emit_coop_smem_leaf(
                     if pfa:
                         lines.append(f"    phase_index = {index}")
                         index = "phase_index"
-                    if d % interval == 0:
+                    if d % interval == 0 and phase_recurrence:
+                        io._compute_phase(f"({index}).to(tl.int64) * batch", phase_scale, "fast_trig")
+                    elif d % interval == 0:
                         base = 1 + int(pfa) + (d // interval) * phase_stride
                         anchor = index if reuse_table else f"{base} + j"
                         io._load_phase("twiddle_ptr", f"({anchor}) * {spec.n2} + batch",
