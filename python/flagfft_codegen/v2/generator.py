@@ -535,7 +535,7 @@ class _LeafIO:
     def store(
         self, index: str, mask: str, r: str, i: str, tmp: str,
         *, row: str = "row", peer: tuple[str, str] | None = None, may_store_dc: bool = True,
-        phase_prepared: bool = False,
+        phase_prepared: bool = False, reflected_pair: bool = False,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         linear_row = cfg.io_layout == "contiguous" and index == "idx" and (
@@ -612,6 +612,15 @@ class _LeafIO:
                 f"    _xr = 0.5 * ({r} + {pr} + (_wi * _dr + _wr * _di))",
                 f"    _xi = 0.5 * ({i} - {pi} + (_wi * _di - _wr * _dr))",
             ])
+            if reflected_pair:
+                # W_(2n)^(n-k) = -conj(W_(2n)^k). Both bins share the rotation.
+                lines.extend([
+                    f"    _qr = ({r} + {pr}) - _xr",
+                    f"    _qi = _xi - ({i} - {pi})",
+                ])
+                store_pair(f"out_base + {spec.length} - ({index})",
+                           f"({mask}) & (({index}) > 0) & (({index}) < {spec.length // 2})",
+                           "_qr", "_qi")
             if may_store_dc:
                 lines.append(f"    _xi = tl.where(({index}) == 0, 0.0, _xi)")
                 if contiguous:
@@ -2621,6 +2630,59 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     return name, "\n".join(lines) + "\n", params, factors
 
 
+def _emit_paired_inverse_first_stage(io, shared_index, threads):
+    """Reconstruct both mirrored packed values and consume them in radix two."""
+    spec, cfg, lines = io.spec, io.cfg, io.lines
+    n, half = spec.length, spec.length // 2
+    lanes = min(threads, half // 2)
+    stripes = half // (2 * lanes)
+    start = len(lines)
+    lines.extend([
+        f"    k = tl.arange(0, {lanes}) + 1",
+        *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
+        f"    q = {half} - k",
+        "    batch = tl.program_id(0).to(tl.int64)",
+        "    mask = batch < nbatch",
+        "    slot = 0",
+    ])
+    lines.extend(io.bases("batch"))
+    for index, name in (("k", "a"), (f"k + {half}", "b"), ("q", "c"), (f"q + {half}", "d")):
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+            idx_expr=io.input_index(index), mask_expr="mask", r_var=f"{name}r",
+            i_var=f"{name}i", pair_var=f"_{name}",
+        ))
+    io._real_phase("k")
+    lines.extend([
+        "    tr, ti = _cmul(ar - dr, ai + di, _wr, _wi)",
+        "    ur, ui = _cmul(br - cr, bi + ci, -_wi, _wr)",
+        "    kr0, ki0 = ar + dr - ti, ai - di + tr",
+        "    kr1, ki1 = br + cr - ui, bi - ci + ur",
+        "    qr0, qi0 = br + cr + ui, ci - bi + ur",
+        "    qr1, qi1 = ar + dr + ti, di - ai + tr",
+    ])
+    for name, mask in (("k", "mask"), ("q", "mask & (k != q)")):
+        for digit, op in ((0, "+"), (1, "-")):
+            ptr_index = shared_index(f"2 * {name} + {digit}", 1, 2)
+            for component in "ri":
+                ptr = smem_ptr(f"smem_0_{component}", ptr_index)
+                lines.append(f"    tl.store({ptr}, {name}{component}0 {op} {name}{component}1, mask={mask})")
+    # The first frequency is special. Use real-only DC and Nyquist and
+    # the conjugate-paired midpoint of the spectrum.
+    end_mask = "mask & (k == 1)"
+    io.load("k * 0", end_mask, "zr0", "zi0", "_zero_bin")
+    io.load(f"k * 0 + {half}", end_mask, "zr1", "zi1", "_mid_bin")
+    for digit, op in ((0, "+"), (1, "-")):
+        ptr_index = shared_index(f"k * 0 + {digit}", 1, 2)
+        for component in "ri":
+            ptr = smem_ptr(f"smem_0_{component}", ptr_index)
+            lines.append(f"    tl.store({ptr}, z{component}0 {op} z{component}1, mask={end_mask})")
+    if stripes > 1:
+        lines[start:] = [f"    for stripe in tl.static_range({stripes}):",
+                         *("    " + line for line in lines[start:])]
+    lines.append(emit_smem_barrier())
+
+
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -2661,6 +2723,7 @@ def _emit_coop_smem_leaf(
     )
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
+    paired_inverse = wide_real_stripes and factors[0] == 2 and cfg.leaf_pack == 1
     short_phase_ladder = (
         cfg.real_boundary == "packed_r2c" and cfg.smem_buffers == 2
         and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
@@ -2672,6 +2735,14 @@ def _emit_coop_smem_leaf(
         layout += "_phase_ladder"
     if wide_real_stripes:
         layout += "_stripes"
+    if paired_inverse:
+        layout += "_paired_input"
+    reflected_pair = (
+        phase_ladder and cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem"
+        and spec.batch_hint >= 2 * caps.multiprocessor_count
+    )
+    if reflected_pair:
+        layout += "_paired_output"
     if reuse_table:
         layout += "_reuse"
     if phase_recurrence:
@@ -2748,6 +2819,10 @@ def _emit_coop_smem_leaf(
         stride_b = a * pow(a, -1, b)
     for stage, radix in enumerate(factors):
         first, last = stage == 0, stage == len(factors) - 1
+        if first and paired_inverse:
+            _emit_paired_inverse_first_stage(io, shared_index, cfg.num_warps * caps.warp_size)
+            span *= radix
+            continue
         m = n // radix
         # Hold the same lane count across a short initial or terminal
         # codelet. The stripes only read or only write the shared tile.
@@ -2908,11 +2983,16 @@ def _emit_coop_smem_leaf(
             lines.append(emit_smem_barrier())
         span *= radix
     if unpack:
+        width = pitch // 2 if reflected_pair else pitch
         strided_output = spec.output_axis and spec.output_axis.transposed
-        slot = f"lane % {pack}" if strided_output else f"lane // {pitch}"
-        idx = f"lane // {pack}" if strided_output else f"lane % {pitch}"
+        slot = f"lane % {pack}" if strided_output else f"lane // {width}"
+        idx = f"lane // {pack}" if strided_output else f"lane % {width}"
+        if reflected_pair:
+            # The midpoint is its own peer. Process it with the lower half
+            # and leave DC and Nyquist to the co-located zero-frequency lane.
+            idx = f"({idx}) + 1"
         lines.extend([
-            f"    lane = tl.arange(0, {pack * pitch})",
+            f"    lane = tl.arange(0, {pack * width})",
             f"    slot = {slot}",
             f"    idx = {idx}",
             f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
@@ -2924,7 +3004,14 @@ def _emit_coop_smem_leaf(
             for component in ("r", "i"):
                 ptr = smem_ptr(f"smem_{(len(factors) - 1) % buffer_count}_{component}", src)
                 lines.append(f"    {k}{component} = tl.load({ptr}, mask=mask, other=0.0)")
-        io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"))
+        io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"),
+                 reflected_pair=reflected_pair)
+        if reflected_pair:
+            src = shared_index("idx * 0", span // factors[-1], factors[-1])
+            for component in "ri":
+                ptr = smem_ptr(f"smem_{(len(factors) - 1) % buffer_count}_{component}", src)
+                lines.append(f"    dc_{component} = tl.load({ptr}, mask=mask & (idx == 1), other=0.0)")
+            io.store("0", "mask & (idx == 1)", "dc_r", "dc_i", "_dc", row="batch", peer=("dc_r", "dc_i"))
     return name, "\n".join(lines) + "\n", params, factors
 
 
