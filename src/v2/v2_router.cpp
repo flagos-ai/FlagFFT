@@ -2201,7 +2201,7 @@ class V2PrimeNode final : public CompiledRawNode {
       launch(0, stream, src, dst, ceil_div(lines, pack(0)), 1, lines, in_dist, out_dist);
     } else {
       launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), lines, lines, in_dist, out_dist);
-      launch(1, stream, scratch, scratch, n1_, lines, lines, in_dist, out_dist);
+      launch(1, stream, scratch, scratch, ceil_div(n1_, pack(1)), lines, lines, in_dist, out_dist);
       launch(2, stream, scratch, dst, ceil_div(n2_, pack(2)), lines, lines, in_dist, out_dist);
     }
   }
@@ -2388,7 +2388,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
         direct_coefficients(coeffs, *ordered_direct ? &stream : nullptr);
       }
       const bool axis = prepare || pointwise || finish;
-      const auto grid_x = pointwise ? n1 : ceil_div(axis ? n2 : count, compiled.kernel->batch_per_block);
+      const auto grid_x = ceil_div(pointwise ? n1 : axis ? n2 : count, compiled.kernel->batch_per_block);
       launch_prime_stage(compiled, coeffs, direct, pointwise ? 1 : finish ? 2 : 0,
                          stream.get(), input, output, grid_x, axis ? count : 1, count,
                          in_dist, out_dist, true);
@@ -3818,6 +3818,17 @@ bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json
   return fits;
 }
 
+bool prefer_wide_wave_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
+                           FourStepIO io) {
+  const auto tiles = io == FourStepIO::Complex ? 1 : 2;
+  return caps.value("warp_size", int64_t{32}) >= 64 &&
+      caps.value("supports_tle_smem", false) && caps.value("supports_packed_u64_io", false) &&
+      caps.value("supports_fast_trig", false) && elem_bytes == 8 &&
+      batch >= 4 * caps.value("multiprocessor_count", int64_t{64}) &&
+      length <= caps.value("max_dynamic_shared_memory", int64_t{0}) / (tiles * elem_bytes) &&
+      wide_cta_leaf(length, elem_bytes, batch, caps, io);
+}
+
 std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, V2Mode mode, bool real_boundary);
@@ -3846,8 +3857,8 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   // exchange before spending a whole CTA on a single transform. A wide
   // leaf that only fits its two banks can lose to two smaller resident axes.
   const auto max_threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-  if (length <= max_threads * registers / (4 * bytes) &&
-      wide_cta_leaf(length, bytes, batch, caps)) {
+  if (prefer_wide_wave_leaf(length, bytes, batch, caps, FourStepIO::Complex) ||
+      (length <= max_threads * registers / (4 * bytes) && wide_cta_leaf(length, bytes, batch, caps))) {
     try {
       auto kernel = compile_v2_kernel(
           {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction},
@@ -3886,6 +3897,13 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
   const bool launch_bound = desc.batch <= launch_latency_elements / n;
+  if (n % 2 == 0 && real_dist % 2 == 0 && prefer_wide_wave_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
+    try {
+      return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("wide cooperative real leaf unavailable: %s", error.what());
+    }
+  }
   const auto compile = [&](FourStepSplit split, bool packed = false,
                            bool probe = false) -> std::shared_ptr<CompiledRawNode> {
     if (split.row == 0) return {};

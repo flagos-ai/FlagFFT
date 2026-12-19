@@ -1038,8 +1038,11 @@ def _validate_prime_config(
             raise ValueError("invalid Bluestein FourStep decomposition")
         if spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
             raise ValueError("prime FFT axis exceeds the single-CTA bound")
-    if spec.kind == "bluestein_pointwise_col" and cfg.batch_pack != 1:
-        raise ValueError("the pointwise CTA must own exactly one complete column")
+    if spec.kind == "bluestein_pointwise_col" and cfg.batch_pack != 1 and (
+        cfg.algorithm != "dif_register" or caps.warp_size < 64 or not caps.supports_wave_gather
+        or cfg.io_mode != "packed_u64" or spec.n1 % cfg.batch_pack
+    ):
+        raise ValueError("the pointwise CTA must own one complete column unless aligned wave packing is available")
     if spec.kind in PRIME_AXES and spec.kind != "bluestein_pointwise_col" and cfg.batch_pack > spec.n2:
         raise ValueError("prime row packing exceeds the FourStep row grid")
     choices = {("direct", "register_permute")} if direct else {
@@ -1178,6 +1181,16 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
+    pitched_leaf = (
+        spec.kind == "prime_leaf" and (spec.input_axis or spec.output_axis)
+        and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
+        and spec.batch_hint >= 8 * caps.multiprocessor_count
+        and axis_bytes >= caps.warp_size * caps.register_file_bytes_per_thread
+        and 2 * axis_bytes <= caps.max_shared_memory_bytes
+    )
+    # Exchange the middle-axis convolution in shared memory on a dense
+    # plane instead of keeping both butterfly directions live in registers.
+    prefer_cooperative |= bool(pitched_leaf)
     populated_wide_grid = (
         caps.warp_size >= 64 and spec.batch_hint >= 2 * caps.multiprocessor_count
         and axis_bytes >= 2 * caps.warp_size * spec.complex_bytes
@@ -1194,6 +1207,17 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     algorithm = "direct" if direct else "coop_smem" if prefer_cooperative else "dif_register"
     exchange = "tle_smem" if prefer_cooperative else "register_permute"
     packs = (4, 2, 1) if packed else (1,)
+    if (spec.kind == "bluestein_pointwise_col" and not prefer_cooperative and populated_wide_grid
+            and caps.supports_wave_gather and caps.supports_packed_u64_io):
+        # Keep the forward FFT, spectral product, and inverse FFT register
+        # tiles within one wave while reducing independent CTA submissions.
+        resident = caps.warp_size * caps.register_file_bytes_per_thread // (3 * axis_bytes)
+        grid = spec.n1 * spec.batch_hint // (8 * caps.multiprocessor_count)
+        bound = max(1, min(resident, spec.n1, grid))
+        pack = 1 << (bound.bit_length() - 1)
+        # Two-column tiles do not amortize the inter-column layout
+        # conversions on the three-register-tile pointwise kernel.
+        packs = (pack, 1) if pack >= 4 else packs
     if packed and use_shared_for_exchange and 8 * axis_bytes <= caps.max_shared_memory_bytes:
         packs = (8, *packs)
         # Coalesce a 128-byte row segment with one packed load per sample.
@@ -1579,8 +1603,16 @@ def _select_packed_real_config(
             spec.real_boundary == "packed_r2c" and spec.batch_hint * 2 >= caps.multiprocessor_count
         )
         inverse_exchange = spec.real_boundary == "packed_c2r" and 2 * tile_bytes >= wave_bytes
+        pitched_forward = (
+            spec.input_axis and spec.output_axis and spec.io_layout == "contiguous"
+            and not spec.input_axis.transposed and not spec.input_axis.inner_lines
+            and not spec.output_axis.inner_lines and spec.input_axis.row_pitch % 2 == 0
+            and spec.input_axis.plane_pitch % 2 == 0
+            and spec.batch_hint >= 8 * caps.multiprocessor_count
+        )
         if (
-            direct_layout and populated_forward and cfg.io_mode == "packed_u64"
+            (direct_layout or pitched_forward) and spec.real_boundary == "packed_r2c"
+            and (populated_forward or spec.batch_hint == 1) and cfg.io_mode == "packed_u64"
             and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
             and 2 * tile_bytes <= wave_bytes <= 4 * tile_bytes
             and tile_bytes <= caps.max_shared_memory_bytes
@@ -2126,6 +2158,20 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             and not spec.completion_signal
         )
         if spec.length > MAX_POWER2_LEAF_LENGTH and _wide_leaf_fits(caps, spec):
+            if (standalone and caps.warp_size >= 64 and caps.supports_tle_smem
+                    and caps.supports_fast_trig and io_mode == "packed_u64"
+                    and 2 * spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
+                # Leave shared memory for the compiler's layout conversions.
+                limit = min(16, cooperative_radix_limit(caps, spec))
+                factors = cooperative_radices(spec.length, limit, fused=True)
+                if factors:
+                    work = spec.length // min(factors)
+                    return OptimizationConfig(
+                        algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
+                        twiddle_mode="fast_trig", stage_radices=factors,
+                        block_size=work, smem_buffers=1, num_warps=max(caps.legal_num_warps()),
+                        swizzle_smem=caps.supports_smem_swizzle,
+                    )
             orders = stockham_factor_orders(caps, spec)
             if orders:
                 order = orders[0]
@@ -2162,6 +2208,32 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
 
         register_bytes_per_wave = caps.register_file_bytes_per_thread * caps.warp_size
         mixed = not is_power_of_two(spec.length)
+        tile_bytes = spec.length * spec.complex_bytes
+        dense_plane_rows = (
+            spec.input_axis and spec.output_axis and spec.io_layout == "contiguous"
+            and not spec.completion_signal and not spec.input_axis.transposed
+            and not spec.output_axis.transposed and not spec.input_axis.inner_lines
+            and not spec.output_axis.inner_lines
+            and spec.input_axis.row_pitch == spec.output_axis.row_pitch == spec.length
+            and spec.batch_hint >= 8 * caps.multiprocessor_count
+        )
+        if ((standalone or dense_plane_rows) and spec.real_boundary == "none" and not mixed
+                and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
+                and io_mode == "packed_u64" and spec.length >= 8 * caps.warp_size
+                and 2 * tile_bytes <= caps.max_shared_memory_bytes
+                and (spec.batch_hint >= caps.multiprocessor_count or
+                     (spec.batch_hint == 1 and spec.length >= 16 * caps.warp_size))):
+            # Small cooperative butterflies bound live registers and use
+            # native phases while each CTA owns a single contiguous row.
+            radix_limit = min(8, caps.register_file_bytes_per_thread // (4 * spec.complex_bytes))
+            if radix_limit >= 2 and (factors := cooperative_radices(spec.length, radix_limit)):
+                work = spec.length // min(factors)
+                warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
+                return OptimizationConfig(
+                    algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode, twiddle_mode="fast_trig",
+                    block_size=work, num_warps=warps, stage_radices=factors, smem_buffers=1,
+                    swizzle_smem=caps.supports_smem_swizzle,
+                )
         # Compare the live tile to a 256-thread CTA register budget. On a
         # sparse grid, cooperative stages can trade shared memory for registers.
         cta_register_budget = min(256, caps.max_threads_per_block) * caps.register_file_bytes_per_thread

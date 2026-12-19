@@ -513,7 +513,10 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     else:
         lines.append("    batch = tl.program_id(1).to(tl.int64)")
         if pointwise:
-            lines.append("    k1 = tl.program_id(0)")
+            if pack == 1:
+                lines.append("    k1 = tl.program_id(0)")
+            else:
+                lines.append(f"    k1 = tl.program_id(0) * {pack} + tl.arange(0, {pack})[:, None]")
             valid = "batch < nbatch"
         else:
             lines.append(f"    j2 = tl.program_id(0) * {pack} + tl.arange(0, {pack})[:, None]")
