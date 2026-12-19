@@ -1543,7 +1543,15 @@ def _select_fourstep_config(
         cfg.algorithm == "wave_dif" and (cfg.wave_radix <= 2 or direct_inverse_wave)
         and spec.batch_hint <= other and other >= caps.multiprocessor_count
     )
-    if sparse_wave:
+    compact_real_edge = (
+        sparse_wave and caps.warp_size > 32 and caps.supports_tle_smem
+        and cfg.io_mode == "packed_u64" and spec.direction == "forward"
+        and spec.io_layout in ("fourstep_real_row", "fourstep_r2c_col")
+        and not (spec.input_axis or spec.output_axis) and spec.batch_hint == other
+    )
+    if compact_real_edge:
+        cfg = _select_fused_cooperative(caps, spec, cfg)
+    elif sparse_wave:
         # A grid with one transform per wave spans the device at low batch
         # and avoids a CTA exchange when the lane's state fits in registers.
         cfg = replace(cfg, batch_pack=1, num_warps=1)
@@ -1600,7 +1608,9 @@ def _select_fourstep_config(
             and spec.io_layout in ("fourstep_row", "fourstep_col")
             and not (spec.input_axis or spec.output_axis)
             and is_power_of_two(spec.length)
-            and spec.batch_hint == other):
+            and (spec.batch_hint == other or
+                 (spec.packed_fourstep_axis and spec.direction == "forward"
+                  and spec.batch_hint >= other * caps.warp_size // 2))):
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
         if len(factors) == 2:
             # A whole 128-byte segment reduces transactions across the
@@ -1713,6 +1723,15 @@ def _select_packed_real_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
     if cfg.algorithm == "thread_local" or spec.length > MAX_POWER2_LEAF_LENGTH:
+        if (cfg.algorithm == "thread_local" and spec.real_boundary == "packed_r2c"
+                and spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+                and caps.warp_size > 32 and caps.supports_wave_gather and caps.supports_fast_trig
+                and cfg.io_mode == "packed_u64" and cfg.batch_pack > 1):
+            # Expose at least one block per compute unit while each lane
+            # owns its own compact butterfly and Hermitian pair.
+            limit = max(1, spec.batch_hint // caps.multiprocessor_count)
+            pack = min(cfg.batch_pack, 1 << (limit.bit_length() - 1))
+            return replace(cfg, batch_pack=pack, block_size=pack)
         return cfg
     direct_layout = spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
     native_trig = (
@@ -1746,7 +1765,8 @@ def _select_packed_real_config(
             factors = (first, *reversed(middle), 2)
             warps = _clamp_warps(caps, math.ceil(spec.length / (4 * caps.warp_size)))
             return replace(cfg, algorithm="coop_smem", exchange="tle_smem", batch_pack=1,
-                           twiddle_mode="fast_trig", stage_radices=factors, num_warps=warps,
+                           twiddle_mode="table_recurrence" if direct_layout else "fast_trig",
+                           stage_radices=factors, num_warps=warps,
                            block_size=spec.length // min(factors), smem_buffers=1,
                            swizzle_smem=caps.supports_smem_swizzle, wave_radix=0,
                            reorder_output_in_wave=False, real_pair_exchange="smem")
@@ -1842,6 +1862,16 @@ def _select_packed_real_config(
             swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
         )
     if cfg.algorithm == "coop_smem":
+        if (direct_layout and caps.warp_size > 32 and caps.supports_wave_gather
+                and caps.supports_fast_trig and cfg.io_mode == "packed_u64"):
+            split = choose_ct2d_split(spec.length)
+            if split and math.gcd(*split) == 1:
+                tile = math.prod(map(next_power_of_two, split))
+                budget = caps.warp_size * caps.register_file_bytes_per_thread
+                if 3 * tile * spec.complex_bytes <= budget:
+                    return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
+                                   twiddle_mode="table", batch_pack=1, use_pfa=True,
+                                   block_size=tile, num_warps=1, smem_buffers=1, swizzle_smem=False)
         if spec.real_boundary == "packed_r2c" and not caps.supports_wave_gather:
             split = choose_ct2d_split(spec.length)
             if split and math.gcd(*split) == 1:
@@ -2424,16 +2454,18 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         if spec.length > MAX_POWER2_LEAF_LENGTH and _wide_leaf_fits(caps, spec):
             if (standalone and caps.warp_size >= 64 and caps.supports_tle_smem
                     and caps.supports_fast_trig and io_mode == "packed_u64"
-                    and 2 * spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
-                # Leave shared memory for the compiler's layout conversions.
+                    and spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
                 limit = min(16, cooperative_radix_limit(caps, spec))
-                factors = cooperative_radices(spec.length, limit, fused=True)
+                factors = cooperative_radices(spec.length, limit)
                 if factors:
                     work = spec.length // min(factors)
+                    real_forward = spec.real_boundary == "packed_r2c"
+                    warps = _clamp_warps(caps, math.ceil(spec.length / (limit * caps.warp_size)))
                     return OptimizationConfig(
                         algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
-                        twiddle_mode="fast_trig", stage_radices=factors,
-                        block_size=work, smem_buffers=1, num_warps=max(caps.legal_num_warps()),
+                        twiddle_mode="table_recurrence", stage_radices=factors,
+                        block_size=work, smem_buffers=1,
+                        num_warps=warps if real_forward else max(caps.legal_num_warps()),
                         swizzle_smem=caps.supports_smem_swizzle,
                     )
             orders = stockham_factor_orders(caps, spec)
@@ -2513,6 +2545,15 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     factors = (factors[0], factors[-1], *factors[1:-1])
                 work = spec.length // min(factors)
                 warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
+                if standalone and spec.batch_hint >= caps.multiprocessor_count:
+                    # Keep stage banks in registers while the tile fits
+                    # across a few waves. Use a single root per butterfly.
+                    warps = _clamp_warps(caps, math.ceil(work / caps.warp_size))
+                    return OptimizationConfig(
+                        algorithm="stockham_reg", exchange="register_permute", io_mode=io_mode,
+                        twiddle_mode="table_recurrence", block_size=work,
+                        num_warps=warps, stage_radices=factors,
+                    )
                 return OptimizationConfig(
                     algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode, twiddle_mode="fast_trig",
                     block_size=work, num_warps=warps, stage_radices=factors, smem_buffers=1,

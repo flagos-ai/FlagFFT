@@ -2511,6 +2511,13 @@ def _emit_coop_smem_leaf(
     layout = "_b1" if cfg.smem_buffers == 1 else ""
     if cfg.swizzle_smem:
         layout += "_swizzle"
+    fold_banks = (
+        cfg.swizzle_smem and cfg.io_layout == "contiguous" and n > MAX_POWER2_LEAF_LENGTH
+        and not (spec.input_axis or spec.output_axis) and caps.warp_size > 32
+        and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "table_recurrence"
+    )
+    if fold_banks:
+        layout += "_fold_banks"
     if reuse_table:
         layout += "_reuse"
     if phase_recurrence:
@@ -2548,7 +2555,11 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if cfg.swizzle_smem and not transpose_row:
+        if fold_banks:
+            # Fold the bank-line number into the lane index on every edge.
+            # This permutation is bijective over the power-of-two tile.
+            index = f"(({index}) ^ (({index}) // {caps.warp_size // 2}))"
+        elif cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
