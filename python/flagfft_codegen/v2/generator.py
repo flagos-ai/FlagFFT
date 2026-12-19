@@ -2624,7 +2624,7 @@ def _emit_coop_smem_leaf(
         cfg.swizzle_smem and cfg.io_layout == "contiguous" and n > MAX_POWER2_LEAF_LENGTH
         and not (spec.input_axis or spec.output_axis) and caps.warp_size > 32
         and cfg.io_mode == "packed_u64" and cfg.real_boundary == "none"
-        and cfg.twiddle_mode in ("table", "table_recurrence")
+        and cfg.twiddle_mode == "table_recurrence"
     )
     phase_ladder = (
         cfg.real_boundary in ("packed_r2c", "packed_c2r") and cfg.io_layout == "contiguous"
@@ -2642,7 +2642,7 @@ def _emit_coop_smem_leaf(
     if fused_real_tail:
         layout += "_real_tail"
     if fold_banks:
-        layout += "_fold_banks"
+        layout += "_fold_banks_rolling"
     if phase_ladder:
         layout += "_phase_ladder"
     if wide_real_stripes:
@@ -2797,7 +2797,10 @@ def _emit_coop_smem_leaf(
                             mask_expr="mask", r_var=f"wr{d}", i_var=f"wi{d}", pair_var="_tw",
                         ))
                     else:
-                        a, b = (1, d - 1) if short_recurrence else (d // 2, d - d // 2)
+                        # Keep the base and current power live in full-width
+                        # tiles, where every lane has a large radix bank.
+                        rolling = short_recurrence or fold_banks
+                        a, b = (1, d - 1) if rolling else (d // 2, d - d // 2)
                         lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
                     lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, wr{d}, wi{d})")
                 else:

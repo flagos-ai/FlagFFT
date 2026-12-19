@@ -2521,7 +2521,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     work = spec.length // min(factors)
                     return OptimizationConfig(
                         algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
-                        twiddle_mode="table" if spec.real_boundary == "none" else "fast_trig",
+                        twiddle_mode="table_recurrence" if spec.real_boundary == "none" else "fast_trig",
                         stage_radices=factors, block_size=work, smem_buffers=1,
                         num_warps=warps,
                         swizzle_smem=caps.supports_smem_swizzle,
@@ -2599,8 +2599,6 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     and tile_bytes <= 2 * register_bytes_per_wave):
                 radix_limit = min(16, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
             if radix_limit >= 2 and (factors := cooperative_radices(spec.length, radix_limit)):
-                if standalone and len(factors) > 2 and factors[-1] < factors[0]:
-                    factors = (factors[0], factors[-1], *factors[1:-1])
                 work = spec.length // min(factors)
                 warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
                 if standalone and spec.batch_hint >= caps.multiprocessor_count:
