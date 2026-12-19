@@ -2092,13 +2092,7 @@ def _select_register_exchange_tile(caps, spec, cfg):
     dense = spec.batch_hint >= 8 * caps.multiprocessor_count
     line_bytes = spec.length * spec.complex_bytes
     if not is_power_of_two(spec.length):
-        if not (fourstep and dense and cfg.algorithm == "ct2d_register"):
-            return cfg
-        lines = spec.n2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
-        tile_bytes = _fourstep_register_tile_bytes(spec, cfg)
-        limit = min(64 // spec.complex_bytes, lines, cta_warps * wave_bytes // tile_bytes)
-        pack = 1 << (max(1, limit).bit_length() - 1)
-        return _fit_fourstep_register_tile(caps, spec, replace(cfg, inner_pack=pack))
+        return cfg
 
     standalone = src is None and dst is None and spec.io_layout == "contiguous"
     if fourstep:

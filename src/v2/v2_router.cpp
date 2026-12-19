@@ -5185,12 +5185,15 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto column_bytes = std::gcd(width, sector / elem_bytes) * elem_bytes;
     // Compact odd spectra expose only a fraction of a sector to a strided leaf
     // on each edge. Tiled rotations pay for an extra plane with coalesced IO.
-    const bool tiled_register_inverse = outer_first && !signal && wide_register_only_exchange(caps) &&
-        is_pow2(n0) && n0 >= 16 * wave && has_single_cta_leaf(n0) &&
+    const bool short_real_edge = real && n1 <= wave;
+    const bool tiled_register_real = (outer_first || short_real_edge) && !signal &&
+        wide_register_only_exchange(caps) && n0 >= 16 * wave &&
+        (has_single_cta_leaf(n0) || (short_real_edge &&
+            fused_fourstep_split(n0, elem_bytes, PlaneSide::checked_product(width, desc.batch)).row != 0)) &&
         spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
         intermediate <= slot_budget / 2 && plane > dispatch_bound &&
         column_bytes <= sector / 4 && local_bytes >= 2 * 16 * 16 * elem_bytes;
-    if (dense_vector_real || tiled_register_inverse) {
+    if (dense_vector_real || tiled_register_real) {
       try {
         const auto make_rotation = [&](int64_t rows, int64_t cols) {
           auto spec = json{{"kind", "transpose2d"}, {"length", plane},
@@ -5201,7 +5204,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
           return CyclicTranspose{std::move(kernel), blocks, plane, plane};
         };
-        auto to_columns = make_rotation(n0, width);
+        std::optional<CyclicTranspose> to_columns;
+        if (dense_vector_real || outer_first) to_columns.emplace(make_rotation(n0, width));
         auto to_rows = make_rotation(width, n0);
         const AxisPitch compact_columns{width, n0, plane, false};
         auto columns = dense_vector_real
@@ -5210,24 +5214,37 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                 desc.device_arch, local_bytes, *storage, init)
             : compile_slice4_axis(n0, {compact_columns, compact_columns}, FourStepIO::Complex,
                                   direction, dtype, desc, *storage, init, false);
-        const auto grid_batch = std::min({to_columns.batch_limit(), to_rows.batch_limit(),
-            max_grid_blocks() / std::max(to_columns.blocks, to_rows.blocks),
-            columns.line_limit / width});
+        auto grid_batch = std::min({to_rows.batch_limit(), max_grid_blocks() / to_rows.blocks,
+                                    columns.line_limit / width});
+        if (to_columns) {
+          grid_batch = std::min({grid_batch, to_columns->batch_limit(), max_grid_blocks() / to_columns->blocks});
+        }
         if (grid_batch < 1) throw std::invalid_argument("tiled 2D columns exceed grid capacity");
-        const auto digest = json::array({columns.source_digest, to_columns.compiled.launch_fingerprint(),
-                                        to_rows.compiled.launch_fingerprint()}).dump();
-        auto name = columns.description + " + two tiled transposes";
+        const bool rotates_input = to_columns.has_value();
+        const auto digest = json::array({columns.source_digest,
+            rotates_input ? to_columns->compiled.launch_fingerprint() : json{},
+            to_rows.compiled.launch_fingerprint()}).dump();
+        auto name = columns.description + (rotates_input ? " + two tiled transposes" : " + tiled transpose");
+        const auto launches = columns.launches + 1 + rotates_input;
+        const auto column_bytes_per_line = intermediate / width;
+        const auto scratch_per_line = column_bytes_per_line + columns.scratch_per_line;
         Slice4Axis outer{
             [columns = std::move(columns), to_columns = std::move(to_columns), to_rows = std::move(to_rows),
-             width](auto stream, auto src, auto scratch, auto dst, auto count, auto) {
-              to_columns.launch(stream, src, scratch, count / width);
-              columns.launch(stream, scratch, 0, scratch, count, 0);
+             width, column_bytes_per_line](auto stream, auto src, auto scratch, auto dst, auto count, auto) {
+              if (to_columns) {
+                to_columns->launch(stream, src, scratch, count / width);
+                src = scratch;
+              }
+              const auto column_scratch = columns.scratch_per_line ? scratch + column_bytes_per_line * count : 0;
+              columns.launch(stream, src, column_scratch, scratch, count, 0);
               to_rows.launch(stream, scratch, dst, count / width);
-            }, width * grid_batch, intermediate / width, 3, std::move(name), 0, digest};
+            }, width * grid_batch, scratch_per_line, launches, std::move(name), 0, digest};
         const auto &real_side = outer_first ? sides.output : sides.input;
-        const auto endpoints = outer_first
-            ? AxisEndpoints{plane_axis(spectrum, n0, false), plane_axis(real_side, n0, false)}
-            : AxisEndpoints{plane_axis(real_side, n0, false), plane_axis(spectrum, n0, false)};
+        const auto real_axis = plane_axis(real_side, n0, false);
+        const auto spectrum_axis = rotates_input ? plane_axis(spectrum, n0, false)
+                                                : AxisPitch{n0, n0, plane, true};
+        const auto endpoints = outer_first ? AxisEndpoints{spectrum_axis, real_axis}
+                                           : AxisEndpoints{real_axis, spectrum_axis};
         const auto io = outer_first ? FourStepIO::RealInverse : FourStepIO::RealForward;
         auto inner = dense_vector_real && n1 % 2 == 0 && is_pow2(n1 / 2) &&
             n1 / 2 <= local_bytes / (12 * elem_bytes)
