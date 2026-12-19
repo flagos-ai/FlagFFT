@@ -2053,6 +2053,23 @@ def _select_plane_axis_config(
             pack = math.gcd(aligned, 1 << (resident.bit_length() - 1))
             if pack > cfg.leaf_pack:
                 return replace(cfg, batch_pack=pack)
+    if (src and dst and not src.transposed and dst.transposed
+            and not src.inner_lines and not dst.inner_lines and src.row_pitch == spec.length
+            and dst.row_pitch == dst.lines and src.lines == dst.lines
+            and cfg.algorithm == "thread_local" and cfg.io_mode == "packed_u64"
+            and not spec.completion_signal and spec.real_boundary == "none"
+            and caps.warp_size > 32 and caps.supports_wave_gather and caps.supports_fast_trig
+            and caps.supports_tle_smem and is_power_of_two(spec.length)
+            and caps.warp_size // 4 <= spec.length < caps.warp_size
+            and spec.batch_hint >= 8 * caps.warp_size * caps.multiprocessor_count):
+        # Read several contiguous short rows together, then distribute
+        # their frequency columns across the wave for the transposed edge.
+        warps = _clamp_warps(caps, 4)
+        pack = warps * caps.warp_size // spec.length
+        return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
+                       twiddle_mode="fast_trig", block_size=spec.length * pack,
+                       batch_pack=pack, num_warps=warps, wave_radix=1,
+                       reorder_output_in_wave=True)
     both_strided = src and dst and src.transposed and dst.transposed
     if spec.length == 1 or (both_strided and spec.real_boundary == "none" and
             spec.batch_hint >= caps.warp_size * caps.multiprocessor_count and
@@ -2492,7 +2509,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                     and tile_bytes <= 2 * register_bytes_per_wave):
                 radix_limit = min(16, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
             if radix_limit >= 2 and (factors := cooperative_radices(spec.length, radix_limit)):
-                if len(factors) > 2 and factors[-1] < factors[0]:
+                if standalone and len(factors) > 2 and factors[-1] < factors[0]:
                     factors = (factors[0], factors[-1], *factors[1:-1])
                 work = spec.length // min(factors)
                 warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
