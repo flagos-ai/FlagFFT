@@ -393,6 +393,7 @@ struct V2CompiledKernel {
   std::vector<int64_t> vector_root_axes;
   int64_t vector_root_prefix = 0;
   bool vector_ct2d = false;
+  bool vector_io = false;
   bool prefetched_direct = false;
   int64_t blocks_per_transform = 1;
   bool requires_fourstep_twiddles = false;
@@ -568,6 +569,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   result.vector_root_axes = meta.value("vector_root_axes", std::vector<int64_t>{});
   result.vector_root_prefix = meta.value("vector_root_prefix", int64_t{0});
   result.vector_ct2d = cfg.at("algorithm") == "vector_ct2d";
+  result.vector_io = cfg.at("io_mode") == "vector_interleaved";
   result.prefetched_direct = cfg.at("algorithm") == "prefetched_direct";
   result.blocks_per_transform = meta.value("blocks_per_transform", int64_t{1});
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
@@ -3254,7 +3256,7 @@ class V2Real1DNode final : public CompiledRawNode {
       const int64_t out_dist = ctx.output_distance > 0 ? ctx.output_distance : (inverse_ ? length_ : half);
       const int64_t scalar_bytes = real_bytes_for(dtype_);
       const auto chunk = fallback_chunk_limit(length_ * complex_bytes_for(dtype_),
-          std::max(ceil_div(length_, pre_kernel_.block_size),
+          std::max(ceil_div(input_boundary_length(), pre_kernel_.block_size),
                    ceil_div(inverse_ ? length_ : half, post_kernel_.block_size)), limit_);
       return execute_chunks(input, output, ctx, chunk, in_dist * scalar_bytes * (inverse_ ? 2 : 1),
                             out_dist * scalar_bytes * (inverse_ ? 1 : 2),
@@ -3276,6 +3278,10 @@ class V2Real1DNode final : public CompiledRawNode {
   }
 
  private:
+  int64_t input_boundary_length() const {
+    return inverse_ && pre_kernel_.vector_io ? length_ / 2 + 1 : length_;
+  }
+
   flagfftResult execute_chunk(adaptor::DevicePtr input, adaptor::DevicePtr output,
                               const RawExecutionContext &ctx) const {
     const int64_t half = length_ / 2 + 1;
@@ -3288,7 +3294,7 @@ class V2Real1DNode final : public CompiledRawNode {
     auto work = workspace_.acquire(ctx.stream, {bytes});
     // 1. Pre-boundary (real->complex or hermitian expand)
     {
-      const int64_t grid_x = ceil_div(length_, pre_kernel_.block_size);
+      const int64_t grid_x = ceil_div(input_boundary_length(), pre_kernel_.block_size);
       std::vector<JitKernelArg> args = {
           JitKernelArg::device(input),
           JitKernelArg::device(work.buffers[0].get()),

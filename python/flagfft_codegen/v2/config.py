@@ -99,6 +99,8 @@ FourStepTwiddle = Literal["compute", "fast_trig", "recurrence", "table"]
 FOURSTEP_TWIDDLE_GROUP_SIZE = 16
 VECTOR_LEAVES = ("vector_radix4", "vector_ct2d")
 VECTOR_CONVOLUTION_EDGES = ("bluestein_prepare", "bluestein_pointwise", "bluestein_finish")
+VECTOR_REAL_EDGES = ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand",
+                     "packed_c2r_preprocess")
 
 
 def vector_local_elements(caps: HardwareCapabilities, spec: TransformSpec) -> int:
@@ -793,7 +795,7 @@ def validate_config(
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
-            (spec.kind in (*VECTOR_CONVOLUTION_EDGES, "stockham_stage",
+            (spec.kind in (*VECTOR_CONVOLUTION_EDGES, *VECTOR_REAL_EDGES, "stockham_stage",
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
@@ -1796,6 +1798,14 @@ def _packed_scalar_axis(spec: TransformSpec) -> AxisLayout | None:
 
 
 def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig) -> OptimizationConfig:
+    if (vector_io_supported(caps, spec) and spec.kind in VECTOR_REAL_EDGES
+            and not (spec.input_axis or spec.output_axis) and spec.length >= 8 * cfg.block_size):
+        resident = vector_local_elements(caps, spec)
+        work = math.ceil(spec.length * spec.batch_hint / (4 * caps.multiprocessor_count))
+        elements = min(resident, work)
+        if elements > cfg.block_size:
+            return replace(cfg, io_mode="vector_interleaved",
+                           block_size=1 << (elements.bit_length() - 1))
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
         return replace(cfg, io_mode="scalar")
     if vector_io_supported(caps, spec) and spec.kind in VECTOR_CONVOLUTION_EDGES:
