@@ -3,13 +3,14 @@
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+import math
 import re
 
 import numpy as np
 import pytest
 
 from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
-from flagfft_codegen.v2.config import AxisLayout, PRIME_AXES, PrimeCapacityError
+from flagfft_codegen.v2.config import AxisLayout, PRIME_AXES, PrimeCapacityError, prime_cooperative_radices
 from test_v2_unified_generator import _SimPointer, _run_simulated_kernel
 
 
@@ -66,14 +67,15 @@ def test_cooperative_column_reverses_stockham_stages(axis):
     np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=2e-12)
 
 
-@pytest.mark.parametrize("native_wave", (False, True))
-def test_packed_register_columns_stay_independent_in_place(native_wave):
+@pytest.mark.parametrize(("native_wave", "real_pair"), ((False, False), (True, False), (True, True)))
+def test_packed_register_columns_stay_independent_in_place(native_wave, real_pair):
     rows, axis, batch = 16, 128, 2
     caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
                                 multiprocessor_count=16, supports_fast_trig=native_wave,
                                 supports_tle_smem=native_wave)
     spec = TransformSpec("bluestein_pointwise_col", 1009, conv_length=rows * axis,
-                         n1=rows, n2=axis, batch_hint=64)
+                         n1=rows, n2=axis, batch_hint=64,
+                         prime_io="real_forward" if real_pair else "complex", prime_real_pair=real_pair)
     kernel = artifact(spec, caps)
     assert kernel.batch_per_block == (8 if native_wave else 4)
     rng = np.random.default_rng(41)
@@ -275,6 +277,19 @@ def test_rader_cooperative_compact_boundaries(io, direction):
     output = (output.reshape(batch, out_dist)[:, :n] if io == "real_inverse" else
               output.view(np.complex128).reshape(expected.shape))
     np.testing.assert_allclose(output, expected, rtol=3e-14, atol=3e-14)
+
+
+@pytest.mark.parametrize("boundary", ["complex", "real_forward", "real_inverse"])
+def test_populated_smooth_rader_selects_mixed_codelets(boundary):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_fast_trig=True,
+                                max_shared_memory_bytes=65536, multiprocessor_count=16)
+    spec = TransformSpec(kind="prime_rader", length=1009, conv_length=1008, batch_hint=64,
+                         direction="inverse" if boundary == "real_inverse" else "forward", prime_io=boundary)
+    kernel = artifact(spec, caps)
+    assert kernel.config.algorithm == "coop_smem"
+    radices = prime_cooperative_radices(caps, spec)
+    assert math.prod(radices) == spec.conv_length
+    assert len(radices) == 3 and any(radix % 2 for radix in radices)
 
 
 def test_rader_admission_accounts_for_binary_register_tile():
