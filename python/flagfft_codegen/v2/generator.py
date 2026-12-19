@@ -2906,13 +2906,16 @@ def _emit_coop_smem_leaf(
             for c in "ri":
                 lines.append(f"    {tag}{c} = {c}0 + tl.where(_k < {span}, {c}1, -{c}1)")
         io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"))
+        io.store(f"{n} - idx", "mask & (idx != 0)", "pr", "pi", "_reflected",
+                 row="batch", peer=("zr", "zi"), may_store_dc=False)
         # The middle packed bin has itself as the reflected partner.
-        lines.extend([
-            f"    j = tl.full((), 0, tl.int32)",
-            *[f"    {c}{d} = tl.load({smem_ptr(f'smem_{(len(factors)-2) % buffer_count}_{c}', shared_index(f'j + {d * span}', span // factors[-2], factors[-2]))}, mask=mask, other=0.0)"
-              for d in range(2) for c in "ri"],
-            "    zr, zi = r0 - r1, i0 - i1",
-        ])
+        lines.append("    j = tl.full((), 0, tl.int32)")
+        for d in range(2):
+            src = shared_index(f"j + {d * span}", span // factors[-2], factors[-2])
+            for component in "ri":
+                ptr = smem_ptr(f"smem_{(len(factors) - 2) % buffer_count}_{component}", src)
+                lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
+        lines.append("    zr, zi = r0 - r1, i0 - i1")
         io.store(str(span), "mask", "zr", "zi", "_mid", row="batch", peer=("zr", "zi"), may_store_dc=False)
     elif unpack:
         strided_output = spec.output_axis and spec.output_axis.transposed
