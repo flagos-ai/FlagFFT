@@ -791,6 +791,9 @@ def validate_config(
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
                 and spec.input_axis is None and spec.output_axis is None)
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
+            or (spec.kind == "leaf_c2c" and cfg.algorithm == "ct2d_register"
+                and spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+                and cfg.leaf_pack * cfg.block_size <= vector_local_elements(caps, spec))
             or cfg.algorithm == "fused_tensor"
         )
     ):
@@ -1774,13 +1777,13 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         return replace(cfg, io_mode="vector_interleaved", tile_size=tile, block_size=tile)
     if (vector_io_supported(caps, spec) and cfg.algorithm == "ct2d_register"
             and spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)):
-        # Keep full complex pairs while filling each active vector core with
-        # as many independent padded CT tiles as its local memory permits.
+        # Read and write paired rows in bulk. The padded local tile supplies
+        # the mixed-radix permutations independently of external row pitch.
         resident = vector_local_elements(caps, spec) // cfg.block_size
-        groups = max(1, caps.multiprocessor_count // 2)
-        per_core = (spec.batch_hint + groups - 1) // groups
-        pack = min(1 << (max(1, resident).bit_length() - 1), next_power_of_two(max(1, per_core)))
-        return replace(cfg, batch_pack=pack)
+        if resident and spec.batch_hint >= caps.multiprocessor_count:
+            per_core = (spec.batch_hint + caps.multiprocessor_count - 1) // caps.multiprocessor_count
+            pack = min(1 << (resident.bit_length() - 1), next_power_of_two(per_core))
+            return replace(cfg, io_mode="vector_interleaved", batch_pack=pack)
     if (
         not vector_io_supported(caps, spec) or spec.kind != "leaf_c2c"
         or not is_power_of_two(spec.length) or spec.length < 2

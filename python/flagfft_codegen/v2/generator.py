@@ -323,19 +323,24 @@ class _LeafIO:
 
     def load_contiguous_pairs(self, real: str, imag: str, *, scalar_base: bool = False) -> None:
         pack, n = self.cfg.leaf_pack, self.spec.length
+        width = next_power_of_two(n)
         base = "in_base" if scalar_base else "in_base * 2"
+        mask = "valid" if n == width else f"valid & (_io_lane < {2 * n})"
         self.lines.extend([
-            f"    _io_lane = tl.arange(0, {2 * n})[None, :]",
-            f"    _io_raw = tl.load(in_ptr + {base} + _io_lane, mask=valid, other=0.0)",
-            f"    {real}, {imag} = tl.split(tl.reshape(_io_raw, ({pack}, {n}, 2)))",
+            f"    _io_lane = tl.arange(0, {2 * width})[None, :]",
+            f"    _io_raw = tl.load(in_ptr + {base} + _io_lane, mask={mask}, other=0.0)",
+            f"    {real}, {imag} = tl.split(tl.reshape(_io_raw, ({pack}, {width}, 2)))",
         ])
 
     def store_contiguous_pairs(self, real: str, imag: str, mask: str, *, scalar_base: bool = False) -> None:
         pack, n = self.cfg.leaf_pack, self.spec.length
+        width = next_power_of_two(n)
         base = "out_base" if scalar_base else "out_base * 2"
+        if n != width:
+            mask = f"({mask}) & (_io_lane < {2 * n})"
         self.lines.extend([
-            f"    _io_lane = tl.arange(0, {2 * n})[None, :]",
-            f"    _io_raw = tl.reshape(tl.join({real}, {imag}), ({pack}, {2 * n}))",
+            f"    _io_lane = tl.arange(0, {2 * width})[None, :]",
+            f"    _io_raw = tl.reshape(tl.join({real}, {imag}), ({pack}, {2 * width}))",
             f"    tl.store(out_ptr + {base} + _io_lane, _io_raw, mask={mask})",
         ])
 
@@ -380,7 +385,7 @@ class _LeafIO:
         ):
             self.load_contiguous_pairs(r, i)
             n = spec.length
-            pr, pi = self.gather_pair(r, i, f"({n} - idx) % {n}", (cfg.leaf_pack, n))
+            pr, pi = self.gather_pair(r, i, f"({n} - idx) % {n}", (cfg.leaf_pack, next_power_of_two(n)))
             lines.extend([
                 f"    _nyquist = tl.load(in_ptr + 2 * (in_base + {n}), mask=valid, other=0.0)",
                 f"    _peer_r = tl.where(idx == 0, _nyquist, {pr})",
@@ -451,8 +456,11 @@ class _LeafIO:
         ])
 
     def _load_phase(self, ptr: str, index: str, mask: str | None, real: str, imag: str) -> None:
+        mode = self.cfg.io_mode
+        if mode == "vector_interleaved" and not is_power_of_two(self.spec.length):
+            mode = "interleaved_pair"
         self.lines.extend(emit_complex_load(
-            "    ", io_mode=self.cfg.io_mode, dtype=self.spec.dtype, ptr_expr=ptr,
+            "    ", io_mode=mode, dtype=self.spec.dtype, ptr_expr=ptr,
             idx_expr=index, mask_expr=mask, r_var=real, i_var=imag, pair_var="_phase_pair",
         ))
 
@@ -2047,10 +2055,12 @@ def _emit_ct2d_register_leaf(
     pa, pb = next_power_of_two(a), next_power_of_two(b)
     fa, fb = factorize_radices(a), factorize_radices(b)
     n, pack, sign = spec.length, cfg.leaf_pack, _sign(spec.direction)
+    vector = cfg.io_mode == "vector_interleaved"
+    width = next_power_of_two(n)
     pfa = cfg.pfa_active(spec)
     use_table = not pfa and cfg.twiddle_mode == "table"
     # Roots are interleaved independently of either endpoint's layout.
-    root_io = "interleaved_pair" if cfg.io_mode == "scalar" and spec.dtype == "complex64" else cfg.io_mode
+    root_io = "interleaved_pair" if vector or (cfg.io_mode == "scalar" and spec.dtype == "complex64") else cfg.io_mode
     params = _leaf_parameters(spec, cfg, use_table)
 
     mapping = "pfa" if pfa else cfg.twiddle_mode
@@ -2064,6 +2074,9 @@ def _emit_ct2d_register_leaf(
     ]
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
+    if vector:
+        lines.extend([f"    idx = tl.arange(0, {width})[None, :]", "    valid = row < nbatch"])
+        io.load("idx", "valid", "_row_r", "_row_i", "_in")
     if pfa:
         # Good-Thomas uses additive residues for input and CRT residues for output.
         lines.append(f"    _input_residue_b = ({a} * jb) % {n}")
@@ -2072,7 +2085,11 @@ def _emit_ct2d_register_leaf(
         if pfa:
             lines.append(f"    _idx = {b * ia} + _input_residue_b")
             index = f"tl.where(_idx < {n}, _idx, _idx - {n})"
-        io.load(index, "in_valid", f"ar_{ia}", f"ai_{ia}", f"_in_{ia}")
+        if vector:
+            r, i = io.gather_pair("_row_r", "_row_i", f"tl.where(jb < {b}, {index}, 0)", (pack, pb))
+            lines.extend([f"    ar_{ia} = {r}", f"    ai_{ia} = {i}"])
+        else:
+            io.load(index, "in_valid", f"ar_{ia}", f"ai_{ia}", f"_in_{ia}")
     axis_a = _emit_register_axis(lines, "a", fa, sign, spec.direction)
     if not pfa:
         for ka in range(1, a):
@@ -2103,6 +2120,23 @@ def _emit_ct2d_register_leaf(
         _split_register_columns(lines, transpose, f"b{component}", pack, pa, pb)
 
     axis_b = _emit_register_axis(lines, "b", fb, sign, spec.direction)
+    if vector:
+        for component in ("r", "i"):
+            bins = [f"{axis_b}{component}_{kb}" for kb in range(b)]
+            bins.extend([f"tl.zeros(({pack}, {pa}), {spec.real_dtype_str})"] * (pb - b))
+            joined = _join_register_columns(bins, pack, pa)
+            lines.append(
+                f"    _bins_{component} = tl.reshape(tl.permute({joined}, (0, 2, 1)), ({pack}, {pa * pb}))"
+            )
+        index = f"(idx % {b}) * {pa} + idx % {a}" if pfa else f"idx // {a} * {pa} + idx % {a}"
+        index = f"tl.where(idx < {n}, {index}, 0)"
+        r, i = io.gather_pair("_bins_r", "_bins_i", index, (pack, width))
+        lines.extend([f"    real = {r}", f"    imag = {i}"])
+        peer = None
+        if cfg.real_boundary == "packed_r2c":
+            peer = io.gather_pair("real", "imag", f"({n} - idx % {n}) % {n}", (pack, width))
+        io.store("idx", "valid", "real", "imag", "_out", peer=peer)
+        return name, "\n".join(lines) + "\n", params, (*fa, *fb)
     lines.extend([
         f"    ka = tl.arange(0, {pa})[None, :]",
         f"    out_valid = (row < nbatch) & (ka < {a})",
