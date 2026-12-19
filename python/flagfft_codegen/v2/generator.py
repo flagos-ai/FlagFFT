@@ -1156,6 +1156,7 @@ def _store_dif_half_plane(io: _LeafIO) -> None:
 def _emit_dif_register_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
+    caps: HardwareCapabilities,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Register-tiled power-of-two radix-4/2 DIF FFT (generalizes register DIF to any N)."""
     n = spec.length
