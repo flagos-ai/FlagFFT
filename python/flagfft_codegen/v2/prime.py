@@ -25,8 +25,8 @@ from .primitives import (
     emit_complex_load,
     emit_complex_store,
     emit_smem_alloc,
-    emit_smem_bank_store,
     emit_smem_barrier,
+    emit_trig,
     smem_ptr,
 )
 
@@ -472,6 +472,84 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
     return name, "\n".join(lines) + "\n", params, cfg.stage_radices
 
 
+def _emit_wave_column(spec, cfg, caps, name):
+    """Keep each column's forward DIF, product and inverse DIT in one wave."""
+    width, radix, pack = caps.warp_size, cfg.wave_radix, cfg.batch_pack
+    params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr",
+              "nbatch", "in_dist", "out_dist"]
+    name += f"_wave{width}"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    lane = tl.arange(0, {width})[None, :]",
+        f"    column = tl.program_id(0) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    offset = batch * {spec.conv_length} + column * {spec.n2}",
+        "    valid = batch < nbatch",
+    ]
+    reals = [f"r{q}" for q in range(radix)]
+    imags = [f"i{q}" for q in range(radix)]
+    for q, (r, i) in enumerate(zip(reals, imags)):
+        _load(lines, spec, cfg, "in_ptr", f"offset + lane + {q * width}", "valid", r, i)
+
+    def cross_phase(direction):
+        sign = -1 if direction == "forward" else 1
+        for q in range(1, radix):
+            step = sign * math.tau * q / spec.n2
+            lines.extend(emit_trig("    ", twiddle_mode="fast_trig", dtype=spec.dtype,
+                                   angle_expr=f"lane * {step:.17g}", cos_var="wr", sin_var="wi"))
+            lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, wr, wi)")
+
+    def wave_stage(half, inverse):
+        sign = 1 if inverse else -1
+        lines.append(f"    peer = tl.broadcast_to(lane ^ {half}, ({pack}, {width}))")
+        lines.append(f"    high = (lane & {half}) != 0")
+        lines.append(f"    phase = (lane & {half - 1}) * {sign * math.pi / half:.17g}")
+        lines.extend(emit_trig("    ", twiddle_mode="fast_trig", dtype=spec.dtype,
+                               angle_expr="phase", cos_var="wr", sin_var="wi"))
+        for r, i in zip(reals, imags):
+            lines.extend([
+                f"    pr = tl.gather({r}, peer, axis=1)",
+                f"    pi = tl.gather({i}, peer, axis=1)",
+            ])
+            if inverse:
+                # The high lane held the rotated difference from forward DIF.
+                lines.extend([
+                    f"    dr, di = _cmul(tl.where(high, {r}, pr), tl.where(high, {i}, pi), wr, wi)",
+                    f"    {r} = tl.where(high, pr - dr, {r} + dr)",
+                    f"    {i} = tl.where(high, pi - di, {i} + di)",
+                ])
+            else:
+                lines.extend([
+                    f"    sr = pr + tl.where(high, -{r}, {r})",
+                    f"    si = pi + tl.where(high, -{i}, {i})",
+                    f"    dr, di = _cmul(sr, si, wr, wi)",
+                    f"    {r}, {i} = tl.where(high, dr, sr), tl.where(high, di, si)",
+                ])
+
+    lines.extend(emit_codelet_call("    ", radix, "forward", reals, imags))
+    cross_phase("forward")
+    bits = width.bit_length() - 1
+    for b in reversed(range(bits)):
+        wave_stage(1 << b, inverse=False)
+    reverse = _frequency((2,) * bits, "lane")
+    lines.append(f"    k = column * {spec.n2} + ({reverse}) * {radix}")
+    for q, (r, i) in enumerate(zip(reals, imags)):
+        _load(lines, spec, cfg, "b_ptr", f"k + {q}", None, "br", "bi")
+        lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
+    for b in range(bits):
+        wave_stage(1 << b, inverse=True)
+    cross_phase("inverse")
+    lines.extend(emit_codelet_call("    ", radix, "inverse", reals, imags))
+    for q, (r, i) in enumerate(zip(reals, imags)):
+        index = f"lane + {q * width}"
+        _load(lines, spec, cfg, "tw_ptr", f"column * {spec.n2} + {index}", None, "wr", "wi")
+        lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, -wi)")
+        _store(lines, spec, cfg, "out_ptr", f"offset + {index}", "valid", r, i)
+    return name, "\n".join(lines) + "\n", params, (radix,) if radix > 1 else ()
+
+
 def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join,
                stockham_stages):
     """Fuse the prime boundary around whole CTA register FFTs."""
@@ -487,6 +565,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         if cfg.io_mode == "vector_interleaved":
             return _emit_vector_direct(spec, name + "_vector")
         return _emit_paired_direct(spec, cfg, name)
+    if cfg.algorithm == "wave_dif":
+        return _emit_wave_column(spec, cfg, caps, name)
     if cfg.algorithm == "coop_smem":
         return _emit_cooperative(spec, cfg, caps, name)
     if cfg.algorithm == "stockham_reg":
@@ -623,10 +703,10 @@ def _emit_cooperative(spec, cfg, caps, name):
     else:
         directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
 
-    def shared(index, span, radix, slot="slot"):
+    def shared(index, span, radix):
         if cfg.swizzle_smem and not rader:
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
-        return f"({index}) * {pack} + {slot}"
+        return f"({index}) * {pack} + slot"
 
     def natural(index):
         if leaf:
@@ -704,15 +784,6 @@ def _emit_cooperative(spec, cfg, caps, name):
                 lines.append(emit_smem_barrier())
             lines.extend(emit_codelet_call("    ", radix, direction, real, imag))
             lines.append(f"    start = {radix} * k - {radix - 1} * j")
-            if whole_pass and not global_output:
-                lines.append(f"    digit = tl.arange(0, {radix})[None, :]")
-                offset = shared(f"start[:, None] + digit * {span}", span, radix, "slot[:, None]")
-                emit_smem_bank_store(lines, "tile_r", real, offset, lanes * pack, "valid")
-                emit_smem_bank_store(lines, "tile_i", imag, offset, lanes * pack, "valid")
-                lines.append(emit_smem_barrier())
-                previous = (span, radix, 0)
-                span *= radix
-                continue
             for d, (r, i) in enumerate(zip(real, imag)):
                 index = f"(start + {span * d})"
                 if apply_spectrum:
