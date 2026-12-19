@@ -1048,10 +1048,8 @@ def validate_config(
         elif cfg.algorithm == "ct2d_register":
             if cfg.exchange != "register_permute":
                 raise ValueError("ct2d_register requires exchange='register_permute'")
-            if cfg.twiddle_mode not in ("compute", "table") and not (
-                cfg.twiddle_mode == "fast_trig" and cfg.pfa_active(spec) and caps.supports_fast_trig
-            ):
-                raise ValueError("ct2d_register requires compute, table or native PFA twiddles")
+            if cfg.twiddle_mode not in ("compute", "table"):
+                raise ValueError("ct2d_register requires compute or table twiddles")
             if choose_ct2d_split(spec.length) is None:
                 raise ValueError(f"ct2d_register cannot tile length={spec.length}")
         elif cfg.algorithm == "direct":
@@ -1799,15 +1797,6 @@ def _select_packed_real_config(
             and spec.input_axis.plane_pitch % 2 == 0
             and spec.batch_hint >= 8 * caps.multiprocessor_count
         )
-        wave_radix = spec.length // caps.warp_size
-        if (direct_layout and populated_forward and cfg.io_mode == "packed_u64"
-                and caps.warp_size > 32 and caps.supports_wave_gather and caps.supports_fast_trig
-                and wave_radix in WAVE_LOCAL_RADICES and 2 * tile_bytes <= wave_bytes):
-            # The FFT and the reflected partner remain in one wave.
-            return replace(cfg, algorithm="wave_dif", exchange="wave_gather",
-                           twiddle_mode="fast_trig", batch_pack=1, num_warps=1,
-                           block_size=caps.warp_size, swizzle_smem=False,
-                           wave_radix=wave_radix, reorder_output_in_wave=False)
         if (
             (direct_layout or pitched_forward) and spec.real_boundary == "packed_r2c"
             and (populated_forward or spec.batch_hint == 1) and cfg.io_mode == "packed_u64"
@@ -1832,11 +1821,14 @@ def _select_packed_real_config(
             first, *middle = cooperative_radices(spec.length // 2, 8)
             factors = (first, *reversed(middle), 2)
             warps = _clamp_warps(caps, math.ceil(spec.length / (4 * caps.warp_size)))
+            resident = math.ceil(spec.batch_hint / caps.multiprocessor_count)
+            buffers = 2 if direct_layout and 2 * resident * tile_bytes <= caps.max_shared_memory_bytes else 1
             return replace(cfg, algorithm="coop_smem", exchange="tle_smem", batch_pack=1,
                            twiddle_mode="fast_trig", stage_radices=factors, num_warps=warps,
-                           block_size=spec.length // min(factors), smem_buffers=1,
+                           block_size=spec.length // min(factors), smem_buffers=buffers,
                            swizzle_smem=caps.supports_smem_swizzle, wave_radix=0,
                            reorder_output_in_wave=False, real_pair_exchange="smem")
+        wave_radix = spec.length // caps.warp_size
         if (
             direct_layout and spec.real_boundary == "packed_c2r" and 4 * tile_bytes >= wave_bytes
             and cfg.io_mode == "packed_u64" and caps.warp_size >= 64 and caps.supports_wave_gather and caps.supports_fast_trig
@@ -1945,6 +1937,14 @@ def _select_packed_real_config(
             spec.real_boundary == "packed_r2c" and spec.output_axis is not None
         )
         split = choose_ct2d_split(spec.length) if register_boundary else None
+        if (direct_layout and spec.real_boundary == "packed_c2r" and spec.dtype == "complex64"
+                and caps.warp_size > 32 and caps.supports_fast_trig and caps.supports_wave_gather
+                and cfg.io_mode == "packed_u64" and spec.batch_hint >= caps.multiprocessor_count):
+            factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+            if cooperative_pfa_active(factors, cfg) and math.ceil(spec.length / min(factors)) <= caps.warp_size:
+                shared = _select_fused_cooperative(caps, replace(spec, batch_hint=1), cfg)
+                if shared.algorithm == "coop_smem":
+                    return replace(shared, twiddle_mode="fast_trig", num_warps=1)
         if split is not None and math.gcd(*split) == 1:
             tile = math.prod(next_power_of_two(axis) for axis in split)
             if tile <= 4 * caps.warp_size:
@@ -1960,7 +1960,7 @@ def _select_packed_real_config(
                     pack = _choose_batch_pack(caps, spec, max_elements_per_block=4 * caps.warp_size,
                                               max_pack=max(1, spec.batch_hint // (4 * caps.multiprocessor_count)))
                     return replace(cfg, algorithm="ct2d_register", exchange="register_permute",
-                                   twiddle_mode="fast_trig", block_size=tile, batch_pack=pack,
+                                   twiddle_mode="table", block_size=tile, batch_pack=pack,
                                    num_warps=_clamp_warps(caps, math.ceil(pack * tile / caps.warp_size)),
                                    smem_buffers=1, swizzle_smem=False)
                 return replace(
@@ -2607,16 +2607,6 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 work = spec.length // min(factors)
                 warps = _clamp_warps(caps, math.ceil(work / (2 * caps.warp_size)))
                 if standalone and spec.batch_hint >= caps.multiprocessor_count:
-                    radix = spec.length // caps.warp_size
-                    if (tile_bytes >= register_bytes_per_wave and caps.supports_wave_gather
-                            and radix <= 2 * max(WAVE_LOCAL_RADICES) and 4 in caps.legal_num_warps()):
-                        # Separate the first radix across the CTA. Each wave
-                        # then owns a complete short FFT and its output stripe.
-                        return OptimizationConfig(
-                            algorithm="wave_dif", exchange="wave_gather", io_mode=io_mode,
-                            twiddle_mode="fast_trig", num_warps=4, block_size=caps.warp_size,
-                            wave_radix=radix, reorder_output_in_wave=True,
-                        )
                     # Keep stage banks in registers while the tile fits
                     # across a few waves. Use a single root per butterfly.
                     warps = _clamp_warps(caps, math.ceil(work / caps.warp_size))
@@ -2649,20 +2639,14 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         caps, spec, max_elements_per_block=spec.length * max_pack,
                         max_pack=max_pack,
                     )
-                    wave_local_batch = (
-                        mixed and standalone and spec.real_boundary == "none"
-                        and caps.warp_size >= 64 and spec.batch_hint >= 2 * caps.multiprocessor_count
-                        and next_power_of_two(spec.length // min(factors)) <= caps.warp_size
-                    )
-                    if wave_local_batch:
-                        # Each padded butterfly occupies one wave at most.
-                        # Reserve at least one packed CTA per compute unit.
-                        waves = min(max_pack, spec.batch_hint // caps.multiprocessor_count)
-                        batch_pack = 1 << (waves.bit_length() - 1)
+                    if (mixed and standalone and spec.real_boundary == "none" and caps.warp_size >= 64
+                            and spec.batch_hint >= 2 * caps.multiprocessor_count
+                            and next_power_of_two(spec.length // min(factors)) <= caps.warp_size):
+                        # One wave can exchange the whole mixed-radix tile.
+                        # Independent CTAs keep its subgroups off other rows.
+                        batch_pack = 1
                     work = max(next_power_of_two(spec.length // r) for r in factors) * batch_pack
-                    lanes_per_thread = 1 if mixed and (
-                        spec.batch_hint < caps.multiprocessor_count or wave_local_batch
-                    ) else 2
+                    lanes_per_thread = 1 if mixed and spec.batch_hint < caps.multiprocessor_count else 2
                     num_warps = _clamp_warps(
                         caps, math.ceil(work / (lanes_per_thread * caps.warp_size)),
                     )

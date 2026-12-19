@@ -784,13 +784,13 @@ def _emit_wave_dif_leaf(
     w = n // radix
     w_bits = w.bit_length() - 1
     pack = cfg.leaf_pack
-    grouped = (
-        cfg.real_boundary in ("none", "packed_c2r") and cfg.twiddle_mode == "fast_trig"
+    grouped_inverse = (
+        cfg.real_boundary == "packed_c2r" and cfg.twiddle_mode == "fast_trig"
         and cfg.io_layout == "contiguous" and not spec.input_axis and not spec.output_axis
         and caps.warp_size >= 64 and pack == 1 and 1 < cfg.num_warps <= radix
         and radix % cfg.num_warps == 0
     )
-    groups = cfg.num_warps if grouped else 1
+    groups = cfg.num_warps if grouped_inverse else 1
     radix //= groups
     # Place adjacent strided lines beside each other in the wave.
     adjacent_lines = w < caps.warp_size and pack > 1 and any(
@@ -809,7 +809,7 @@ def _emit_wave_dif_leaf(
         f"v2_wave_dif_{spec.direction}_n{n}_w{w}_r{radix}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}_{reord_tag}_{spec.dtype_suffix}"
     )
-    if grouped:
+    if grouped_inverse:
         name += f"_groups{groups}"
     if bands > 1:
         name += f"_bands{bands}"
@@ -831,7 +831,7 @@ def _emit_wave_dif_leaf(
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
-    if grouped:
+    if grouped_inverse:
         # Rotate a short leading butterfly into independent wave-local FFTs.
         span = w * radix
         lines.append(f"    sample = tl.arange(0, {span})[None, :]")
@@ -1099,7 +1099,7 @@ def _emit_wave_dif_leaf(
         index = f"{k1_expr} * {radix} + {q}"
         if bands > 1:
             index = f"({index}) * {bands} + band"
-        if grouped:
+        if grouped_inverse:
             index = f"({index}) * {groups} + group"
         if fold_bands:
             lines.extend([
@@ -1116,7 +1116,7 @@ def _emit_wave_dif_leaf(
         else:
             io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
-    used_radices = (*((groups,) if grouped else ()), *((min(radix, 16),) if radix > 1 else ()))
+    used_radices = (*((groups,) if grouped_inverse else ()), *((min(radix, 16),) if radix > 1 else ()))
     return name, "\n".join(lines) + "\n", params, used_radices
 
 
@@ -2266,8 +2266,6 @@ def _emit_ct2d_register_leaf(
     params = _leaf_parameters(spec, cfg, use_table)
 
     mapping = "pfa" if pfa else cfg.twiddle_mode
-    if pfa and cfg.twiddle_mode == "fast_trig":
-        mapping += "_fast_trig"
     name = f"v2_ct2d_{spec.direction}_n{n}_{a}x{b}_p{pack}_{cfg.io_mode}_{mapping}_{spec.dtype_suffix}"
     lines = [
         "@triton.jit",
@@ -2663,9 +2661,14 @@ def _emit_coop_smem_leaf(
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
     transpose_digits = fold_banks or (phase_ladder and cfg.real_boundary == "packed_r2c")
+    short_phase_ladder = (
+        cfg.real_boundary == "packed_r2c" and cfg.smem_buffers == 2
+        and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
+    )
     if transpose_digits:
         layout += "_transpose_digits"
-    if phase_ladder:
+    if phase_ladder or short_phase_ladder:
         layout += "_phase_ladder"
     if wide_real_stripes:
         layout += "_stripes"
@@ -2808,7 +2811,7 @@ def _emit_coop_smem_leaf(
                     ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
             if not pfa and d > 0 and span > 1:
-                if phase_ladder:
+                if phase_ladder or short_phase_ladder:
                     if d == 1:
                         _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
                         lines.append("    wr1, wi1 = _w1r, _w1i")
