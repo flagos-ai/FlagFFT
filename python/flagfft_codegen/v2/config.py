@@ -820,6 +820,9 @@ def validate_config(
             (spec.kind in (*VECTOR_CONVOLUTION_EDGES, *VECTOR_REAL_EDGES, "stockham_stage",
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
+            or (spec.kind == "packed_c2r_preprocess" and spec.vector_real_boundary
+                and not (spec.input_axis or spec.output_axis) and cfg.twiddle_mode == "table"
+                and spec.length % (2 * cfg.block_size) == 0)
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
                 and spec.input_axis is None and spec.output_axis is None)
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
@@ -1831,7 +1834,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
             return replace(cfg, io_mode="vector_interleaved",
                            block_size=1 << (elements.bit_length() - 1))
     if (spec.kind == "packed_c2r_preprocess" and spec.vector_real_boundary
-            and vector_io_supported(caps, spec) and spec.length % (2 * cfg.block_size) == 0):
+            and vector_io_supported(caps, spec) and not (spec.input_axis or spec.output_axis)
+            and spec.length % (2 * cfg.block_size) == 0):
         # Each program owns one aligned packed output window and reads the
         # reflected partner window in reverse. The half length has no tail.
         half = spec.length // 2
