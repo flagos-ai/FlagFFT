@@ -2013,18 +2013,6 @@ def _select_plane_axis_config(
             spec.dtype == "complex64" and pack > 2 and
             caps.max_shared_memory_bytes <= pack * tile_bytes
         )
-        if (resident_pack_limited and src and dst and caps.warp_size >= 64
-                and caps.supports_wave_gather and caps.supports_fast_trig
-                and not src.inner_lines and not dst.inner_lines
-                and spec.length >= 16 * caps.warp_size
-                and pack * spec.complex_bytes >= 64 and pack * tile_bytes <= caps.max_shared_memory_bytes
-                and spec.batch_hint >= 4 * pack * caps.multiprocessor_count):
-            # A populated plane can spend one CTA's shared budget to coalesce
-            # every transposed sector. Give each work lane its own registers
-            # where the launch geometry allows it.
-            work = next_power_of_two(spec.length // min(factors)) * pack
-            return replace(candidate, batch_pack=pack, block_size=work, twiddle_mode="fast_trig",
-                           num_warps=_clamp_warps(caps, math.ceil(work / caps.warp_size)))
         if resident_pack_limited:
             # Reserve room for a second resident CTA when the packed tile
             # would occupy the compute unit's entire shared memory.
@@ -2150,6 +2138,18 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             and not spec.completion_signal
         )
         if spec.length > MAX_POWER2_LEAF_LENGTH and _wide_leaf_fits(caps, spec):
+            if (standalone and caps.warp_size >= 64 and caps.supports_tle_smem
+                    and io_mode == "packed_u64"
+                    and spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
+                factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+                if factors:
+                    work = spec.length // min(factors)
+                    return OptimizationConfig(
+                        algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
+                        twiddle_mode="table_recurrence", stage_radices=factors,
+                        block_size=work, smem_buffers=1, num_warps=max(caps.legal_num_warps()),
+                        swizzle_smem=caps.supports_smem_swizzle,
+                    )
             orders = stockham_factor_orders(caps, spec)
             if orders:
                 order = orders[0]

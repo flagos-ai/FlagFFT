@@ -3771,6 +3771,14 @@ bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json
   return fits;
 }
 
+bool wide_cooperative_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
+                           FourStepIO io) {
+  return caps.value("warp_size", int64_t{32}) >= 64 &&
+      caps.value("supports_tle_smem", false) && caps.value("supports_packed_u64_io", false) &&
+      elem_bytes == 8 && length <= caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes &&
+      wide_cta_leaf(length, elem_bytes, batch, caps, io);
+}
+
 std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, V2Mode mode, bool real_boundary);
@@ -3811,8 +3819,8 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   // exchange before spending a whole CTA on a single transform. A wide
   // leaf that only fits its two banks can lose to two smaller resident axes.
   const auto max_threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-  if (length <= max_threads * registers / (4 * bytes) &&
-      wide_cta_leaf(length, bytes, batch, caps)) {
+  if (wide_cooperative_leaf(length, bytes, batch, caps, FourStepIO::Complex) ||
+      (length <= max_threads * registers / (4 * bytes) && wide_cta_leaf(length, bytes, batch, caps))) {
     try {
       auto kernel = compile_v2_kernel(
           {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction},
@@ -3851,6 +3859,13 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
   const bool launch_bound = desc.batch <= launch_latency_elements / n;
+  if (n % 2 == 0 && real_dist % 2 == 0 && wide_cooperative_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
+    try {
+      return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("wide cooperative real leaf unavailable: %s", error.what());
+    }
+  }
   const auto compile = [&](FourStepSplit split, bool packed = false,
                            bool probe = false) -> std::shared_ptr<CompiledRawNode> {
     if (split.row == 0) return {};
