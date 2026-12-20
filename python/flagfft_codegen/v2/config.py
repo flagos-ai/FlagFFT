@@ -123,6 +123,15 @@ def _row_chirp_edge(spec: TransformSpec) -> bool:
     return False
 
 
+def transposed_chirp_pack(spec: TransformSpec) -> int:
+    dst = spec.output_axis
+    if (spec.kind == "bluestein_finish" and spec.bluestein_chirp_table and spec.prime_io == "complex"
+            and not spec.input_axis and dst and dst.transposed and not dst.inner_lines
+            and dst.row_pitch == dst.lines and dst.plane_pitch == dst.lines * spec.length):
+        return math.gcd(dst.lines, 2 * VECTOR_DIF_SECTOR_WORDS)
+    return 1
+
+
 def dense_vector_real_rows(spec: TransformSpec) -> bool:
     src, dst = spec.input_axis, spec.output_axis
     if spec.real_boundary not in ("packed_c2r", "packed_r2c_direct") or spec.completion_signal:
@@ -907,6 +916,8 @@ def validate_config(
             or (spec.kind == "transpose3d" and spec.tiled_transpose)
             or (_row_chirp_edge(spec) and cfg.twiddle_mode == "table"
                 and cfg.block_size <= vector_local_elements(caps, spec) // 2)
+            or (cfg.twiddle_mode == "table" and cfg.batch_pack >= VECTOR_DIF_SECTOR_WORDS // 2
+                and transposed_chirp_pack(spec) % cfg.batch_pack == 0)
             or (spec.kind in PACKED_FOURSTEP_BOUNDARIES
                 and (spec.packed_vector_dif_boundary or
                      (spec.vector_real_boundary and spec.length % (2 * cfg.block_size) == 0))
@@ -1972,6 +1983,12 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
                        block_size=1 << (elements.bit_length() - 1))
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
+        if spec.batch_hint > 1 and vector_io_supported(caps, spec):
+            pack = transposed_chirp_pack(spec)
+            available = vector_local_elements(caps, spec) // pack
+            if pack >= VECTOR_DIF_SECTOR_WORDS // 2 and available >= VECTOR_DIF_SECTOR_WORDS:
+                return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table", batch_pack=pack,
+                               block_size=min(64, 1 << (available.bit_length() - 1)))
         if spec.batch_hint > 1 and _row_chirp_edge(spec) and vector_io_supported(caps, spec):
             elements = min(vector_local_elements(caps, spec) // 2, spec.conv_length // 2)
             if spec.bluestein_flat_complex_finish:

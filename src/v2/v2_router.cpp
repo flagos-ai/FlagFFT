@@ -5510,7 +5510,10 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
   };
   const auto boundary = [&](const char *kind, const char *side, const AxisPitch &pitch) {
     if (resident) {
-      if (!pitch.transposed && ends.input.lines > 1) {
+      const bool tiled_finish = std::string_view(kind) == "bluestein_finish" && pitch.transposed &&
+          !pitch.inner_lines && pitch.row_pitch == pitch.lines && pitch.lines % 4 == 0 &&
+          pitch.plane_pitch == pitch.lines * n;
+      if ((!pitch.transposed || tiled_finish) && ends.input.lines > 1) {
         try {
           return edge(kind, side, &pitch, true, true);
         } catch (const std::runtime_error &error) {
@@ -5620,7 +5623,7 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
                 ? ceil_div(2 * lines * n + (dst % 32) / sizeof(float), 2 * finish.block_size)
                 : ceil_div(n, finish.block_size);
             finish.kernel->launch(stream, edge_args(finish, data, dst, m, n),
-                                   finish_blocks, flat_finish ? 1 : lines, 1);
+                                   finish_blocks, flat_finish ? 1 : ceil_div(lines, finish.kernel->batch_per_block), 1);
           }, limit, PlaneSide::checked_product(2, bytes), count, desc, 0, std::move(digest)};
 }
 

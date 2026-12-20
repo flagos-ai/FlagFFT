@@ -4415,6 +4415,33 @@ def _emit_flat_complex_chirp(spec, cfg, name, params, inv_m):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_transposed_chirp(spec, cfg, name, params, inv_m):
+    n, block, pack = spec.length, cfg.block_size, cfg.batch_pack
+    stride = spec.output_axis.row_pitch
+    base = spec.output_axis.base("first")
+    name += f"_tile{block}x{pack}"
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        f"    first = tl.program_id(1).to(tl.int64) * {pack}",
+        f"    row = first + tl.arange(0, {pack})[:, None]",
+        f"    sample = tl.program_id(0) * {block}",
+        f"    lane = 2 * sample + tl.arange(0, {2 * block})[None, :]",
+        f"    raw = tl.load(in_ptr + 2 * row * in_dist + lane, (row < nbatch) & (lane < {2 * n}), 0.0)",
+        f"    phase = tl.load(roots_ptr + lane, lane < {2 * n}, 0.0)",
+        f"    real, imag = tl.split(tl.reshape(raw, ({pack}, {block}, 2)))",
+        f"    wr, wi = tl.split(tl.reshape(phase, (1, {block}, 2)))",
+        "    real, imag = _cmul(real, imag, wr, wi)",
+        f"    values = tl.reshape(tl.permute(tl.join(real * {inv_m}, imag * {inv_m}),"
+        f" (1, 0, 2)), ({block}, {2 * pack}))",
+        f"    k = sample + tl.arange(0, {block})[:, None]",
+        f"    col = tl.arange(0, {2 * pack})[None, :]",
+        f"    dst = 2 * (({base}) + k * {stride}) + col",
+        f"    tl.store(out_ptr + dst, values, (k < {n}) & (first + col // 2 < nbatch))",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_bluestein_finish(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -4444,6 +4471,8 @@ def _emit_bluestein_finish(
         name += "_i32_pair"
     if spec.bluestein_flat_complex_finish:
         return _emit_flat_complex_chirp(spec, cfg, name, params, inv_m)
+    if cfg.io_mode == "vector_interleaved" and cfg.batch_pack > 1 and spec.output_axis and spec.output_axis.transposed:
+        return _emit_transposed_chirp(spec, cfg, name, params, inv_m)
 
     lines = [
         "@triton.jit",
@@ -5157,6 +5186,8 @@ def generate_kernel(
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
 
     if spec.kind in PRIME_KERNELS or spec.matrix_dft:
+        batch_per_block = cfg.batch_pack
+    if spec.kind == "bluestein_finish" and cfg.io_mode == "vector_interleaved" and spec.output_axis:
         batch_per_block = cfg.batch_pack
     if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
         batch_per_block = cfg.block_size
