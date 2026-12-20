@@ -2087,11 +2087,13 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     short_axis, long_axis = vector_ct_factors(spec.length)
     # Keep a single DIF tile when both factors fit in one radix-4 stage
     # and an optional radix-2. This saves a phase multiply and layout exchange.
-    if not fourstep and spec.real_boundary == "none" and long_axis < 4 * 4:
+    if not fourstep and not spec.vector_structured_axis and spec.real_boundary == "none" and long_axis < 4 * 4:
         return replace(cfg, io_mode="vector_interleaved", batch_pack=pack)
     # Splitting an axis that already fits one butterfly only adds a phase
     # multiply and a layout exchange. Use the balanced tile for more stages.
     algorithm = "vector_ct2d" if short_axis >= 4 and long_axis > 4 else "vector_radix4"
+    if spec.vector_structured_axis and not fourstep and long_axis < 4 * 4:
+        algorithm = "vector_radix4"
     if dense_vector_real_rows(spec) and spec.real_boundary == "packed_c2r":
         algorithm = "vector_radix4"
         pack = min(pack, 1 << (max(1, available // 2).bit_length() - 1))
@@ -2137,6 +2139,21 @@ def _select_plane_axis_config(
                 pack = 1 << (available.bit_length() - 1)
                 return replace(cfg, io_mode="vector_interleaved", batch_pack=pack, use_pfa=True)
             return replace(cfg, batch_pack=sector_rows)
+    if (src and dst and spec.vector_structured_axis and vector_io_supported(caps, spec)
+            and spec.real_boundary == "packed_r2c_direct"
+            and is_power_of_two(spec.length) and not spec.completion_signal
+            and not src.transposed and dst.transposed and not (src.inner_lines or dst.inner_lines)
+            and src.lines == dst.lines == dst.row_pitch and src.row_pitch == spec.length
+            and src.plane_pitch == src.lines * spec.length
+            and dst.plane_pitch == dst.lines * (spec.length // 2 + 1)):
+        sector_rows = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
+        local_pack = vector_local_elements(caps, spec) // spec.length
+        if local_pack >= sector_rows and src.lines % sector_rows == 0:
+            pack = min(next_power_of_two(max(sector_rows, spec.batch_hint // caps.multiprocessor_count)),
+                       src.lines & -src.lines, 1 << (local_pack.bit_length() - 1))
+            return replace(cfg, algorithm="vector_radix4", exchange="register_permute",
+                           io_mode="vector_interleaved", twiddle_mode="table",
+                           batch_pack=pack, block_size=spec.length, num_warps=1)
     if (src and dst and vector_io_supported(caps, spec) and spec.vector_structured_axis
             and spec.real_boundary == "none" and not spec.completion_signal
             and not src.transposed and dst.transposed and not (src.inner_lines or dst.inner_lines)

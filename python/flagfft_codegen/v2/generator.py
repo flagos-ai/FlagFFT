@@ -1580,10 +1580,13 @@ def _emit_vector_leaf(spec, cfg):
             f"    tl.store(out_ptr + {output_batch}_column_tile, _raw)",
         ])
         return name, "\n".join(lines) + "\n", params, ()
-    dense_complex_rows = (src and dst and not (src.transposed or dst.transposed or src.inner_lines or dst.inner_lines)
-                          and src.row_pitch == dst.row_pitch == n and cfg.real_boundary == "none"
-                          and pack * spec.complex_bytes >= 8 * VECTOR_DIF_SECTOR_WORDS)
-    if cfg.algorithm == "vector_radix4" and (dense_complex_rows or (
+    rotated_real_rows = (dst and dst.transposed and spec.vector_structured_axis
+                         and cfg.real_boundary == "packed_r2c_direct")
+    dense_complex_rows = (cfg.real_boundary == "none" and ((not src and not dst and spec.vector_structured_axis)
+                          or (src and dst and not (src.transposed or dst.transposed or src.inner_lines or dst.inner_lines)
+                              and src.row_pitch == dst.row_pitch == n
+                              and pack * spec.complex_bytes >= 8 * VECTOR_DIF_SECTOR_WORDS)))
+    if cfg.algorithm == "vector_radix4" and (dense_complex_rows or rotated_real_rows or (
         cfg.real_boundary == "packed_c2r" and dense_vector_real_rows(spec)
     )):
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
@@ -1603,6 +1606,19 @@ def _emit_vector_leaf(spec, cfg):
             lines.append(f"    real, imag = tl.reshape(real, (1, {n})), tl.reshape(imag, (1, {n}))")
     else:
         _emit_vector_axis(lines, spec, cfg, n, pack, offset)
+
+    if rotated_real_rows:
+        tile = "tl.program_id(0).to(tl.int64)"
+        lines += [
+            f"    first = {tile} * {pack}",
+            f"    k = tl.arange(0, {n})[:, None]",
+            f"    values = tl.reshape(tl.join(tl.trans(real), tl.where((k == 0) | (k == {n // 2}),"
+            f" 0.0, tl.trans(imag))), ({n}, {2 * pack}))",
+            f"    base = first // {dst.lines} * {dst.plane_pitch} + first % {dst.lines}",
+            f"    dst = 2 * (base + k * {dst.row_pitch}) + tl.arange(0, {2 * pack})[None, :]",
+            f"    tl.store(out_ptr + dst, values, (first < nbatch) & (k <= {n // 2}))",
+        ]
+        return name, "\n".join(lines) + "\n", params, ()
 
     if packed_fourstep:
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
@@ -4185,19 +4201,37 @@ def _emit_flat_complex_chirp(spec, cfg, name, params, inv_m):
         lines = [
             "@triton.jit", f"def {name}({', '.join(params)}):",
             f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
-            f"    word = tl.program_id(0).to(tl.int64) * {2 * block} + tl.arange(0, {2 * block}) - lead",
-            f"    valid = (word >= 0) & (word < nbatch.to(tl.int64) * {2 * n})",
-            "    index = word // 2",
-            f"    bin = (index // {width} % {n}).to(tl.int32)",
-            f"    volume = index // {outer * n * width}",
-            f"    row = (volume * {width} + index % {width}) * {outer} + index // {n * width} % {outer}",
-            "    addr = 2 * (row * in_dist + bin)",
-            "    r = tl.load(in_ptr + addr, valid, 0.0)",
-            "    i = tl.load(in_ptr + addr + 1, valid, 0.0)",
-            "    wr = tl.load(roots_ptr + 2 * bin, valid, 0.0)",
-            "    wi = tl.load(roots_ptr + 2 * bin + 1, valid, 0.0)",
-            "    r, i = _cmul(r, i, wr, wi)",
-            f"    tl.store(out_ptr + word, tl.where(word % 2 == 0, r, i) * {inv_m}, valid)",
+            f"    word = tl.program_id(0) * {2 * block} + tl.arange(0, {2 * block}) - lead",
+            f"    word_valid = (word >= 0) & (word < nbatch * {2 * n})",
+            "    if lead % 2 == 0:",
+            f"        index = tl.program_id(0) * {block} + tl.arange(0, {block}) - lead // 2",
+            f"        valid = (index >= 0) & (index < nbatch * {n})",
+        ]
+        mapping = [
+            f"bin = index // {width} % {n}",
+            f"volume = index // {outer * n * width}",
+            f"row = (volume * {width} + index % {width}) * {outer} + index // {n * width} % {outer}",
+            "addr = 2 * (row.to(tl.int64) * in_dist + bin)",
+        ]
+        lines.extend(f"        {line}" for line in mapping)
+        lines += [
+            "        part = tl.arange(0, 2)[None, :]",
+            "        r, i = tl.split(tl.load(in_ptr + addr[:, None] + part, valid[:, None], 0.0))",
+            "        wr, wi = tl.split(tl.load(roots_ptr + 2 * bin[:, None] + part, valid[:, None], 0.0))",
+            "        r, i = _cmul(r, i, wr, wi)",
+            f"        values = tl.reshape(tl.join(r, i), ({2 * block},))",
+            "    else:",
+            "        index = word // 2",
+        ]
+        lines.extend(f"        {line}" for line in mapping)
+        lines += [
+            "        r = tl.load(in_ptr + addr, word_valid, 0.0)",
+            "        i = tl.load(in_ptr + addr + 1, word_valid, 0.0)",
+            "        wr = tl.load(roots_ptr + 2 * bin, word_valid, 0.0)",
+            "        wi = tl.load(roots_ptr + 2 * bin + 1, word_valid, 0.0)",
+            "        r, i = _cmul(r, i, wr, wi)",
+            "        values = tl.where(word % 2 == 0, r, i)",
+            f"    tl.store(out_ptr + word, values * {inv_m}, word_valid)",
         ]
         return name, "\n".join(lines) + "\n", params, ()
     name += "_flat"
