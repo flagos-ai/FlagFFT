@@ -350,31 +350,6 @@ class _LeafIO:
             f"    tl.store(out_ptr + {base} + _io_lane, _io_raw, mask={mask})",
         ])
 
-    def load_dense_spectrum(self, real: str, imag: str) -> None:
-        n, pack = self.spec.length, self.cfg.leaf_pack
-        width = next_power_of_two(n)
-        row_words = 2 * (n + 1)
-        words = pack * row_words
-        self.lines.extend([
-            f"    first = tl.program_id(0).to(tl.int64) * {pack}",
-            f"    lane = tl.arange(0, {next_power_of_two(words)})",
-            f"    _spectrum = tl.load(in_ptr + first * {row_words} + lane, "
-            f"(lane < {words}) & (first + lane // {row_words} < nbatch), 0.0)",
-            f"    local_row = tl.arange(0, {pack})[:, None] * {row_words}",
-            f"    sample = tl.where(idx < {n}, 2 * idx, 0)",
-            f"    reflected = 2 * (({n} - idx) % {n})",
-        ])
-        for name, index in (
-            (real, "sample"), (imag, "sample + 1"),
-            ("_peer_r", f"tl.where(idx == 0, {2 * n}, reflected)"),
-            ("_peer_i", "reflected + 1"),
-        ):
-            self.lines += [
-                f"    _offset = tl.reshape(local_row + ({index}), ({pack * width},))",
-                f"    {name} = tl.reshape(tl.gather(_spectrum, _offset, axis=0), ({pack}, {width}))",
-            ]
-        self.lines.append("    _peer_i = tl.where(idx == 0, 0.0, _peer_i)")
-
     def load(self, index: str, mask: str, r: str, i: str, tmp: str) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         idx = self.input_index(index)
@@ -414,10 +389,6 @@ class _LeafIO:
         if cfg.io_mode == "vector_interleaved" and cfg.real_boundary == "packed_c2r" and index == "idx" and (
             not spec.input_axis or not spec.input_axis.transposed
         ):
-            if dense_vector_real_rows(spec):
-                self.load_dense_spectrum(r, i)
-                self._unpack_hermitian_pairs(index, r, i)
-                return
             self.load_contiguous_pairs(r, i)
             n = spec.length
             pr, pi = self.gather_pair(r, i, f"({n} - idx) % {n}", (cfg.leaf_pack, next_power_of_two(n)))
@@ -646,21 +617,6 @@ class _LeafIO:
             i = "_hermitian_i"
         if contiguous:
             if cfg.real_boundary == "packed_r2c_direct":
-                if dense_vector_real_rows(spec):
-                    pack, width = cfg.leaf_pack, next_power_of_two(spec.length)
-                    half = spec.length // 2 + 1
-                    words = 2 * pack * half
-                    lines += [
-                        f"    first = tl.program_id(0).to(tl.int64) * {pack}",
-                        f"    lane = tl.arange(0, {next_power_of_two(words)})",
-                        f"    row_id = lane // {2 * half}",
-                        f"    slot = tl.where(lane < {words}, row_id * {2 * width} + lane % {2 * half}, 0)",
-                        f"    bank = tl.reshape(tl.join({r}, {i}), ({2 * pack * width},))",
-                        "    raw = tl.gather(bank, slot, axis=0)",
-                        f"    tl.store(out_ptr + first * {2 * half} + lane, raw,"
-                        f" (lane < {words}) & (first + row_id < nbatch))",
-                    ]
-                    return
                 mask = f"(valid & (_io_lane < {2 * (spec.length // 2 + 1)}))"
             self.store_contiguous_pairs(r, i, mask)
         else:
@@ -3231,10 +3187,11 @@ def _emit_vector_dif_sector_transpose(spec: TransformSpec, cfg: OptimizationConf
         "        value = tl.gather(bank, tl.where(valid, index, 0), axis=0)",
         "    else:",
         "        sample = word // 2",
-        f"        r = sample // {n * rows} * {rows} + sample % {rows}",
-        f"        p = sample // {rows} % {n}",
-        f"        src = (2 * r + word % 2) * {plane} + p // {axis} * {pitch} + p % {axis}",
-        "        value = tl.load(in_ptr + src, valid, 0.0)",
+        f"        row_index = sample // {n * rows} * {rows} + sample % {rows}",
+        f"        bin_index = sample // {rows} % {n}",
+        f"        address = (2 * row_index + word % 2) * {plane}"
+        f" + bin_index // {axis} * {pitch} + bin_index % {axis}",
+        "        value = tl.load(in_ptr + address, valid, 0.0)",
         "    tl.store(out_ptr + word, value, valid)",
     ]
     return name, "\n".join(lines) + "\n", params, ()
@@ -4393,23 +4350,23 @@ def _emit_flat_complex_chirp(spec, cfg, name, params, inv_m):
         "        else:",
         f"            pair = sample + tl.arange(0, {block})",
         f"            mask = (pair >= 0) & (pair < nbatch.to(tl.int64) * {n})",
-        f"            row, k = pair // {n}, (pair % {n}).to(tl.int32)",
+        f"            rows, bins = pair // {n}, (pair % {n}).to(tl.int32)",
         "            component = tl.arange(0, 2)[None, :]",
-        "            r, i = tl.split(tl.load(in_ptr + (2 * (row * in_dist + k))[:, None]"
+        "            r, i = tl.split(tl.load(in_ptr + (2 * (rows * in_dist + bins))[:, None]"
         " + component, mask[:, None], 0.0))",
-        "            wr, wi = tl.split(tl.load(roots_ptr + (2 * k)[:, None] + component, mask[:, None], 0.0))",
+        "            wr, wi = tl.split(tl.load(roots_ptr + (2 * bins)[:, None] + component, mask[:, None], 0.0))",
         "        r, i = _cmul(r, i, wr, wi)",
         f"        values = tl.reshape(tl.join(r * {inv_m}, i * {inv_m}), ({2 * block},))",
         "    else:",
-        "        pair = word // 2",
-        f"        row, k = pair // {n}, (pair % {n}).to(tl.int32)",
-        "        src = 2 * (row * in_dist + k)",
-        "        r = tl.load(in_ptr + src, valid, 0.0)",
-        "        i = tl.load(in_ptr + src + 1, valid, 0.0)",
-        "        wr = tl.load(roots_ptr + 2 * k, valid, 0.0)",
-        "        wi = tl.load(roots_ptr + 2 * k + 1, valid, 0.0)",
-        "        r, i = _cmul(r, i, wr, wi)",
-        f"        values = tl.where(word % 2 == 0, r, i) * {inv_m}",
+        "        index = word // 2",
+        f"        word_row, word_bin = index // {n}, (index % {n}).to(tl.int32)",
+        "        src = 2 * (word_row * in_dist + word_bin)",
+        "        xr = tl.load(in_ptr + src, valid, 0.0)",
+        "        xi = tl.load(in_ptr + src + 1, valid, 0.0)",
+        "        cr = tl.load(roots_ptr + 2 * word_bin, valid, 0.0)",
+        "        ci = tl.load(roots_ptr + 2 * word_bin + 1, valid, 0.0)",
+        "        yr, yi = _cmul(xr, xi, cr, ci)",
+        f"        values = tl.where(word % 2 == 0, yr, yi) * {inv_m}",
         "    tl.store(out_ptr + word, values, valid)",
     ]
     return name, "\n".join(lines) + "\n", params, ()

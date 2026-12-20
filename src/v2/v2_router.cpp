@@ -4372,10 +4372,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   if (factors.size() < 2) return {};
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const bool dense = (endpoints ? endpoints->input.lines : batch_hint) >= ceil_div(cores, 2);
-  const bool dense_compact = dense && !endpoints && !packed_real && factors.size() >= 4 &&
-                             length % (sector_words / 2) != 0;
-  const bool padded = transpose_output || real_inverse || dense_compact;
-  const bool flat_output = real_inverse || dense_compact ||
+  const bool padded = transpose_output || real_inverse;
+  const bool flat_output = real_inverse ||
                            (transpose_output && endpoints->output.lines % 4 != 0);
   // Larger radices keep each early contiguous sample wing busy while
   // growing enough frequency prefixes for the subsequent transpose.
@@ -4475,7 +4473,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       auto stage = [&] {
         if (pair) return std::move(*pair);
         if (dense && radix > sector_words && contiguous >= 4 * sector_words &&
-            (padded || contiguous % sector_words == 0) && !(prefix == 1 && transpose_input) &&
+            !padded && contiguous % sector_words == 0 && !(prefix == 1 && transpose_input) &&
             caps.value("supports_matrix_unit", false)) {
           try {
             const auto offset = static_cast<int64_t>(matrices.size());
@@ -4820,10 +4818,11 @@ std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
   }
 }
 
-std::shared_ptr<CompiledRawNode> try_matrix_dft(int64_t n, const std::string &direction,
+std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
+    int64_t n, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t batch, FourStepIO io,
-    const std::shared_ptr<CompiledRawNode> &fallback) {
-  if (dtype != "complex64" || n < kMaxThreadLocalMixedLength || n > 256 || is_pow2(n) ||
+    adaptor::Stream *init = nullptr) {
+  if (dtype != "complex64" || n > 256 || is_pow2(n) ||
       (io == FourStepIO::Complex && batch < 16)) return {};
   const auto caps = json::parse(adaptor::device_capabilities_json());
   if (caps.value("warp_size", int64_t{32}) != 1 || !caps.value("supports_matrix_unit", false) ||
@@ -4864,16 +4863,25 @@ std::shared_ptr<CompiledRawNode> try_matrix_dft(int64_t n, const std::string &di
         }
       }
     }
-    auto roots = upload_table(table, nullptr);
-    if (io == FourStepIO::Complex) {
-      return std::make_shared<V2LeafNode>(n, dtype, std::move(kernel), std::move(roots), std::nullopt, fallback);
-    }
-    return std::make_shared<V2PackedRealLeaf>(n, batch, sizeof(float), inverse_real, std::move(kernel),
-                                              std::move(roots), fallback, true);
-  } catch (const std::runtime_error &error) {
+    return std::pair{std::move(kernel), upload_table(table, init)};
+  } catch (const std::exception &error) {
     if (trace_planning()) plan_event("matrix DFT unavailable: %s", error.what());
     return {};
   }
+}
+
+std::shared_ptr<CompiledRawNode> try_matrix_dft(int64_t n, const std::string &direction,
+    const std::string &dtype, const std::string &arch, int64_t batch, FourStepIO io,
+    const std::shared_ptr<CompiledRawNode> &fallback) {
+  if (n < kMaxThreadLocalMixedLength) return {};
+  auto plan = compile_matrix_dft(n, direction, dtype, arch, batch, io);
+  if (!plan) return {};
+  auto &[kernel, roots] = *plan;
+  if (io == FourStepIO::Complex) {
+    return std::make_shared<V2LeafNode>(n, dtype, std::move(kernel), std::move(roots), std::nullopt, fallback);
+  }
+  return std::make_shared<V2PackedRealLeaf>(n, batch, sizeof(float), io == FourStepIO::RealInverse,
+                                            std::move(kernel), std::move(roots), fallback, true);
 }
 
 int64_t vector_frequency_tile(int64_t length, const std::string &dtype, int64_t batch) {
@@ -5516,13 +5524,13 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
       if ((!pitch.transposed || tiled_finish) && ends.input.lines > 1) {
         try {
           return edge(kind, side, &pitch, true, true);
-        } catch (const std::runtime_error &error) {
+        } catch (const std::exception &error) {
           if (trace_planning()) plan_event("wide row chirp unavailable: %s", error.what());
         }
       }
       try {
         return edge(kind, side, &pitch, true);
-      } catch (const std::runtime_error &error) {
+      } catch (const std::exception &error) {
         if (trace_planning()) plan_event("tabulated row chirp unavailable: %s", error.what());
       }
     }
@@ -5536,7 +5544,7 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
     if (flat_finish) {
       try {
         return edge("bluestein_finish", "output_axis", &ends.output, true, true, true);
-      } catch (const std::runtime_error &error) {
+      } catch (const std::exception &error) {
         flat_finish = false;
         if (trace_planning()) plan_event("flat row chirp unavailable: %s", error.what());
       }
@@ -5664,6 +5672,32 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   }
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{49152});
+  const auto in_width = dir ? length / 2 + 1 : length;
+  const auto out_width = dir ? length : length / 2 + 1;
+  const auto dense = [](const AxisPitch &axis, int64_t width) {
+    return !axis.transposed && !axis.inner_lines && axis.row_pitch == width &&
+           axis.plane_pitch == axis.lines * width;
+  };
+  if (desc.rank == 2 && io != FourStepIO::Complex && !signal &&
+      length >= 32 && length <= kMaxThreadLocalMixedLength && !is_pow2(length) &&
+      caps.value("warp_size", int64_t{32}) == 1 && lines >= 8 * caps.value("multiprocessor_count", int64_t{1}) &&
+      dense(endpoints.input, in_width) && dense(endpoints.output, out_width)) {
+    if (auto plan = compile_matrix_dft(length, direction, dtype, desc.device_arch, lines, io, &init)) {
+      auto &[kernel, table] = *plan;
+      auto roots = std::make_shared<ConstantTable>(std::move(table));
+      if (roots->owns_uncached_buffer()) {
+        storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+      }
+      const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
+          (max_grid_blocks() / kernel.blocks_per_transform) * kernel.kernel->batch_per_block);
+      auto name = "MatrixLeaf(n=" + std::to_string(length) + ", " + kernel.describe() + ")";
+      auto digest = kernel.launch_fingerprint().dump();
+      return {[kernel = std::move(kernel), roots, in_width, out_width](
+                  auto stream, auto src, auto, auto dst, auto count, auto) {
+                launch_leaf(kernel, *roots, stream, src, dst, count, in_width, out_width);
+              }, limit, 0, 1, std::move(name), 0, std::move(digest)};
+    }
+  }
   const auto vector_limit = local_bytes / (16 * elem_bytes);
   const bool budgeted = caps.value("warp_size", int64_t{32}) > 1 ||
       (is_pow2(leaf_length) ? leaf_length <= vector_limit :

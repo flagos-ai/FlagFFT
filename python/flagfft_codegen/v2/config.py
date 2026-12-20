@@ -900,6 +900,7 @@ def validate_config(
                               or not vector_io_supported(caps, spec)))
         or cfg.tile_size not in ((16, 32, 64) if vector_io_supported(caps, spec) else (16, 32))
         or 2 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes
+        or (cfg.tile_size == 64 and 8 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes)
     ):
         raise ValueError("cyclic transpose tile exceeds the shared-memory budget")
     if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved", "interleaved_pair"):
@@ -2421,7 +2422,7 @@ def select_config(
                           else (spec.n0, spec.n1 * spec.n2))
             # Full tiles avoid a masked vector transfer on either side.
             if (rows % 64 == 0 and cols % 64 == 0 and
-                    4 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
+                    8 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
                     rows * cols * spec.batch_hint >= 4 * caps.multiprocessor_count * 64 ** 2):
                 tile = 64
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
