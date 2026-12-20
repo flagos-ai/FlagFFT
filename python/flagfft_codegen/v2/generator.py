@@ -1580,7 +1580,12 @@ def _emit_vector_leaf(spec, cfg):
             f"    tl.store(out_ptr + {output_batch}_column_tile, _raw)",
         ])
         return name, "\n".join(lines) + "\n", params, ()
-    if cfg.algorithm == "vector_radix4" and cfg.real_boundary == "packed_c2r" and dense_vector_real_rows(spec):
+    dense_complex_rows = (src and dst and not (src.transposed or dst.transposed or src.inner_lines or dst.inner_lines)
+                          and src.row_pitch == dst.row_pitch == n and cfg.real_boundary == "none"
+                          and pack * spec.complex_bytes >= 8 * VECTOR_DIF_SECTOR_WORDS)
+    if cfg.algorithm == "vector_radix4" and (dense_complex_rows or (
+        cfg.real_boundary == "packed_c2r" and dense_vector_real_rows(spec)
+    )):
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
         _emit_dif_register_stages(lines, spec, replace(cfg, batch_pack=1), autosort=True,
                                   trailing=pack, slices=True, root_offset=offset)
@@ -3270,6 +3275,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_{layout}"
     if spec.vector_dif_resident:
         name += "_resident"
+    if spec.vector_dif_hermitian_input:
+        name += "_hermitian"
     if axis:
         name += f"_padded{axis}"
     strided_edge = first and spec.input_axis and spec.input_axis.transposed
@@ -3292,7 +3299,10 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         f"    dst_base = 2 * ({dst_base})",
     ]
     for d in range(radix):
-        if strided_edge and spec.vector_dif_resident:
+        if spec.vector_dif_hermitian_input:
+            start = f"{d * remaining} + program * {block}"
+            _emit_hermitian_pair(lines, n, block, "batch * in_dist", start, f"r{d}", f"i{d}", mask="valid")
+        elif strided_edge and spec.vector_dif_resident:
             lines += [
                 f"    src = src_base + 2 * ({d * remaining} + j[:, None]) * {spec.input_axis.row_pitch}",
                 f"    r{d}, i{d} = tl.split(tl.load(in_ptr + src + tl.arange(0, 2), valid[:, None], 0.0))",
@@ -4168,6 +4178,28 @@ def _emit_bluestein_pointwise(
 
 def _emit_flat_complex_chirp(spec, cfg, name, params, inv_m):
     n, block = spec.length, cfg.block_size
+    outer = spec.bluestein_cyclic_finish_outer
+    if outer:
+        width = spec.output_axis.lines // outer
+        name += f"_cyclic{outer}x{width}"
+        lines = [
+            "@triton.jit", f"def {name}({', '.join(params)}):",
+            f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
+            f"    word = tl.program_id(0).to(tl.int64) * {2 * block} + tl.arange(0, {2 * block}) - lead",
+            f"    valid = (word >= 0) & (word < nbatch.to(tl.int64) * {2 * n})",
+            "    index = word // 2",
+            f"    bin = (index // {width} % {n}).to(tl.int32)",
+            f"    volume = index // {outer * n * width}",
+            f"    row = (volume * {width} + index % {width}) * {outer} + index // {n * width} % {outer}",
+            "    addr = 2 * (row * in_dist + bin)",
+            "    r = tl.load(in_ptr + addr, valid, 0.0)",
+            "    i = tl.load(in_ptr + addr + 1, valid, 0.0)",
+            "    wr = tl.load(roots_ptr + 2 * bin, valid, 0.0)",
+            "    wi = tl.load(roots_ptr + 2 * bin + 1, valid, 0.0)",
+            "    r, i = _cmul(r, i, wr, wi)",
+            f"    tl.store(out_ptr + word, tl.where(word % 2 == 0, r, i) * {inv_m}, valid)",
+        ]
+        return name, "\n".join(lines) + "\n", params, ()
     name += "_flat"
     lines = [
         "@triton.jit",

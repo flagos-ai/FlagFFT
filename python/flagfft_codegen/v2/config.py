@@ -538,6 +538,7 @@ class TransformSpec:
     stockham_real: bool = False
     vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
     vector_dif_resident: bool = field(default=False, repr=False)
+    vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
@@ -556,6 +557,7 @@ class TransformSpec:
     bluestein_chirp_table: bool = False
     bluestein_flat_finish_i32: bool = field(default=False, repr=False)
     bluestein_flat_complex_finish: bool = field(default=False, repr=False)
+    bluestein_cyclic_finish_outer: int = field(default=0, repr=False)
     bluestein_middle: bool = field(default=False, repr=False)
     vector_real_boundary: bool = False
     vector_row_scratch: bool = field(default=False, repr=False)
@@ -585,6 +587,11 @@ class TransformSpec:
             or self.output_axis.plane_pitch != self.output_axis.lines * self.length
         ):
             raise ValueError("flat complex chirp requires dense output rows")
+        if self.bluestein_cyclic_finish_outer and (
+            not self.bluestein_flat_complex_finish or self.bluestein_cyclic_finish_outer < 2
+            or self.output_axis.lines % self.bluestein_cyclic_finish_outer
+        ):
+            raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
                 "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis")
@@ -595,6 +602,12 @@ class TransformSpec:
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         axis = self.vector_dif_padded_prefix
         compact = self.vector_dif_layout == "compact"
+        if self.vector_dif_hermitian_input and (
+            self.vector_dif_layout != "sample" or self.stage_span != 1
+            or self.direction != "inverse" or not self.vector_dif_padded_prefix
+            or self.input_axis or self.stockham_real
+        ):
+            raise ValueError("Hermitian DIF input requires the first inverse sample tile")
         if (axis and (not self.vector_dif_layout or axis <= 1 or self.length % axis
                       or (self.input_axis and self.stage_span != 1)
                       or (self.output_axis and not compact) or self.stockham_real)
@@ -2453,7 +2466,11 @@ def select_config(
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)
         elif spec.vector_dif_layout == "compact":
-            if spec.vector_dif_flat_output and spec.output_axis:
+            if spec.vector_dif_flat_output and spec.vector_dif_inverse_real:
+                resident = max(1, vector_local_elements(caps, spec) // 2)
+                cfg = replace(cfg, block_size=1 << (resident.bit_length() - 1),
+                              io_mode="vector_interleaved")
+            elif spec.vector_dif_flat_output and spec.output_axis:
                 resident = max(1, vector_local_elements(caps, spec) // 2)
                 cfg = replace(cfg, block_size=1 << (resident.bit_length() - 1))
             else:

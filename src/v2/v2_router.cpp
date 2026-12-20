@@ -4342,7 +4342,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, V2Mode mode, const AxisEndpoints *endpoints = nullptr,
     bool real_forward = false, int64_t plane_scratch_budget = 0, bool real_inverse = false,
-    bool packed_real = false, int64_t batch_hint = 1) {
+    bool packed_real = false, int64_t batch_hint = 1, bool fused_hermitian = false) {
   const bool transpose_output = endpoints && endpoints->output.transposed;
   const bool transpose_input = endpoints && endpoints->input.transposed;
   constexpr int64_t sector_words = 8;
@@ -4433,6 +4433,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         const bool first = prefix == 1;
         const bool last = prefix * radix == length;
         if (endpoints && first && !real_inverse && (!transpose_output || transpose_input)) spec["input_axis"] = axis_spec(endpoints->input);
+        if (first && fused_hermitian) spec["vector_dif_hermitian_input"] = true;
         if (endpoints && !padded && last) spec["output_axis"] = axis_spec(endpoints->output);
         if (real_forward && (first || last)) spec["stockham_real"] = true;
       }
@@ -5479,7 +5480,7 @@ Slice4Axis compile_staged_axis(int64_t length, const AxisEndpoints *endpoints, F
 // over two temporary complex planes supplied by the enclosing plan.
 Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
     const std::string &direction, const std::string &dtype, const std::string &arch,
-    Slice4Storage &storage, adaptor::Stream &init) {
+    Slice4Storage &storage, adaptor::Stream &init, int64_t cyclic_finish_outer = 0) {
   const auto m = ceil_power_of_two(2 * n - 1);
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
@@ -5494,7 +5495,10 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
     // The convolution tiles share the same set of resident FFT lines.
     if (resident && (!pitch || wide_rows)) spec["batch_hint"] = ends.input.lines;
     if (table) spec["bluestein_chirp_table"] = true;
-    if (flat_finish) spec["bluestein_flat_complex_finish"] = true;
+    if (flat_finish) {
+      spec["bluestein_flat_complex_finish"] = true;
+      if (cyclic_finish_outer) spec["bluestein_cyclic_finish_outer"] = cyclic_finish_outer;
+    }
     return compile_v2_kernel(spec, arch, V2Mode::Slice4);
   };
   const auto boundary = [&](const char *kind, const char *side, const AxisPitch &pitch) {
@@ -5522,6 +5526,11 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
       ends.output.lines > 1 && !ends.output.transposed && !ends.output.inner_lines &&
       ends.output.row_pitch == n && ends.output.plane_pitch == ends.output.lines * n;
   auto finish = [&] {
+    if (cyclic_finish_outer) {
+      if (!resident) throw std::invalid_argument("cyclic chirp finish requires a resident convolution");
+      flat_finish = true;
+      return edge("bluestein_finish", "output_axis", &ends.output, true, true, true);
+    }
     if (flat_finish) {
       try {
         return edge("bluestein_finish", "output_axis", &ends.output, true, true, true);
@@ -6258,8 +6267,21 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto &spectrum = outer_first ? sides.input : sides.output;
     const auto long_dif = [&](int64_t length, const AxisEndpoints &ends,
                               bool real_inverse = false, int64_t plane_bytes = 0) -> std::optional<Slice4Axis> {
+      const auto available = slot_budget - (plane_bytes ? plane_bytes : intermediate);
+      if (real_inverse) {
+        if (auto fused = try_vector_dif(length, direction, dtype, desc.device_arch, V2Mode::Slice4,
+                                       &ends, false, available, true, false, 1, true)) {
+          const auto limit = std::min(kV2MaxGridYZ, fused->outer_limit(1));
+          const auto scratch_bytes = fused->scratch_length() * elem_bytes;
+          const auto pitch = ends.input.row_pitch;
+          return Slice4Axis{[fused, pitch](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
+                               fused->launch_mapped(stream, src, tmp, dst, count, pitch);
+                             }, limit, 2 * scratch_bytes + 32, fused->launches(), fused->describe(),
+                             0, fused->source_digest()};
+        }
+      }
       auto node = try_vector_dif(length, direction, dtype, desc.device_arch, V2Mode::Slice4,
-                                 &ends, false, slot_budget - (plane_bytes ? plane_bytes : intermediate), real_inverse);
+                                 &ends, false, available, real_inverse);
       if (!node) return std::nullopt;
       const auto limit = std::min(kV2MaxGridYZ, node->outer_limit(1));
       const auto scratch_bytes = node->scratch_length() * elem_bytes;
@@ -7603,6 +7625,22 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
             n2, {buf_b_r, volume_inner_axis(out, n0, n1)}, compact_spectrum,
             FourStepIO::RealInverse, direction, signal && !for_inplace, true,
             true, false, 2, {w2, n0, n1}, transposes[2]);
+        if (vector_axes && !signal && !for_inplace && transposes[1] && transposes[2] &&
+            n0 > 1 && n1 > 1 && factorize_v2(n1).empty() &&
+            out.row_pitch == n2 && out.slice_pitch == n1 * n2 && out.batch_pitch == n0 * out.slice_pitch) {
+          try {
+            // Bluestein consumes rows ordered by (k2, k0). Write (k0, k1, k2)
+            // directly from its final chirp, eliminating the full-volume rotation.
+            auto fused = compile_prime_axis_fallback(n1, {buf_b_w, buf_b_w}, direction, dtype,
+                                                     desc.device_arch, *storage, init, n0);
+            if (fused.line_limit >= plane_20) {
+              p1 = std::move(fused);
+              transposes[2].reset();
+            }
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("cyclic chirp finish unavailable: %s", error.what());
+          }
+        }
         return Slice4ThreeDimPasses(sides, {plane_12, std::move(p0)}, {plane_20, std::move(p1)},
                                     {plane_01, std::move(p2)}, Slice4ThreeDimMode::CyclicTwoBuffers,
                                     2, vol_bytes, desc.batch, slot_budget, desc.batch, std::move(transposes));
