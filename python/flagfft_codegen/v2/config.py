@@ -2298,13 +2298,6 @@ def select_config(
     if mode != "fallback":
         cfg = _select_register_exchange_tile(caps, spec, cfg)
         cfg = _select_vector_config(caps, spec, cfg)
-        if (spec.dtype == "complex128" and caps.is_simt and caps.warp_size > 32
-                and not caps.supports_tle_smem and not caps.supports_wave_gather
-                and spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
-                and not (spec.input_axis or spec.output_axis)
-                and spec.preflight_launch and spec.real_boundary == "packed_c2r"
-                and _interleaved_pair_supported(caps, spec, cfg)):
-            cfg = replace(cfg, io_mode="interleaved_pair")
     if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous":
         pack = cfg.leaf_pack
         for axis in (spec.input_axis, spec.output_axis):
@@ -2668,14 +2661,12 @@ def _interleaved_pair_supported(caps, spec, cfg):
             and cfg.io_layout in ("fourstep_row", "fourstep_col")
             and not (spec.input_axis or spec.output_axis or spec.packed_fourstep_axis)):
         return True
-    return (spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
-            and (
-                cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
-                and bool(spec.input_axis or spec.output_axis)
-                or (caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
-                    and spec.preflight_launch and spec.real_boundary == "packed_c2r"
-                    and cfg.algorithm in ("stockham_reg", "dif_register", "dit_register"))
-            ))
+    if spec.kind != "leaf_c2c" or cfg.io_layout != "contiguous" or not (spec.input_axis or spec.output_axis):
+        return False
+    if (caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
+            and cfg.algorithm in ("ct2d_register", "thread_local")):
+        return True
+    return cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
 
 
 def _wide_pitched_axis(caps, spec):

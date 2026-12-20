@@ -3822,10 +3822,9 @@ FourStepSplit wide_mixed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t b
   FourStepSplit split{};
   const auto units = device.value("multiprocessor_count", int64_t{1});
   const auto wave = device.value("warp_size", int64_t{32});
-  const bool dense_fp32 = elem_bytes == 8 && device.value("supports_packed_u64_io", false) &&
-      batch >= ceil_div(wave * units, n);
+  const bool populated = batch >= ceil_div(wave * units, n);
   if (wide_register_only_exchange(device) && !is_pow2(n) &&
-      (dense_fp32 || batch >= units / 2) && n > kMaxPower2LeafLength &&
+      (populated || batch >= units / 2) && n > kMaxPower2LeafLength &&
       n <= kFusedFourStepWorkspaceBytes / (3 * elem_bytes)) {
     // Fit a resident row and admit a short column sequence when a single
     // column CTA would exceed the live register or codelet budget.
@@ -3844,7 +3843,7 @@ FourStepSplit wide_mixed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t b
       const auto radices = factorize_v2(cols);
       if (radices.size() < 2 || radices.size() > 4) continue;
       const auto [c, d] = register_ct_split(cols);
-      const auto column_budget = dense_fp32 ? 2 * regs : register_ct_codelet_budget(device);
+      const auto column_budget = populated && elem_bytes == 8 ? 2 * regs : register_ct_codelet_budget(device);
       const bool staged = !tile_fits(c, d) || d * elem_bytes > column_budget;
       // For a split column, a very short row leaves only a few adjacent
       // k1 frequencies per group and magnifies the cost of the rotation.
@@ -4125,12 +4124,10 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
   const char *boundary = inverse ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
-  const bool needs_pair_preflight = inverse && dtype == "complex128" &&
-      wide_register_only_exchange(json::parse(adaptor::device_capabilities_json()));
   auto compiled = compile_v2_kernel(
       {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
        {"factors", factorize_v2(length)}, {"batch_hint", batch},
-       {"real_boundary", boundary}, {"preflight_launch", needs_pair_preflight || length > kMaxPower2LeafLength}},
+       {"real_boundary", boundary}, {"preflight_launch", length > kMaxPower2LeafLength}},
       device_arch, V2Mode::Slice2);
   ConstantTable roots;
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
