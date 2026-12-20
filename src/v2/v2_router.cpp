@@ -855,18 +855,23 @@ ConstantTable build_tensor_roots(const V2CompiledKernel &kernel, const std::stri
   return upload_table(host, init);
 }
 
-ConstantTable build_expanded_ct_roots(const V2CompiledKernel &kernel,
+ConstantTable build_expanded_vector_roots(const V2CompiledKernel &kernel,
                                       const std::string &direction, adaptor::Stream *init) {
-  const auto a = kernel.vector_root_axes.at(0), b = kernel.vector_root_axes.at(1);
+  const auto a = kernel.vector_root_axes.at(0), b = kernel.vector_ct2d ? kernel.vector_root_axes.at(1) : 1;
   const auto points = a * b;
   const double phase_scale = direction == "inverse" ? 2.0 * kPi : -2.0 * kPi;
   std::vector<float> host;
-  for (const auto &[axis, trailing] : {std::pair{a, b}, std::pair{b, a}}) {
+  for (int64_t k = 0; k < kernel.vector_root_prefix; ++k) {
+    const double phase = phase_scale * static_cast<double>(k) / static_cast<double>(kernel.vector_root_prefix);
+    host.push_back(static_cast<float>(std::cos(phase)));
+    host.push_back(static_cast<float>(std::sin(phase)));
+  }
+  const auto append_axis = [&](int64_t axis, int64_t trailing) {
     for (auto span = axis; span >= 8; span /= 4) {
       const auto quarter = span / 4;
       for (int64_t harmonic = 1; harmonic < 4; ++harmonic) {
         for (const bool imag : {false, true}) {
-          for (int64_t lane = 0; lane < points / 4; ++lane) {
+          for (int64_t lane = 0; lane < axis * trailing / 4; ++lane) {
             const auto sample = lane / trailing % quarter;
             const double phase = phase_scale * static_cast<double>(harmonic * sample) /
                                  static_cast<double>(span);
@@ -875,7 +880,13 @@ ConstantTable build_expanded_ct_roots(const V2CompiledKernel &kernel,
         }
       }
     }
+  };
+  if (!kernel.vector_ct2d) {
+    append_axis(a, kernel.kernel->batch_per_block);
+    return upload_table(host, init);
   }
+  append_axis(a, b);
+  append_axis(b, a);
   for (const bool imag : {false, true}) {
     for (int64_t j = 0; j < a; ++j) {
       for (int64_t k = 0; k < b; ++k) {
@@ -890,7 +901,7 @@ ConstantTable build_expanded_ct_roots(const V2CompiledKernel &kernel,
 ConstantTable build_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
                                   const std::string &direction, const std::string &dtype,
                                   adaptor::Stream *init) {
-  if (kernel.vector_expanded_roots) return build_expanded_ct_roots(kernel, direction, init);
+  if (kernel.vector_expanded_roots) return build_expanded_vector_roots(kernel, direction, init);
   if (kernel.vector_root_axes.empty()) return build_root_table(length, direction, dtype, 0, init);
   if (dtype == "complex128") return build_tensor_roots<double>(kernel, direction, init);
   return build_tensor_roots<float>(kernel, direction, init);
@@ -2702,10 +2713,11 @@ class V2PackedRealLeaf final : public CompiledRawNode {
  public:
   V2PackedRealLeaf(int64_t length, int64_t batch, int64_t scalar_bytes, bool inverse,
                    V2CompiledKernel compiled, ConstantTable roots,
-                   std::shared_ptr<CompiledRawNode> unaligned_or_aliased = {})
+                   std::shared_ptr<CompiledRawNode> unaligned_or_aliased = {}, bool alias_only = false)
       : length_(length), batch_(batch), scalar_bytes_(scalar_bytes), inverse_(inverse),
         compiled_(std::move(compiled)), roots_(std::move(roots)),
-        unaligned_or_aliased_(std::move(unaligned_or_aliased)), workspace_(roots_.owns_uncached_buffer()) {
+        unaligned_or_aliased_(std::move(unaligned_or_aliased)), alias_only_(alias_only),
+        workspace_(roots_.owns_uncached_buffer()) {
     const int64_t pack = compiled_.kernel->batch_per_block;
     const int64_t max_batch = std::numeric_limits<int32_t>::max();
     chunk_ = std::min({batch_, max_batch,
@@ -2719,7 +2731,7 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
-      if (unaligned_or_aliased_ && (input == output || output % 32 || ctx.batch != 1)) {
+      if (unaligned_or_aliased_ && (input == output || (!alias_only_ && (output % 32 || ctx.batch != 1)))) {
         return unaligned_or_aliased_->execute(input, output, ctx);
       }
       const int64_t half_spec = length_ / 2 + 1;
@@ -2766,6 +2778,7 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   V2CompiledKernel compiled_;
   ConstantTable roots_;
   std::shared_ptr<CompiledRawNode> unaligned_or_aliased_;
+  bool alias_only_;
   NodeWorkspace<0> workspace_;
   int64_t chunk_;
 };
@@ -3746,7 +3759,10 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                               {"fold_hermitian_rows", fold_hermitian_rows},
                               {"cooperative_register_budget", budget}};
     if (preflight) spec["preflight_launch"] = true;
-    if (structured) spec["vector_structured_axis"] = true;
+    if (structured) {
+      spec["vector_structured_axis"] = true;
+      spec["vector_expanded_roots"] = true;
+    }
     if (packed && !inverse && std::string_view(layout) == "fourstep_row" &&
         is_pow2(n1) && is_pow2(n2) && direction == "forward" &&
         caps.value("warp_size", int64_t{32}) == 1 && !caps.value("supports_packed_u64_io", true))
@@ -4182,6 +4198,16 @@ bool use_full_real_forward(int64_t length, const std::string &dtype, bool contig
   return wave_width >= 64 && full.lanes <= wave_width / 4;
 }
 
+void select_expanded_ct_roots(json &spec, int64_t length, const std::string &dtype,
+                              const json &caps) {
+  if (dtype != "complex64" || !is_pow2(length)) return;
+  if (caps.value("warp_size", int64_t{32}) == 1 && !caps.value("supports_packed_u64_io", true) &&
+      length * complex_bytes_for(dtype) >= caps.value("max_dynamic_shared_memory", int64_t{0}) / 24) {
+    spec["vector_structured_axis"] = true;
+    spec["vector_expanded_roots"] = true;
+  }
+}
+
 std::shared_ptr<CompiledRawNode> compile_packed_real(
     int64_t n, bool inverse, const std::string &dtype, const std::string &device_arch,
     int64_t batch) {
@@ -4192,11 +4218,24 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
   const char *boundary = inverse ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
-  auto compiled = compile_v2_kernel(
-      {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
-       {"factors", factorize_v2(length)}, {"batch_hint", batch},
-       {"real_boundary", boundary}, {"preflight_launch", length > kMaxPower2LeafLength}},
-      device_arch, V2Mode::Slice2);
+  json spec = {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+               {"factors", factorize_v2(length)}, {"batch_hint", batch},
+               {"real_boundary", boundary}, {"preflight_launch", length > kMaxPower2LeafLength}};
+  auto compiled = [&] {
+    if (!direct && dtype == "complex64" && is_pow2(length)) {
+      auto expanded = spec;
+      select_expanded_ct_roots(expanded, length, dtype, json::parse(adaptor::device_capabilities_json()));
+      if (expanded.value("vector_expanded_roots", false)) {
+        expanded["preflight_launch"] = true;
+        try {
+          return compile_v2_kernel(expanded, device_arch, V2Mode::Slice2);
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("expanded packed real leaf unavailable: %s", error.what());
+        }
+      }
+    }
+    return compile_v2_kernel(spec, device_arch, V2Mode::Slice2);
+  }();
   ConstantTable roots;
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
   return std::make_shared<V2PackedRealLeaf>(n, batch, real_bytes_for(dtype), inverse,
@@ -4617,6 +4656,62 @@ std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
   }
 }
 
+std::shared_ptr<CompiledRawNode> try_matrix_dft(int64_t n, const std::string &direction,
+    const std::string &dtype, const std::string &arch, int64_t batch, FourStepIO io,
+    const std::shared_ptr<CompiledRawNode> &fallback) {
+  if (dtype != "complex64" || n < kMaxThreadLocalMixedLength || n > 256 || is_pow2(n) ||
+      (io == FourStepIO::Complex && batch < 16)) return {};
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  if (caps.value("warp_size", int64_t{32}) != 1 || !caps.value("supports_matrix_unit", false) ||
+      caps.value("supports_packed_u64_io", true)) return {};
+  const bool forward_real = io == FourStepIO::RealForward;
+  const bool inverse_real = io == FourStepIO::RealInverse;
+  const auto half = n / 2 + 1;
+  const auto inputs = inverse_real ? half : n;
+  const auto outputs = forward_real ? half : n;
+  const auto in_words = forward_real ? 1 : 2;
+  const auto out_words = inverse_real ? 1 : 2;
+  const auto columns = ceil_power_of_two(outputs * out_words);
+  const auto reduction = ceil_power_of_two(inputs * in_words);
+  const char *boundary = inverse_real ? "packed_c2r" : forward_real ? "packed_r2c_direct" : "none";
+  try {
+    auto kernel = compile_v2_kernel(
+        {{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
+         {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
+         {"preflight_launch", true}}, arch, V2Mode::Slice2);
+    std::vector<float> table(static_cast<std::size_t>(reduction * columns), 0.0f);
+    const auto sign = direction == "inverse" ? 1 : -1;
+    for (int64_t j = 0; j < inputs; ++j) {
+      for (int64_t k = 0; k < outputs; ++k) {
+        const auto root = prime_phase(2 * ((j * k) % n), n, sign);
+        auto *entry = table.data() + j * in_words * columns + k * out_words;
+        if (inverse_real) {
+          const bool endpoint = j == 0 || 2 * j == n;
+          const double scale = endpoint ? 1.0 : 2.0;
+          entry[0] = static_cast<float>(scale * root.real());
+          entry[columns] = endpoint ? 0.0f : static_cast<float>(-scale * root.imag());
+        } else {
+          entry[0] = static_cast<float>(root.real());
+          entry[1] = static_cast<float>(root.imag());
+          if (!forward_real) {
+            entry[columns] = -entry[1];
+            entry[columns + 1] = entry[0];
+          }
+        }
+      }
+    }
+    auto roots = upload_table(table, nullptr);
+    if (io == FourStepIO::Complex) {
+      return std::make_shared<V2LeafNode>(n, dtype, std::move(kernel), std::move(roots), std::nullopt, fallback);
+    }
+    return std::make_shared<V2PackedRealLeaf>(n, batch, sizeof(float), inverse_real, std::move(kernel),
+                                              std::move(roots), fallback, true);
+  } catch (const std::runtime_error &error) {
+    if (trace_planning()) plan_event("matrix DFT unavailable: %s", error.what());
+    return {};
+  }
+}
+
 int64_t vector_frequency_tile(int64_t length, const std::string &dtype, int64_t batch) {
   if (dtype != "complex64" || batch != 1 || is_pow2(length) || length < kMaxThreadLocalMixedLength ||
       factorize_v2(length).size() < 2) return 0;
@@ -4694,12 +4789,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
         {"batch_hint", batch_hint},
     };
     if (dtype == "complex64" && is_pow2(length)) {
-      const auto caps = json::parse(adaptor::device_capabilities_json());
-      if (caps.value("warp_size", int64_t{32}) == 1 && !caps.value("supports_packed_u64_io", true) &&
-          length * complex_bytes_for(dtype) >= caps.value("max_dynamic_shared_memory", int64_t{0}) / 24) {
-        spec["vector_structured_axis"] = true;
-        spec["vector_expanded_roots"] = true;
-      }
+      select_expanded_ct_roots(spec, length, dtype, json::parse(adaptor::device_capabilities_json()));
     }
     auto compiled = compile_v2_kernel(spec, device_arch, mode);
     ConstantTable roots;
@@ -4707,6 +4797,8 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
       roots = build_standalone_leaf_roots(compiled, length, direction, dtype);
     }
     auto leaf = std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots));
+    if (auto matrix = try_matrix_dft(length, direction, dtype, device_arch, batch_hint,
+                                     FourStepIO::Complex, leaf)) return matrix;
     if (const auto tile = vector_frequency_tile(length, dtype, batch_hint)) {
       const auto width = ceil_power_of_two(length);
       try {
@@ -5842,13 +5934,27 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
   auto spec = json{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction},
       {"dtype", dtype}, {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines},
       {"real_boundary", boundary}};
-  // Keep the existing compact single-row leaf for the longest axes.
   // Short rows can use a smaller table-based vector tile with a static pitch.
+  // Wide dense rows instead use the linear row ABI and expanded root tables.
   if (leaf_length <= local_bytes / (32 * complex_bytes_for(dtype))) {
     spec["input_axis"] = axis_spec({lines, in_width, PlaneSide::checked_product(lines, in_width), false});
     spec["output_axis"] = axis_spec({lines, out_width, PlaneSide::checked_product(lines, out_width), false});
   }
-  auto leaf = compile_v2_kernel(spec, arch, V2Mode::Slice4);
+  auto leaf = [&] {
+    if (!spec.contains("input_axis")) {
+      auto expanded = spec;
+      select_expanded_ct_roots(expanded, leaf_length, dtype, json::parse(adaptor::device_capabilities_json()));
+      if (expanded.value("vector_expanded_roots", false)) {
+        expanded["preflight_launch"] = true;
+        try {
+          return compile_v2_kernel(expanded, arch, V2Mode::Slice4);
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("expanded vector axis unavailable: %s", error.what());
+        }
+      }
+    }
+    return compile_v2_kernel(spec, arch, V2Mode::Slice4);
+  }();
   auto roots = std::make_shared<ConstantTable>();
   if (leaf.requires_root_table) {
     *roots = build_leaf_roots(leaf, length, direction, dtype, &init);
@@ -7369,8 +7475,76 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
   return result;
 }
 
+std::optional<V2CompiledPlan> compile_vector_real_planes(const FlagFFTPlanDesc &desc,
+                                                          const std::string &dtype, const json &caps) {
+  if (desc.rank != 3 || dtype != "complex64" || caps.value("warp_size", int64_t{32}) != 1 ||
+      caps.value("supports_packed_u64_io", true) || !adaptor::supports_ordered_memory() ||
+      !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
+  const auto [n0, n1, n2] = std::array{desc.n[0], desc.n[1], desc.n[2]};
+  if (n0 < 2 || n1 < 2 || n2 < 2) return std::nullopt;
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const auto plane = PlaneSide::checked_product(n1, n2);
+  if (plane > local / (12 * elem_bytes) || n0 > local / (32 * elem_bytes)) return std::nullopt;
+  const auto spectrum = PlaneSide::checked_product(n1, n2 / 2 + 1);
+  const auto dense = volume_layout(desc, dtype);
+  if (dense.input.batch_pitch != dense.input.volume_pitch ||
+      dense.output.batch_pitch != dense.output.volume_pitch ||
+      dense.input.slice_pitch != (desc.real_output ? spectrum : plane) ||
+      dense.output.slice_pitch != (desc.real_output ? plane : spectrum)) return std::nullopt;
+  const auto side = [](const VolumeSide &volume) {
+    return PlaneSide{volume.row_pitch, volume.volume_pitch, volume.batch_pitch, volume.element_bytes};
+  };
+  const PlaneLayout layout{side(dense.input), side(dense.output)};
+  const auto inverse = desc.real_output;
+  const char *direction = inverse ? "inverse" : "forward";
+  const auto in_width = inverse ? spectrum : plane;
+  const auto out_width = inverse ? plane : spectrum;
+  auto storage = std::make_shared<Slice4Storage>();
+  adaptor::Stream init;
+  auto kernel = compile_v2_kernel(
+      {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
+       {"n0", 1}, {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)},
+       {"tensor_real_forward", !inverse}, {"tensor_real_inverse", inverse},
+       {"vector_structured_axis", true}, {"preflight_launch", true}},
+      desc.device_arch, V2Mode::Slice4);
+  auto roots = std::make_shared<ConstantTable>(build_leaf_roots(kernel, plane, direction, dtype, &init));
+  if (roots->owns_uncached_buffer()) {
+    storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+  }
+  const auto max_lines = std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max());
+  const auto name = "FusedPlane(" + kernel.describe() + ")";
+  Slice4Axis inner{
+      [kernel = std::move(kernel), roots, in_width, out_width](auto stream, auto input, auto, auto output, auto count, auto) {
+        launch_leaf(kernel, *roots, stream, input, output, count, in_width, out_width);
+      },
+      max_lines, 0, 1, name};
+  const AxisPitch columns{spectrum, spectrum, PlaneSide::checked_product(n0, spectrum), true};
+  auto outer = compile_slice4_axis(n0, {columns, columns}, FourStepIO::Complex, direction, dtype,
+                                   desc, *storage, init, false);
+  auto first = inverse ? Slice4Passes::Pass{spectrum, std::move(outer)} : Slice4Passes::Pass{n0, std::move(inner)};
+  auto second = inverse ? Slice4Passes::Pass{n0, std::move(inner)} : Slice4Passes::Pass{spectrum, std::move(outer)};
+  const auto bytes = PlaneSide::checked_product(columns.plane_pitch, elem_bytes);
+  const auto budget = workspace_budget(kVolumeWorkspaceBytes) / Slice4Storage::kSlots;
+  auto node = std::make_shared<Slice4TwoDimNode>(
+      Slice4Passes(layout, std::move(first), std::move(second), bytes, desc.batch, budget),
+      std::nullopt, desc.batch, storage, true);
+  V2CompiledPlan result;
+  if (inverse) result.inverse = std::move(node);
+  else result.forward = std::move(node);
+  result.summary = "V2Router(mode=slice4)";
+  return result;
+}
+
 std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                                   bool planes_only, bool forced) {
+  if (desc.rank == 3 && (desc.real_input || desc.real_output) && !planes_only && !forced) {
+    const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
+    if (!replay || std::string_view(replay) != "1") {
+      const auto caps = json::parse(adaptor::device_capabilities_json());
+      if (auto fused = compile_vector_real_planes(desc, dtype, caps)) return fused;
+    }
+  }
   auto output_embed = desc.n;
   if (desc.real_input) output_embed.back() = desc.n.back() / 2 + 1;
   const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
@@ -7602,6 +7776,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
         }
         if (auto fused = try_real_frequency_dft(desc, real_inv, dtype, node)) node = std::move(fused);
+        auto matrix = try_matrix_dft(n, real_inv ? "inverse" : "forward", dtype, desc.device_arch,
+                                     desc.batch, real_inv ? FourStepIO::RealInverse : FourStepIO::RealForward, node);
+        if (matrix) node = std::move(matrix);
       }
     } else {
       const auto elem_bytes = complex_bytes_for(dtype);

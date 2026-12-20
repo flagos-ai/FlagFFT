@@ -132,7 +132,7 @@ def vector_ct_prefers_single_row(caps: HardwareCapabilities, spec: TransformSpec
     # For wide rows, reserve a second row's worth of local space for
     # the slice assembly and the inter-axis exchange.
     return (spec.vector_expanded_roots and spec.io_layout == "contiguous"
-            and spec.real_boundary == "none"
+            and spec.real_boundary in ("none", "packed_r2c", "packed_c2r")
             and not (spec.input_axis or spec.output_axis)
             and vector_local_elements(caps, spec) // spec.length <= 2)
 
@@ -150,9 +150,14 @@ def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
 
 
 def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
-    if spec.tensor_real_forward:
-        return
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
+        return
+    if spec.tensor_real_forward or spec.tensor_real_inverse:
+        if spec.n0 == 1 and spec.length <= vector_local_elements(caps, spec) // 2:
+            yield OptimizationConfig(
+                algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
+                twiddle_mode="table", block_size=spec.length, tile_size=1, num_warps=1,
+            )
         return
     leading = min(32, tensor_axes(spec)[0])
     preferred = min(leading, tensor_partitions(caps, spec))
@@ -514,6 +519,7 @@ class TransformSpec:
     vector_dif_i32_compact: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
+    matrix_dft: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     n0: int = 0
@@ -541,6 +547,7 @@ class TransformSpec:
     preflight_launch: bool = False
     tiled_transpose: bool = False
     tensor_real_forward: bool = False
+    tensor_real_inverse: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
         if self.vector_dif_layout and (
@@ -574,6 +581,9 @@ class TransformSpec:
         if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
                                          or self.n0 < 1 or self.n2 < 2):
             raise ValueError("compact real output requires a forward volume tensor")
+        if self.tensor_real_inverse and (self.kind != "fused_tensor" or self.direction != "inverse"
+                                         or self.n0 != 1 or self.n2 < 2):
+            raise ValueError("compact real input requires an inverse plane tensor")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")
         if self.dtype not in ("complex64", "complex128"):
@@ -2272,7 +2282,17 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if spec.frequency_tile:
+    if spec.matrix_dft:
+        if (not caps.supports_matrix_unit or not vector_io_supported(caps, spec)
+                or spec.kind != "direct_dft" or spec.length > 256 or spec.input_axis or spec.output_axis
+                or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
+                or spec.real_boundary == "packed_r2c_direct" and spec.direction != "forward"
+                or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"):
+            raise ValueError("matrix DFT requires a supported FP32 matrix unit and contiguous layout")
+        columns = 32 if spec.real_boundary == "none" else 64
+        cfg = replace(fallback_config(caps, spec), twiddle_mode="table", batch_pack=16,
+                      tile_size=columns, num_warps=_clamp_warps(caps, 4))
+    elif spec.frequency_tile:
         if spec.kind != "direct_dft" or not vector_io_supported(caps, spec):
             raise ValueError("a frequency tile requires a vector FP32 direct DFT")
         if (not is_power_of_two(spec.frequency_tile) or spec.input_axis or spec.output_axis
@@ -2348,6 +2368,8 @@ def select_config(
                       io_mode="vector_interleaved" if vector else cfg.io_mode,
                       twiddle_mode="table" if spec.stage_span > 1 else "compute")
     elif spec.kind == "fused_tensor":
+        if spec.tensor_real_inverse and not vector_io_supported(caps, spec):
+            raise ValueError("inverse plane tensor requires vector FP32 IO")
         if caps.is_simt:
             cfg = next(_simt_tensor_configs(caps, spec), None)
             if cfg is None:
@@ -2366,7 +2388,7 @@ def select_config(
         cfg = _select_optimized(caps, spec)
 
     cfg = replace(cfg, io_layout=spec.io_layout,
-                  real_boundary="none" if spec.frequency_tile else spec.real_boundary)
+                  real_boundary="none" if spec.frequency_tile or spec.matrix_dft else spec.real_boundary)
     if mode != "fallback" and spec.io_layout != "contiguous":
         cfg = _select_fourstep_config(caps, spec, cfg)
     if mode != "fallback" and cfg.real_boundary != "none":

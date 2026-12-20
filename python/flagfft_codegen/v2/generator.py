@@ -1379,7 +1379,8 @@ def _emit_vector_ct2d(lines, spec, cfg, offset):
 
 def _vector_ct_expanded_roots(spec, cfg):
     return (cfg.algorithm == "vector_ct2d" and cfg.io_layout == "contiguous"
-            and cfg.real_boundary == "none" and not (spec.input_axis or spec.output_axis)
+            and cfg.real_boundary in ("none", "packed_r2c", "packed_c2r")
+            and not (spec.input_axis or spec.output_axis)
             and cfg.leaf_pack == 1 and spec.vector_expanded_roots and cfg.twiddle_mode == "table")
 
 
@@ -1396,10 +1397,13 @@ def _emit_structured_axis(spec, cfg, name, params, lines):
         f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
     ]
     _emit_dif_register_stages(lines, spec, replace(cfg, io_layout="contiguous"),
-                              autosort=True, trailing=pack, slices=True)
+                              autosort=True, trailing=pack, slices=True,
+                              expanded_roots=spec.vector_expanded_roots)
     if first:
         lines += [
             "    phase = tl.load(twiddle_ptr + src)",
+            f"    wr, wi = tl.split(tl.reshape(phase, ({n * pack}, 2)))"
+            if spec.vector_expanded_roots else
             f"    wr, wi = tl.split(tl.reshape(phase, (1, {n * pack}, 2)))",
             "    real, imag = _cmul(real, imag, wr, wi)",
         ]
@@ -1422,7 +1426,8 @@ def _emit_vector_leaf(spec, cfg):
     n, pack = spec.length, cfg.leaf_pack
     name = f"v2_{cfg.algorithm}_{spec.direction}_n{n}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}"
     params = _leaf_parameters(spec, cfg, cfg.twiddle_mode in ("table", "table_recurrence"))
-    if _vector_ct_expanded_roots(spec, cfg):
+    expanded = _vector_ct_expanded_roots(spec, cfg)
+    if expanded and cfg.real_boundary == "none":
         name += "_expanded"
         lines = [
             "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -1439,6 +1444,32 @@ def _emit_vector_leaf(spec, cfg):
             "    tl.store(out_ptr + 2 * row * out_dist + lane, raw)",
         ])
         return name, "\n".join(lines) + "\n", params, ()
+    if expanded and cfg.real_boundary == "packed_c2r":
+        name += "_expanded"
+        lines = [
+            "@triton.jit", f"def {name}({', '.join(params)}):",
+            "    row = tl.program_id(0).to(tl.int64)",
+            "    if row >= nbatch:",
+            "        return",
+            f"    idx = tl.arange(0, {n})",
+            f"    words = tl.arange(0, {4 * n})",
+            f"    raw = tl.load(in_ptr + 2 * row * in_dist + words, words < {2 * n + 2}, 0.0)",
+            "    real, imag = tl.gather(raw, 2 * idx, 0), tl.gather(raw, 2 * idx + 1, 0)",
+            f"    mirror = 2 * ({n} - idx)",
+            "    _peer_r, _peer_i = tl.gather(raw, mirror, 0), tl.gather(raw, mirror + 1, 0)",
+            "    _peer_i = tl.where(idx == 0, 0.0, _peer_i)",
+            f"    phase = tl.load(roots_ptr + tl.arange(0, {2 * n}))",
+            f"    wr, wi = tl.split(tl.reshape(phase, ({n}, 2)))",
+            "    dr, di = real - _peer_r, imag + _peer_i",
+            "    real = tl.where(idx == 0, real + _peer_r, real + _peer_r - (wi * dr + wr * di))",
+            "    imag = tl.where(idx == 0, dr, imag - _peer_i + (wr * dr - wi * di))",
+        ]
+        _emit_vector_ct2d(lines, spec, cfg, 4 * n)
+        lines.extend([
+            f"    value = tl.reshape(tl.join(real, imag), ({2 * n},))",
+            f"    tl.store(out_ptr + row * out_dist + tl.arange(0, {2 * n}), value)",
+        ])
+        return name, "\n".join(lines) + "\n", params, ()
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
@@ -1450,7 +1481,7 @@ def _emit_vector_leaf(spec, cfg):
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
     if spec.vector_structured_axis and spec.io_layout != "contiguous":
-        name += "_sliced"
+        name += "_expanded" if spec.vector_expanded_roots else "_sliced"
         lines[1] = f"def {name}({', '.join(params)}):"
         return _emit_structured_axis(spec, cfg, name, params, lines)
     src, dst = spec.input_axis, spec.output_axis
@@ -1514,10 +1545,12 @@ def _emit_vector_leaf(spec, cfg):
         return name, "\n".join(lines) + "\n", params, ()
     if cfg.algorithm == "vector_ct2d":
         if spec.vector_structured_axis:
-            entry = name + "_sliced"
+            entry = name + ("_expanded" if expanded else "_sliced")
             lines[1] = f"def {entry}({', '.join(params)}):"
             name = entry
         _emit_vector_ct2d(lines, spec, cfg, offset)
+        if expanded:
+            lines.append(f"    real, imag = tl.reshape(real, (1, {n})), tl.reshape(imag, (1, {n}))")
     else:
         _emit_vector_axis(lines, spec, cfg, n, pack, offset)
 
@@ -1825,13 +1858,17 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     shape = (width, *rest)
     n = spec.length // partitions
     name = f"v2_fused_tensor_{spec.direction}_" + "x".join(map(str, spec.tensor_shape)) + f"_p{partitions}"
-    sliced = spec.vector_structured_axis and partitions == 1 and not spec.tensor_real_forward
+    sliced = spec.vector_structured_axis and partitions == 1 and (
+        not spec.tensor_real_forward or (spec.n0 == 1 and cfg.io_mode == "vector_interleaved")
+    )
     if sliced:
         name += "_sliced"
     if slabs > 1:
         name += f"_dft{slabs}"
     if spec.tensor_real_forward:
         name += "_r2c"
+    if spec.tensor_real_inverse:
+        name += "_c2r"
     params = _leaf_parameters(spec, cfg, True)
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -1842,6 +1879,20 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     offset = 0
     if partitions == 1 and spec.tensor_real_forward:
         _emit_tensor_real_load(lines, "    ", f"row * in_dist + tl.arange(0, {n})", "real", "imag")
+    elif spec.tensor_real_inverse:
+        assert partitions == 1
+        width_in = spec.n2 // 2 + 1
+        lines.extend([
+            f"    index = tl.arange(0, {n})",
+            f"    k0 = index // {spec.n2}",
+            f"    k1 = index % {spec.n2}",
+            f"    reflect = k1 >= {width_in}",
+            f"    p0 = tl.where(reflect, ({spec.n1} - k0) % {spec.n1}, k0)",
+            f"    p1 = tl.where(reflect, {spec.n2} - k1, k1)",
+            f"    offset = 2 * (row * in_dist + p0 * {width_in} + p1)",
+            "    real, imag = tl.split(tl.load(in_ptr + offset[:, None] + tl.arange(0, 2)))",
+            "    imag = tl.where(reflect, -imag, imag)",
+        ])
     elif partitions == 1:
         lines.extend([
             f"    raw = tl.load(in_ptr + row * in_dist * 2 + tl.arange(0, {2 * n}))",
@@ -1930,6 +1981,9 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         if partitions > 1:
             index = f"(tl.arange(0, {n}) // {plane} * {partitions} + residue) * {plane} + tl.arange(0, {n}) % {plane}"
         _emit_tensor_spectrum_store(lines, spec, cfg, index)
+        return name, "\n".join(lines) + "\n", params, ()
+    if spec.tensor_real_inverse:
+        lines.append(f"    tl.store(out_ptr + row * out_dist + tl.arange(0, {n}), tl.reshape(real, ({n},)))")
         return name, "\n".join(lines) + "\n", params, ()
     output = "row * out_dist * 2"
     if partitions > 1:
@@ -3303,6 +3357,56 @@ def _emit_real_frequency_dft(spec: TransformSpec):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _matrix_dft_shape(spec):
+    n = spec.length
+    half = n // 2 + 1
+    if spec.real_boundary == "packed_c2r":
+        return 2 * half, n, 2, 1
+    if spec.real_boundary == "packed_r2c_direct":
+        return n, 2 * half, 1, 2
+    return 2 * n, 2 * n, 2, 2
+
+
+def _emit_matrix_dft(spec, cfg):
+    inputs, outputs, input_scale, output_scale = _matrix_dft_shape(spec)
+    reduction = next_power_of_two(inputs)
+    stride = next_power_of_two(outputs)
+    rows, columns = cfg.batch_pack, cfg.tile_size
+    tiles = max(1, stride // columns) if spec.real_boundary == "none" else (
+        outputs + columns - 1) // columns
+    name = (f"v2_matrix_dft_{spec.direction}_n{spec.length}_{spec.real_boundary}"
+            f"_r{rows}_c{columns}")
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    block = tl.program_id(0)",
+        f"    row = (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {rows})",
+        f"    col = (block % {tiles}) * {columns} + tl.arange(0, {columns})",
+    ]
+    # Narrow complex output tiles fit the full real embedding in one dot.
+    step = reduction if spec.real_boundary == "none" else min(256, reduction)
+    for offset in range(0, reduction, step):
+        lines.extend([
+            f"    j = {offset} + tl.arange(0, {step})",
+            f"    lhs = tl.load(in_ptr + row[:, None] * in_dist * {input_scale} + j[None, :],"
+            f" (row[:, None] < nbatch) & (j[None, :] < {inputs}), 0.0)",
+            f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :], col[None, :] < {stride}, 0.0)",
+            '    partial = tl.dot(lhs, rhs, input_precision="ieee")',
+        ])
+        if offset == 0:
+            lines.append("    result = partial")
+        else:
+            lines.extend([
+                "    rounded = result + partial",
+                "    virtual = rounded - result",
+                "    residual = (result - (rounded - virtual)) + (partial - virtual)",
+                "    result = rounded + residual",
+            ])
+    lines.append(f"    tl.store(out_ptr + row[:, None] * out_dist * {output_scale} + col[None, :], result,"
+                 f" (row[:, None] < nbatch) & (col[None, :] < {outputs}))")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_direct_dft(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -3625,7 +3729,8 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None, vector=False):
     if vector:
         # Load and store contiguous strips containing both components so
         # the vector compiler can use its bulk transfers on both endpoints.
-        name += "_vector"
+        full_tiles = rows % tile == 0 and cols % tile == 0
+        name += "_vector" + ("_full" if full_tiles else "")
         lines[1] = f"def {name}({', '.join(params)}):"
         lines.extend([
             f"    lanes = tl.arange(0, {2 * tile})[None, :]",
@@ -3633,13 +3738,29 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None, vector=False):
             f"    dst_lane = ({row_tile}) * {2 * tile} + lanes",
             f"    src = 2 * (batch * in_dist + row[:, None] * {cols}) + src_lane",
             f"    dst = 2 * (batch * out_dist + col[:, None] * {rows}) + dst_lane",
-            f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (src_lane < {2 * cols})",
-            f"    dst_mask = (batch < nbatch) & (col[:, None] < {cols}) & (dst_lane < {2 * rows})",
-            "    values = tl.load(in_ptr + src, mask=src_mask, other=0.0)",
+        ])
+        if full_tiles:
+            lines.extend([
+                "    if batch >= nbatch:",
+                "        return",
+                "    values = tl.load(in_ptr + src)",
+            ])
+        else:
+            lines.extend([
+                f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (src_lane < {2 * cols})",
+                "    values = tl.load(in_ptr + src, mask=src_mask, other=0.0)",
+            ])
+        lines.extend([
             f"    pairs = tl.reshape(values, ({tile}, {tile}, 2))",
             f"    exchanged = tl.reshape(tl.permute(pairs, (1, 0, 2)), ({tile}, {2 * tile}))",
-            "    tl.store(out_ptr + dst, exchanged, mask=dst_mask)",
         ])
+        if full_tiles:
+            lines.append("    tl.store(out_ptr + dst, exchanged)")
+        else:
+            lines.extend([
+                f"    dst_mask = (batch < nbatch) & (col[:, None] < {cols}) & (dst_lane < {2 * rows})",
+                "    tl.store(out_ptr + dst, exchanged, mask=dst_mask)",
+            ])
         return name, "\n".join(lines) + "\n", params, ()
     if slices is not None and cfg.io_mode == "interleaved_pair":
         # Keep both components in one contiguous lane dimension through the
@@ -4394,7 +4515,10 @@ def generate_kernel(
     elif spec.kind == "leaf_c2c":
         if cfg.algorithm in VECTOR_LEAVES:
             kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)
-            vector_expanded_roots = _vector_ct_expanded_roots(spec, cfg)
+            vector_expanded_roots = _vector_ct_expanded_roots(spec, cfg) or (
+                cfg.algorithm == "vector_radix4" and spec.vector_structured_axis and spec.vector_expanded_roots
+                and cfg.io_layout in ("fourstep_row", "fourstep_col")
+            )
         elif cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
         elif cfg.algorithm == "stockham_reg":
@@ -4428,9 +4552,15 @@ def generate_kernel(
     elif spec.kind == "stockham_stage":
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
     elif spec.kind == "direct_dft":
-        kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
-        if spec.frequency_tile:
-            partitions = (_frequency_dft_output_length(spec) + spec.frequency_tile - 1) // spec.frequency_tile
+        if spec.matrix_dft:
+            kernel_name, body, params, radices = _emit_matrix_dft(spec, cfg)
+            _, words, _, _ = _matrix_dft_shape(spec)
+            grid_words = next_power_of_two(words) if spec.real_boundary == "none" else words
+            partitions = (grid_words + cfg.tile_size - 1) // cfg.tile_size
+        else:
+            kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
+            if spec.frequency_tile:
+                partitions = (_frequency_dft_output_length(spec) + spec.frequency_tile - 1) // spec.frequency_tile
     elif spec.kind in ("four_step_twiddle_transpose", "transpose2d"):
         kernel_name, body, params, radices = _emit_four_step_twiddle_transpose(spec, cfg)
     elif spec.kind == "transpose3d":
@@ -4502,9 +4632,10 @@ def generate_kernel(
             "transpose2d", "four_step_twiddle_transpose", "real_to_complex",
             "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand",
         ))
-        or (spec.kind == "fused_tensor" and (spec.dtype == "complex128" or spec.tensor_real_forward))
+        or (spec.kind == "fused_tensor" and (
+            spec.dtype == "complex128" or spec.tensor_real_forward or spec.tensor_real_inverse))
         or (spec.tiled_transpose and spec.dtype == "complex128")
-        or spec.packed_fourstep_axis or spec.frequency_tile
+        or spec.packed_fourstep_axis or spec.frequency_tile or spec.matrix_dft
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES
         or cfg.io_layout in (
             "fourstep_real_row", "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",
@@ -4533,7 +4664,7 @@ def generate_kernel(
         recurrence_crt_step = a * pow(a, -1, b)
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
 
-    if spec.kind in PRIME_KERNELS:
+    if spec.kind in PRIME_KERNELS or spec.matrix_dft:
         batch_per_block = cfg.batch_pack
     if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
         batch_per_block = cfg.block_size
