@@ -4125,10 +4125,12 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
   const char *boundary = inverse ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
+  const bool needs_pair_preflight = inverse && dtype == "complex128" &&
+      wide_register_only_exchange(json::parse(adaptor::device_capabilities_json()));
   auto compiled = compile_v2_kernel(
       {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
        {"factors", factorize_v2(length)}, {"batch_hint", batch},
-       {"real_boundary", boundary}, {"preflight_launch", length > kMaxPower2LeafLength}},
+       {"real_boundary", boundary}, {"preflight_launch", needs_pair_preflight || length > kMaxPower2LeafLength}},
       device_arch, V2Mode::Slice2);
   ConstantTable roots;
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);

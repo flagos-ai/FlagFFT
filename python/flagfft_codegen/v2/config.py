@@ -2302,12 +2302,9 @@ def select_config(
                 and not caps.supports_tle_smem and not caps.supports_wave_gather
                 and spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
                 and not (spec.input_axis or spec.output_axis)
-                and (spec.real_boundary == "packed_c2r" or (
-                    spec.real_boundary == "none" and
-                    spec.length <= caps.register_file_bytes_per_thread // spec.complex_bytes
-                ))
+                and spec.preflight_launch and spec.real_boundary == "packed_c2r"
                 and _interleaved_pair_supported(caps, spec, cfg)):
-            cfg = replace(cfg, io_mode="interleaved_pair", use_pfa=True)
+            cfg = replace(cfg, io_mode="interleaved_pair")
     if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous":
         pack = cfg.leaf_pack
         for axis in (spec.input_axis, spec.output_axis):
@@ -2676,7 +2673,8 @@ def _interleaved_pair_supported(caps, spec, cfg):
                 cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
                 and bool(spec.input_axis or spec.output_axis)
                 or (caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
-                    and cfg.algorithm in ("stockham_reg", "dif_register", "dit_register", "thread_local"))
+                    and spec.preflight_launch and spec.real_boundary == "packed_c2r"
+                    and cfg.algorithm in ("stockham_reg", "dif_register", "dit_register"))
             ))
 
 
