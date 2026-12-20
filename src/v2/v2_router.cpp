@@ -2666,12 +2666,15 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 class V2PackedRealLeaf final : public CompiledRawNode {
  public:
   V2PackedRealLeaf(int64_t length, int64_t batch, int64_t scalar_bytes, bool inverse,
-                   V2CompiledKernel compiled, ConstantTable roots)
+                   V2CompiledKernel compiled, ConstantTable roots,
+                   std::shared_ptr<CompiledRawNode> unaligned_or_aliased = {})
       : length_(length), batch_(batch), scalar_bytes_(scalar_bytes), inverse_(inverse),
-        compiled_(std::move(compiled)), roots_(std::move(roots)), workspace_(roots_.owns_uncached_buffer()) {
+        compiled_(std::move(compiled)), roots_(std::move(roots)),
+        unaligned_or_aliased_(std::move(unaligned_or_aliased)), workspace_(roots_.owns_uncached_buffer()) {
     const int64_t pack = compiled_.kernel->batch_per_block;
     const int64_t max_batch = std::numeric_limits<int32_t>::max();
-    chunk_ = std::min({batch_, max_batch, std::min(max_grid_blocks(), max_batch) * pack});
+    chunk_ = std::min({batch_, max_batch,
+                       std::min(max_grid_blocks(), max_batch) / compiled_.blocks_per_transform * pack});
   }
 
   ~V2PackedRealLeaf() override {
@@ -2681,6 +2684,9 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
+      if (unaligned_or_aliased_ && (input == output || output % 32 || ctx.batch != 1)) {
+        return unaligned_or_aliased_->execute(input, output, ctx);
+      }
       const int64_t half_spec = length_ / 2 + 1;
       const int64_t in_dist = ctx.input_distance > 0 ? ctx.input_distance :
                               (inverse_ ? half_spec : length_);
@@ -2715,7 +2721,7 @@ class V2PackedRealLeaf final : public CompiledRawNode {
     return oss.str();
   }
 
-  bool is_single_kernel() const override { return batch_ <= chunk_; }
+  bool is_single_kernel() const override { return !unaligned_or_aliased_ && batch_ <= chunk_; }
 
  private:
   int64_t length_;
@@ -2724,6 +2730,7 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   bool inverse_;
   V2CompiledKernel compiled_;
   ConstantTable roots_;
+  std::shared_ptr<CompiledRawNode> unaligned_or_aliased_;
   NodeWorkspace<0> workspace_;
   int64_t chunk_;
 };
@@ -2739,6 +2746,7 @@ class V2StockhamNode final : public CompiledRawNode {
     bool compact = false;
     int64_t compact_plane_lines = 0;
     int64_t compact_words_per_sample = 0;
+    std::size_t roots_byte_offset = 0;
 
     int64_t blocks(int64_t length, int64_t lines) const {
       if (compact_words_per_sample)
@@ -2879,7 +2887,7 @@ class V2StockhamNode final : public CompiledRawNode {
       args.push_back(JitKernelArg::device(cur_in));
       args.push_back(JitKernelArg::device(cur_out));
       if (st.compiled.requires_root_table) {
-        args.push_back(JitKernelArg::device(roots_.get()));
+        args.push_back(JitKernelArg::device(roots_.get() + st.roots_byte_offset));
       }
       args.push_back(JitKernelArg::i32(static_cast<int32_t>(batch)));
       args.push_back(JitKernelArg::i64(cur_in_dist));
@@ -3689,7 +3697,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool structured = preflight_vector && !packed && !direct && !endpoints &&
       dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
       !caps.value("supports_packed_u64_io", true) && is_pow2(n1) && is_pow2(n2) &&
-      n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / sizeof(float);
+      n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / int64_t{sizeof(float)};
   const auto row_count = n2 / 2 + 1;
   const bool fold_hermitian_rows = direct && inverse &&
       batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
@@ -4267,7 +4275,13 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       if (std::string_view(layout) == "compact") {
         if (real_inverse) spec["vector_dif_inverse_real"] = true;
         if (transpose_output) spec["output_axis"] = axis_spec(endpoints->output);
-        if (flat_output) spec["vector_dif_flat_output"] = true;
+        if (flat_output) {
+          spec["vector_dif_flat_output"] = true;
+          // This launch consumes the workspace planes of a single chunk.
+          // Reserve space for the rounded tail of its final output block.
+          if (workspace_budget() < std::numeric_limits<int32_t>::max() - local)
+            spec["vector_dif_i32_compact"] = true;
+        }
       }
       return compile_v2_kernel(spec, device_arch, mode);
     };
@@ -4388,6 +4402,68 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   NodeWorkspace<1> workspace_;
 };
 
+std::shared_ptr<V2StockhamNode> try_vector_power_axes(
+    int64_t length, const std::string &dtype, const std::string &device_arch) {
+  // Distribute the binary digits across local FFTs rather than leaving a
+  // short final pass. A radix-4 butterfly pair plus one binary stage fits
+  // each axis and leaves the other dimension available for adjacent lanes.
+  const int bits = std::bit_width(static_cast<uint64_t>(length)) - 1;
+  constexpr int max_axis_bits = 5;
+  const int passes = (bits + max_axis_bits - 1) / max_axis_bits;
+  if (passes < 2 || bits / passes < 2) return {};
+  std::vector<V2StockhamNode::Stage> stages;
+  std::vector<float> roots;
+  int64_t prefix = 1, previous_prefix = 1;
+  try {
+    for (int pass = 0; pass < passes; ++pass) {
+      const int64_t radix = int64_t{1} << (bits / passes + (pass < bits % passes));
+      auto axis = compile_v2_kernel(
+          {{"kind", "stockham_stage"}, {"length", length}, {"direction", "forward"}, {"dtype", dtype},
+           {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
+           {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
+      const auto grid = length / (radix * axis.block_size);
+      if (grid > max_grid_blocks() || axis.block_size * sizeof(float) < 32) return {};
+      constexpr std::size_t sector_words = 32 / sizeof(float);
+      roots.resize(ceil_div(roots.size(), sector_words) * sector_words);
+      const auto offset = roots.size();
+      if (prefix > 1) {
+        roots.resize(offset + 2 * length);
+        for (int64_t q = 0; q < length / prefix; ++q) {
+          for (int64_t digit = 0; digit < prefix / previous_prefix; ++digit) {
+            const auto root = prime_phase(2 * q * digit, length / previous_prefix, -1);
+            for (int64_t j = digit * previous_prefix; j < (digit + 1) * previous_prefix; ++j) {
+              const auto index = offset + q * prefix + j;
+              roots[index] = static_cast<float>(root.real());
+              roots[index + length] = static_cast<float>(root.imag());
+            }
+          }
+        }
+      }
+      for (auto span = radix; span >= 8; span /= 4) {
+        for (int64_t digit = 1; digit < 4; ++digit) {
+          for (bool imag : {false, true}) {
+            for (int64_t q = 0; q < span / 4; ++q) {
+              const auto root = prime_phase(2 * q * digit, span, -1);
+              roots.push_back(static_cast<float>(imag ? root.imag() : root.real()));
+            }
+          }
+        }
+      }
+      stages.push_back({radix, prefix, std::move(axis), grid, 0, false, 0, 0,
+                        offset * sizeof(float)});
+      previous_prefix = prefix;
+      prefix *= radix;
+    }
+    std::optional<adaptor::Stream> init;
+    if (adaptor::supports_ordered_memory()) init.emplace();
+    auto table = upload_table(roots, init ? &*init : nullptr);
+    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table));
+  } catch (const std::exception &error) {
+    if (trace_planning()) plan_event("power vector DIF unavailable: %s", error.what());
+    return {};
+  }
+}
+
 std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     const FlagFFTPlanDesc &desc, const std::string &dtype) {
   const auto n = desc.n[0];
@@ -4416,8 +4492,10 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     }
   }
   if (!fft) {
-    auto dif = try_vector_dif(half, direction, dtype, desc.device_arch, V2Mode::Slice2,
-                              nullptr, false, 0, false, true);
+    auto dif = half > local / (2 * elem_bytes)
+        ? try_vector_power_axes(half, dtype, desc.device_arch) : nullptr;
+    if (!dif) dif = try_vector_dif(half, direction, dtype, desc.device_arch, V2Mode::Slice2,
+                                   nullptr, false, 0, false, true);
     if (!dif) return {};
     scratch = 2 * dif->scratch_length() * elem_bytes;
     fft_limit = dif->outer_limit(1);
@@ -4513,6 +4591,50 @@ int64_t vector_frequency_tile(int64_t length, const std::string &dtype, int64_t 
   const auto width = ceil_power_of_two(length);
   return caps.value("warp_size", int64_t{32}) == 1 && !caps.value("supports_packed_u64_io", true) &&
       width * tile * 8 * bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) ? tile : 0;
+}
+
+std::shared_ptr<CompiledRawNode> try_real_frequency_dft(
+    const FlagFFTPlanDesc &desc, bool inverse, const std::string &dtype,
+    const std::shared_ptr<CompiledRawNode> &fallback) {
+  const auto n = desc.n[0];
+  if (desc.batch != 1 || dtype != "complex64" || n < 2) return {};
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  if (caps.value("warp_size", int64_t{32}) != 1 || caps.value("supports_packed_u64_io", true)) return {};
+  const auto inputs = inverse ? n / 2 + 1 : n;
+  const auto outputs = inverse ? n : n / 2 + 1;
+  const auto width = ceil_power_of_two(inputs);
+  constexpr int64_t sector = 32;
+  const int64_t lanes = sector / (inverse ? sizeof(float) : 2 * sizeof(float));
+  const auto tile = inputs <= 2 * sector / int64_t{sizeof(float)}
+      ? std::max(lanes, ceil_power_of_two(outputs)) : lanes;
+  if (width > caps.value("max_dynamic_shared_memory", int64_t{0}) /
+                  (8 * complex_bytes_for(dtype) * tile)) return {};
+  // Small real transforms amortize the launch in a single direct boundary.
+  // Large powers of two already have a packed FFT with subquadratic work.
+  if (has_single_cta_leaf(n / 2) && supports_small_packed_real(n, dtype, inverse, desc.batch) &&
+      (is_pow2(n) || n < kMaxThreadLocalMixedLength)) return {};
+  try {
+    auto kernel = compile_v2_kernel(
+        {{"kind", "direct_dft"}, {"length", n}, {"direction", inverse ? "inverse" : "forward"},
+         {"dtype", dtype}, {"real_boundary", inverse ? "packed_c2r" : "packed_r2c_direct"},
+         {"frequency_tile", tile}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice2);
+    std::vector<float> table(static_cast<std::size_t>(2 * outputs * width));
+    const auto sign = inverse ? 1 : -1;
+    for (int64_t k = 0; k < outputs; ++k) {
+      for (int64_t j = 0; j < inputs; ++j) {
+        const auto root = prime_phase(2 * ((j * k) % n), n, sign);
+        const bool endpoint = inverse ? (j == 0 || 2 * j == n) : (k == 0 || 2 * k == n);
+        const auto weight = inverse && !endpoint ? 2.0 : 1.0;
+        table[k * width + j] = static_cast<float>(weight * root.real());
+        table[outputs * width + k * width + j] = endpoint ? 0.0f : static_cast<float>(weight * root.imag());
+      }
+    }
+    return std::make_shared<V2PackedRealLeaf>(n, desc.batch, sizeof(float), inverse, std::move(kernel),
+                                              upload_table(table, nullptr), fallback);
+  } catch (const std::exception &error) {
+    if (trace_planning()) plan_event("real frequency DFT unavailable: %s", error.what());
+    return {};
+  }
 }
 
 std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
@@ -4727,8 +4849,15 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
     }
     return fused_fourstep_split(m, complex_bytes_for(dtype), desc.batch);
   }();
-  const bool table_chirp = split.row != 0 &&
-      n <= caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes;
+  const auto resident_chirp = caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes;
+  // Streaming a prepared chirp pays off for a large batch. The compact
+  // forward rows must own complete sectors so the finish stays coalesced.
+  const auto half = n / 2 + 1;
+  const bool stream_real_chirp = split.row != 0 && io == FourStepIO::RealForward &&
+      desc.batch >= caps.value("multiprocessor_count", int64_t{1}) &&
+      desc.odist == half && half % (32 / elem_bytes) == 0 &&
+      n <= workspace_budget() / (16 * elem_bytes);
+  const bool table_chirp = split.row != 0 && (n <= resident_chirp || stream_real_chirp);
   bool fused_real = real && table_chirp && (io == FourStepIO::RealForward || desc.odist == n);
   const auto edge = [&](const char *kind, int64_t length, int64_t convolution,
                         bool fuse = false, bool table = false) {
@@ -4737,6 +4866,11 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
     if (convolution) spec["conv_length"] = convolution;
     if (fuse) spec["prime_io"] = io == FourStepIO::RealForward ? "real_forward" : "real_inverse";
     if (table) spec["bluestein_chirp_table"] = true;
+    if (fuse && table && io == FourStepIO::RealInverse && std::string_view(kind) == "bluestein_finish" &&
+        desc.batch >= caps.value("multiprocessor_count", int64_t{1}) &&
+        desc.batch <= (std::numeric_limits<int32_t>::max() - n) / n) {
+      spec["bluestein_flat_finish_i32"] = true;
+    }
     return compile_v2_kernel(spec, desc.device_arch, mode);
   };
   V2CompiledKernel prepare, finish;
@@ -7264,8 +7398,12 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
       return compile_fused_planes(desc, dtype, layout);
     }
   }
+  const auto cores = caps.value("multiprocessor_count", int64_t{1});
+  // Small volumes that fit in the local budget need a full plane grid to
+  // amortize the extra launch and global exchange of the split path.
   if (!simt && desc.rank == 3 && !desc.real_input && plane * 12 * elem_bytes <= bytes &&
-      desc.batch <= 64 * caps.value("multiprocessor_count", int64_t{1}) / leading) {
+      (length > budget || desc.batch >= ceil_div(cores, leading)) &&
+      desc.batch <= 64 * cores / leading) {
     if (auto planes = compile_fused_planes(desc, dtype, layout)) return planes;
   }
   const auto compile = [&](const char *direction) {
@@ -7408,12 +7546,12 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         if (!valid_1d_embed(desc.inembed, desc.idist, real_fwd ? n : half) ||
             !valid_1d_embed(desc.onembed, desc.odist, real_inv ? n : half)) return std::nullopt;
         if (n == 1 || n % 2 != 0 || !has_single_cta_leaf(n / 2) ||
-            (!real_inv && has_single_cta_leaf(n) && vector_frequency_tile(n, dtype, desc.batch)) ||
             !supports_small_packed_real(n, dtype, real_inv, desc.batch)) {
           node = compile_v2_1d_real(n, real_inv, dtype, desc.device_arch, desc.batch, mode);
         } else {
           node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
         }
+        if (auto fused = try_real_frequency_dft(desc, real_inv, dtype, node)) node = std::move(fused);
       }
     } else {
       const auto elem_bytes = complex_bytes_for(dtype);

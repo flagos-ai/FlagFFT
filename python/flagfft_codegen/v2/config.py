@@ -487,11 +487,12 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "prefix", "transpose", "compact"] = ""
+    vector_dif_layout: Literal["", "sample", "prefix", "transpose", "compact", "power_axis"] = ""
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
+    vector_dif_i32_compact: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
@@ -501,6 +502,7 @@ class TransformSpec:
     perm: str = ""
     conv_length: int = 0
     bluestein_chirp_table: bool = False
+    bluestein_flat_finish_i32: bool = field(default=False, repr=False)
     vector_real_boundary: bool = False
     vector_row_scratch: bool = field(default=False, repr=False)
     prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
@@ -522,7 +524,7 @@ class TransformSpec:
 
     def __post_init__(self) -> None:
         if self.vector_dif_layout and (
-            self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose", "compact")
+            self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose", "compact", "power_axis")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -1043,6 +1045,14 @@ def validate_config(
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
+            return
+        if spec.vector_dif_layout == "power_axis":
+            if (not is_power_of_two(spec.length) or not is_power_of_two(spec.stage_span)
+                    or not is_power_of_two(spec.stage_radix) or spec.stage_radix < 4
+                    or spec.length % (spec.stage_span * spec.stage_radix)
+                    or spec.input_axis or spec.output_axis or spec.vector_dif_padded_prefix
+                    or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length):
+                raise ValueError("invalid vector power DIF axis")
             return
         if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
@@ -1876,9 +1886,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         )
         resident = vector_local_elements(caps, spec)
         if spec.prime_io == "real_inverse":
-            # Reflected loads and the flat output gather keep more address
-            # vectors live than either ordinary convolution edge.
-            resident //= 8
+            # Bound live address state for reflected and compact IO.
+            resident //= 4 if spec.bluestein_flat_finish_i32 else 8
             if resident < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("inverse chirp exceeds the local tile budget")
         elements = min(resident, parallel)
@@ -2218,12 +2227,17 @@ def select_config(
     if spec.frequency_tile:
         if spec.kind != "direct_dft" or not vector_io_supported(caps, spec):
             raise ValueError("a frequency tile requires a vector FP32 direct DFT")
+        if (not is_power_of_two(spec.frequency_tile) or spec.input_axis or spec.output_axis
+                or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
+                or spec.real_boundary == "packed_r2c_direct" and spec.direction != "forward"
+                or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"):
+            raise ValueError("invalid boundary or layout for a frequency tile")
         cfg = replace(fallback_config(caps, spec), twiddle_mode="table")
     elif spec.packed_vector_dif_boundary:
         if spec.kind != "packed_r2c_postprocess" or not vector_io_supported(caps, spec):
             raise ValueError("packed vector DIF recombination requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
-        elements = min(vector_local_elements(caps, spec) // 8,
+        elements = min(vector_local_elements(caps, spec) // 2,
                        max(cfg.block_size, math.ceil(spec.length * spec.batch_hint /
                                                      (8 * caps.multiprocessor_count))))
         cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
@@ -2239,7 +2253,13 @@ def select_config(
         if not vector_io_supported(caps, spec):
             raise ValueError("vector DIF requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
-        if spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
+        if spec.vector_dif_layout == "power_axis":
+            radix = spec.stage_radix
+            local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
+            lanes = min(spec.length // radix, max(1, local))
+            cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
+                          io_mode="vector_interleaved", twiddle_mode="table")
+        elif spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)
         elif spec.vector_dif_layout == "compact":
@@ -2297,10 +2317,11 @@ def select_config(
     else:
         cfg = _select_optimized(caps, spec)
 
-    cfg = replace(cfg, io_layout=spec.io_layout, real_boundary=spec.real_boundary)
+    cfg = replace(cfg, io_layout=spec.io_layout,
+                  real_boundary="none" if spec.frequency_tile else spec.real_boundary)
     if mode != "fallback" and spec.io_layout != "contiguous":
         cfg = _select_fourstep_config(caps, spec, cfg)
-    if mode != "fallback" and spec.real_boundary != "none":
+    if mode != "fallback" and cfg.real_boundary != "none":
         cfg = _select_packed_real_config(caps, spec, cfg)
     if spec.kind == "leaf_c2c" and (spec.input_axis or spec.output_axis):
         cfg = _select_plane_axis_config(caps, spec, cfg)

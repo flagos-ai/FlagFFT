@@ -2793,10 +2793,78 @@ def _emit_hermitian_pair(lines, n, block, batch_base, start, r, i, *, mask="True
         f"    {i} = tl.where((_k == 0)" + (f" | (_k == {n // 2})" if n % 2 == 0 else "") + f", 0.0, {i})",
     ]
 
+def _emit_vector_power_axis(spec, cfg):
+    n, prefix, radix, lanes = spec.length, spec.stage_span, spec.stage_radix, cfg.block_size
+    points = radix * lanes
+    samples = n // radix
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{lanes}_power_axis"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        "    tile = tl.program_id(0)",
+        f"    digit = tl.arange(0, {radix})[:, None]",
+        f"    lane = tl.arange(0, {lanes})[None, :]",
+    ]
+    if prefix == 1:
+        lines += [
+            f"    src = 2 * (batch * in_dist + digit * {samples} + tile * {lanes})",
+            f"    raw = tl.load(in_ptr + src + tl.arange(0, {2 * lanes})[None, :])",
+            f"    real, imag = tl.split(tl.reshape(raw, ({points}, 2)))",
+        ]
+    else:
+        lines += [
+            f"    src = digit * {samples} + tile * {lanes} + lane",
+            f"    xr = tl.load(in_ptr + 2 * batch * in_dist + src)",
+            f"    xi = tl.load(in_ptr + 2 * batch * in_dist + {n} + src)",
+            "    wr = tl.load(roots_ptr + src)",
+            f"    wi = tl.load(roots_ptr + {n} + src)",
+            "    xr, xi = _cmul(xr, xi, wr, wi)",
+            f"    real, imag = tl.reshape(xr, ({points},)), tl.reshape(xi, ({points},))",
+            f"    roots_ptr += {2 * n}",
+        ]
+    fft = replace(spec, length=radix, vector_dif_layout="")
+    _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True)
+    if prefix * radix == n:
+        # Rank-two stores let each FFT digit write a contiguous frequency band.
+        chunk = min(4 * lanes, points)
+        rows = chunk // lanes
+        for start in range(0, points, chunk):
+            lines += [
+                f"    pr = dsa.extract_slice(tl.reshape(real, ({points},)), [{start}], [{chunk}], [1])",
+                f"    pi = dsa.extract_slice(tl.reshape(imag, ({points},)), [{start}], [{chunk}], [1])",
+                f"    value = tl.reshape(tl.join(pr, pi), ({rows}, {2 * lanes}))",
+                f"    freq = tl.arange(0, {rows})[:, None] + {start // lanes}",
+                f"    dst = 2 * (batch * out_dist + freq * {prefix} + tile * {lanes})",
+                f"    tl.store(out_ptr + dst + tl.arange(0, {2 * lanes})[None, :], value)",
+            ]
+    elif prefix < lanes:
+        # Rotate the new radix between sample and prefix axes before storing.
+        for part, offset in (("real", 0), ("imag", n)):
+            lines += [
+                f"    value = tl.reshape(tl.permute(tl.reshape({part}, "
+                f"({radix}, {lanes // prefix}, {prefix})), (1, 0, 2)), ({points},))",
+                f"    tl.store(out_ptr + 2 * batch * out_dist + {offset} + tile * {points} "
+                f"+ tl.arange(0, {points}), value)",
+            ]
+    else:
+        lines += [
+            f"    group = tile // {prefix // lanes}",
+            f"    band = tile % {prefix // lanes} * {lanes} + lane",
+            f"    dst = 2 * batch * out_dist + (group * {radix} + digit) * {prefix} + band",
+            f"    tl.store(out_ptr + dst, tl.reshape(real, ({radix}, {lanes})))",
+            f"    tl.store(out_ptr + dst + {n}, tl.reshape(imag, ({radix}, {lanes})))",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
     layout = spec.vector_dif_layout
+    if layout == "power_axis":
+        return _emit_vector_power_axis(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
@@ -2811,12 +2879,17 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
             rows = spec.output_axis.lines if spec.output_axis else 1
             words = 1 if real else 2
             name += f"_flat_r{rows}_w{words}"
+            narrow = spec.vector_dif_i32_compact
+            if narrow:
+                name += "_i32"
+            program = "tl.program_id(0)" if narrow else "tl.program_id(0).to(tl.int64)"
+            batch_count = "nbatch" if narrow else "nbatch.to(tl.int64)"
             lines = [
                 "@triton.jit", f"def {name}({', '.join(params)}):",
                 "    if nbatch == 0:", "        return",
                 f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
-                f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
-                f"    valid = (word >= 0) & (word < {words * n} * nbatch.to(tl.int64))",
+                f"    word = {program} * {block} + tl.arange(0, {block}) - lead",
+                f"    valid = (word >= 0) & (word < {words * n} * {batch_count})",
                 f"    index = word // {words}",
             ]
             if spec.output_axis:
@@ -2827,8 +2900,9 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
             else:
                 lines += [f"    batch = index // {n}", f"    freq = index % {n}"]
             component = "0" if real else "word % 2"
+            batch_index = "batch.to(tl.int64)" if narrow else "batch"
             lines += [
-                f"    src = (2 * batch + {component}) * {plane} + freq // {axis} * {axis_pitch} + freq % {axis}",
+                f"    src = (2 * {batch_index} + {component}) * {plane} + freq // {axis} * {axis_pitch} + freq % {axis}",
                 "    value = tl.load(in_ptr + src, valid, 0.0)",
                 "    tl.store(out_ptr + word, value, valid)",
             ]
@@ -3105,6 +3179,54 @@ def _emit_stockham_stage(
     return name, "\n".join(lines) + "\n", params, (radix,)
 
 
+def _frequency_dft_output_length(spec: TransformSpec) -> int:
+    return spec.length // 2 + 1 if spec.real_boundary == "packed_r2c_direct" else spec.length
+
+
+def _emit_real_frequency_dft(spec: TransformSpec):
+    n, tile = spec.length, spec.frequency_tile
+    inverse = spec.real_boundary == "packed_c2r"
+    inputs = n // 2 + 1 if inverse else n
+    outputs = _frequency_dft_output_length(spec)
+    width = next_power_of_two(inputs)
+    blocks = (outputs + tile - 1) // tile
+    boundary = "c2r" if inverse else "r2c"
+    name = f"v2_frequency_dft_{boundary}_n{n}_t{tile}"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    pid = tl.program_id(0)",
+        f"    row = (pid // {blocks}).to(tl.int64)",
+        f"    tile = pid % {blocks}",
+        f"    j = tl.arange(0, {width})",
+        f"    k = tile * {tile} + tl.arange(0, {tile})",
+        f"    offset = k[:, None] * {width} + j[None, :]",
+        f"    wr = tl.load(roots_ptr + offset, k[:, None] < {outputs}, 0.0)",
+        f"    wi = tl.load(roots_ptr + {outputs * width} + offset, k[:, None] < {outputs}, 0.0)",
+    ]
+    if inverse:
+        endpoints = f"(j == 0) | (j == {n // 2})" if n % 2 == 0 else "j == 0"
+        lines += [
+            f"    word = tl.arange(0, {2 * width})",
+            f"    raw = tl.load(in_ptr + 2 * row * in_dist + word, word < {2 * inputs}, 0.0)",
+            f"    xr, xi = tl.split(tl.reshape(raw, ({width}, 2)))",
+            f"    xi = tl.where({endpoints}, 0.0, xi)",
+            "    yr = tl.sum(xr[None, :] * wr - xi[None, :] * wi, 1)",
+            f"    tl.store(out_ptr + row * out_dist + k, yr, k < {outputs})",
+        ]
+    else:
+        lines += [
+            f"    xr = tl.load(in_ptr + row * in_dist + j, j < {inputs}, 0.0)",
+            "    yr = tl.sum(xr[None, :] * wr, 1)",
+            "    yi = tl.sum(xr[None, :] * wi, 1)",
+            f"    word = tile * {2 * tile} + tl.arange(0, {2 * tile})",
+            f"    value = tl.reshape(tl.join(yr, yi), ({2 * tile},))",
+            f"    tl.store(out_ptr + 2 * row * out_dist + word, value, word < {2 * outputs})",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_direct_dft(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -3112,6 +3234,8 @@ def _emit_direct_dft(
     """Universal self-contained Direct DFT (works for any small/prime N)."""
     n = spec.length
     if spec.frequency_tile:
+        if spec.real_boundary != "none":
+            return _emit_real_frequency_dft(spec)
         width = next_power_of_two(n)
         tile = spec.frequency_tile
         blocks = (n + tile - 1) // tile
@@ -3695,6 +3819,8 @@ def _emit_bluestein_finish(
         name += "_real"
     if spec.bluestein_chirp_table:
         name += "_chirp_table"
+    if spec.bluestein_flat_finish_i32:
+        name += "_i32_pair"
 
     lines = [
         "@triton.jit",
@@ -3708,18 +3834,22 @@ def _emit_bluestein_finish(
     if inverse_real:
         # Store consecutive scalar sectors across the full batch, including
         # the tile that straddles an odd-length row boundary.
+        narrow = spec.bluestein_flat_finish_i32
+        program = "tl.program_id(0)" if narrow else "tl.program_id(0).to(tl.int64)"
+        batch_count = "nbatch" if narrow else "nbatch.to(tl.int64)"
+        batch_index = "batch.to(tl.int64)" if narrow else "batch"
         lines[2:] = [
             f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
-            f"    offset = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
-            f"    mask = (offset >= 0) & (offset < nbatch.to(tl.int64) * {n})",
+            f"    offset = {program} * {block} + tl.arange(0, {block}) - lead",
+            f"    mask = (offset >= 0) & (offset < {batch_count} * {n})",
             f"    batch, k = offset // {n}, offset % {n}",
-            "    src_idx = batch * in_dist + k",
+            f"    src_idx = {batch_index} * in_dist + k",
             "    dst_idx = offset",
         ]
     if inverse_real or not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", width, "xr", "xi"):
         lines.extend(emit_complex_load(
             "    ",
-            io_mode=cfg.io_mode,
+            io_mode="interleaved_pair" if spec.bluestein_flat_finish_i32 else cfg.io_mode,
             dtype=spec.dtype,
             ptr_expr="in_ptr",
             idx_expr="src_idx",
@@ -3866,16 +3996,18 @@ def _emit_packed_fourstep_boundary(
     if spec.packed_vector_dif_boundary:
         half, block = spec.length // 2, cfg.block_size
         width = half + 1
-        name = f"v2_{spec.kind}_n{spec.length}_b{block}_flat_f32"
+        name = f"v2_{spec.kind}_n{spec.length}_b{block}_flat_i32_f32"
         params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
         lines = [
             "@triton.jit", f"def {name}({', '.join(params)}):",
             "    if nbatch == 0:", "        return",
             "    lead = (out_ptr.to(tl.uint64) % 32).to(tl.int32) // 8",
-            f"    word = 2 * (tl.program_id(0).to(tl.int64) * {block} - lead) + tl.arange(0, {2 * block})",
-            f"    batch, k = word // {2 * width}, (word // 2) % {width}",
+            f"    start = tl.program_id(0) * {block} - lead",
+            f"    word = 2 * start + tl.arange(0, {2 * block})",
+            "    sample = word // 2",
+            f"    batch, k = sample // {width}, sample % {width}",
             "    valid = (word >= 0) & (batch < nbatch)",
-            "    base = 2 * batch * in_dist + word % 2",
+            "    base = 2 * batch.to(tl.int64) * in_dist + word % 2",
             f"    j = tl.where(k == {half}, 0, k)",
             f"    peer = tl.where(j == 0, 0, {half} - j)",
             "    a = tl.load(in_ptr + base + 2 * j, valid, 0.0)",
@@ -3884,7 +4016,7 @@ def _emit_packed_fourstep_boundary(
             f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
             f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
             f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
-            f"    k = (tl.program_id(0).to(tl.int64) * {block} - lead + tl.arange(0, {block})) % {width}",
+            f"    k = (start + tl.arange(0, {block})) % {width}",
             "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
         ]
         lines += [
@@ -4197,7 +4329,7 @@ def generate_kernel(
     elif spec.kind == "direct_dft":
         kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
         if spec.frequency_tile:
-            partitions = (spec.length + spec.frequency_tile - 1) // spec.frequency_tile
+            partitions = (_frequency_dft_output_length(spec) + spec.frequency_tile - 1) // spec.frequency_tile
     elif spec.kind in ("four_step_twiddle_transpose", "transpose2d"):
         kernel_name, body, params, radices = _emit_four_step_twiddle_transpose(spec, cfg)
     elif spec.kind == "transpose3d":
