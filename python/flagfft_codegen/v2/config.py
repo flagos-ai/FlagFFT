@@ -2186,7 +2186,7 @@ def _select_register_exchange_tile(caps, spec, cfg):
     if short_real:
         # Fill the lane groups with independent short rows. Grouped pitches
         # must remain divisible by the chosen pack.
-        pack_limit = min(wave // 4, src.lines, dst.lines, wave_bytes // (3 * line_bytes))
+        pack_limit = min(wave // 4, src.lines, dst.lines, max(1, wave_bytes // (3 * line_bytes)))
     elif packed_plane:
         pack_limit = min(2, src.lines, dst.lines)
     pack_limit = min(pack_limit, cta_warps * wave_bytes // (2 * line_bytes))
@@ -2303,10 +2303,8 @@ def select_config(
                 and spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
                 and not (spec.input_axis or spec.output_axis)
                 and (spec.real_boundary == "packed_c2r" or (
-                    spec.real_boundary == "none" and (
-                        cfg.algorithm == "ct2d_register" or
-                        spec.length <= caps.register_file_bytes_per_thread // spec.complex_bytes
-                    )
+                    spec.real_boundary == "none" and
+                    spec.length <= caps.register_file_bytes_per_thread // spec.complex_bytes
                 ))
                 and _interleaved_pair_supported(caps, spec, cfg)):
             cfg = replace(cfg, io_mode="interleaved_pair", use_pfa=True)

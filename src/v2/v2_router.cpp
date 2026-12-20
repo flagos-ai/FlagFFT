@@ -2593,27 +2593,27 @@ class V2FusedFourStepNode final : public CompiledRawNode {
       }
 
       const auto bytes = static_cast<std::size_t>(std::min(chunk_, ctx.batch) * scratch_length() * elem_bytes_);
-      workspace_.submit(ctx.stream, {bytes, boundary_ ? bytes : 0}, [&](const auto &buffers) {
+      workspace_.submit(ctx.stream, {bytes, needs_auxiliary_buffer() ? bytes : 0}, [&](const auto &buffers) {
         const auto scratch = buffers[0];
-        const auto packed = buffers[1];
+        const auto auxiliary = buffers[1];
         for (int64_t offset = 0; offset < ctx.batch; offset += chunk_) {
           const int64_t count = std::min(chunk_, ctx.batch - offset);
           const auto src = input + offset * in_dist * in_bytes;
           const auto dst = output + offset * out_dist * out_bytes;
           if (boundary_ && real_output) {
-            launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, src, packed,
+            launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, src, auxiliary,
                         pair_count(), in_dist, n, count);
             // The fused row has consumed the packed input before the
             // split column can reuse its storage.
-            launch_axes(ctx.stream, packed, scratch, dst, n, out_dist / 2, count, packed);
+            launch_axes(ctx.stream, auxiliary, scratch, dst, n, out_dist / 2, count, auxiliary);
           } else if (boundary_) {
             const auto spectrum = !split_column_.empty() && split_column_.size() % 2 == 0
-                                      ? scratch : packed;
-            launch_axes(ctx.stream, src, scratch, spectrum, in_dist / 2, n, count, packed);
+                                      ? scratch : auxiliary;
+            launch_axes(ctx.stream, src, scratch, spectrum, in_dist / 2, n, count, auxiliary);
             launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, spectrum, dst,
                         pair_count(), n, out_dist, count);
           } else {
-            launch_axes(ctx.stream, src, scratch, dst, in_dist, out_dist, count);
+            launch_axes(ctx.stream, src, scratch, dst, in_dist, out_dist, count, auxiliary);
           }
         }
       });
@@ -2660,8 +2660,10 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 
   int64_t scratch_length() const { return n1_ * row_count_; }
 
+  bool needs_auxiliary_buffer() const { return boundary_.has_value() || split_column_.size() > 1; }
+
   int64_t bytes_per_batch() const {
-    return (1 + boundary_.has_value()) * scratch_length() * elem_bytes_;
+    return (1 + needs_auxiliary_buffer()) * scratch_length() * elem_bytes_;
   }
 
   int64_t n1_;
