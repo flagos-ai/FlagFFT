@@ -2175,9 +2175,9 @@ def _select_register_exchange_tile(caps, spec, cfg):
                   and spec.length <= 2 * wave)
     if (spec.length < wave and not short_real) or line_bytes > cta_warps * wave_bytes // 2:
         return cfg
-    packed_plane = (src and dst and dense and spec.dtype == "complex64"
-                    and spec.real_boundary == "packed_r2c" and not src.transposed)
-    if spec.real_boundary == "packed_r2c" and not packed_plane:
+    if spec.real_boundary == "packed_r2c":
+        # The Stockham postprocess gathers Hermitian partners across the
+        # register tile. Use the DIF boundary on devices without wave gather.
         warps = _clamp_warps(caps, max(4, math.ceil(2 * line_bytes / wave_bytes)))
         return replace(cfg, algorithm="dif_register", exchange="register_permute",
                        twiddle_mode="table", num_warps=warps, batch_pack=1,
@@ -2187,11 +2187,9 @@ def _select_register_exchange_tile(caps, spec, cfg):
         # Fill the lane groups with independent short rows. Grouped pitches
         # must remain divisible by the chosen pack.
         pack_limit = min(wave // 4, src.lines, dst.lines, max(1, wave_bytes // (3 * line_bytes)))
-    elif packed_plane:
-        pack_limit = min(2, src.lines, dst.lines)
     pack_limit = min(pack_limit, cta_warps * wave_bytes // (2 * line_bytes))
     pack = 1 << (pack_limit.bit_length() - 1)
-    large_codelet = (standalone and line_bytes <= wave_bytes) or packed_plane or (
+    large_codelet = (standalone and line_bytes <= wave_bytes) or (
         src and dst and compact_spectrum and not src.transposed
     )
     radix_limit = min(16 if large_codelet else 8,

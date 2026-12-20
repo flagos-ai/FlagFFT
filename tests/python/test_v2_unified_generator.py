@@ -62,6 +62,7 @@ from flagfft_codegen.v2 import (  # noqa: E402
     select_config,
     validate_config,
 )
+from flagfft_codegen.v2.config import AxisLayout  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Minimal Pure-Python Triton-Subset Numerical Simulator (no numpy/GPU needed)
@@ -1876,6 +1877,22 @@ class TestV2Slice2Numerical(unittest.TestCase):
         self.assertEqual((cfg.algorithm, cfg.batch_pack, cfg.num_warps), ("coop_smem", 1, 1))
         dense = select_config(caps, dataclasses.replace(spec, batch_hint=640))
         self.assertGreater(dense.batch_pack, 1)
+
+    def test_pitched_packed_real_uses_dif_without_wave_gather(self):
+        caps = HardwareCapabilities(
+            warp_size=64, register_file_bytes_per_thread=256, multiprocessor_count=32,
+            supports_packed_u64_io=True, supports_tle_smem=False, supports_wave_gather=False,
+        )
+        length = 8 * caps.warp_size
+        lines = 8 * caps.multiprocessor_count
+        pitch = 2 * (length + 1)
+        spec = TransformSpec(
+            "leaf_c2c", length, real_boundary="packed_r2c", batch_hint=lines,
+            input_axis=AxisLayout(lines, pitch, lines * pitch),
+            output_axis=AxisLayout(lines, lines, lines * (length + 1), transposed=True),
+        )
+        cfg = select_config(caps, spec)
+        self.assertEqual((cfg.algorithm, cfg.real_boundary), ("dif_register", "packed_r2c"))
 
     def test_native_trig_removes_single_precision_packed_real_tables(self):
         caps = HardwareCapabilities(supports_fast_trig=True, supports_tle_smem=True)
