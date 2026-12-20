@@ -2443,10 +2443,12 @@ def select_config(
             if not caps.supports_matrix_unit:
                 raise ValueError("matrix DIF requires a matrix unit")
             columns = 2 * next_power_of_two(spec.stage_radix)
-            resident = (caps.max_shared_memory_bytes - 8 * columns ** 2) // (16 * columns)
+            # Account for matrix operand packing and the split complex and
+            # phase arrays that remain live on the vector side of the dot.
+            resident = (caps.max_shared_memory_bytes - 16 * columns ** 2) // (64 * columns)
             if resident < 32:
                 raise ValueError("matrix DIF tile exceeds the local memory budget")
-            cfg = replace(cfg, block_size=min(256, 1 << (resident.bit_length() - 1)),
+            cfg = replace(cfg, block_size=min(128, 1 << (resident.bit_length() - 1)),
                           io_mode="vector_interleaved", twiddle_mode="table",
                           num_warps=_clamp_warps(caps, 4))
         elif spec.vector_dif_layout == "prefix_pair":

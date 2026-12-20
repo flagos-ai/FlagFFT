@@ -4464,7 +4464,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
             radix *= *mate;
             std::rotate(factor + 1, mate, mate + 1);
             ++factor;
-          } catch (const std::runtime_error &error) {
+          } catch (const std::exception &error) {
             if (trace_planning()) plan_event("fused vector DIF codelets unavailable: %s", error.what());
           }
         }
@@ -4492,7 +4492,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
               }
             }
             return matrix;
-          } catch (const std::runtime_error &error) {
+          } catch (const std::exception &error) {
             if (trace_planning()) plan_event("matrix vector DIF unavailable: %s", error.what());
           }
         }
@@ -4523,7 +4523,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       if (sector_transpose) {
         try {
           sector.emplace(compile(0, "compact", 0, 0, true));
-        } catch (const std::runtime_error &error) {
+        } catch (const std::exception &error) {
           if (trace_planning()) plan_event("sector transpose unavailable: %s", error.what());
         }
       }
