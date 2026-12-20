@@ -1141,9 +1141,9 @@ def validate_config(
             return
         if spec.vector_dif_layout == "prefix_pair":
             if (len(spec.factors) != 2 or any(r not in SUPPORTED_CODELET_RADICES for r in spec.factors)
-                    or math.prod(spec.factors) != spec.stage_radix
+                    or math.gcd(*spec.factors) != 1 or math.prod(spec.factors) != spec.stage_radix
                     or spec.input_axis):
-                raise ValueError("fused vector DIF requires two codelets and planar input")
+                raise ValueError("fused vector DIF requires two coprime codelets and planar input")
         elif spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
         if spec.length % spec.stage_radix != 0:

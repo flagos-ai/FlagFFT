@@ -3062,11 +3062,10 @@ def _emit_vector_power_axis(spec, cfg):
 
 
 def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
-    """Keep two butterflies in one planar frequency-prefix tile."""
+    """Keep two coprime butterflies in one planar frequency-prefix tile."""
     n, prefix = spec.length, spec.stage_span
     a, b = spec.factors
     radix = a * b
-    coprime = math.gcd(a, b) == 1
     pa, pb = next_power_of_two(a), next_power_of_two(b)
     remaining = n // (prefix * radix)
     axis, block = spec.vector_dif_padded_prefix, cfg.block_size
@@ -3096,9 +3095,8 @@ def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
         f"    valid = (jb < {b}) & (p < {pitch})",
     ]
     for ia in range(a):
-        digit = f"({b * ia} + jb * {a}) % {radix}" if coprime else f"{b * ia} + jb"
         lines.extend([
-            f"    digit = {digit}",
+            f"    digit = ({b * ia} + jb * {a}) % {radix}",
             f"    src = source + (digit * {remaining} + j) * {pitch} + p",
             f"    ar_{ia} = tl.load(in_ptr + src, valid, 0.0)",
             f"    ai_{ia} = tl.load(in_ptr + src + {plane}, valid, 0.0)",
@@ -3107,13 +3105,6 @@ def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
                                   [f"ar_{ia}" for ia in range(a)], [f"ai_{ia}" for ia in range(a)],
                                   out_r_vars=[f"kar_{ia}" for ia in range(a)],
                                   out_i_vars=[f"kai_{ia}" for ia in range(a)]))
-    if not coprime:
-        for ia in range(1, a):
-            phase = _fmt_float(_sign(spec.direction) * math.tau * ia / radix)
-            lines += [
-                f"    angle = jb.to(tl.float32) * {phase}",
-                f"    kar_{ia}, kai_{ia} = _cmul(kar_{ia}, kai_{ia}, tl.cos(angle), tl.sin(angle))",
-            ]
     for part in ("r", "i"):
         inputs = [f"ka{part}_{ia}" for ia in range(a)]
         if pa > a:
@@ -3125,7 +3116,7 @@ def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
                                   [f"br_{ib}" for ib in range(b)], [f"bi_{ib}" for ib in range(b)],
                                   out_r_vars=[f"kbr_{ib}" for ib in range(b)],
                                   out_i_vars=[f"kbi_{ib}" for ib in range(b)]))
-    crt_a, crt_b = (b * pow(b, -1, a), a * pow(a, -1, b)) if coprime else (1, a)
+    crt_a, crt_b = b * pow(b, -1, a), a * pow(a, -1, b)
     lines += [f"    ka = tl.arange(0, {pa})[:, None]", f"    valid = (ka < {a}) & (p < {pitch})"]
     for kb in range(b):
         lines += [
@@ -3165,13 +3156,15 @@ def _emit_vector_dif_trim(spec: TransformSpec, cfg: OptimizationConfig):
     n, rows, pitch, block = spec.length, spec.n1, spec.n2, cfg.block_size
     name = f"v2_vector_dif_trim_n{n}_r{rows}_p{pitch}_b{block}"
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    program = "tl.program_id(0)" if spec.vector_dif_i32_compact else "tl.program_id(0).to(tl.int64)"
+    batch = "nbatch" if spec.vector_dif_i32_compact else "nbatch.to(tl.int64)"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
         "        return",
         f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
-        f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
-        f"    valid = (word >= 0) & (word < 2 * nbatch.to(tl.int64) * {n})",
+        f"    word = {program} * {block} + tl.arange(0, {block}) - lead",
+        f"    valid = (word >= 0) & (word < 2 * {batch} * {n})",
         f"    source = word // {2 * rows} * {2 * pitch} + word % {2 * rows}",
         "    value = tl.load(in_ptr + source, valid, 0.0)",
         "    tl.store(out_ptr + word, value, valid)",

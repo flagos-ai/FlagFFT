@@ -4359,8 +4359,10 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     const auto &in = endpoints->input;
     const auto &out = endpoints->output;
     if (!plane_scratch_budget || real_forward || in.lines != out.lines || (!transpose_input && in.row_pitch != length) ||
-        out.row_pitch != out.lines || in.plane_pitch != out.plane_pitch ||
-        out.plane_pitch != PlaneSide::checked_product(length, in.lines)) return {};
+        out.row_pitch < out.lines ||
+        (out.row_pitch != out.lines && out.row_pitch % (sector_words / 2)) ||
+        in.plane_pitch != PlaneSide::checked_product(length, in.lines) ||
+        out.plane_pitch != PlaneSide::checked_product(length, out.row_pitch)) return {};
   }
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
@@ -4374,7 +4376,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   const bool dense = (endpoints ? endpoints->input.lines : batch_hint) >= ceil_div(cores, 2);
   const bool padded = transpose_output || real_inverse;
   const bool flat_output = real_inverse ||
-                           (transpose_output && endpoints->output.lines % 4 != 0);
+                           (transpose_output && endpoints->output.row_pitch % (sector_words / 2) != 0);
   // Larger radices keep each early contiguous sample wing busy while
   // growing enough frequency prefixes for the subsequent transpose.
   std::sort(factors.begin(), factors.end(), std::greater<>());
@@ -4455,6 +4457,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       if (std::string_view(layout) == "trim") {
         spec["n1"] = endpoints->output.lines;
         spec["n2"] = padded_output_pitch;
+        if (workspace_budget() < std::numeric_limits<int32_t>::max() - local)
+          spec["vector_dif_i32_compact"] = true;
       }
       return compile_v2_kernel(spec, device_arch, mode);
     };
@@ -4463,7 +4467,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       auto radix = *factor;
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
-        if (dense && (padded || prefix % sector_words == 0) && prefix * radix < length) {
+        if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
           try {
             exchange.emplace(compile(radix, "exchange"));
           } catch (const std::exception &error) {
@@ -4481,7 +4485,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       std::optional<V2CompiledKernel> pair;
       if (dense && switched && !exchange && (padded || prefix % sector_words == 0)) {
         const auto mate = std::find_if(factor + 1, factors.end(), [&](auto other) {
-          return ceil_power_of_two(radix) * ceil_power_of_two(other) <= local / (32 * bytes * sector_words);
+          return std::gcd(radix, other) == 1 &&
+                 ceil_power_of_two(radix) * ceil_power_of_two(other) <= local / (32 * bytes * sector_words);
         });
         if (mate != factors.end()) {
           try {
@@ -5669,8 +5674,8 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   const auto in_width = dir ? length / 2 + 1 : length;
   const auto out_width = dir ? length : length / 2 + 1;
   const auto dense = [](const AxisPitch &axis, int64_t width) {
-    return !axis.transposed && !axis.inner_lines && axis.row_pitch == width &&
-           axis.plane_pitch == axis.lines * width;
+    return !axis.transposed && !axis.inner_lines && axis.row_pitch >= width &&
+           axis.plane_pitch == axis.lines * axis.row_pitch;
   };
   if (desc.rank == 2 && io != FourStepIO::Complex && !signal &&
       length >= 32 && length <= kMaxThreadLocalMixedLength && !is_pow2(length) &&
@@ -5686,9 +5691,10 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
           (max_grid_blocks() / kernel.blocks_per_transform) * kernel.kernel->batch_per_block);
       auto name = "MatrixLeaf(n=" + std::to_string(length) + ", " + kernel.describe() + ")";
       auto digest = kernel.launch_fingerprint().dump();
-      return {[kernel = std::move(kernel), roots, in_width, out_width](
+      return {[kernel = std::move(kernel), roots,
+               in_pitch = endpoints.input.row_pitch, out_pitch = endpoints.output.row_pitch](
                   auto stream, auto src, auto, auto dst, auto count, auto) {
-                launch_leaf(kernel, *roots, stream, src, dst, count, in_width, out_width);
+                launch_leaf(kernel, *roots, stream, src, dst, count, in_pitch, out_pitch);
               }, limit, 0, 1, std::move(name), 0, std::move(digest)};
     }
   }
@@ -6269,9 +6275,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto real_width = outer_first ? sides.output.row_pitch : sides.input.row_pitch;
     const auto &spectrum = outer_first ? sides.input : sides.output;
     const auto long_dif = [&](int64_t length, const AxisEndpoints &ends,
-                              bool real_inverse = false) -> std::optional<Slice4Axis> {
+                              bool real_inverse = false, int64_t plane_bytes = 0) -> std::optional<Slice4Axis> {
       auto node = try_vector_dif(length, direction, dtype, desc.device_arch, V2Mode::Slice4,
-                                 &ends, false, slot_budget - intermediate, real_inverse);
+                                 &ends, false, slot_budget - (plane_bytes ? plane_bytes : intermediate), real_inverse);
       if (!node) return std::nullopt;
       const auto limit = std::min(kV2MaxGridYZ, node->outer_limit(1));
       const auto scratch_bytes = node->scratch_length() * elem_bytes;
@@ -6573,8 +6579,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         has_single_cta_leaf(n1) && n1 <= local_bytes / (48 * elem_bytes);
     if (vector_tall_plane) {
       const AxisPitch columns {width, n0, plane, false};
-      const AxisPitch natural {width, width, plane, true};
-      if (auto dif = long_dif(n0, {columns, natural})) {
+      constexpr int64_t sector_bytes = 32;
+      const auto sector = sector_bytes / elem_bytes;
+      const auto natural_pitch = outer_first ? ceil_div(width, sector) * sector : width;
+      const auto natural_plane = PlaneSide::checked_product(n0, natural_pitch);
+      const auto natural_bytes = PlaneSide::checked_product(natural_plane, elem_bytes);
+      const AxisPitch natural {width, natural_pitch, natural_plane, true};
+      if (auto dif = long_dif(n0, {columns, natural}, false, natural_bytes)) {
         try {
           const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
               {"n1", n0}, {"n2", width}, {"dtype", dtype}, {"perm", "201"},
@@ -6582,7 +6593,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
           CyclicTranspose transpose{std::move(kernel), blocks, plane, plane};
-          const AxisPitch packed_rows{n0, width, plane, false};
+          const AxisPitch packed_rows{n0, natural_pitch, natural_plane, false};
           const auto io = outer_first ? FourStepIO::RealInverse :
               real ? FourStepIO::RealForward : FourStepIO::Complex;
           const auto row_ends = outer_first
@@ -6592,7 +6603,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
               compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
                                           direction, dtype, desc.device_arch, local_bytes, *storage, init);
           tile_plane_axis(rows, row_ends, outer_first ? elem_bytes : in.element_bytes,
-                          outer_first ? out.element_bytes : elem_bytes, slot_budget - intermediate);
+                          outer_first ? out.element_bytes : elem_bytes, slot_budget - natural_bytes);
           const auto limit = std::min(dif->line_limit, width * (max_grid_blocks() / blocks));
           auto name = "Transpose2D(" + transpose.compiled.describe() + ") + " + dif->description;
           auto digest = json::array({transpose.compiled.launch_fingerprint(), dif->source_digest}).dump();
@@ -6608,7 +6619,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           Slice4Passes::Pass row{n0, std::move(rows)};
           return desc.real_input
               ? Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget)
-              : Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget);
+              : Slice4Passes(sides, std::move(col), std::move(row), natural_bytes, desc.batch, slot_budget);
         } catch (const std::exception &error) {
           if (trace_planning()) plan_event("tall vector plane unavailable: %s", error.what());
         }
