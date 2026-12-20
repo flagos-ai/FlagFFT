@@ -4,6 +4,7 @@ import ast
 import hashlib
 import math
 from dataclasses import replace
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -19,6 +20,7 @@ from flagfft_codegen.v2 import (
     select_config,
 )
 from flagfft_codegen.v2.config import AxisLayout, validate_config
+import test_v2_unified_generator as simulator
 from test_v2_unified_generator import _SimPointer, _SimTensor, _run_simulated_kernel
 
 
@@ -137,6 +139,46 @@ def test_cyclic_chirp_finish_preserves_planes_and_output_guards(alignment):
     expected = (convolved[..., :n] * chirp / m).transpose(0, 2, 3, 1)
     np.testing.assert_allclose(actual, expected, atol=1e-12)
     assert dst[:4] == dst[-4:] == [101.0] * 4
+
+
+def test_rotated_real_leaf_writes_only_transposed_hermitian_bins(monkeypatch):
+    def slices(offsets, sizes, steps):
+        return tuple(slice(offset, offset + size * step, step)
+                     for offset, size, step in zip(offsets, sizes, steps, strict=True))
+
+    def extract(value, offsets, sizes, steps):
+        part = np.array(value.data).reshape(value.shape)[slices(offsets, sizes, steps)]
+        return _SimTensor(part.ravel().tolist(), part.shape, value.dtype)
+
+    def insert(value, part, offsets, sizes, steps):
+        result = np.array(value.data).reshape(value.shape)
+        result[slices(offsets, sizes, steps)] = np.array(part.data).reshape(part.shape)
+        return _SimTensor(result.ravel().tolist(), result.shape, value.dtype)
+
+    make_triton = simulator._make_fake_triton
+
+    def with_slices(pid):
+        modules = make_triton(pid)
+        modules["triton.experimental.tle.language"].dsa = SimpleNamespace(extract_slice=extract, insert_slice=insert)
+        return modules
+
+    monkeypatch.setattr(simulator, "_make_fake_triton", with_slices)
+    n, rows, batch = 32, 12, 2
+    width = n // 2 + 1
+    spec = TransformSpec("leaf_c2c", n, batch_hint=rows * batch, real_boundary="packed_r2c_direct",
+                         vector_structured_axis=True, input_axis=AxisLayout(rows, n, rows * n),
+                         output_axis=AxisLayout(rows, rows, rows * width, True))
+    cfg = select_config(VECTOR, spec)
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    assert cfg.io_mode == "vector_interleaved" and cfg.leaf_pack > 1
+    signal = np.random.default_rng(176).normal(size=(batch, rows, n))
+    dst = [101.0] * (2 * batch * rows * width + 4)
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (batch * rows // cfg.leaf_pack, 1, 1),
+                          _SimPointer(signal.ravel().tolist()), _SimPointer(dst), _roots(artifact, "forward"),
+                          batch * rows, n, width)
+    actual = np.array(dst[:-4]).view(np.complex128).reshape(batch, width, rows)
+    np.testing.assert_allclose(actual, np.fft.rfft(signal).transpose(0, 2, 1), atol=1e-12)
+    assert dst[-4:] == [101.0] * 4
 
 
 @pytest.mark.parametrize("shape", [(8, 4), (4, 8, 2), (1, 8, 2)])
