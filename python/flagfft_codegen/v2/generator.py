@@ -2019,9 +2019,19 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                 "        imag += tl.sum(i, axis=0)",
             ])
     order = tuple(range(len(shape)))
-    # End in physical row order so the full-complex and real-inverse
-    # kernels can write the resident tile in one contiguous store.
-    axes = reversed(order) if sliced and not spec.tensor_real_forward else order
+    if sliced and len(shape) == 2:
+        # The contiguous axis batches rows and the orthogonal axis carries
+        # those frequencies as its trailing lanes, both in physical order.
+        rows, cols = shape
+        _emit_dif_register_stages(lines, replace(spec, length=cols), replace(cfg, batch_pack=rows),
+                                  autosort=True, slices=True, root_offset=_vector_root_elements(rows))
+        _emit_dif_register_stages(lines, replace(spec, length=rows), cfg,
+                                  autosort=True, trailing=cols, slices=True)
+        axes = ()
+    else:
+        # End in physical row order so the full-complex and real-inverse
+        # kernels can write the resident tile in one contiguous store.
+        axes = reversed(order) if sliced and not spec.tensor_real_forward else order
     for axis in axes:
         length = shape[axis]
         if length == 1:
