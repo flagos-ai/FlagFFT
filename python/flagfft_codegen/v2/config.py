@@ -536,14 +536,12 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "prefix", "prefix_pair", "transpose", "compact", "power_axis"] = ""
+    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "prefix_pair", "transpose", "compact", "trim", "power_axis"] = ""
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
     vector_dif_i32_compact: bool = field(default=False, repr=False)
-    vector_dif_sector_transpose: bool = field(default=False, repr=False)
-    vector_dif_matrix_offset: int = field(default=0, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     matrix_dft: bool = field(default=False, repr=False)
@@ -588,7 +586,7 @@ class TransformSpec:
             raise ValueError("flat complex chirp requires dense output rows")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "prefix", "prefix_pair", "transpose", "compact", "power_axis")
+                "sample", "exchange", "prefix", "prefix_pair", "transpose", "compact", "trim", "power_axis")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -608,18 +606,11 @@ class TransformSpec:
             raise ValueError("Hermitian expansion requires continuous scratch rows")
         if self.vector_dif_flat_output and not compact:
             raise ValueError("flat DIF compaction requires a compact output stage")
-        if self.vector_dif_sector_transpose and (not compact or not self.output_axis or self.vector_dif_flat_output
-                                                 or self.output_axis.lines < VECTOR_DIF_SECTOR_WORDS // 2):
-            raise ValueError("sector transpose requires a dense transposed output")
-        if self.vector_dif_matrix_offset and (
-            self.vector_dif_layout not in ("sample", "prefix") or self.vector_dif_matrix_offset < 2 * self.length
-            or (self.input_axis and self.input_axis.transposed)
-        ):
-            raise ValueError("matrix DIF requires a contiguous sample or frequency-prefix tile")
         if compact and self.output_axis:
             out = self.output_axis
-            if (not out.transposed or out.inner_lines or out.row_pitch != out.lines
-                    or out.plane_pitch != out.lines * self.length):
+            if (not out.transposed or out.inner_lines or out.row_pitch < out.lines
+                    or (out.row_pitch != out.lines and out.row_pitch % (VECTOR_DIF_SECTOR_WORDS // 2))
+                    or out.plane_pitch != out.row_pitch * self.length):
                 raise ValueError("compact DIF requires a dense transposed output plane")
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
@@ -1131,6 +1122,11 @@ def validate_config(
     elif spec.kind == "stockham_stage":
         if spec.vector_dif_layout == "compact":
             return
+        if spec.vector_dif_layout == "trim":
+            if (not 0 < spec.n1 < spec.n2 or spec.n2 % (VECTOR_DIF_SECTOR_WORDS // 2)
+                    or spec.input_axis or spec.output_axis):
+                raise ValueError("DIF row trim requires aligned padded input and dense output")
+            return
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
@@ -1145,9 +1141,9 @@ def validate_config(
             return
         if spec.vector_dif_layout == "prefix_pair":
             if (len(spec.factors) != 2 or any(r not in SUPPORTED_CODELET_RADICES for r in spec.factors)
-                    or math.gcd(*spec.factors) != 1 or math.prod(spec.factors) != spec.stage_radix
+                    or math.prod(spec.factors) != spec.stage_radix
                     or spec.input_axis):
-                raise ValueError("fused vector DIF requires two coprime codelets and planar input")
+                raise ValueError("fused vector DIF requires two codelets and planar input")
         elif spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
         if spec.length % spec.stage_radix != 0:
@@ -1156,6 +1152,11 @@ def validate_config(
             raise ValueError(
                 f"invalid stage_span={spec.stage_span} for length={spec.length}, radix={spec.stage_radix}"
             )
+        if spec.vector_dif_layout == "exchange" and (
+            spec.stage_span <= 1 or spec.length == spec.stage_span * spec.stage_radix
+            or spec.input_axis or spec.output_axis or spec.stockham_real
+        ):
+            raise ValueError("fused DIF exchange requires an intermediate planar axis")
 
 
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
@@ -2440,18 +2441,13 @@ def select_config(
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
-        elif spec.vector_dif_matrix_offset:
-            if not caps.supports_matrix_unit:
-                raise ValueError("matrix DIF requires a matrix unit")
-            columns = 2 * next_power_of_two(spec.stage_radix)
-            # Account for matrix operand packing and the split complex and
-            # phase arrays that remain live on the vector side of the dot.
-            resident = (caps.max_shared_memory_bytes - 16 * columns ** 2) // (64 * columns)
-            if resident < 32:
-                raise ValueError("matrix DIF tile exceeds the local memory budget")
-            cfg = replace(cfg, block_size=min(128, 1 << (resident.bit_length() - 1)),
-                          io_mode="vector_interleaved", twiddle_mode="table",
-                          num_warps=_clamp_warps(caps, 4))
+        elif spec.vector_dif_layout == "exchange":
+            tile = 2 * VECTOR_DIF_SECTOR_WORDS
+            lanes = caps.max_shared_memory_bytes // (8 * tile * spec.stage_radix * spec.complex_bytes)
+            if lanes < VECTOR_DIF_SECTOR_WORDS:
+                raise ValueError("fused DIF exchange exceeds the local tile budget")
+            cfg = replace(cfg, tile_size=tile, block_size=min(tile, 1 << (lanes.bit_length() - 1)),
+                          io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "prefix_pair":
             a, b = spec.factors
             plane = next_power_of_two(a) * next_power_of_two(b)
@@ -2461,13 +2457,9 @@ def select_config(
             remaining = spec.length // (spec.stage_span * spec.stage_radix)
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table" if remaining > 1 else "compute")
-        elif spec.vector_dif_sector_transpose:
-            columns = next_power_of_two(spec.output_axis.lines)
-            resident = vector_local_elements(caps, spec)
-            tile = min(32, resident // (4 * columns))
-            if tile < VECTOR_DIF_SECTOR_WORDS:
-                raise ValueError("sector transpose exceeds the local tile budget")
-            cfg = replace(cfg, tile_size=1 << (tile.bit_length() - 1), io_mode="vector_interleaved")
+        elif spec.vector_dif_layout == "trim":
+            lanes = max(1, vector_local_elements(caps, spec))
+            cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1), io_mode="vector_interleaved")
         elif spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)

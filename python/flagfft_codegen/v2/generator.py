@@ -2956,6 +2956,7 @@ def _emit_vector_dif_transposed_output(spec: TransformSpec, cfg: OptimizationCon
     pitch = vector_dif_align(axis)
     plane = n // axis * pitch
     rows = spec.output_axis.lines
+    row_pitch = spec.output_axis.row_pitch
     freq_tiles = (axis + tile - 1) // tile
     name = f"v2_vector_dif_compact_transpose_n{n}_p{axis}_r{rows}_t{tile}"
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
@@ -2972,7 +2973,7 @@ def _emit_vector_dif_transposed_output(spec: TransformSpec, cfg: OptimizationCon
         f"    imag = tl.load(in_ptr + src + {plane}, valid, 0.0)",
         f"    paired = tl.reshape(tl.join(tl.trans(real), tl.trans(imag)), ({tile}, {2 * tile}))",
         f"    word = tl.program_id(0) * {2 * tile} + tl.arange(0, {2 * tile})",
-        f"    dst = 2 * ((batch * {n} + wing * {axis} + lane[:, None]) * {rows}) + word[None, :]",
+        f"    dst = 2 * ((batch * {n} + wing * {axis} + lane[:, None]) * {row_pitch}) + word[None, :]",
         f"    dst_valid = (lane[:, None] < {axis}) & (word[None, :] < {2 * rows})",
         "    tl.store(out_ptr + dst, paired, dst_valid)",
     ]
@@ -3061,10 +3062,11 @@ def _emit_vector_power_axis(spec, cfg):
 
 
 def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
-    """Keep two coprime butterflies in one planar frequency-prefix tile."""
+    """Keep two butterflies in one planar frequency-prefix tile."""
     n, prefix = spec.length, spec.stage_span
     a, b = spec.factors
     radix = a * b
+    coprime = math.gcd(a, b) == 1
     pa, pb = next_power_of_two(a), next_power_of_two(b)
     remaining = n // (prefix * radix)
     axis, block = spec.vector_dif_padded_prefix, cfg.block_size
@@ -3094,8 +3096,9 @@ def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
         f"    valid = (jb < {b}) & (p < {pitch})",
     ]
     for ia in range(a):
+        digit = f"({b * ia} + jb * {a}) % {radix}" if coprime else f"{b * ia} + jb"
         lines.extend([
-            f"    digit = ({b * ia} + jb * {a}) % {radix}",
+            f"    digit = {digit}",
             f"    src = source + (digit * {remaining} + j) * {pitch} + p",
             f"    ar_{ia} = tl.load(in_ptr + src, valid, 0.0)",
             f"    ai_{ia} = tl.load(in_ptr + src + {plane}, valid, 0.0)",
@@ -3104,6 +3107,13 @@ def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
                                   [f"ar_{ia}" for ia in range(a)], [f"ai_{ia}" for ia in range(a)],
                                   out_r_vars=[f"kar_{ia}" for ia in range(a)],
                                   out_i_vars=[f"kai_{ia}" for ia in range(a)]))
+    if not coprime:
+        for ia in range(1, a):
+            phase = _fmt_float(_sign(spec.direction) * math.tau * ia / radix)
+            lines += [
+                f"    angle = jb.to(tl.float32) * {phase}",
+                f"    kar_{ia}, kai_{ia} = _cmul(kar_{ia}, kai_{ia}, tl.cos(angle), tl.sin(angle))",
+            ]
     for part in ("r", "i"):
         inputs = [f"ka{part}_{ia}" for ia in range(a)]
         if pa > a:
@@ -3115,7 +3125,7 @@ def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
                                   [f"br_{ib}" for ib in range(b)], [f"bi_{ib}" for ib in range(b)],
                                   out_r_vars=[f"kbr_{ib}" for ib in range(b)],
                                   out_i_vars=[f"kbi_{ib}" for ib in range(b)]))
-    crt_a, crt_b = b * pow(b, -1, a), a * pow(a, -1, b)
+    crt_a, crt_b = (b * pow(b, -1, a), a * pow(a, -1, b)) if coprime else (1, a)
     lines += [f"    ka = tl.arange(0, {pa})[:, None]", f"    valid = (ka < {a}) & (p < {pitch})"]
     for kb in range(b):
         lines += [
@@ -3151,150 +3161,69 @@ def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
     return name, "\n".join(lines) + "\n", params, (a, b)
 
 
-def _emit_vector_dif_sector_transpose(spec: TransformSpec, cfg: OptimizationConfig):
-    """Transpose a short slab and compact its partial sectors in local storage."""
-    n, rows, axis = spec.length, spec.output_axis.lines, spec.vector_dif_padded_prefix
-    pitch, tile = vector_dif_align(axis), cfg.tile_size
-    plane = n // axis * pitch
-    local_rows = next_power_of_two(rows)
-    words = next_power_of_two(2 * tile * rows + VECTOR_DIF_SECTOR_WORDS - 1)
-    name = f"v2_vector_dif_sector_transpose_n{n}_p{axis}_r{rows}_t{tile}"
+def _emit_vector_dif_trim(spec: TransformSpec, cfg: OptimizationConfig):
+    n, rows, pitch, block = spec.length, spec.n1, spec.n2, cfg.block_size
+    name = f"v2_vector_dif_trim_n{n}_r{rows}_p{pitch}_b{block}"
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
         "        return",
-        "    batch = tl.program_id(2).to(tl.int64)",
-        f"    freq = tl.program_id(0) * {tile}",
         f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
-        f"    begin = (batch * {n} + freq) * {2 * rows}",
-        f"    end = (batch * {n} + tl.minimum(freq + {tile}, {n})) * {2 * rows}",
-        f"    start = begin - (begin + lead) % {VECTOR_DIF_SECTOR_WORDS}",
-        f"    total = nbatch.to(tl.int64) * {2 * n}",
-        f"    stop = tl.where(end == total, end, end - (end + lead) % {VECTOR_DIF_SECTOR_WORDS})",
-        f"    word = start + tl.arange(0, {words})",
-        "    valid = (word >= 0) & (word < stop)",
-        f"    if (freq > 0) & (freq + {tile} <= {n}):",
-        f"        p = freq - 1 + tl.arange(0, {2 * tile})[None, :]",
-        f"        r = tl.arange(0, {local_rows})[:, None]",
-        f"        src = (batch * {rows} + r) * {2 * plane} + p // {axis} * {pitch} + p % {axis}",
-        f"        active = (r < {rows}) & (p < freq + {tile})",
-        "        re = tl.load(in_ptr + src, active, 0.0)",
-        f"        im = tl.load(in_ptr + src + {plane}, active, 0.0)",
-        f"        bank = tl.reshape(tl.join(re, im), ({4 * local_rows * tile},))",
-        f"        local_word = (word - begin + {2 * rows}).to(tl.int32)",
-        f"        index = local_word // {2 * rows} * 2 + local_word // 2 % {rows} * {4 * tile} + local_word % 2",
-        "        value = tl.gather(bank, tl.where(valid, index, 0), axis=0)",
-        "    else:",
-        "        sample = word // 2",
-        f"        row_index = sample // {n * rows} * {rows} + sample % {rows}",
-        f"        bin_index = sample // {rows} % {n}",
-        f"        address = (2 * row_index + word % 2) * {plane}"
-        f" + bin_index // {axis} * {pitch} + bin_index % {axis}",
-        "        value = tl.load(in_ptr + address, valid, 0.0)",
+        f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
+        f"    valid = (word >= 0) & (word < 2 * nbatch.to(tl.int64) * {n})",
+        f"    source = word // {2 * rows} * {2 * pitch} + word % {2 * rows}",
+        "    value = tl.load(in_ptr + source, valid, 0.0)",
         "    tl.store(out_ptr + word, value, valid)",
     ]
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_vector_dif_matrix_stage(spec: TransformSpec, cfg: OptimizationConfig):
-    n, radix, prefix, block = spec.length, spec.stage_radix, spec.stage_span, cfg.block_size
+def _emit_vector_dif_exchange(spec: TransformSpec, cfg: OptimizationConfig):
+    """Apply the first prefix butterfly while switching the contiguous axis."""
+    n, radix, prefix = spec.length, spec.stage_radix, spec.stage_span
     remaining = n // (prefix * radix)
-    axis = spec.vector_dif_padded_prefix
-    first, last = prefix == 1, remaining == 1 and not axis
-    sample = spec.vector_dif_layout == "sample"
-    bank = next_power_of_two(radix)
-    words = 2 * bank
-    src_width = radix * remaining if sample else prefix
-    if axis:
-        src_width = vector_dif_align(src_width) if sample else prefix // axis * vector_dif_align(axis)
-    width = remaining if sample else src_width
-    store_width = vector_dif_align(remaining) if axis and sample else width
-    src_plane = (prefix if sample else radix * remaining) * src_width
-    dst_plane = (prefix * radix if sample else radix * remaining) * store_width
-    tiles = (store_width + block - 1) // block
-    src_base = spec.input_axis.base("batch") if spec.input_axis else "batch * in_dist"
-    dst_base = spec.output_axis.base("batch") if spec.output_axis else "batch * out_dist"
-    if axis:
-        if not first:
-            src_base = f"batch * {src_plane}"
-        dst_base = f"batch * {dst_plane}"
-    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_{spec.vector_dif_layout}_matrix"
-    if axis:
-        name += f"_padded{axis}"
+    cols, rows = cfg.block_size, cfg.tile_size
+    padded = bool(spec.vector_dif_padded_prefix)
+    in_pitch = vector_dif_align(radix * remaining) if padded else radix * remaining
+    out_pitch = vector_dif_align(prefix) if padded else prefix
+    in_plane, out_plane = prefix * in_pitch, radix * remaining * out_pitch
+    col_tiles = (remaining + cols - 1) // cols
+    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_t{rows}x{cols}_exchange"
+    if padded:
+        name += "_padded"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
         "        return",
         "    batch = tl.program_id(1).to(tl.int64)",
-        f"    tile = tl.program_id(0) % {tiles}",
-        f"    group = tl.program_id(0) // {tiles}",
-        f"    lane = tile * {block} + tl.arange(0, {block})[None, :]",
-        f"    digit = tl.arange(0, {bank})[:, None]",
-        "    p, j = group, lane" if sample else "    p, j = lane, group",
-        f"    live = (digit < {radix}) & (lane < {width})",
+        "    tile = tl.program_id(0)",
+        f"    p = tile // {col_tiles} * {rows} + tl.arange(0, {rows})",
+        f"    j = tile % {col_tiles} * {cols} + tl.arange(0, {cols})",
+        f"    src = 2 * batch * {in_plane} + p[:, None] * {in_pitch} + j[None, :]",
+        f"    valid = (p[:, None] < {prefix}) & (j[None, :] < {remaining})",
     ]
-    if first and not spec.stockham_real:
+    for digit in range(radix):
         lines += [
-            f"    pair = tile * {2 * block} + tl.arange(0, {2 * block})[None, :]",
-            f"    src = 2 * (({src_base}) + digit * {remaining}) + pair",
-            f"    raw = tl.load(in_ptr + src, (digit < {radix}) & (pair < {2 * remaining}), 0.0)",
-            f"    real, imag = tl.split(tl.reshape(raw, ({bank}, {block}, 2)))",
+            f"    r{digit} = tl.load(in_ptr + src + {digit * remaining}, valid, 0.0)",
+            f"    i{digit} = tl.load(in_ptr + src + {in_plane + digit * remaining}, valid, 0.0)",
         ]
-    elif first:
+    lines.extend(emit_codelet_call("    ", radix, spec.direction,
+                                  [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]))
+    lines += [f"    dst_mask = (j[:, None] < {remaining}) & (p[None, :] < {out_pitch})"]
+    for digit in range(radix):
+        if digit:
+            phase = 2 * (n - n // prefix + (digit - 1) * remaining)
+            lines += [
+                f"    wr = tl.load(roots_ptr + {phase} + j, j < {remaining}, 0.0)",
+                f"    wi = tl.load(roots_ptr + {phase + remaining} + j, j < {remaining}, 0.0)",
+                f"    r{digit}, i{digit} = _cmul(r{digit}, i{digit}, wr[None, :], wi[None, :])",
+            ]
         lines += [
-            f"    real = tl.load(in_ptr + ({src_base}) + digit * {remaining} + j, live, 0.0)",
-            f"    imag = tl.zeros(({bank}, {block}), tl.float32)",
-        ]
-    else:
-        addr = f"p * {src_width} + digit * {remaining} + j" if sample else (
-            f"(digit * {remaining} + j) * {src_width} + p"
-        )
-        lines += [
-            f"    src = 2 * ({src_base}) + {addr}",
-            "    real = tl.load(in_ptr + src, live, 0.0)",
-            f"    imag = tl.load(in_ptr + src + {src_plane}, live, 0.0)",
-        ]
-    lines += [
-        f"    data = tl.reshape(tl.permute(tl.join(real, imag), (0, 2, 1)), ({words}, {block}))",
-        f"    word = tl.arange(0, {words})",
-        f"    weight = tl.load(roots_ptr + {spec.vector_dif_matrix_offset} + word[:, None] * {words} + word[None, :])",
-        '    result = tl.dot(weight, data, input_precision="ieee")',
-        f"    real, imag = tl.split(tl.permute(tl.reshape(result, ({bank}, 2, {block})), (0, 2, 1)))",
-    ]
-    if remaining > 1:
-        base = 2 * (n - n // prefix - remaining)
-        phase_mask = f"(digit > 0) & (digit < {radix})"
-        if sample:
-            phase_mask += f" & (j < {remaining})"
-        lines += [
-            f"    phase = {base} + 2 * digit * {remaining} + j",
-            f"    wr = tl.load(roots_ptr + phase, {phase_mask}, 1.0)",
-            f"    wi = tl.load(roots_ptr + phase + {remaining}, {phase_mask}, 0.0)",
-            "    real, imag = _cmul(real, imag, wr, wi)",
-        ]
-    if last:
-        lines += [
-            f"    pair = tile * {2 * block} + tl.arange(0, {2 * block})[None, :]",
-            f"    k = digit * {prefix} + p",
-        ]
-        mask = f"(digit < {radix}) & (pair < {2 * prefix})"
-        if spec.stockham_real:
-            lines.append(f"    imag = tl.where((k == 0) | (({n} % 2 == 0) & (k == {n // 2})), 0.0, imag)")
-            mask += f" & (2 * digit * {prefix} + pair < {2 * (n // 2 + 1)})"
-        lines += [
-            f"    raw = tl.reshape(tl.join(real, imag), ({bank}, {2 * block}))",
-            f"    tl.store(out_ptr + 2 * (({dst_base}) + digit * {prefix}) + pair, raw, {mask})",
-        ]
-    else:
-        addr = (f"(digit * {prefix} + p) * {store_width} + j" if sample else
-                f"(j * {radix} + digit) * {store_width} + p")
-        lines += [
-            f"    dst = 2 * ({dst_base}) + {addr}",
-            f"    store_mask = (digit < {radix}) & (lane < {store_width})",
-            "    tl.store(out_ptr + dst, real, store_mask)",
-            f"    tl.store(out_ptr + dst + {dst_plane}, imag, store_mask)",
+            f"    dst = 2 * batch * {out_plane} + (j[:, None] * {radix} + {digit}) * {out_pitch} + p[None, :]",
+            f"    tl.store(out_ptr + dst, tl.trans(r{digit}), dst_mask)",
+            f"    tl.store(out_ptr + dst + {out_plane}, tl.trans(i{digit}), dst_mask)",
         ]
     return name, "\n".join(lines) + "\n", params, (radix,)
 
@@ -3307,14 +3236,14 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_power_axis(spec, cfg)
     if layout == "prefix_pair":
         return _emit_vector_dif_prefix_pair(spec, cfg)
-    if spec.vector_dif_matrix_offset:
-        return _emit_vector_dif_matrix_stage(spec, cfg)
+    if layout == "exchange":
+        return _emit_vector_dif_exchange(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    if layout == "trim":
+        return _emit_vector_dif_trim(spec, cfg)
     if layout == "compact":
-        if spec.vector_dif_sector_transpose:
-            return _emit_vector_dif_sector_transpose(spec, cfg)
         if spec.output_axis and not spec.vector_dif_flat_output:
             return _emit_vector_dif_transposed_output(spec, cfg)
         plane = n // axis * axis_pitch
