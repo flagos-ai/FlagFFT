@@ -2188,7 +2188,7 @@ def _emit_stockham_twiddle(
     lines: list[str], spec: TransformSpec, cfg: OptimizationConfig, radix: int, span: int, d: int,
 ) -> None:
     if cfg.twiddle_mode == "table":
-        stride = spec.length // (radix * span)
+        stride = (spec.n2 if spec.n1 and spec.kind == "stockham_stage" else spec.length) // (radix * span)
         lines.extend(
             emit_complex_load(
                 "    ",
@@ -2647,6 +2647,13 @@ def _emit_coop_smem_leaf(
     return name, "\n".join(lines) + "\n", params, factors
 
 
+def _fourstep_column_tile(spec: TransformSpec, cfg: OptimizationConfig) -> tuple[int, int, int, int]:
+    butterflies = spec.n2 // spec.stage_radix
+    cols = min(128 // spec.complex_bytes, cfg.block_size, next_power_of_two(butterflies))
+    rows = cfg.block_size // cols
+    return rows, cols, (spec.n1 + rows - 1) // rows, (butterflies + cols - 1) // cols
+
+
 def _emit_stockham_stage(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -2670,14 +2677,42 @@ def _emit_stockham_stage(
         f"v2_stockham_{spec.direction}_n{n}_r{radix}_s{span}_b{block}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
     )
+    if spec.n1:
+        name += f"_fourstep_col_{spec.n1}x{spec.n2}"
+        # The fused row pass writes k1-major tiles. Rotate the first
+        # column stage's intermediate so subsequent stages read and
+        # write neighboring k1 frequencies.
+        butterflies = spec.n2 // radix
+        indices = [
+            f"    q = (index % {m}).to(tl.int32)",
+            f"    k1 = q % {spec.n1}",
+            f"    k = q // {spec.n1}",
+        ]
+    else:
+        butterflies = m
+        indices = [f"    k = (index % {m}).to(tl.int32)" if vector else f"    k = index % {m}"]
 
-    lines = [
-        "@triton.jit",
-        f"def {name}({', '.join(params)}):",
+    launch = [
         f"    index = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block})",
         f"    mask = index < nbatch.to(tl.int64) * {m}",
         f"    batch = index // {m}",
-        f"    k = (index % {m}).to(tl.int32)" if vector else f"    k = index % {m}",
+        *indices,
+    ]
+    if spec.n1 and span == 1:
+        rows, cols, row_tiles, col_tiles = _fourstep_column_tile(spec, cfg)
+        tiles = row_tiles * col_tiles
+        launch = [
+            f"    batch = (tl.program_id(0) // {tiles}).to(tl.int64)",
+            f"    tile = tl.program_id(0) % {tiles}",
+            f"    lane = tl.arange(0, {block})",
+            f"    k1 = tile // {col_tiles} * {rows} + lane // {cols}",
+            f"    k = tile % {col_tiles} * {cols} + lane % {cols}",
+            f"    mask = (batch < nbatch) & (k1 < {spec.n1}) & (k < {butterflies})",
+        ]
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        *launch,
         f"    j = k % {span}",
         "    in_base = batch * in_dist",
         "    out_base = batch * out_dist",
@@ -2689,7 +2724,7 @@ def _emit_stockham_stage(
     if pitched:
         lines.extend(_LeafIO(spec, cfg, lines).bases("batch"))
     for d in range(radix):
-        index = f"k + {d * m}"
+        index = f"k + {d * butterflies}"
         if spec.stockham_real and first:
             lines.append(f"    src = {index}")
             index = "src"
@@ -2701,7 +2736,10 @@ def _emit_stockham_stage(
             lines.extend([f"    r{d} = tl.load(in_ptr + {src}, mask=mask, other=0.0)",
                           f"    i{d} = tl.zeros(r{d}.shape, dtype={spec.real_dtype_str})"])
         else:
-            if not pitched and not spec.stockham_real:
+            if spec.n1:
+                src = (f"in_base + k1 * {spec.n2} + {index}" if first
+                       else f"in_base + ({index}) * {spec.n1} + k1")
+            elif not pitched and not spec.stockham_real:
                 src = f"in_base + k + {d * m}"
             lines.extend(
                 emit_complex_load(
@@ -2731,7 +2769,7 @@ def _emit_stockham_stage(
             [f"i{d}" for d in range(radix)],
         )
     )
-    if pitched or spec.stockham_real:
+    if pitched or spec.stockham_real or spec.n1:
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
     else:
         lines.append(f"    dst = out_base + {radix} * k - {radix - 1} * j")
@@ -2739,7 +2777,9 @@ def _emit_stockham_stage(
         index = f"dst + {d * span}"
         dst = index
         mask = "mask"
-        if pitched or spec.stockham_real:
+        if spec.n1:
+            dst = f"out_base + ({index}) * {spec.n1} + k1"
+        elif pitched or spec.stockham_real:
             dst = f"out_base + {spec.output_axis.offset(index) if spec.output_axis else index}"
         if spec.stockham_real and last:
             if inverse:
@@ -3584,6 +3624,9 @@ def generate_kernel(
         )
     elif spec.kind == "stockham_stage":
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
+        if spec.n1 and spec.stage_span == 1:
+            _, _, row_tiles, col_tiles = _fourstep_column_tile(spec, cfg)
+            partitions = row_tiles * col_tiles
     elif spec.kind == "direct_dft":
         kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
     elif spec.kind in ("four_step_twiddle_transpose", "transpose2d"):

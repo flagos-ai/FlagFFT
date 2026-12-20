@@ -1276,6 +1276,57 @@ class TestV2UniversalFallbackPipelines(unittest.TestCase):
                 actual = _unpack_complex_flat(out_buf, 3, n, n)
                 self.assertLess(_max_rel_error(actual, expected), 2e-5)
 
+    def test_split_fourstep_column_layout(self) -> None:
+        caps = dataclasses.replace(self.caps, warp_size=64, supports_wave_gather=False,
+                                   supports_tle_smem=False, supports_packed_u64_io=True)
+        rows, batch = 7, 3
+        for factors, dtype in (((3, 5), "complex64"), ((3, 5, 7), "complex128")):
+            cols = math.prod(factors)
+            n = rows * cols
+            pitch = n + 1
+            elem = "f32" if dtype == "complex64" else "f64"
+            for direction in ("forward", "inverse"):
+                with self.subTest(factors=factors, direction=direction):
+                    data = _random_complex_batch(batch, n, seed=n)
+                    expected = []
+                    for plane in data:
+                        columns = [_naive_dft_1d(plane[x * cols:(x + 1) * cols], direction)
+                                   for x in range(rows)]
+                        expected.append([columns[x][k] for k in range(cols) for x in range(rows)])
+                    src = _pack_complex_flat(data, pitch)
+                    initial = src[:]
+                    sign = -1 if direction == "forward" else 1
+                    roots = _SimPointer([
+                        value for k in range(cols)
+                        for value in (math.cos(sign * math.tau * k / cols), math.sin(sign * math.tau * k / cols))
+                    ], elem)
+                    span = 1
+                    for radix in factors:
+                        last = span * radix == cols
+                        out_pitch = pitch if last else n
+                        result = [-7.0] * (2 * out_pitch * batch)
+                        spec = TransformSpec("stockham_stage", n, direction, dtype, n1=rows, n2=cols,
+                                             stage_radix=radix, stage_span=span)
+                        cfg = select_config(caps, spec)
+                        art = generate_kernel(spec, cfg, caps)
+                        blocks = batch * art.blocks_per_transform if span == 1 else math.ceil(
+                            batch * (n // radix) / cfg.block_size
+                        )
+                        args = [_SimPointer(src, elem), _SimPointer(result, elem)]
+                        if span > 1:
+                            args.append(roots)
+                        _run_simulated_kernel(art.source, art.kernel_name, (blocks, 1, 1),
+                                              *args, batch, pitch if span == 1 else n, out_pitch)
+                        if span == 1:
+                            self.assertEqual(src, initial)
+                        src = result
+                        span *= radix
+                    actual = _unpack_complex_flat(result, batch, n, pitch)
+                    self.assertLess(_max_rel_error(actual, expected), 2e-5)
+                    for row in range(batch):
+                        end = 2 * (row + 1) * pitch
+                        self.assertEqual(result[end - 2:end], [-7.0, -7.0])
+
     def test_direct_dft_primes(self) -> None:
         for n in (7, 13, 23):
             for dtype in ("complex64", "complex128"):
