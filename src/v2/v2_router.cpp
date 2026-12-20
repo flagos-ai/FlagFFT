@@ -3815,29 +3815,35 @@ FourStepSplit probe_fourstep_split(int64_t n, int64_t bytes, int64_t batch,
              ? shared : FourStepSplit{};
 }
 
-FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
-  auto split = fused_fourstep_split(n, elem_bytes, batch);
+FourStepSplit wide_mixed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
   const auto device = json::parse(adaptor::device_capabilities_json());
-  if (split.row == 0 && wide_register_only_exchange(device) && !is_pow2(n) &&
-      batch >= device.value("multiprocessor_count", int64_t{1}) / 2 &&
-      n > kMaxPower2LeafLength && n <= kFusedFourStepWorkspaceBytes / (3 * elem_bytes)) {
-    // Fuse the resident row, then admit the column as a short sequence of
-    // independently compiled butterflies if it would overgrow a CTA.
-    const auto wave = device.value("warp_size", int64_t{32});
+  FourStepSplit split{};
+  const auto units = device.value("multiprocessor_count", int64_t{1});
+  const auto wave = device.value("warp_size", int64_t{32});
+  const bool dense_fp32 = elem_bytes == 8 && device.value("supports_packed_u64_io", false) &&
+      batch >= ceil_div(wave * units, n);
+  if (wide_register_only_exchange(device) && !is_pow2(n) &&
+      (dense_fp32 || batch >= units / 2) && n > kMaxPower2LeafLength &&
+      n <= kFusedFourStepWorkspaceBytes / (3 * elem_bytes)) {
+    // Fit a resident row and admit a short column sequence when a single
+    // column CTA would exceed the live register or codelet budget.
     const auto regs = device.value("register_file_bytes_per_thread", int64_t{128});
     const auto threads = std::min(8 * wave, device.value("max_threads_per_block", int64_t{1024}));
+    const auto tile_fits = [&](int64_t a, int64_t b) {
+      return a && 4 * ceil_power_of_two(a) * ceil_power_of_two(b) * elem_bytes <= threads * regs;
+    };
     auto best = std::tuple{true, std::size_t{5}, std::numeric_limits<int64_t>::max()};
     for (int64_t rows = 2; rows <= kMaxCt2dElements && rows < n; ++rows) {
       if (n % rows) continue;
       const auto cols = n / rows;
       const auto [a, b] = register_ct_split(rows);
-      if (!a || b * elem_bytes > 2 * regs) continue;
+      if (!tile_fits(a, b) || b * elem_bytes > 2 * regs) continue;
       const auto tile = ceil_power_of_two(a) * ceil_power_of_two(b);
-      if (4 * tile * elem_bytes > threads * regs) continue;
       const auto radices = factorize_v2(cols);
       if (radices.size() < 2 || radices.size() > 4) continue;
       const auto [c, d] = register_ct_split(cols);
-      const bool staged = !c || d * elem_bytes > register_ct_codelet_budget(device);
+      const auto column_budget = dense_fp32 ? 2 * regs : register_ct_codelet_budget(device);
+      const bool staged = !tile_fits(c, d) || d * elem_bytes > column_budget;
       // For a split column, a very short row leaves only a few adjacent
       // k1 frequencies per group and magnifies the cost of the rotation.
       const auto imbalance = n * std::max(int64_t{0}, cols - 4 * rows) / cols;
@@ -3848,7 +3854,14 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
       }
     }
   }
+  return split;
+}
+
+FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch) {
+  auto split = fused_fourstep_split(n, elem_bytes, batch);
+  if (split.row == 0) split = wide_mixed_fourstep_split(n, elem_bytes, batch);
   if (split.row == 0) return split;
+  const auto device = json::parse(adaptor::device_capabilities_json());
   const auto compute_units = device.value("multiprocessor_count", int64_t{1});
   const bool sparse = batch == 1;
   const bool binary = is_pow2(n);
@@ -6469,7 +6482,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto &in = sides.input;
     const auto &out = sides.output;
     const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
-    if (plane_local && !(tiled_inverse_volume && in.row_pitch == w2 && in.slice_pitch == plane_12)) {
+    const bool compact_tiled_inverse = tiled_inverse_volume && in.row_pitch == w2 && in.slice_pitch == plane_12;
+    if (plane_local && (!compact_tiled_inverse || split_grouped_middle)) {
       const auto buffers = !desc.real_output && !for_inplace && out_is_compact ? 1 : 2;
       if (vol_bytes <= slot_budget / buffers) {
         try {
@@ -7003,9 +7017,14 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       }
     } else {
       const auto elem_bytes = complex_bytes_for(dtype);
-      const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
+      auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
+      if (split.row == 0 && elem_bytes == 8 && caps.value("supports_packed_u64_io", false) &&
+          desc.batch >= ceil_div(caps.value("multiprocessor_count", int64_t{1}),
+                                 caps.value("warp_size", int64_t{32}))) {
+        split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
+      }
       const auto shared = probe_fourstep_split(n, elem_bytes, desc.batch, split, caps);
       if (shared.row) {
         try {
