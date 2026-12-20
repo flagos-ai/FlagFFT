@@ -5639,8 +5639,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
                               const std::string &direction, const std::string &dtype,
                               const FlagFFTPlanDesc &desc, Slice4Storage &storage,
                               adaptor::Stream &init, bool signal, bool full_real_forward = false,
-                              int64_t batch_lines_override = 0, bool cyclic_store = false,
-                              bool rotated_real_store = false) {
+                              int64_t batch_lines_override = 0, bool cyclic_store = false) {
   const auto lines = batch_lines_override > 0
       ? batch_lines_override
       : PlaneSide::checked_product(endpoints.input.lines, desc.batch);
@@ -5715,16 +5714,9 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       spec["vector_expanded_roots"] = true;
       spec["preflight_launch"] = true;
     }
-    if (rotated_real_store) {
-      spec["vector_structured_axis"] = true;
-      spec["preflight_launch"] = true;
-    }
     auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
     if (cyclic_store && !kernel.vector_expanded_roots) {
       throw std::invalid_argument("cyclic vector store is unavailable for this layout");
-    }
-    if (rotated_real_store && kernel.vector_root_axes.empty()) {
-      throw std::invalid_argument("rotated real vector store is unavailable for this layout");
     }
     auto roots = std::make_shared<ConstantTable>();
     if (kernel.requires_root_table) {
@@ -6213,7 +6205,6 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
   }
   if (io != FourStepIO::Complex && leaf_length <= local_bytes / (32 * complex_bytes_for(dtype)))
     spec["vector_real_boundary"] = true;
-  if (linear_rows && io == FourStepIO::Complex) spec["vector_structured_axis"] = true;
   auto leaf = [&] {
     if (!spec.contains("input_axis")) {
       auto expanded = spec;
@@ -6366,25 +6357,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
             PlaneSide::checked_product(width, desc.batch), direction, dtype,
             desc.device_arch, local_bytes, *storage, init, short_real_rows);
-        if (short_real_rows && !outer_first) {
-          const AxisPitch rotated{n0, n0, plane, true};
-          auto rows = compile_slice4_axis(n1, {plane_axis(sides.input, n0, false), rotated},
-              FourStepIO::RealForward, direction, dtype, desc, *storage, init, false, true, 0, false, true);
-          const auto limit = std::min({to_rows.batch_limit(), max_grid_blocks() / to_rows.blocks,
-                                      columns.line_limit / width});
-          if (rows.line_limit >= n0 && limit >= 1) {
-            auto digest = json::array({columns.source_digest, to_rows.compiled.launch_fingerprint()}).dump();
-            auto name = columns.description + " + tiled transpose";
-            Slice4Axis outer{
-                [columns = std::move(columns), to_rows = std::move(to_rows), width](
-                    auto stream, auto src, auto, auto dst, auto count, auto) {
-                  columns.launch(stream, src, 0, src, count, 0);
-                  to_rows.launch(stream, src, dst, count / width);
-                }, width * limit, 0, 2, std::move(name), 0, std::move(digest)};
-            return Slice4Passes(sides, {n0, std::move(rows)}, {width, std::move(outer)},
-                                intermediate, desc.batch, slot_budget);
-          }
-        }
         const auto grid_batch = std::min({to_columns.batch_limit(), to_rows.batch_limit(),
             max_grid_blocks() / std::max(to_columns.blocks, to_rows.blocks),
             columns.line_limit / width});

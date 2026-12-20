@@ -1580,13 +1580,10 @@ def _emit_vector_leaf(spec, cfg):
             f"    tl.store(out_ptr + {output_batch}_column_tile, _raw)",
         ])
         return name, "\n".join(lines) + "\n", params, ()
-    rotated_real_rows = (dst and dst.transposed and spec.vector_structured_axis
-                         and cfg.real_boundary == "packed_r2c_direct")
-    dense_complex_rows = (cfg.real_boundary == "none" and ((not src and not dst and spec.vector_structured_axis)
-                          or (src and dst and not (src.transposed or dst.transposed or src.inner_lines or dst.inner_lines)
-                              and src.row_pitch == dst.row_pitch == n
-                              and pack * spec.complex_bytes >= 8 * VECTOR_DIF_SECTOR_WORDS)))
-    if cfg.algorithm == "vector_radix4" and (dense_complex_rows or rotated_real_rows or (
+    dense_complex_rows = (src and dst and not (src.transposed or dst.transposed or src.inner_lines or dst.inner_lines)
+                          and src.row_pitch == dst.row_pitch == n and cfg.real_boundary == "none"
+                          and pack * spec.complex_bytes >= 8 * VECTOR_DIF_SECTOR_WORDS)
+    if cfg.algorithm == "vector_radix4" and (dense_complex_rows or (
         cfg.real_boundary == "packed_c2r" and dense_vector_real_rows(spec)
     )):
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
@@ -1606,19 +1603,6 @@ def _emit_vector_leaf(spec, cfg):
             lines.append(f"    real, imag = tl.reshape(real, (1, {n})), tl.reshape(imag, (1, {n}))")
     else:
         _emit_vector_axis(lines, spec, cfg, n, pack, offset)
-
-    if rotated_real_rows:
-        tile = "tl.program_id(0).to(tl.int64)"
-        lines += [
-            f"    first = {tile} * {pack}",
-            f"    k = tl.arange(0, {n})[:, None]",
-            f"    values = tl.reshape(tl.join(tl.trans(real), tl.where((k == 0) | (k == {n // 2}),"
-            f" 0.0, tl.trans(imag))), ({n}, {2 * pack}))",
-            f"    base = first // {dst.lines} * {dst.plane_pitch} + first % {dst.lines}",
-            f"    dst = 2 * (base + k * {dst.row_pitch}) + tl.arange(0, {2 * pack})[None, :]",
-            f"    tl.store(out_ptr + dst, values, (first < nbatch) & (k <= {n // 2}))",
-        ]
-        return name, "\n".join(lines) + "\n", params, ()
 
     if packed_fourstep:
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
