@@ -24,6 +24,7 @@
 #include <condition_variable>
 #include <cstdio>
 #include <cstdlib>
+#include <iterator>
 #include <map>
 #include <memory>
 #include <mutex>
@@ -88,7 +89,7 @@ namespace {
     return fallback;
   }
 
-  constexpr std::size_t kBudget = std::size_t{1} << 30;
+  constexpr std::size_t kBudget = kSoftwareOrderedPoolBudget;
   constexpr std::size_t kReclaimThreshold = 3 * kBudget / 4;
   constexpr std::size_t kMaxBlocks = 4096;
   constexpr unsigned kMaxAttempts = 3;
@@ -116,6 +117,13 @@ namespace {
                      total, total, kBudget);
       }
       return true;
+    }
+
+    void log_pressure(aclrtContext context, std::size_t requested, std::size_t reclaimed) const noexcept {
+      if (logging()) {
+        std::fprintf(stderr, "[flagfft] NPU ordered pool pressure context=%p bucket=%zu reclaimed=%zu\n",
+                     context, requested, reclaimed);
+      }
     }
 
     void release(std::size_t bytes) noexcept { reserved_.fetch_sub(bytes); }
@@ -172,7 +180,8 @@ namespace {
       const auto count = blocks_.size() + freeing_;
       const bool prefer_reuse = fit != blocks_.end() &&
           (fit->first <= size * 2 || count >= kMaxBlocks);
-      const bool reserved = !prefer_reuse && count < kMaxBlocks && budget_.reserve(size);
+      bool reserved = !prefer_reuse && count < kMaxBlocks && budget_.reserve(size);
+      if (!reserved && fit == blocks_.end()) reserved = reserve_after_reclaim(size);
       if (!reserved) {
         if (fit == blocks_.end()) throw std::bad_alloc();
         auto &block = fit->second;
@@ -331,6 +340,48 @@ namespace {
         uncharge(block.bytes);
         block.bytes = 0;
       }
+    }
+
+    // The caller holds the pool lock. Only evict completed blocks from this
+    // context, and stop as soon as the request fits the global budget.
+    bool reserve_after_reclaim(std::size_t size) {
+      const auto reserve = [&] {
+        return blocks_.size() + freeing_ < kMaxBlocks && budget_.reserve(size);
+      };
+      if (reserve()) return true;
+      std::size_t reclaimed = 0;
+      for (auto next = blocks_.end(); next != blocks_.begin();) {
+        auto entry = std::prev(next);
+        auto &block = entry->second;
+        bool completed = block.state == State::ready;
+        if (block.state == State::retired) {
+          aclrtEventRecordedStatus status;
+          completed = aclrtQueryEventStatus(block.event, &status) == ACL_SUCCESS &&
+                      status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
+        }
+        if (!completed) {
+          next = entry;
+          continue;
+        }
+
+        const auto bytes = block.bytes;
+        const auto result = free_block(block);
+        account_free(block);
+        reclaimed += bytes - block.bytes;
+        if (result == ACL_SUCCESS) {
+          blocks_.erase(entry);
+        } else {
+          next = entry;
+          block.state = State::reclaim_only;
+          retry(block, result, "pressure cleanup failed");
+          start_reclamation_locked();
+        }
+        if (reserve()) {
+          budget_.log_pressure(context_, size, reclaimed);
+          return true;
+        }
+      }
+      return false;
     }
 
     void start_reclamation_locked() noexcept {

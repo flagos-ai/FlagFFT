@@ -185,6 +185,7 @@ enum class Slice4ThreeDimMode {
   PlaneLocalCyclicCompactOuterFirst,
   PlaneThenInPlace,
   StridedMidInPlace,
+  InverseCyclicStore,
 };
 
 constexpr Slice4ThreeDimMode analytic_plane_local_mode(bool real_input, bool real_output,

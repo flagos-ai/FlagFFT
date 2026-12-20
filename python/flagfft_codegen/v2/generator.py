@@ -4172,6 +4172,9 @@ def _emit_packed_inverse_windows(spec: TransformSpec, cfg: OptimizationConfig):
     half, block = spec.length // 2, cfg.block_size
     name = f"v2_packed_c2r_preprocess_n{spec.length}_b{block}_windows_f32"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    partial = half % block != 0
+    if partial:
+        name += "_tail"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
@@ -4179,12 +4182,29 @@ def _emit_packed_inverse_windows(spec: TransformSpec, cfg: OptimizationConfig):
         f"    start = tl.program_id(0) * {block}",
         f"    word = tl.arange(0, {2 * block})",
         f"    k = start + tl.arange(0, {block})",
-        f"    peer = {half} - start - {block} + 1",
-        "    source = in_ptr + 2 * batch * in_dist",
-        "    a = tl.load(source + 2 * start + word)",
-        "    b = tl.load(source + 2 * peer + word)",
-        "    w = tl.load(roots_ptr + 2 * start + word)",
-        f"    b = tl.gather(b, 2 * ({block - 1} - word // 2) + word % 2, axis=0)",
+    ]
+    if partial:
+        lines += [
+            f"    peer = tl.maximum(0, {half} - start - {block} + 1)",
+            "    source = in_ptr + 2 * batch * in_dist",
+            f"    mask = 2 * start + word < {2 * half}",
+            "    a = tl.load(source + 2 * start + word, mask, 0.0)",
+            f"    b = tl.load(source + 2 * peer + word, 2 * peer + word < {2 * (half + 1)}, 0.0)",
+            "    w = tl.load(roots_ptr + 2 * start + word, mask, 0.0)",
+            f"    reverse_idx = tl.minimum(tl.maximum({half} - k - peer, 0), {block - 1})",
+            f"    reverse_idx = tl.reshape(tl.join(2 * reverse_idx, 2 * reverse_idx + 1), ({2 * block},))",
+            "    b = tl.gather(b, reverse_idx, axis=0)",
+        ]
+    else:
+        lines += [
+            f"    peer = {half} - start - {block} + 1",
+            "    source = in_ptr + 2 * batch * in_dist",
+            "    a = tl.load(source + 2 * start + word)",
+            "    b = tl.load(source + 2 * peer + word)",
+            "    w = tl.load(roots_ptr + 2 * start + word)",
+            f"    b = tl.gather(b, 2 * ({block - 1} - word // 2) + word % 2, axis=0)",
+        ]
+    lines += [
         f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
         f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
         f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
@@ -4193,7 +4213,8 @@ def _emit_packed_inverse_windows(spec: TransformSpec, cfg: OptimizationConfig):
         "    zi = ar - br",
         "    zi = tl.where(k == 0, zi, ai - bi + dr)",
         f"    value = tl.reshape(tl.join(zr, zi), ({2 * block},))",
-        "    tl.store(out_ptr + 2 * (batch * out_dist + start) + word, value)",
+        "    tl.store(out_ptr + 2 * (batch * out_dist + start) + word, value"
+        + (", mask)" if partial else ")"),
     ]
     return name, "\n".join(lines) + "\n", params, ()
 
@@ -4244,12 +4265,61 @@ def _emit_packed_forward_windows(spec: TransformSpec, cfg: OptimizationConfig):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_packed_forward_pairs(spec: TransformSpec, cfg: OptimizationConfig):
+    """Use each reflected pair to write both halves of a compact spectrum."""
+    half, block = spec.length // 2, cfg.block_size
+    center = half // 2
+    direct_midpoint = center % block == 0
+    end = center if direct_midpoint else center + 1
+    name = f"v2_packed_r2c_postprocess_n{spec.length}_b{block}_row_pairs_f32"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    start = tl.program_id(0) * {block}",
+        f"    lane = tl.arange(0, {2 * block})",
+        f"    k = start + tl.arange(0, {block})",
+        f"    peer = {half} - start - {block} + 1",
+        "    src = in_ptr + 2 * batch * in_dist",
+        "    dst = out_ptr + 2 * batch * out_dist",
+        "    a = tl.load(src + 2 * start + lane)",
+        f"    b = tl.load(src + 2 * peer + lane, 2 * peer + lane < {2 * half}, 0.0)",
+        "    w = tl.load(roots_ptr + 2 * start + lane)",
+        f"    b = tl.gather(b, 2 * ({block - 1} - lane // 2) + lane % 2, axis=0)",
+        f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
+        f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
+        f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
+        "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
+        "    sr, si = ar + br, ai - bi",
+        "    real = tl.where(k == 0, ar + ai, 0.5 * (sr + di))",
+        "    imag = tl.where(k == 0, 0.0, 0.5 * (si - dr))",
+        f"    value = tl.reshape(tl.join(real, imag), ({2 * block},))",
+        f"    tl.store(dst + 2 * start + lane, value, 2 * start + lane < {2 * end})",
+        "    real_peer = tl.where(k == 0, ar - ai, 0.5 * (sr - di))",
+        "    imag_peer = tl.where(k == 0, 0.0, -0.5 * (si + dr))",
+    ]
+    _reverse_complex_tile(lines, "real_peer", "imag_peer", block, "reflected")
+    lines += [
+        f"    tl.store(dst + 2 * peer + lane, reflected, 2 * peer + lane >= {2 * (center + 1)})",
+    ]
+    if direct_midpoint:
+        lines += [
+            "    if tl.program_id(0) == 0:",
+            f"        tl.store(dst + {half}, tl.load(src + {half}))",
+            f"        tl.store(dst + {half + 1}, -tl.load(src + {half + 1}))",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_packed_fourstep_boundary(
     spec: TransformSpec, cfg: OptimizationConfig,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Separate or reconstruct both partners of a packed half-length FFT."""
     inverse = spec.kind == "packed_c2r_preprocess"
-    if spec.packed_vector_dif_boundary:
+    if spec.packed_vector_dif_boundary and spec.vector_real_boundary:
+        return _emit_packed_inverse_windows(spec, cfg) if inverse else _emit_packed_forward_pairs(spec, cfg)
+    if spec.packed_vector_dif_boundary and not spec.vector_real_boundary:
         half, block = spec.length // 2, cfg.block_size
         width = half + 1
         name = f"v2_{spec.kind}_n{spec.length}_b{block}_flat_i32_f32"

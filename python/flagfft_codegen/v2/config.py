@@ -2323,12 +2323,17 @@ def select_config(
             raise ValueError("invalid boundary or layout for a frequency tile")
         cfg = replace(fallback_config(caps, spec), twiddle_mode="table")
     elif spec.packed_vector_dif_boundary:
-        if spec.kind != "packed_r2c_postprocess" or not vector_io_supported(caps, spec):
+        if (spec.kind not in (PACKED_FOURSTEP_BOUNDARIES if spec.vector_real_boundary
+                              else ("packed_r2c_postprocess",)) or not vector_io_supported(caps, spec)):
             raise ValueError("packed vector DIF recombination requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
         elements = min(vector_local_elements(caps, spec) // 2,
                        max(cfg.block_size, math.ceil(spec.length * spec.batch_hint /
                                                      (8 * caps.multiprocessor_count))))
+        if spec.vector_real_boundary and spec.kind == "packed_r2c_postprocess":
+            elements = min(elements, spec.length // 4)
+            if elements < VECTOR_DIF_SECTOR_WORDS:
+                raise ValueError("packed vector DIF recombination requires a full vector sector")
         cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
                       io_mode="vector_interleaved", twiddle_mode="table")
     elif spec.tiled_transpose:

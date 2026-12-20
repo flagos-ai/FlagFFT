@@ -4151,7 +4151,7 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
 }
 
 std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
-    const FlagFFTPlanDesc &desc, const std::string &dtype);
+    const FlagFFTPlanDesc &desc, bool inverse, const std::string &dtype);
 
 std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     const FlagFFTPlanDesc &desc, bool inverse, const std::string &dtype, bool allow_packed_dif = true) {
@@ -4160,8 +4160,8 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   const auto elem_bytes = complex_bytes_for(dtype);
   if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return {};
   const int64_t real_dist = inverse ? desc.odist : desc.idist;
-  if (!inverse && allow_packed_dif) {
-    if (auto node = try_packed_vector_dif(desc, dtype)) return node;
+  if (allow_packed_dif) {
+    if (auto node = try_packed_vector_dif(desc, inverse, dtype)) return node;
   }
 
   const auto io = inverse ? FourStepIO::RealInverse : FourStepIO::RealForward;
@@ -4480,10 +4480,10 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
 
 class V2PackedVectorDIF final : public CompiledRawNode {
  public:
-  V2PackedVectorDIF(int64_t half, int64_t chunk, V2CompiledKernel edge,
+  V2PackedVectorDIF(int64_t half, int64_t chunk, bool inverse, V2CompiledKernel edge,
                     ConstantTable roots, std::shared_ptr<CompiledRawNode> fft,
                     std::function<std::shared_ptr<CompiledRawNode>()> fallback)
-      : half_(half), chunk_(chunk), edge_(std::move(edge)), roots_(std::move(roots)),
+      : half_(half), chunk_(chunk), inverse_(inverse), edge_(std::move(edge)), roots_(std::move(roots)),
         fft_(std::move(fft)), make_fallback_(std::move(fallback)), workspace_(true, !roots_.owns_uncached_buffer()) {}
 
   ~V2PackedVectorDIF() override {
@@ -4492,8 +4492,10 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
-    const auto in_dist = 2 * half_;
-    const auto out_dist = half_ + 1;
+    const auto in_dist = inverse_ ? half_ + 1 : 2 * half_;
+    const auto out_dist = inverse_ ? 2 * half_ : half_ + 1;
+    const auto in_bytes = in_dist * (inverse_ ? sizeof(float) * 2 : sizeof(float));
+    const auto out_bytes = out_dist * (inverse_ ? sizeof(float) : sizeof(float) * 2);
     const auto bytes = static_cast<std::size_t>(std::min(chunk_, ctx.batch) * half_ * 8);
     flagfftResult result = FLAGFFT_SUCCESS;
     try {
@@ -4503,16 +4505,22 @@ class V2PackedVectorDIF final : public CompiledRawNode {
         return fallback_ ? fallback_->execute(input, output, ctx) : FLAGFFT_NOT_SUPPORTED;
       }
       workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
-        result = execute_chunks(input, output, ctx, chunk_, in_dist * sizeof(float),
-                                out_dist * 2 * sizeof(float), [&](auto src, auto dst, const auto &sub) {
+        result = execute_chunks(input, output, ctx, chunk_, in_bytes, out_bytes, [&](auto src, auto dst, const auto &sub) {
           const auto packed = buffers[0];
           const RawExecutionContext child{sub.request, sub.stream, sub.batch, half_, half_};
+          if (inverse_) {
+            edge_.kernel->launch(sub.stream, {JitKernelArg::device(src), JitKernelArg::device(packed),
+                JitKernelArg::device(roots_.get()), JitKernelArg::i32(static_cast<int32_t>(sub.batch)),
+                JitKernelArg::i64(in_dist), JitKernelArg::i64(half_)},
+                ceil_div(half_, edge_.block_size), sub.batch, 1);
+            return fft_->execute(packed, dst, child);
+          }
           const auto status = fft_->execute(src, packed, child);
           if (status == FLAGFFT_SUCCESS) {
-            const auto blocks = ceil_div(sub.batch * out_dist + (dst % 32) / 8, edge_.block_size);
+            const auto blocks = ceil_div(half_ / 2, edge_.block_size);
             edge_.kernel->launch(sub.stream, {JitKernelArg::device(packed), JitKernelArg::device(dst),
                 JitKernelArg::device(roots_.get()), JitKernelArg::i32(static_cast<int32_t>(sub.batch)),
-                JitKernelArg::i64(half_), JitKernelArg::i64(out_dist)}, blocks, 1, 1);
+                JitKernelArg::i64(half_), JitKernelArg::i64(out_dist)}, blocks, sub.batch, 1);
           }
           return status;
         });
@@ -4532,6 +4540,7 @@ class V2PackedVectorDIF final : public CompiledRawNode {
  private:
   int64_t half_;
   int64_t chunk_;
+  bool inverse_;
   V2CompiledKernel edge_;
   ConstantTable roots_;
   std::shared_ptr<CompiledRawNode> fft_;
@@ -4542,10 +4551,12 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 };
 
 std::shared_ptr<V2StockhamNode> try_vector_power_axes(
-    int64_t length, const std::string &dtype, const std::string &device_arch) {
+    int64_t length, const std::string &direction, const std::string &dtype,
+    const std::string &device_arch) {
   // Distribute the binary digits across local FFTs rather than leaving a
   // short final pass. A radix-4 butterfly pair plus one binary stage fits
   // each axis and leaves the other dimension available for adjacent lanes.
+  const auto sign = direction == "inverse" ? 1 : -1;
   const int bits = std::bit_width(static_cast<uint64_t>(length)) - 1;
   constexpr int max_axis_bits = 5;
   const int passes = (bits + max_axis_bits - 1) / max_axis_bits;
@@ -4557,7 +4568,7 @@ std::shared_ptr<V2StockhamNode> try_vector_power_axes(
     for (int pass = 0; pass < passes; ++pass) {
       const int64_t radix = int64_t{1} << (bits / passes + (pass < bits % passes));
       auto axis = compile_v2_kernel(
-          {{"kind", "stockham_stage"}, {"length", length}, {"direction", "forward"}, {"dtype", dtype},
+          {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
            {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       const auto grid = length / (radix * axis.block_size);
@@ -4569,7 +4580,7 @@ std::shared_ptr<V2StockhamNode> try_vector_power_axes(
         roots.resize(offset + 2 * length);
         for (int64_t q = 0; q < length / prefix; ++q) {
           for (int64_t digit = 0; digit < prefix / previous_prefix; ++digit) {
-            const auto root = prime_phase(2 * q * digit, length / previous_prefix, -1);
+            const auto root = prime_phase(2 * q * digit, length / previous_prefix, sign);
             for (int64_t j = digit * previous_prefix; j < (digit + 1) * previous_prefix; ++j) {
               const auto index = offset + q * prefix + j;
               roots[index] = static_cast<float>(root.real());
@@ -4582,7 +4593,7 @@ std::shared_ptr<V2StockhamNode> try_vector_power_axes(
         for (int64_t digit = 1; digit < 4; ++digit) {
           for (bool imag : {false, true}) {
             for (int64_t q = 0; q < span / 4; ++q) {
-              const auto root = prime_phase(2 * q * digit, span, -1);
+              const auto root = prime_phase(2 * q * digit, span, sign);
               roots.push_back(static_cast<float>(imag ? root.imag() : root.real()));
             }
           }
@@ -4604,12 +4615,14 @@ std::shared_ptr<V2StockhamNode> try_vector_power_axes(
 }
 
 std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
-    const FlagFFTPlanDesc &desc, const std::string &dtype) {
+    const FlagFFTPlanDesc &desc, bool inverse, const std::string &dtype) {
   const auto n = desc.n[0];
   const auto half = n / 2;
-  if (!is_pow2(n) || desc.idist != n || desc.odist != half + 1) return {};
-  const std::string direction = "forward";
   const auto elem_bytes = complex_bytes_for(dtype);
+  constexpr int64_t sector_bytes = 32;
+  if (n % 2 != 0 || half % (sector_bytes / elem_bytes) != 0 ||
+      (inverse && is_pow2(half)) || desc.idist != (inverse ? half + 1 : n) || desc.odist != (inverse ? n : half + 1)) return {};
+  const std::string direction = inverse ? "inverse" : "forward";
   const auto caps = json::parse(adaptor::device_capabilities_json());
   if (dtype != "complex64" || caps.value("warp_size", int64_t{32}) != 1 ||
       caps.value("supports_packed_u64_io", true)) return {};
@@ -4617,7 +4630,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   std::shared_ptr<CompiledRawNode> fft;
   int64_t fft_limit = 0;
   int64_t scratch = 0;
-  if (half > local / (12 * elem_bytes) && half <= local / (2 * elem_bytes)) {
+  if (is_pow2(half) && half > local / (12 * elem_bytes) && half <= local / (2 * elem_bytes)) {
     const auto bits = std::bit_width(static_cast<uint64_t>(half)) - 1;
     const auto rows = int64_t{1} << ((bits + 1) / 2);
     try {
@@ -4631,8 +4644,8 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     }
   }
   if (!fft) {
-    auto dif = half > local / (2 * elem_bytes)
-        ? try_vector_power_axes(half, dtype, desc.device_arch) : nullptr;
+    auto dif = is_pow2(half) && half > local / (2 * elem_bytes)
+        ? try_vector_power_axes(half, direction, dtype, desc.device_arch) : nullptr;
     if (!dif) dif = try_vector_dif(half, direction, dtype, desc.device_arch, V2Mode::Slice2,
                                    nullptr, false, 0, false, true);
     if (!dif) return {};
@@ -4642,20 +4655,19 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   }
   try {
     auto edge = compile_v2_kernel(
-        {{"kind", "packed_r2c_postprocess"}, {"length", n},
+        {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"}, {"length", n},
          {"direction", direction}, {"dtype", dtype}, {"batch_hint", desc.batch},
-         {"packed_vector_dif_boundary", true}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice2);
-    const auto width = half + 1;
+         {"packed_vector_dif_boundary", true}, {"vector_real_boundary", true}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice2);
+    if (!edge.vector_io) return {};
+    const auto edge_extent = inverse ? half : half / 2;
+    const auto edge_blocks = ceil_div(edge_extent, edge.block_size);
     const auto bytes = half * elem_bytes + scratch;
-    auto chunk = std::min({desc.batch, fft_limit, workspace_budget(kFusedFourStepWorkspaceBytes) / bytes,
-                           (max_grid_blocks() * edge.block_size - 3) / width, kV2MaxGridYZ});
-    // A boundary tile can straddle adjacent compact rows. Split the batch
-    // at complete output sectors so successive chunks do not share a sector.
-    if (chunk < desc.batch) chunk -= chunk % 4;
+    const auto chunk = std::min({desc.batch, fft_limit, workspace_budget(kFusedFourStepWorkspaceBytes) / bytes,
+                                 max_grid_blocks() / edge_blocks, kV2MaxGridYZ});
     if (chunk < 1) return {};
-    auto fallback = [desc, dtype] { return compile_large_real_fourstep(desc, false, dtype, false); };
+    auto fallback = [desc, inverse, dtype] { return compile_large_real_fourstep(desc, inverse, dtype, false); };
     auto roots = build_root_table(n, direction, dtype, half);
-    return std::make_shared<V2PackedVectorDIF>(half, chunk, std::move(edge), std::move(roots),
+    return std::make_shared<V2PackedVectorDIF>(half, chunk, inverse, std::move(edge), std::move(roots),
                                               std::move(fft), std::move(fallback));
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("packed vector DIF unavailable: %s", error.what());
@@ -6027,9 +6039,12 @@ bool prefer_measured_rotation(const std::string &key, const Slice4Axis &fused,
 // Dense multidimensional passes reuse the vector leaf's linear row ABI.
 Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lines,
                                      const std::string &direction, const std::string &dtype,
-                                     const std::string &arch, int64_t local_bytes, Slice4Storage &storage, adaptor::Stream &init) {
-  const auto leaf_length = io == FourStepIO::Complex ? length : length / 2;
-  const auto boundary = io == FourStepIO::RealForward ? "packed_r2c" :
+                                     const std::string &arch, int64_t local_bytes, Slice4Storage &storage,
+                                     adaptor::Stream &init, bool linear_rows = false,
+                                     bool direct_real_forward = false) {
+  const auto leaf_length = io == FourStepIO::Complex || direct_real_forward ? length : length / 2;
+  const auto boundary = io == FourStepIO::RealForward
+      ? (direct_real_forward ? "packed_r2c_direct" : "packed_r2c") :
                         io == FourStepIO::RealInverse ? "packed_c2r" : "none";
   const auto in_width = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
   const auto out_width = io == FourStepIO::RealForward ? length / 2 + 1 : length;
@@ -6037,8 +6052,9 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
       {"dtype", dtype}, {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines},
       {"real_boundary", boundary}};
   // Short rows can use a smaller table-based vector tile with a static pitch.
-  // Wide dense rows instead use the linear row ABI and expanded root tables.
-  if (is_pow2(leaf_length) && leaf_length <= local_bytes / (32 * complex_bytes_for(dtype))) {
+  // Use the linear ABI for wide rows and for short dense rows without enough
+  // work to select the pitched vector leaf.
+  if (!linear_rows && is_pow2(leaf_length) && leaf_length <= local_bytes / (32 * complex_bytes_for(dtype))) {
     spec["input_axis"] = axis_spec({lines, in_width, PlaneSide::checked_product(lines, in_width), false});
     spec["output_axis"] = axis_spec({lines, out_width, PlaneSide::checked_product(lines, out_width), false});
   }
@@ -6156,12 +6172,15 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                          }, limit, 2 * scratch_bytes + 32, node->launches(),
                          node->describe(), 0, node->source_digest()};
     };
+    const bool short_real_rows = n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 > 1 &&
+        n1 / 2 <= local_bytes / (32 * elem_bytes) && desc.batch > dispatch_bound / plane;
     const bool dense_vector_real = real && wave == 1 && dtype == "complex64" &&
         !caps.value("supports_packed_u64_io", true) && !signal &&
         is_pow2(n0) && n0 > 1 && n0 <= local_bytes / (12 * elem_bytes) &&
         real_width == n1 && spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
         (outer_first ? sides.output.batch_pitch : sides.input.batch_pitch) == n0 * n1 &&
-        intermediate <= slot_budget / 2 && desc.batch >= ceil_div(8 * cores, width);
+        intermediate <= slot_budget / 2 &&
+        (desc.batch >= ceil_div(8 * cores, width) || short_real_rows);
     if (dense_vector_real) {
       try {
         const auto make_rotation = [&](int64_t rows, int64_t cols) {
@@ -6176,7 +6195,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         auto to_rows = make_rotation(width, n0);
         auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
             PlaneSide::checked_product(width, desc.batch), direction, dtype,
-            desc.device_arch, local_bytes, *storage, init);
+            desc.device_arch, local_bytes, *storage, init, short_real_rows);
         const auto grid_batch = std::min({to_columns.batch_limit(), to_rows.batch_limit(),
             max_grid_blocks() / std::max(to_columns.blocks, to_rows.blocks),
             columns.line_limit / width});
@@ -6200,7 +6219,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         auto inner = dif ? std::move(*dif) :
             n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 <= local_bytes / (12 * elem_bytes)
             ? compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
-                                        direction, dtype, desc.device_arch, local_bytes, *storage, init)
+                                        direction, dtype, desc.device_arch, local_bytes, *storage, init,
+                                        short_real_rows)
             : compile_slice4_axis(n1, endpoints, io, direction, dtype, desc, *storage, init, false);
         tile_plane_axis(inner, endpoints, outer_first ? elem_bytes : elem_bytes / 2,
                         outer_first ? elem_bytes / 2 : elem_bytes, slot_budget - intermediate);
@@ -6234,11 +6254,11 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         !transposed_dense_complex;
     // The long row pass can compact directly into contiguous short columns.
     // This layout also gives the terminal FFT a packed vector load.
-    const bool dense_vector_complex = !real && !signal && wave == 1 && dtype == "complex64" &&
-        !caps.value("supports_packed_u64_io", true) &&
+    const bool dense_vector_planes = !signal && wave == 1 && dtype == "complex64" &&
+        !caps.value("supports_packed_u64_io", true) && intermediate <= slot_budget / 4;
+    const bool dense_vector_complex = !real && dense_vector_planes &&
         sides.input.row_pitch == n1 && sides.input.batch_pitch == plane &&
-        sides.output.row_pitch == n1 && sides.output.batch_pitch == plane &&
-        intermediate <= slot_budget / 4;
+        sides.output.row_pitch == n1 && sides.output.batch_pitch == plane;
     const bool vector_mixed_plane = dense_vector_complex &&
         is_pow2(n0) && n0 > 1 && n0 <= local_bytes / (12 * elem_bytes) &&
         n1 > local_bytes / elem_bytes && !factorize_v2(n1).empty();
@@ -6406,36 +6426,49 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         }
       }
     }
-    const bool vector_tall_plane = dense_vector_complex &&
+    const bool dense_spectrum = real && dense_vector_planes &&
+        spectrum.row_pitch == width && spectrum.batch_pitch == plane;
+    const bool vector_tall_plane = (dense_vector_complex || dense_spectrum) &&
         n0 > local_bytes / elem_bytes && !factorize_v2(n0).empty() &&
         has_single_cta_leaf(n1) && n1 <= local_bytes / (48 * elem_bytes);
     if (vector_tall_plane) {
-      const AxisPitch columns {n1, n0, plane, false};
-      const AxisPitch natural {n1, n1, plane, true};
+      const AxisPitch columns {width, n0, plane, false};
+      const AxisPitch natural {width, width, plane, true};
       if (auto dif = long_dif(n0, {columns, natural})) {
         try {
           const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
-              {"n1", n0}, {"n2", n1}, {"dtype", dtype}, {"perm", "201"},
+              {"n1", n0}, {"n2", width}, {"dtype", dtype}, {"perm", "201"},
               {"tiled_transpose", true}, {"batch_hint", desc.batch}};
           auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
           CyclicTranspose transpose{std::move(kernel), blocks, plane, plane};
-          auto rows = compile_slice4_vector_axis(n1, FourStepIO::Complex,
-              PlaneSide::checked_product(n0, desc.batch), direction, dtype,
-              desc.device_arch, local_bytes, *storage, init);
-          const auto limit = std::min(dif->line_limit, n1 * (max_grid_blocks() / blocks));
+          const AxisPitch packed_rows{n0, width, plane, false};
+          const auto io = outer_first ? FourStepIO::RealInverse :
+              real ? FourStepIO::RealForward : FourStepIO::Complex;
+          const auto row_ends = outer_first
+              ? AxisEndpoints{packed_rows, plane_axis(out, n0, false)}
+              : AxisEndpoints{plane_axis(in, n0, false), packed_rows};
+          auto rows = real ? compile_axis(n1, row_ends, io, false) :
+              compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
+                                          direction, dtype, desc.device_arch, local_bytes, *storage, init);
+          tile_plane_axis(rows, row_ends, outer_first ? elem_bytes : in.element_bytes,
+                          outer_first ? out.element_bytes : elem_bytes, slot_budget - intermediate);
+          const auto limit = std::min(dif->line_limit, width * (max_grid_blocks() / blocks));
           auto name = "Transpose2D(" + transpose.compiled.describe() + ") + " + dif->description;
           auto digest = json::array({transpose.compiled.launch_fingerprint(), dif->source_digest}).dump();
           const auto launches = dif->launches + 1;
           const auto scratch = dif->scratch_per_line;
           Slice4Axis first{
-              [transpose = std::move(transpose), dif = std::move(*dif), n1](
+              [transpose = std::move(transpose), dif = std::move(*dif), width](
                   auto stream, auto src, auto tmp, auto dst, auto count, auto) {
-                transpose.launch(stream, src, dst, count / n1);
+                transpose.launch(stream, src, dst, count / width);
                 dif.launch(stream, dst, tmp, dst, count, 0);
               }, limit, scratch, launches, std::move(name), 0, std::move(digest)};
-          return Slice4Passes(sides, {n1, std::move(first)}, {n0, std::move(rows)},
-                             intermediate, desc.batch, slot_budget);
+          Slice4Passes::Pass col{width, std::move(first)};
+          Slice4Passes::Pass row{n0, std::move(rows)};
+          return desc.real_input
+              ? Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget)
+              : Slice4Passes(sides, std::move(col), std::move(row), intermediate, desc.batch, slot_budget);
         } catch (const std::exception &error) {
           if (trace_planning()) plan_event("tall vector plane unavailable: %s", error.what());
         }
@@ -6609,6 +6642,14 @@ void launch_slice4_3d(const Slice4ThreeDimPasses &plan, int64_t batch, adaptor::
         if (t1) t1->launch(stream, dst, buf_a, count);
         p2.launch(stream, buf_a, scratch, t2 ? buf_a : dst, p2_lines * count, completion);
         if (t2) t2->launch(stream, buf_a, dst, count);
+        break;
+      case Slice4ThreeDimMode::InverseCyclicStore:
+        t0->launch(stream, src, buf_a, count);
+        p0.launch(stream, buf_a, scratch, buf_a, p0_lines * count, 0);
+        t1->launch(stream, buf_a, buf_b, count);
+        // The cyclic write changes the address of every live row.
+        p1.launch(stream, buf_b, scratch, buf_a, p1_lines * count, 0);
+        p2.launch(stream, buf_a, scratch, dst, p2_lines * count, completion);
         break;
       case Slice4ThreeDimMode::CyclicTwoBuffers:
       case Slice4ThreeDimMode::PlaneLocalHybridInverse:
@@ -6800,8 +6841,10 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
             ? static_cast<int64_t>(storage_->max_slots) *
                   (storage_->bytes + storage_->counter_blocks * static_cast<int64_t>(sizeof(uint64_t)))
             : 0);
-    if (passes_.mode == Slice4ThreeDimMode::PlaneLocalHybrid ||
-        passes_.mode == Slice4ThreeDimMode::PlaneLocalHybridInverse) {
+    if (passes_.mode == Slice4ThreeDimMode::InverseCyclicStore) {
+      out << ", decomposition=InverseCyclicStore";
+    } else if (passes_.mode == Slice4ThreeDimMode::PlaneLocalHybrid ||
+               passes_.mode == Slice4ThreeDimMode::PlaneLocalHybridInverse) {
       out << ", decomposition=PlaneLocalHybrid";
     } else if (passes_.mode == Slice4ThreeDimMode::PlaneLocalCyclic ||
                passes_.mode == Slice4ThreeDimMode::PlaneLocalCyclicInverse) {
@@ -6944,7 +6987,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const auto bytes_per_volume = !compact_out && two_vol <= budget ? two_vol : vol_bytes;
   const auto need_single_slot = needs_single_volume_slot(desc.batch, bytes_per_volume, budget);
   const std::size_t slots = need_single_slot ? 1 : Slice4Storage::kSlots;
-  const int64_t slot_budget = budget / static_cast<int64_t>(slots);
+  // The software pool rounds a continuous allocation up to a power of two.
+  // Leave half the backing budget available for other retained blocks.
+  const auto slot_budget = std::min(budget / static_cast<int64_t>(slots),
+      adaptor::has_native_ordered_memory_pool() ? budget :
+          static_cast<int64_t>(adaptor::kSoftwareOrderedPoolBudget / 2));
 
   adaptor::Stream init;
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -7002,9 +7049,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     };
     const auto input_width = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
     const auto output_width = io == FourStepIO::RealForward ? length / 2 + 1 : length;
-    const bool vector_rotation = vector_axes && !plane_local && is_pow2(axis_length) &&
-        axis_length > 1 && (io == FourStepIO::Complex || length % 2 == 0) &&
-        length <= smem / (12 * elem_bytes) &&
+    const bool vector_leaf = is_pow2(axis_length) && axis_length > 1 &&
+        (io == FourStepIO::Complex || length % 2 == 0) && length <= smem / (12 * elem_bytes);
+    const bool resident_chirp = reverse && io == FourStepIO::Complex && !vector_leaf &&
+        length > 1 && length <= (smem / (12 * elem_bytes) + 1) / 2 &&
+        ceil_power_of_two(2 * length - 1) <= smem / (12 * elem_bytes) &&
+        factorize_v2(length).empty();
+    const bool vector_rotation = vector_axes && !plane_local && (vector_leaf || resident_chirp) &&
         dense(plain_endpoints.input, input_width) && dense(plain_endpoints.output, output_width) &&
         tune_lines >= 8 * caps.value("multiprocessor_count", int64_t{1});
     if (compact && vector_rotation && !reverse && !signal_leaf && io == FourStepIO::Complex &&
@@ -7030,8 +7081,12 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       try {
         auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
         const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
-        auto leaf = compile_slice4_vector_axis(length, io, tune_lines, direction, dtype,
-                                               desc.device_arch, smem, *storage, init);
+        const auto short_axis_limit = smem / (32 * elem_bytes);
+        const bool direct_forward = io == FourStepIO::RealForward &&
+            length <= short_axis_limit && std::max(n0, n1) > short_axis_limit;
+        auto leaf = resident_chirp ? compile(plain_endpoints, false) :
+            compile_slice4_vector_axis(length, io, tune_lines, direction, dtype,
+                                       desc.device_arch, smem, *storage, init, direct_forward, direct_forward);
         if (blocks <= max_grid_blocks() && leaf.line_limit >= strided.lines) {
           selected.emplace(CyclicTranspose{std::move(kernel), blocks,
               reverse || inplace ? fused.input.plane_pitch : vol,
@@ -7349,6 +7404,49 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         } catch (const std::invalid_argument &e) {
           std::fprintf(stderr, "[flagfft-v2] plane-local decomposition unavailable: %s\n", e.what());
         }
+      }
+    }
+    // Inverse complex axes commute. Rotate the middle axis into rows first,
+    // then let the outer FFT write the compact rows consumed by C2R.
+    if (desc.real_output && vector_axes && !signal && !for_inplace &&
+        in.row_pitch == w2 && in.slice_pitch == plane_12 && in.batch_pitch == vol &&
+        out.row_pitch == n2 && out.slice_pitch % n2 == 0 && out.slice_pitch / n2 == n1 &&
+        out.batch_pitch / n0 == out.slice_pitch && out.batch_pitch % n0 == 0 &&
+        n2 % 2 == 0 && is_pow2(n2 / 2) && is_pow2(n0) && is_pow2(n1) &&
+        n0 > 1 && n1 > 1 && n2 / 2 > 1 &&
+        std::max(n1, n2 / 2) <= smem / (12 * elem_bytes) &&
+        n0 <= smem / (12 * sector_bytes) &&
+        plane_12 % (sector_bytes / elem_bytes) == 0 && two_vol <= slot_budget) {
+      try {
+        const auto chunk = balanced_volume_chunk(desc.batch, slot_budget / two_vol);
+        const auto make_rotation = [&](int64_t a, int64_t b, int64_t c) {
+          const auto spec = json{{"kind", "transpose3d"}, {"length", vol},
+              {"n0", a}, {"n1", b}, {"n2", c}, {"perm", "201"}, {"dtype", dtype},
+              {"tiled_transpose", true}, {"batch_hint", chunk}};
+          auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+          const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
+          return CyclicTranspose{std::move(kernel), blocks, vol, vol};
+        };
+        const auto middle_lines = PlaneSide::checked_product(plane_20, chunk);
+        const auto outer_lines = PlaneSide::checked_product(plane_12, chunk);
+        const auto inner_lines = PlaneSide::checked_product(plane_01, chunk);
+        const AxisPitch rows{plane_12, n0, vol, false};
+        const AxisPitch rotated{plane_12, plane_12, vol, true};
+        std::array<std::optional<CyclicTranspose>, 3> transposes;
+        transposes[0] = make_rotation(n0, n1, w2);
+        transposes[1] = make_rotation(w2, n0, n1);
+        auto middle = compile_slice4_vector_axis(n1, FourStepIO::Complex, middle_lines, direction,
+                                                 dtype, desc.device_arch, smem, *storage, init);
+        auto outer = compile_slice4_axis(n0, {rows, rotated}, FourStepIO::Complex, direction, dtype,
+                                         desc, *storage, init, false, false, outer_lines, true);
+        const bool linear_inner = n1 > smem / (32 * elem_bytes);
+        auto inner = compile_slice4_vector_axis(n2, FourStepIO::RealInverse, inner_lines, direction,
+                                                dtype, desc.device_arch, smem, *storage, init, linear_inner);
+        return Slice4ThreeDimPasses(sides, {plane_20, std::move(middle)}, {plane_12, std::move(outer)},
+                                    {plane_01, std::move(inner)}, Slice4ThreeDimMode::InverseCyclicStore,
+                                    2, vol_bytes, desc.batch, slot_budget, chunk, std::move(transposes));
+      } catch (const std::exception &error) {
+        if (trace_planning()) plan_event("inverse cyclic vector store unavailable: %s", error.what());
       }
     }
     if (desc.real_output) {
@@ -7962,6 +8060,19 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
+      // Wide binary rows use contiguous radix passes once the complete
+      // two-axis tile exceeds the vector local memory.
+      if (is_pow2(n) && dtype == "complex64" && caps.value("warp_size", 32) == 1 &&
+          !caps.value("supports_packed_u64_io", true) &&
+          n > caps.value("max_dynamic_shared_memory", int64_t{0}) / (2 * elem_bytes)) {
+        if (auto forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch)) {
+          if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch)) {
+            out.forward = std::move(forward);
+            out.inverse = std::move(inverse);
+            return out;
+          }
+        }
+      }
       if (auto forward = try_vector_dif(n, "forward", dtype, desc.device_arch, mode)) {
         if (auto inverse = try_vector_dif(n, "inverse", dtype, desc.device_arch, mode)) {
           out.forward = std::move(forward);

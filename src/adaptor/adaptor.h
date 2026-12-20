@@ -105,6 +105,7 @@ class Stream {
 bool supports_ordered_memory();
 // Distinguishes driver-ordered allocation from a software pool using events.
 bool has_native_ordered_memory_pool() noexcept;
+inline constexpr std::size_t kSoftwareOrderedPoolBudget = std::size_t{1} << 30;
 
 // Graph replay is qualified independently of stream-ordered allocation.
 bool supports_graph_replay();
