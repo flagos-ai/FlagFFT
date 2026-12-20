@@ -4198,37 +4198,41 @@ def _emit_flat_complex_chirp(spec, cfg, name, params, inv_m):
     if outer:
         width = spec.output_axis.lines // outer
         name += f"_cyclic{outer}x{width}"
+
+        def map_source(index, tag):
+            return [
+                f"        {tag}_bin = {index} // {width} % {n}",
+                f"        {tag}_volume = {index} // {outer * n * width}",
+                f"        {tag}_row = ({tag}_volume * {width} + {index} % {width}) * {outer}"
+                f" + {index} // {n * width} % {outer}",
+                f"        {tag}_addr = 2 * ({tag}_row.to(tl.int64) * in_dist + {tag}_bin)",
+            ]
+
         lines = [
             "@triton.jit", f"def {name}({', '.join(params)}):",
             f"    lead = (out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // 4",
             f"    word = tl.program_id(0) * {2 * block} + tl.arange(0, {2 * block}) - lead",
             f"    word_valid = (word >= 0) & (word < nbatch * {2 * n})",
             "    if lead % 2 == 0:",
-            f"        index = tl.program_id(0) * {block} + tl.arange(0, {block}) - lead // 2",
-            f"        valid = (index >= 0) & (index < nbatch * {n})",
+            f"        pair_index = tl.program_id(0) * {block} + tl.arange(0, {block}) - lead // 2",
+            f"        valid = (pair_index >= 0) & (pair_index < nbatch * {n})",
         ]
-        mapping = [
-            f"bin = index // {width} % {n}",
-            f"volume = index // {outer * n * width}",
-            f"row = (volume * {width} + index % {width}) * {outer} + index // {n * width} % {outer}",
-            "addr = 2 * (row.to(tl.int64) * in_dist + bin)",
-        ]
-        lines.extend(f"        {line}" for line in mapping)
+        lines.extend(map_source("pair_index", "pair"))
         lines += [
             "        part = tl.arange(0, 2)[None, :]",
-            "        r, i = tl.split(tl.load(in_ptr + addr[:, None] + part, valid[:, None], 0.0))",
-            "        wr, wi = tl.split(tl.load(roots_ptr + 2 * bin[:, None] + part, valid[:, None], 0.0))",
-            "        r, i = _cmul(r, i, wr, wi)",
-            f"        values = tl.reshape(tl.join(r, i), ({2 * block},))",
+            "        pr, pi = tl.split(tl.load(in_ptr + pair_addr[:, None] + part, valid[:, None], 0.0))",
+            "        pwr, pwi = tl.split(tl.load(roots_ptr + 2 * pair_bin[:, None] + part, valid[:, None], 0.0))",
+            "        pr, pi = _cmul(pr, pi, pwr, pwi)",
+            f"        values = tl.reshape(tl.join(pr, pi), ({2 * block},))",
             "    else:",
-            "        index = word // 2",
+            "        word_index = word // 2",
         ]
-        lines.extend(f"        {line}" for line in mapping)
+        lines.extend(map_source("word_index", "scalar"))
         lines += [
-            "        r = tl.load(in_ptr + addr, word_valid, 0.0)",
-            "        i = tl.load(in_ptr + addr + 1, word_valid, 0.0)",
-            "        wr = tl.load(roots_ptr + 2 * bin, word_valid, 0.0)",
-            "        wi = tl.load(roots_ptr + 2 * bin + 1, word_valid, 0.0)",
+            "        r = tl.load(in_ptr + scalar_addr, word_valid, 0.0)",
+            "        i = tl.load(in_ptr + scalar_addr + 1, word_valid, 0.0)",
+            "        wr = tl.load(roots_ptr + 2 * scalar_bin, word_valid, 0.0)",
+            "        wi = tl.load(roots_ptr + 2 * scalar_bin + 1, word_valid, 0.0)",
             "        r, i = _cmul(r, i, wr, wi)",
             "        values = tl.where(word % 2 == 0, r, i)",
             f"    tl.store(out_ptr + word, values * {inv_m}, word_valid)",
