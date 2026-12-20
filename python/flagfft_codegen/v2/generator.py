@@ -1897,41 +1897,6 @@ def _emit_flat_tensor(spec, cfg, partitions):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_sliced_tensor_store(lines, spec, shape, order):
-    """Stream compact output sectors from the final resident axis order."""
-    n = math.prod(shape)
-    width_in = shape[-1]
-    width_out = width_in // 2 + 1 if spec.tensor_real_forward else width_in
-    extent = n // width_in * width_out
-    words = 1 if spec.tensor_real_inverse else 2
-    strides = [math.prod(shape[i + 1:]) for i in range(len(shape))]
-    ordered_strides = [math.prod(shape[i] for i in order[j + 1:]) for j in range(len(shape))]
-    for part in ("real", "imag"):
-        lines.append(f"    {part} = tl.reshape({part}, ({n},))")
-    start = 0
-    while start < extent:
-        size = min(512, 1 << ((extent - start).bit_length() - 1))
-        lines.append(f"    k = {start} + tl.arange(0, {size})")
-        if width_out != width_in:
-            lines.append(f"    natural = k // {width_out} * {width_in} + k % {width_out}")
-        else:
-            lines.append("    natural = k")
-        address = " + ".join(
-            f"(natural // {strides[axis]} % {shape[axis]}) * {stride}"
-            for axis, stride in zip(order, ordered_strides)
-        )
-        lines += [f"    idx = {address}", "    r = tl.gather(real, idx, axis=0)"]
-        if words == 1:
-            lines.append("    tl.store(out_ptr + row * out_dist + k, r)")
-        else:
-            lines += [
-                "    i = tl.gather(imag, idx, axis=0)",
-                f"    values = tl.reshape(tl.join(r, i), ({2 * size},))",
-                f"    tl.store(out_ptr + 2 * (row * out_dist + {start}) + tl.arange(0, {2 * size}), values)",
-            ]
-        start += size
-
-
 def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     first, *rest = tensor_axes(spec)
     width, plane = first // partitions, math.prod(rest)
@@ -2033,7 +1998,11 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                 "        imag += tl.sum(i, axis=0)",
             ])
     order = tuple(range(len(shape)))
-    for axis, length in enumerate(shape):
+    # End in physical row order so the full-complex and real-inverse
+    # kernels can write the resident tile in one contiguous store.
+    axes = reversed(order) if sliced and not spec.tensor_real_forward else order
+    for axis in axes:
+        length = shape[axis]
         if length == 1:
             continue
         others = tuple(i for i in order if i != axis)
@@ -2052,12 +2021,6 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         else:
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
-    # Compact Hermitian rows can make the final gather shorter than its
-    # resident source. Restore the axis order and use the masked spectrum
-    # store for this boundary to avoid the mixed-width gather/join lowering.
-    if sliced and len(shape) > 1 and not spec.tensor_real_forward:
-        _emit_sliced_tensor_store(lines, spec, shape, order)
-        return name, "\n".join(lines) + "\n", params, ()
     restore = tuple(order.index(i) for i in range(len(shape)))
     if restore != tuple(range(len(shape))):
         for component in ("real", "imag"):
@@ -3133,6 +3096,43 @@ def _emit_vector_dif_exchange(spec: TransformSpec, cfg: OptimizationConfig):
     return name, "\n".join(lines) + "\n", params, (radix,)
 
 
+def _emit_resident_dif_butterfly(lines, spec):
+    radix = spec.stage_radix
+    reals, imags = ([f"{part}{digit}" for digit in range(radix)] for part in "ri")
+    if not spec.vector_dif_resident or radix < 13 or any(
+        radix % factor == 0 for factor in range(2, math.isqrt(radix) + 1)
+    ):
+        lines.extend(emit_codelet_call("    ", radix, spec.direction, reals, imags))
+        return radix
+
+    # Rader maps a prime butterfly to a cyclic convolution in the same
+    # vector tile. The permutations only rename the resident SIMD values.
+    size = radix - 1
+    for generator in range(2, radix):
+        residues = [pow(generator, k, radix) for k in range(size)]
+        if len(set(residues)) == size:
+            break
+    order = residues[:1] + residues[:0:-1]
+    ur = [f"_conv_r{k}" for k in range(size)]
+    ui = [f"_conv_i{k}" for k in range(size)]
+    lines.extend(emit_codelet_call("    ", size, "forward", [reals[k] for k in order],
+                                  [imags[k] for k in order], out_r_vars=ur, out_i_vars=ui))
+    lines += ["    _x0r, _x0i = r0, i0", f"    r0, i0 = r0 + {ur[0]}, i0 + {ui[0]}"]
+    inv = spec.direction == "inverse"
+    for k in range(size):
+        phase = [math.tau * ((residue / radix if inv else -residue / radix) - k * j / size)
+                 for j, residue in enumerate(residues)]
+        cr = math.fsum(map(math.cos, phase)) / size
+        ci = math.fsum(map(math.sin, phase)) / size
+        lines.append(f"    {ur[k]}, {ui[k]} = _cmul({ur[k]}, {ui[k]}, {cr!r}, {ci!r})")
+    outputs_r, outputs_i = ([f"{part}{k}" for k in residues] for part in "ri")
+    lines.extend(emit_codelet_call("    ", size, "inverse", ur, ui,
+                                  out_r_vars=outputs_r, out_i_vars=outputs_i))
+    for kr, ki in zip(outputs_r, outputs_i):
+        lines.append(f"    {kr}, {ki} = {kr} + _x0r, {ki} + _x0i")
+    return size
+
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -3268,6 +3268,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
             src_base = f"batch * {src_plane}"
         dst_base = f"batch * {dst_plane}"
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_{layout}"
+    if spec.vector_dif_resident:
+        name += "_resident"
     if axis:
         name += f"_padded{axis}"
     strided_edge = first and spec.input_axis and spec.input_axis.transposed
@@ -3290,7 +3292,12 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         f"    dst_base = 2 * ({dst_base})",
     ]
     for d in range(radix):
-        if strided_edge:
+        if strided_edge and spec.vector_dif_resident:
+            lines += [
+                f"    src = src_base + 2 * ({d * remaining} + j[:, None]) * {spec.input_axis.row_pitch}",
+                f"    r{d}, i{d} = tl.split(tl.load(in_ptr + src + tl.arange(0, 2), valid[:, None], 0.0))",
+            ]
+        elif strided_edge:
             stride = spec.input_axis.row_pitch
             lines += [
                 f"    src = src_base + 2 * ({d * remaining} + j) * {stride}",
@@ -3317,8 +3324,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    r{d} = tl.load(in_ptr + src, valid, 0.0)",
                 f"    i{d} = tl.load(in_ptr + src + {src_plane}, valid, 0.0)",
             ]
-    lines.extend(emit_codelet_call("    ", radix, spec.direction,
-                                  [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]))
+    codelet = _emit_resident_dif_butterfly(lines, spec)
     for d in range(radix):
         if d and remaining > 1:
             base = 2 * (n - n // prefix + (d - 1) * remaining)
@@ -3352,7 +3358,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    tl.store(out_ptr + dst, r{d}, {mask})",
                 f"    tl.store(out_ptr + dst + {dst_plane}, i{d}, {mask})",
             ]
-    return name, "\n".join(lines) + "\n", params, (radix,)
+    return name, "\n".join(lines) + "\n", params, (codelet,)
 
 
 def _emit_stockham_stage(

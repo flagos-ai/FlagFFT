@@ -537,6 +537,7 @@ class TransformSpec:
     stage_span: int = 0
     stockham_real: bool = False
     vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
+    vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
@@ -2141,8 +2142,10 @@ def _select_plane_axis_config(
     if (src and dst and vector_io_supported(caps, spec) and spec.real_boundary == "none"
             and src.transposed and dst.transposed and not (src.inner_lines or dst.inner_lines)
             and src.lines == dst.lines == src.row_pitch == dst.row_pitch
-            and is_power_of_two(spec.length) and spec.length >= 4 and
-            spec.batch_hint >= 8 * caps.multiprocessor_count):
+            and is_power_of_two(spec.length) and spec.length >= 4
+            and (spec.batch_hint >= 8 * caps.multiprocessor_count
+                 or (spec.batch_hint >= caps.multiprocessor_count and spec.length * spec.complex_bytes
+                     <= 4 * VECTOR_DIF_SECTOR_WORDS * VECTOR_DIF_SECTOR_WORDS))):
         local_pack = vector_local_elements(caps, spec) // (2 * spec.length)
         pack = math.gcd(src.lines, 1 << (max(1, local_pack).bit_length() - 1))
         if pack * spec.complex_bytes >= 4 * VECTOR_DIF_SECTOR_WORDS:
@@ -2466,6 +2469,7 @@ def select_config(
             local = caps.max_shared_memory_bytes // (8 * radix * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
+                          io_mode="vector_interleaved" if spec.vector_dif_resident else cfg.io_mode,
                           twiddle_mode="table" if remaining > 1 else "compute")
     elif spec.kind == "stockham_stage" and mode != "fallback":
         radix = spec.stage_radix

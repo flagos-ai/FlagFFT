@@ -4426,6 +4426,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
+      if (dense && (std::string_view(layout) == "sample" || std::string_view(layout) == "prefix"))
+        spec["vector_dif_resident"] = true;
       if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (radix > 0) {
         const bool first = prefix == 1;
@@ -6299,7 +6301,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                          node->describe(), 0, node->source_digest()};
     };
     const bool short_real_rows = n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 > 1 &&
-        n1 / 2 <= local_bytes / (32 * elem_bytes) && desc.batch > dispatch_bound / plane;
+        n1 / 2 <= local_bytes / (32 * elem_bytes) &&
+        desc.batch > dispatch_bound / PlaneSide::checked_product(n0, n1);
     const bool dense_vector_real = real && wave == 1 && dtype == "complex64" &&
         !caps.value("supports_packed_u64_io", true) && !signal &&
         is_pow2(n0) && n0 > 1 && n0 <= local_bytes / (12 * elem_bytes) &&
