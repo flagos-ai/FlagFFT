@@ -1501,7 +1501,7 @@ def _emit_vector_leaf(spec, cfg):
         lines[1] = f"def {name}({', '.join(params)}):"
         return _emit_structured_axis(spec, cfg, name, params, lines)
     src, dst = spec.input_axis, spec.output_axis
-    if (cfg.algorithm == "vector_radix4" and spec.vector_structured_axis
+    if (cfg.algorithm == "vector_radix4" and cfg.real_boundary == "none" and spec.vector_structured_axis
             and src and dst and not src.transposed and dst.transposed):
         entry = name + "_cyclic_store"
         lines = [
