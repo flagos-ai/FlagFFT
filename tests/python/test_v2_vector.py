@@ -264,8 +264,10 @@ def test_vector_inner_pack_sweep(layout):
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("pack", [1, 2, 4, 8])
-def test_prefetched_direct_pairs(direction, pack):
-    n, width, batch, pitch = 23, 32, 5, 25
+@pytest.mark.parametrize("padding", [0, 2])
+def test_prefetched_direct_pairs(direction, pack, padding):
+    n, width, batch = 23, 32, 5
+    pitch = n + padding
     spec = TransformSpec("prime_direct", n, direction, batch_hint=8)
     configs = enumerate_configs(VECTOR, spec, max_candidates=32)
     cfg = next(c for c in configs if c.algorithm == "prefetched_direct" and c.batch_pack == pack)
@@ -295,6 +297,7 @@ def test_vector_half_real_in_place(boundary, pack):
     cfg = next(c for c in enumerate_configs(VECTOR, spec, max_candidates=32)
                if c.algorithm == "vector_ct2d" and c.batch_pack == pack and c.twiddle_mode == "table")
     artifact = generate_kernel(spec, cfg, VECTOR)
+    assert artifact.metadata("kernel.py")["vector_root_prefix"] == n
     signal = np.random.default_rng(591).normal(size=(batch, n))
     spectrum = np.fft.rfft(signal)
     # Include the real transform's padded complex slot and additional guard words.

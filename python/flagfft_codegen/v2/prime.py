@@ -354,10 +354,17 @@ def _emit_prefetched_direct(spec, cfg, name):
             "    ai = ai + (xi + yi)[:, None] * wr + (xr - yr)[:, None] * wi",
         ])
     lines.extend([
-        f"    lane = tl.arange(0, {2 * width})[None, :]",
-        f"    pairs = tl.reshape(tl.join(ar, ai), ({pack}, {2 * width}))",
-        "    row = base + rows[:, None]",
-        f"    tl.store(out_ptr + row * out_dist * 2 + lane, pairs, (row < nbatch) & (lane < {2 * n}))",
+        f"    pairs = tl.reshape(tl.join(ar, ai), ({words},))",
+        f"    lane = tl.arange(0, {words})",
+        f"    if out_dist == {n}:",
+        f"        source = (lane // {2 * n} % {pack}) * {2 * width} + lane % {2 * n}",
+        "        data = tl.gather(pairs, source, 0)",
+        f"        tl.store(out_ptr + base * {2 * n} + lane, data, live & (lane < (nbatch - base) * {2 * n}))",
+        "    else:",
+        f"        row_lane = tl.arange(0, {2 * width})[None, :]",
+        "        row = base + rows[:, None]",
+        f"        tl.store(out_ptr + row * out_dist * 2 + row_lane, tl.reshape(pairs, ({pack}, {2 * width})), "
+        f"(row < nbatch) & (row_lane < {2 * n}))",
     ])
     return name, "\n".join(lines) + "\n", params, ()
 

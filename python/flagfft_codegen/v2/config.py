@@ -113,9 +113,28 @@ def vector_io_supported(caps: HardwareCapabilities, spec: TransformSpec) -> bool
     return not caps.is_simt and not caps.supports_packed_u64_io and spec.dtype == "complex64"
 
 
+def _row_chirp_edge(spec: TransformSpec) -> bool:
+    if not spec.bluestein_chirp_table or spec.prime_io != "complex":
+        return False
+    if spec.kind == "bluestein_prepare" and not spec.output_axis:
+        return bool(spec.input_axis and not spec.input_axis.transposed)
+    if spec.kind == "bluestein_finish" and not spec.input_axis:
+        return bool(spec.output_axis and not spec.output_axis.transposed)
+    return False
+
+
 def vector_ct_factors(length: int) -> tuple[int, int]:
     log_length = length.bit_length() - 1
     return 1 << (log_length // 2), 1 << ((log_length + 1) // 2)
+
+
+def vector_ct_prefers_single_row(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
+    # For wide rows, reserve a second row's worth of local space for
+    # the slice assembly and the inter-axis exchange.
+    return (spec.vector_expanded_roots and spec.io_layout == "contiguous"
+            and spec.real_boundary == "none"
+            and not (spec.input_axis or spec.output_axis)
+            and vector_local_elements(caps, spec) // spec.length <= 2)
 
 
 def tensor_axes(spec: TransformSpec) -> tuple[int, ...]:
@@ -496,6 +515,7 @@ class TransformSpec:
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
+    vector_expanded_roots: bool = field(default=False, repr=False)
     n0: int = 0
     n1: int = 0
     n2: int = 0
@@ -837,6 +857,8 @@ def validate_config(
             (spec.kind in (*VECTOR_CONVOLUTION_EDGES, *VECTOR_REAL_EDGES, "stockham_stage",
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
+            or (_row_chirp_edge(spec) and cfg.twiddle_mode == "table"
+                and cfg.block_size <= vector_local_elements(caps, spec) // 2)
             or (spec.kind in PACKED_FOURSTEP_BOUNDARIES
                 and (spec.packed_vector_dif_boundary or
                      (spec.vector_real_boundary and spec.length % (2 * cfg.block_size) == 0))
@@ -1216,6 +1238,20 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         return OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
                                   io_mode="vector_interleaved", twiddle_mode="table",
                                   num_warps=1, batch_pack=1)
+    if direct and vector_io_supported(caps, spec) and spec.prime_io == "complex":
+        # Keep independent tiles in flight while reusing the prefetched
+        # coefficients across as many rows as the local memory permits.
+        for pack in (8, 4, 2):
+            if spec.batch_hint < pack * max(1, caps.multiprocessor_count // 8):
+                continue
+            cfg = OptimizationConfig(algorithm="prefetched_direct", exchange="register_permute",
+                                     io_mode="vector_interleaved", twiddle_mode="table",
+                                     num_warps=1, batch_pack=pack)
+            try:
+                _validate_prime_config(caps, spec, cfg)
+            except PrimeCapacityError:
+                continue
+            return cfg
     if direct and _prime_direct_needs_gather_free(caps):
         io_mode = "packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar"
         for count in caps.legal_num_warps():
@@ -1876,6 +1912,11 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
                        block_size=1 << (elements.bit_length() - 1))
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
+        if spec.batch_hint > 1 and _row_chirp_edge(spec) and vector_io_supported(caps, spec):
+            elements = min(vector_local_elements(caps, spec) // 2, spec.conv_length // 2)
+            if elements > cfg.block_size:
+                return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
+                               block_size=1 << (elements.bit_length() - 1))
         return replace(cfg, io_mode="scalar")
     if vector_io_supported(caps, spec) and spec.kind in VECTOR_CONVOLUTION_EDGES:
         # Keep several vector blocks per core while increasing contiguous
@@ -1887,7 +1928,11 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         resident = vector_local_elements(caps, spec)
         if spec.prime_io == "real_inverse":
             # Bound live address state for reflected and compact IO.
-            resident //= 4 if spec.bluestein_flat_finish_i32 else 8
+            if (spec.kind == "bluestein_prepare" and spec.bluestein_chirp_table
+                    and spec.batch_hint >= caps.multiprocessor_count):
+                resident //= 2
+            else:
+                resident //= 4 if spec.bluestein_flat_finish_i32 else 8
             if resident < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("inverse chirp exceeds the local tile budget")
         elements = min(resident, parallel)
@@ -1899,7 +1944,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         return replace(cfg, io_mode="vector_interleaved", block_size=block,
                        twiddle_mode="table" if spec.bluestein_chirp_table else cfg.twiddle_mode)
     if (
-        vector_io_supported(caps, spec) and spec.kind == "prime_direct" and spec.prime_io == "complex"
+        cfg.algorithm == "direct" and vector_io_supported(caps, spec)
+        and spec.kind == "prime_direct" and spec.prime_io == "complex"
         and not (spec.input_axis or spec.output_axis)
         and spec.prime_axis ** 2 <= vector_local_elements(caps, spec)
     ):
@@ -1958,6 +2004,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         # Carry a full sector of adjacent FFTs through the row codelet.
         # The native radix path can store the scratch tile without a transpose.
         algorithm = "vector_radix4"
+    if algorithm == "vector_ct2d" and vector_ct_prefers_single_row(caps, spec):
+        pack = 1
     return replace(
         cfg, algorithm=algorithm, exchange="register_permute", io_mode="vector_interleaved",
         twiddle_mode="table", block_size=spec.length, batch_pack=1 if fourstep else pack,

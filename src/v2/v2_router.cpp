@@ -393,6 +393,7 @@ struct V2CompiledKernel {
   std::vector<int64_t> vector_root_axes;
   int64_t vector_root_prefix = 0;
   bool vector_ct2d = false;
+  bool vector_expanded_roots = false;
   bool vector_io = false;
   bool prefetched_direct = false;
   int64_t blocks_per_transform = 1;
@@ -567,6 +568,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   result.tile_size = meta.at("tile_size").get<int64_t>();
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
   result.vector_root_axes = meta.value("vector_root_axes", std::vector<int64_t>{});
+  result.vector_expanded_roots = meta.value("vector_expanded_roots", false);
   result.vector_root_prefix = meta.value("vector_root_prefix", int64_t{0});
   result.vector_ct2d = cfg.at("algorithm") == "vector_ct2d";
   result.vector_io = cfg.at("io_mode") == "vector_interleaved";
@@ -853,9 +855,42 @@ ConstantTable build_tensor_roots(const V2CompiledKernel &kernel, const std::stri
   return upload_table(host, init);
 }
 
+ConstantTable build_expanded_ct_roots(const V2CompiledKernel &kernel,
+                                      const std::string &direction, adaptor::Stream *init) {
+  const auto a = kernel.vector_root_axes.at(0), b = kernel.vector_root_axes.at(1);
+  const auto points = a * b;
+  const double phase_scale = direction == "inverse" ? 2.0 * kPi : -2.0 * kPi;
+  std::vector<float> host;
+  for (const auto &[axis, trailing] : {std::pair{a, b}, std::pair{b, a}}) {
+    for (auto span = axis; span >= 8; span /= 4) {
+      const auto quarter = span / 4;
+      for (int64_t harmonic = 1; harmonic < 4; ++harmonic) {
+        for (const bool imag : {false, true}) {
+          for (int64_t lane = 0; lane < points / 4; ++lane) {
+            const auto sample = lane / trailing % quarter;
+            const double phase = phase_scale * static_cast<double>(harmonic * sample) /
+                                 static_cast<double>(span);
+            host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+          }
+        }
+      }
+    }
+  }
+  for (const bool imag : {false, true}) {
+    for (int64_t j = 0; j < a; ++j) {
+      for (int64_t k = 0; k < b; ++k) {
+        const double phase = phase_scale * static_cast<double>(j * k) / static_cast<double>(points);
+        host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+      }
+    }
+  }
+  return upload_table(host, init);
+}
+
 ConstantTable build_leaf_roots(const V2CompiledKernel &kernel, int64_t length,
                                   const std::string &direction, const std::string &dtype,
                                   adaptor::Stream *init) {
+  if (kernel.vector_expanded_roots) return build_expanded_ct_roots(kernel, direction, init);
   if (kernel.vector_root_axes.empty()) return build_root_table(length, direction, dtype, 0, init);
   if (dtype == "complex128") return build_tensor_roots<double>(kernel, direction, init);
   return build_tensor_roots<float>(kernel, direction, init);
@@ -4661,8 +4696,9 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
     if (dtype == "complex64" && is_pow2(length)) {
       const auto caps = json::parse(adaptor::device_capabilities_json());
       if (caps.value("warp_size", int64_t{32}) == 1 && !caps.value("supports_packed_u64_io", true) &&
-          length * complex_bytes_for(dtype) > caps.value("max_dynamic_shared_memory", int64_t{0}) / 24) {
+          length * complex_bytes_for(dtype) >= caps.value("max_dynamic_shared_memory", int64_t{0}) / 24) {
         spec["vector_structured_axis"] = true;
+        spec["vector_expanded_roots"] = true;
       }
     }
     auto compiled = compile_v2_kernel(spec, device_arch, mode);
@@ -4850,14 +4886,16 @@ std::shared_ptr<CompiledRawNode> compile_staged_prime(
     return fused_fourstep_split(m, complex_bytes_for(dtype), desc.batch);
   }();
   const auto resident_chirp = caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes;
-  // Streaming a prepared chirp pays off for a large batch. The compact
-  // forward rows must own complete sectors so the finish stays coalesced.
+  // A large batch reuses the precomputed chirp across its convolution rows.
+  // For a real boundary, keep the packed side sector-aligned.
   const auto half = n / 2 + 1;
-  const bool stream_real_chirp = split.row != 0 && io == FourStepIO::RealForward &&
+  const bool compact_aligned = half % (32 / elem_bytes) == 0;
+  const bool stream_layout = !real || (compact_aligned &&
+      (io == FourStepIO::RealForward ? desc.odist == half : desc.idist == half && desc.odist == n));
+  const bool stream_chirp = split.row != 0 && stream_layout &&
       desc.batch >= caps.value("multiprocessor_count", int64_t{1}) &&
-      desc.odist == half && half % (32 / elem_bytes) == 0 &&
       n <= workspace_budget() / (16 * elem_bytes);
-  const bool table_chirp = split.row != 0 && (n <= resident_chirp || stream_real_chirp);
+  const bool table_chirp = split.row != 0 && (n <= resident_chirp || stream_chirp);
   bool fused_real = real && table_chirp && (io == FourStepIO::RealForward || desc.odist == n);
   const auto edge = [&](const char *kind, int64_t length, int64_t convolution,
                         bool fuse = false, bool table = false) {
@@ -5171,24 +5209,35 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
   const auto resident = dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
       !caps.value("supports_packed_u64_io", true) && has_single_cta_leaf(m) &&
       m <= local / (12 * complex_bytes_for(dtype));
-  const auto edge = [&](const char *kind, const char *side, const AxisPitch *pitch, bool table = false) {
+  const auto edge = [&](const char *kind, const char *side, const AxisPitch *pitch, bool table = false,
+                        bool wide_rows = false) {
     json spec = {{"kind", kind}, {"length", pitch ? n : m}, {"conv_length", m},
                  {"direction", direction}, {"dtype", dtype}, {"preflight_launch", true}};
     if (pitch) spec[side] = axis_spec(*pitch);
-    // Batch the spectral multiply at the same scale as the resident FFTs.
-    if (!pitch && resident) spec["batch_hint"] = ends.input.lines;
+    // The convolution tiles share the same set of resident FFT lines.
+    if (resident && (!pitch || wide_rows)) spec["batch_hint"] = ends.input.lines;
     if (table) spec["bluestein_chirp_table"] = true;
     return compile_v2_kernel(spec, arch, V2Mode::Slice4);
   };
-  V2CompiledKernel prepare, finish;
-  try {
-    prepare = edge("bluestein_prepare", "input_axis", &ends.input, resident);
-    finish = edge("bluestein_finish", "output_axis", &ends.output, resident);
-  } catch (const std::runtime_error &) {
-    if (!resident) throw;
-    prepare = edge("bluestein_prepare", "input_axis", &ends.input);
-    finish = edge("bluestein_finish", "output_axis", &ends.output);
-  }
+  const auto boundary = [&](const char *kind, const char *side, const AxisPitch &pitch) {
+    if (resident) {
+      if (!pitch.transposed && ends.input.lines > 1) {
+        try {
+          return edge(kind, side, &pitch, true, true);
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("wide row chirp unavailable: %s", error.what());
+        }
+      }
+      try {
+        return edge(kind, side, &pitch, true);
+      } catch (const std::runtime_error &error) {
+        if (trace_planning()) plan_event("tabulated row chirp unavailable: %s", error.what());
+      }
+    }
+    return edge(kind, side, &pitch);
+  };
+  auto prepare = boundary("bluestein_prepare", "input_axis", ends.input);
+  auto finish = boundary("bluestein_finish", "output_axis", ends.output);
   auto product = edge("bluestein_pointwise", nullptr, nullptr);
   auto chirp = std::make_shared<ConstantTable>();
   if (prepare.requires_root_table || finish.requires_root_table) {
@@ -5200,10 +5249,11 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
   const auto fft = [&](const char *dir) -> Slice4Axis {
     if (resident) {
       try {
+        const bool structured = m * complex_bytes_for(dtype) > local / 24;
         auto leaf = compile_v2_kernel(
             {{"kind", "leaf_c2c"}, {"length", m}, {"direction", dir}, {"dtype", dtype},
              {"batch_hint", ends.input.lines}, {"preflight_launch", true},
-             {"vector_structured_axis", m * complex_bytes_for(dtype) > local / 24}}, arch, V2Mode::Slice4);
+             {"vector_structured_axis", structured}, {"vector_expanded_roots", structured}}, arch, V2Mode::Slice4);
         auto roots = std::make_shared<ConstantTable>(build_leaf_roots(leaf, m, dir, dtype, &init));
         if (roots->owns_uncached_buffer())
           storage.tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });

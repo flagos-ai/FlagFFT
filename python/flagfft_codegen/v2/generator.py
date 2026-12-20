@@ -102,6 +102,7 @@ class GeneratedKernelV2:
     capabilities_fingerprint: str
     outer_pack: int = 1
     vector_root_axes: tuple[int, ...] = ()
+    vector_expanded_roots: bool = False
     vector_root_prefix: int = 0
     blocks_per_transform: int = 1
 
@@ -132,6 +133,8 @@ class GeneratedKernelV2:
         if self.vector_root_axes:
             metadata["vector_root_axes"] = list(self.vector_root_axes)
             metadata["vector_root_prefix"] = self.vector_root_prefix
+        if self.vector_expanded_roots:
+            metadata["vector_expanded_roots"] = True
         if self.blocks_per_transform > 1:
             metadata["blocks_per_transform"] = self.blocks_per_transform
         return metadata
@@ -940,7 +943,7 @@ def _emit_vector_stage_root(lines, name, index, quarter, groups, trailing):
 def _emit_dif_register_stages(
     lines: list[str], spec: TransformSpec, cfg: OptimizationConfig,
     *, autosort: bool = False, root_offset: int = 0,
-    trailing: int = 1, rotate: bool = False, slices: bool = False,
+    trailing: int = 1, rotate: bool = False, slices: bool = False, expanded_roots: bool = False,
 ) -> None:
     """Apply radix-4 DIF, optionally inserting each new frequency digit first."""
     n = spec.length
@@ -1016,6 +1019,8 @@ def _emit_dif_register_stages(
                 )
             if quarter > 1:
                 lines.append(f"    _q = tl.arange(0, {quarter})[None, :]")
+                if expanded_roots:
+                    lines.append(f"    _root_lane = tl.arange(0, {bg * lanes})")
                 if autosort and not use_table:
                     lines.append(f"    _q_flat = (tl.arange(0, {bg * lanes}) // {trailing}) % {quarter}")
                 if cfg.twiddle_mode in ("recurrence", "table_recurrence"):
@@ -1053,9 +1058,17 @@ def _emit_dif_register_stages(
                 elif use_table:
                     for m in (1, 2, 3):
                         if autosort:
-                            _emit_vector_stage_root(lines, f"_w{m}r", f"{root_offset} + _q", quarter, bg, trailing)
-                            _emit_vector_stage_root(lines, f"_w{m}i", f"{root_offset + quarter} + _q", quarter, bg, trailing)
-                            root_offset += 2 * quarter
+                            if expanded_roots:
+                                plane = bg * lanes
+                                lines.extend([
+                                    f"    _w{m}r = tl.load(roots_ptr + {root_offset} + _root_lane)",
+                                    f"    _w{m}i = tl.load(roots_ptr + {root_offset + plane} + _root_lane)",
+                                ])
+                                root_offset += 2 * plane
+                            else:
+                                _emit_vector_stage_root(lines, f"_w{m}r", f"{root_offset} + _q", quarter, bg, trailing)
+                                _emit_vector_stage_root(lines, f"_w{m}i", f"{root_offset + quarter} + _q", quarter, bg, trailing)
+                                root_offset += 2 * quarter
                         else:
                             lines.extend(
                                 emit_complex_load(
@@ -1089,11 +1102,17 @@ def _emit_dif_register_stages(
             ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
             if slices:
                 for component, c in (("real", "r"), ("imag", "i")):
-                    lines.append(f"    {component} = tl.zeros(({pack}, {n * trailing}), tl.float32)")
-                    for digit in range(4):
-                        lines.append(f"    {component} = dsa.insert_slice({component}, "
-                                     f"tl.reshape(y{digit}{c}, ({pack}, {groups * lanes})), "
-                                     f"[0, {digit * groups * lanes}], [{pack}, {groups * lanes}], [1, 1])")
+                    if expanded_roots:
+                        lines.append(f"    {component} = tl.zeros(({n * trailing},), tl.float32)")
+                        for digit in range(4):
+                            lines.append(f"    {component} = dsa.insert_slice({component}, y{digit}{c}, "
+                                         f"[{digit * groups * lanes}], [{groups * lanes}], [1])")
+                    else:
+                        lines.append(f"    {component} = tl.zeros(({pack}, {n * trailing}), tl.float32)")
+                        for digit in range(4):
+                            lines.append(f"    {component} = dsa.insert_slice({component}, "
+                                         f"tl.reshape(y{digit}{c}, ({pack}, {groups * lanes})), "
+                                         f"[0, {digit * groups * lanes}], [{pack}, {groups * lanes}], [1, 1])")
                     if rotate and quarter == 1:
                         lines.append(f"    {component} = tl.reshape(tl.permute(tl.reshape({component}, "
                                      f"({pack}, 4, {groups}, {trailing})), (0, 3, 1, 2)), ({pack}, {n * trailing}))")
@@ -1113,6 +1132,16 @@ def _emit_dif_register_stages(
                 )
         elif slices:
             for component in ("real", "imag"):
+                if expanded_roots:
+                    lines.extend([
+                        f"    _p = tl.reshape({component}, ({groups}, {2 * trailing}))",
+                        f"    _a = tl.reshape(dsa.extract_slice(_p, [0, 0], [{groups}, {trailing}], [1, 1]), ({groups * trailing},))",
+                        f"    _b = tl.reshape(dsa.extract_slice(_p, [0, {trailing}], [{groups}, {trailing}], [1, 1]), ({groups * trailing},))",
+                        f"    {component} = tl.zeros(({n * trailing},), tl.float32)",
+                        f"    {component} = dsa.insert_slice({component}, _a + _b, [0], [{groups * trailing}], [1])",
+                        f"    {component} = dsa.insert_slice({component}, _a - _b, [{groups * trailing}], [{groups * trailing}], [1])",
+                    ])
+                    continue
                 lines.extend([
                     f"    _p = tl.reshape({component}, ({pack * groups}, {2 * trailing}))",
                     f"    _a = tl.reshape(dsa.extract_slice(_p, [0, 0], [{pack * groups}, {trailing}], [1, 1]), "
@@ -1285,7 +1314,9 @@ def _emit_dif_register_leaf(
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _vector_root_elements(length: int) -> int:
+def _vector_root_elements(length: int, points: int = 0) -> int:
+    if points:
+        return 6 * (points // 4) * ((length.bit_length() - 2) // 2)
     return 6 * sum(length // 4 ** stage for stage in range(1, (length.bit_length() - 1) // 2 + 1)
                    if length // 4 ** stage > 1)
 
@@ -1315,15 +1346,17 @@ def _emit_vector_axis(lines, spec, cfg, length, rows, offset):
 def _emit_vector_ct2d(lines, spec, cfg, offset):
     a, b = vector_ct_factors(spec.length)
     pack = cfg.leaf_pack
+    expanded = _vector_ct_expanded_roots(spec, cfg)
+    points = a * b if expanded else 0
     _emit_dif_register_stages(
         lines, replace(spec, length=a), cfg, autosort=True, root_offset=offset,
-        trailing=b, rotate=True, slices=spec.vector_structured_axis,
+        trailing=b, rotate=not expanded, slices=spec.vector_structured_axis, expanded_roots=expanded,
     )
-    offset += _vector_root_elements(a)
+    offset += _vector_root_elements(a, points)
     if cfg.twiddle_mode in ("table", "table_recurrence"):
-        cross = offset + _vector_root_elements(b)
+        cross = offset + _vector_root_elements(b, points)
         lines.extend([
-            f"    _cross = tl.arange(0, {a * b})[None, :]",
+            f"    _cross = tl.arange(0, {a * b})" + ("" if expanded else "[None, :]"),
             f"    wr = tl.load(roots_ptr + {cross} + _cross)",
             f"    wi = tl.load(roots_ptr + {cross + a * b} + _cross)",
         ])
@@ -1335,10 +1368,19 @@ def _emit_vector_ct2d(lines, spec, cfg, offset):
             cos_var="wr", sin_var="wi",
         ))
     lines.append("    real, imag = _cmul(real, imag, wr, wi)")
+    if expanded:
+        for part in ("real", "imag"):
+            lines.append(f"    {part} = tl.reshape(tl.trans(tl.reshape({part}, ({a}, {b}))), ({a * b},))")
     _emit_dif_register_stages(
         lines, replace(spec, length=b), cfg, autosort=True, root_offset=offset, trailing=a,
-        slices=spec.vector_structured_axis,
+        slices=spec.vector_structured_axis, expanded_roots=expanded,
     )
+
+
+def _vector_ct_expanded_roots(spec, cfg):
+    return (cfg.algorithm == "vector_ct2d" and cfg.io_layout == "contiguous"
+            and cfg.real_boundary == "none" and not (spec.input_axis or spec.output_axis)
+            and cfg.leaf_pack == 1 and spec.vector_expanded_roots and cfg.twiddle_mode == "table")
 
 
 def _emit_structured_axis(spec, cfg, name, params, lines):
@@ -1380,6 +1422,23 @@ def _emit_vector_leaf(spec, cfg):
     n, pack = spec.length, cfg.leaf_pack
     name = f"v2_{cfg.algorithm}_{spec.direction}_n{n}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}"
     params = _leaf_parameters(spec, cfg, cfg.twiddle_mode in ("table", "table_recurrence"))
+    if _vector_ct_expanded_roots(spec, cfg):
+        name += "_expanded"
+        lines = [
+            "@triton.jit", f"def {name}({', '.join(params)}):",
+            "    row = tl.program_id(0).to(tl.int64)",
+            "    if row >= nbatch:",
+            "        return",
+            f"    lane = tl.arange(0, {2 * n})",
+            "    raw = tl.load(in_ptr + 2 * row * in_dist + lane)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({n}, 2)))",
+        ]
+        _emit_vector_ct2d(lines, spec, cfg, 0)
+        lines.extend([
+            f"    raw = tl.reshape(tl.join(real, imag), ({2 * n},))",
+            "    tl.store(out_ptr + 2 * row * out_dist + lane, raw)",
+        ])
+        return name, "\n".join(lines) + "\n", params, ()
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
@@ -2892,6 +2951,23 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    valid = (word >= 0) & (word < {words * n} * {batch_count})",
                 f"    index = word // {words}",
             ]
+            if spec.output_axis and not real:
+                # Compute the plane address once per complex sample. Each
+                # program still owns whole output sectors in the flat grid.
+                lines[5:5] = [
+                    "    if lead % 2 == 0:",
+                    f"        pair = {program} * {block // 2} + tl.arange(0, {block // 2}) - lead // 2",
+                    f"        live = (pair >= 0) & (pair < {n} * {batch_count})",
+                    f"        row = pair // {n * rows} * {rows} + pair % {rows}",
+                    f"        k = pair // {rows} % {n}",
+                    f"        addr = 2 * row.to(tl.int64) * {plane} + k // {axis} * {axis_pitch} + k % {axis}",
+                    "        re = tl.load(in_ptr + addr, live, 0.0)",
+                    f"        im = tl.load(in_ptr + addr + {plane}, live, 0.0)",
+                    f"        word = {program} * {block} + tl.arange(0, {block}) - lead",
+                    f"        values = tl.reshape(tl.join(re, im), ({block},))",
+                    f"        tl.store(out_ptr + word, values, (word >= 0) & (word < {2*n} * {batch_count}))",
+                    "        return",
+                ]
             if spec.output_axis:
                 lines += [
                     f"    batch = index // {n * rows} * {rows} + index % {rows}",
@@ -3605,7 +3681,7 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None, vector=False):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _convolution_pair_io(lines, cfg, ptr, distance, extent, real, imag, *, store=False):
+def _convolution_pair_io(lines, cfg, ptr, distance, extent, real, imag, *, store=False, axis=None):
     if cfg.io_mode != "vector_interleaved":
         return False
     width = cfg.block_size
@@ -3614,7 +3690,10 @@ def _convolution_pair_io(lines, cfg, ptr, distance, extent, real, imag, *, store
         f"    _sample = tl.program_id(0).to(tl.int64) * {2 * width} + _lane",
         f"    _pair_mask = (batch < nbatch) & (_sample < {2 * extent})",
     ])
-    base = "0" if distance is None else f"batch * {distance} * 2"
+    if axis is not None:
+        base = f"2 * ({axis.base('batch')})"
+    else:
+        base = "0" if distance is None else f"batch * {distance} * 2"
     address = f"{ptr} + {base} + _sample"
     if store:
         lines.extend([
@@ -3675,7 +3754,7 @@ def _emit_bluestein_prepare(
     elif inverse_real:
         _emit_hermitian_pair(lines, n, block, "batch * in_dist",
                              f"tl.program_id(0) * {block}", "xr", "xi", mask="batch < nbatch")
-    elif not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi"):
+    elif not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", n, "xr", "xi", axis=spec.input_axis):
         lines.extend(emit_complex_load(
             "    ",
             io_mode=cfg.io_mode,
@@ -3798,6 +3877,7 @@ def _emit_bluestein_pointwise(
 def _emit_bluestein_finish(
     spec: TransformSpec,
     cfg: OptimizationConfig,
+    caps: HardwareCapabilities,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Truncate M->N, scale by 1/M, and multiply by chirp W_{2N}^{sign * k^2}."""
     n = spec.length
@@ -3846,6 +3926,24 @@ def _emit_bluestein_finish(
             f"    src_idx = {batch_index} * in_dist + k",
             "    dst_idx = offset",
         ]
+        tiles_per_row = (n + block - 1) // block
+        if (narrow and spec.bluestein_chirp_table and cfg.io_mode == "vector_interleaved"
+                and tiles_per_row >= max(1, caps.multiprocessor_count // 2)):
+            # When most tiles are interior, compute the row address once
+            # and read a contiguous window. Keep paired gathers at seams.
+            lines[3:3] = [
+                f"    start = tl.program_id(0) * {block} - lead",
+                f"    local_row, local_k = start // {n}, start % {n}",
+                f"    if (start >= 0) & (local_row < nbatch) & (local_k + {block} <= {n}):",
+                f"        word = 2 * local_k + tl.arange(0, {2 * block})",
+                "        samples = tl.load(in_ptr + 2 * local_row.to(tl.int64) * in_dist + word)",
+                "        phases = tl.load(roots_ptr + word)",
+                f"        ar, ai = tl.split(tl.reshape(samples, ({block}, 2)))",
+                f"        wr, wi = tl.split(tl.reshape(phases, ({block}, 2)))",
+                f"        real = (ar * wr - ai * wi) * {inv_m}",
+                f"        tl.store(out_ptr + start + tl.arange(0, {block}), real)",
+                "        return",
+            ]
     if inverse_real or not _convolution_pair_io(lines, cfg, "in_ptr", "in_dist", width, "xr", "xi"):
         lines.extend(emit_complex_load(
             "    ",
@@ -3890,7 +3988,8 @@ def _emit_bluestein_finish(
         lines.append(f"    yi = tl.where({edge}, 0.0, yi)")
     if inverse_real:
         lines.append("    tl.store(out_ptr + dst_idx, yr, mask)")
-    elif not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", width, "yr", "yi", store=True):
+    elif not _convolution_pair_io(lines, cfg, "out_ptr", "out_dist", width, "yr", "yi",
+                                  store=True, axis=spec.output_axis):
         lines.extend(emit_complex_store(
             "    ",
             io_mode=cfg.io_mode,
@@ -4284,6 +4383,7 @@ def generate_kernel(
     validate_config(caps, spec, cfg)
 
     partitions = 1
+    vector_expanded_roots = False
     if spec.kind == "fused_tensor":
         partitions = spec.length // cfg.block_size
         slabs = cfg.tile_size
@@ -4294,6 +4394,7 @@ def generate_kernel(
     elif spec.kind == "leaf_c2c":
         if cfg.algorithm in VECTOR_LEAVES:
             kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)
+            vector_expanded_roots = _vector_ct_expanded_roots(spec, cfg)
         elif cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
         elif cfg.algorithm == "stockham_reg":
@@ -4341,7 +4442,7 @@ def generate_kernel(
     elif spec.kind == "bluestein_pointwise":
         kernel_name, body, params, radices = _emit_bluestein_pointwise(spec, cfg)
     elif spec.kind == "bluestein_finish":
-        kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg)
+        kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg, caps)
     elif spec.kind in PACKED_FOURSTEP_BOUNDARIES:
         kernel_name, body, params, radices = _emit_packed_fourstep_boundary(spec, cfg)
     elif spec.kind in ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand"):
@@ -4461,6 +4562,7 @@ def generate_kernel(
         capabilities_fingerprint=caps.fingerprint,
         outer_pack=_fourstep_outer_pack(spec, cfg),
         vector_root_axes=_vector_root_axes(spec, cfg, partitions),
+        vector_expanded_roots=vector_expanded_roots,
         blocks_per_transform=partitions,
         vector_root_prefix=(
             max(tensor_axes(spec)[1:] if partitions > 1 else tensor_axes(spec), default=1)
