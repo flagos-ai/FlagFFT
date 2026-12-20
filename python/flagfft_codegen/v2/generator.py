@@ -2052,7 +2052,10 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         else:
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
-    if sliced and len(shape) > 1 and (not spec.tensor_real_forward or spec.n2 > 1):
+    # Compact Hermitian rows can make the final gather shorter than its
+    # resident source. Restore the axis order and use the masked spectrum
+    # store for this boundary to avoid the mixed-width gather/join lowering.
+    if sliced and len(shape) > 1 and not spec.tensor_real_forward:
         _emit_sliced_tensor_store(lines, spec, shape, order)
         return name, "\n".join(lines) + "\n", params, ()
     restore = tuple(order.index(i) for i in range(len(shape)))
