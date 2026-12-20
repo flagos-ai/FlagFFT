@@ -940,7 +940,7 @@ def _emit_vector_stage_root(lines, name, index, quarter, groups, trailing):
 def _emit_dif_register_stages(
     lines: list[str], spec: TransformSpec, cfg: OptimizationConfig,
     *, autosort: bool = False, root_offset: int = 0,
-    trailing: int = 1, rotate: bool = False,
+    trailing: int = 1, rotate: bool = False, slices: bool = False,
 ) -> None:
     """Apply radix-4 DIF, optionally inserting each new frequency digit first."""
     n = spec.length
@@ -953,7 +953,14 @@ def _emit_dif_register_stages(
         if radix == 4:
             quarter = n // (4 * groups)
             bg = pack * groups
-            if autosort:
+            if slices:
+                lanes = quarter * trailing
+                for component, c in (("real", "r"), ("imag", "i")):
+                    lines.append(f"    _p = tl.reshape({component}, ({bg}, {4 * lanes}))")
+                    for digit, var in enumerate("abcd"):
+                        lines.append(f"    {var}{c} = tl.reshape(dsa.extract_slice(_p, [0, {digit * lanes}], "
+                                     f"[{bg}, {lanes}], [1, 1]), ({bg * lanes},))")
+            elif autosort:
                 lanes = quarter * trailing
                 for component, c in (("real", "r"), ("imag", "i")):
                     lines.extend([
@@ -1080,7 +1087,17 @@ def _emit_dif_register_stages(
                         lines.append(f"    y{m}r, y{m}i = _cmul(y{m}r, y{m}i, _w{m}r, _w{m}i)")
             jr = _radix_join_expr(["y0r", "y1r", "y2r", "y3r"], 4)
             ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
-            if autosort:
+            if slices:
+                for component, c in (("real", "r"), ("imag", "i")):
+                    lines.append(f"    {component} = tl.zeros(({pack}, {n * trailing}), tl.float32)")
+                    for digit in range(4):
+                        lines.append(f"    {component} = dsa.insert_slice({component}, "
+                                     f"tl.reshape(y{digit}{c}, ({pack}, {groups * lanes})), "
+                                     f"[0, {digit * groups * lanes}], [{pack}, {groups * lanes}], [1, 1])")
+                    if rotate and quarter == 1:
+                        lines.append(f"    {component} = tl.reshape(tl.permute(tl.reshape({component}, "
+                                     f"({pack}, 4, {groups}, {trailing})), (0, 3, 1, 2)), ({pack}, {n * trailing}))")
+            elif autosort:
                 for component, joined in (("real", jr), ("imag", ji)):
                     if rotate and quarter == 1:
                         ordered = f"tl.permute(tl.reshape({joined}, ({pack}, {groups}, {trailing}, 4)), (0, 2, 3, 1))"
@@ -1094,6 +1111,23 @@ def _emit_dif_register_stages(
                         f"    imag = tl.reshape(tl.permute(tl.reshape({ji}, ({bg}, {quarter}, 4)), (0, 2, 1)), ({pack}, {n}))",
                     ]
                 )
+        elif slices:
+            for component in ("real", "imag"):
+                lines.extend([
+                    f"    _p = tl.reshape({component}, ({pack * groups}, {2 * trailing}))",
+                    f"    _a = tl.reshape(dsa.extract_slice(_p, [0, 0], [{pack * groups}, {trailing}], [1, 1]), "
+                    f"({pack}, {groups * trailing}))",
+                    f"    _b = tl.reshape(dsa.extract_slice(_p, [0, {trailing}], [{pack * groups}, {trailing}], [1, 1]), "
+                    f"({pack}, {groups * trailing}))",
+                    f"    {component} = tl.zeros(({pack}, {n * trailing}), tl.float32)",
+                    f"    {component} = dsa.insert_slice({component}, _a + _b, [0, 0], "
+                    f"[{pack}, {groups * trailing}], [1, 1])",
+                    f"    {component} = dsa.insert_slice({component}, _a - _b, [0, {groups * trailing}], "
+                    f"[{pack}, {groups * trailing}], [1, 1])",
+                ])
+                if rotate:
+                    lines.append(f"    {component} = tl.reshape(tl.permute(tl.reshape({component}, "
+                                 f"({pack}, 2, {groups}, {trailing})), (0, 3, 1, 2)), ({pack}, {n * trailing}))")
         elif trailing != 1 or rotate:
             for component in ("real", "imag"):
                 perm = (0, 2, 3, 1) if rotate else (0, 3, 1, 2)
@@ -1283,7 +1317,7 @@ def _emit_vector_ct2d(lines, spec, cfg, offset):
     pack = cfg.leaf_pack
     _emit_dif_register_stages(
         lines, replace(spec, length=a), cfg, autosort=True, root_offset=offset,
-        trailing=b, rotate=True,
+        trailing=b, rotate=True, slices=spec.vector_structured_axis,
     )
     offset += _vector_root_elements(a)
     if cfg.twiddle_mode in ("table", "table_recurrence"):
@@ -1303,7 +1337,43 @@ def _emit_vector_ct2d(lines, spec, cfg, offset):
     lines.append("    real, imag = _cmul(real, imag, wr, wi)")
     _emit_dif_register_stages(
         lines, replace(spec, length=b), cfg, autosort=True, root_offset=offset, trailing=a,
+        slices=spec.vector_structured_axis,
     )
+
+
+def _emit_structured_axis(spec, cfg, name, params, lines):
+    n, pack = spec.length, cfg.leaf_pack
+    first = cfg.io_layout == "fourstep_row"
+    pitch = spec.n2 if first else spec.n1
+    lines += [
+        f"    tile = tl.program_id(0).to(tl.int64) * {pack}",
+        f"    r = tl.arange(0, {n})[:, None]",
+        f"    lane = tl.arange(0, {2 * pack})[None, :]",
+        f"    src = 2 * (r * {pitch} + tile) + lane",
+        "    raw = tl.load(in_ptr + 2 * outer * in_dist + src)",
+        f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
+    ]
+    _emit_dif_register_stages(lines, spec, replace(cfg, io_layout="contiguous"),
+                              autosort=True, trailing=pack, slices=True)
+    if first:
+        lines += [
+            "    phase = tl.load(twiddle_ptr + src)",
+            f"    wr, wi = tl.split(tl.reshape(phase, (1, {n * pack}, 2)))",
+            "    real, imag = _cmul(real, imag, wr, wi)",
+        ]
+        for part in ("real", "imag"):
+            lines.append(f"    {part} = tl.reshape(tl.trans(tl.reshape({part}, ({n}, {pack}))), ({n * pack},))")
+        lines += [
+            f"    dst = 2 * (tile + tl.arange(0, {pack})[:, None]) * {n} + tl.arange(0, {2 * n})[None, :]",
+            f"    value = tl.reshape(tl.join(real, imag), ({pack}, {2 * n}))",
+        ]
+    else:
+        lines += [
+            "    dst = src",
+            f"    value = tl.reshape(tl.join(real, imag), ({n}, {2 * pack}))",
+        ]
+    lines.append("    tl.store(out_ptr + 2 * outer * out_dist + dst, value)")
+    return name, "\n".join(lines) + "\n", params, ()
 
 
 def _emit_vector_leaf(spec, cfg):
@@ -1320,6 +1390,31 @@ def _emit_vector_leaf(spec, cfg):
     ]
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
+    if spec.vector_structured_axis and spec.io_layout != "contiguous":
+        name += "_sliced"
+        lines[1] = f"def {name}({', '.join(params)}):"
+        return _emit_structured_axis(spec, cfg, name, params, lines)
+    src, dst = spec.input_axis, spec.output_axis
+    if cfg.algorithm == "vector_radix4" and src and dst and src.transposed and dst.transposed:
+        entry = name + "_strided"
+        lines[1] = f"def {entry}({', '.join(params)}):"
+        lines += [
+            f"    tile = tl.program_id(0).to(tl.int64) * {pack}",
+            f"    r = tl.arange(0, {n})[:, None] * {src.row_pitch}",
+            f"    lane = tl.arange(0, {2 * pack})[None, :]",
+            f"    pos = 2 * (r + tile % {src.lines}) + lane",
+            f"    src = 2 * (tile // {src.lines}) * {src.plane_pitch} + pos",
+            "    raw = tl.load(in_ptr + src, tile < nbatch, 0.0)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
+        ]
+        _emit_dif_register_stages(lines, spec, replace(cfg, batch_pack=1),
+                                  autosort=True, trailing=pack, slices=True)
+        lines += [
+            f"    dst = 2 * (tile // {dst.lines}) * {dst.plane_pitch} + pos",
+            f"    value = tl.reshape(tl.join(real, imag), ({n}, {2 * pack}))",
+            "    tl.store(out_ptr + dst, value, tile < nbatch)",
+        ]
+        return entry, "\n".join(lines) + "\n", params, ()
     packed_fourstep = cfg.io_mode == "vector_interleaved" and cfg.io_layout != "contiguous"
     native_row = (packed_fourstep and cfg.io_layout in FOURSTEP_ROW_LAYOUTS
                   and cfg.algorithm == "vector_radix4" and cfg.fourstep_twiddle == "table")
@@ -1359,6 +1454,10 @@ def _emit_vector_leaf(spec, cfg):
         ])
         return name, "\n".join(lines) + "\n", params, ()
     if cfg.algorithm == "vector_ct2d":
+        if spec.vector_structured_axis:
+            entry = name + "_sliced"
+            lines[1] = f"def {entry}({', '.join(params)}):"
+            name = entry
         _emit_vector_ct2d(lines, spec, cfg, offset)
     else:
         _emit_vector_axis(lines, spec, cfg, n, pack, offset)
@@ -1667,6 +1766,9 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     shape = (width, *rest)
     n = spec.length // partitions
     name = f"v2_fused_tensor_{spec.direction}_" + "x".join(map(str, spec.tensor_shape)) + f"_p{partitions}"
+    sliced = spec.vector_structured_axis and partitions == 1 and not spec.tensor_real_forward
+    if sliced:
+        name += "_sliced"
     if slabs > 1:
         name += f"_dft{slabs}"
     if spec.tensor_real_forward:
@@ -1739,7 +1841,8 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     for axis, length in enumerate(shape):
         if length == 1:
             continue
-        next_order = tuple(i for i in order if i != axis) + (axis,)
+        others = tuple(i for i in order if i != axis)
+        next_order = (axis, *others) if sliced else (*others, axis)
         perm = tuple(order.index(i) for i in next_order)
         old_shape = tuple(shape[i] for i in order)
         for component in ("real", "imag"):
@@ -1747,7 +1850,12 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
             if perm != tuple(range(len(shape))):
                 value = f"tl.permute(tl.reshape({value}, {old_shape}), {perm})"
             lines.append(f"    {component} = tl.reshape({value}, ({n // length}, {length}))")
-        offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
+        if sliced:
+            _emit_dif_register_stages(lines, replace(spec, length=length), cfg, autosort=True,
+                                      root_offset=offset, trailing=n // length, slices=True)
+            offset += _vector_root_elements(length)
+        else:
+            offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
     restore = tuple(order.index(i) for i in range(len(shape)))
     if restore != tuple(range(len(shape))):
@@ -3003,6 +3111,34 @@ def _emit_direct_dft(
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Universal self-contained Direct DFT (works for any small/prime N)."""
     n = spec.length
+    if spec.frequency_tile:
+        width = next_power_of_two(n)
+        tile = spec.frequency_tile
+        blocks = (n + tile - 1) // tile
+        name = f"v2_frequency_dft_{spec.direction}_n{n}_t{tile}"
+        params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+        body = f"""@triton.jit
+def {name}({', '.join(params)}):
+    if nbatch == 0:
+        return
+    pid = tl.program_id(0)
+    row = (pid // {blocks}).to(tl.int64)
+    tile = pid % {blocks}
+    word = tl.arange(0, {2 * width})
+    raw = tl.load(in_ptr + 2 * row * in_dist + word, word < {2 * n}, 0.0)
+    xr, xi = tl.split(tl.reshape(raw, ({width}, 2)))
+    k = tile * {tile} + tl.arange(0, {tile})[:, None]
+    j = tl.arange(0, {width})[None, :]
+    offset = k * {width} + j
+    wr = tl.load(roots_ptr + offset, k < {n}, 0.0)
+    wi = tl.load(roots_ptr + {n * width} + offset, k < {n}, 0.0)
+    yr = tl.sum(xr[None, :] * wr - xi[None, :] * wi, 1)
+    yi = tl.sum(xr[None, :] * wi + xi[None, :] * wr, 1)
+    word = tile * {2 * tile} + tl.arange(0, {2 * tile})
+    value = tl.reshape(tl.join(yr, yi), ({2 * tile},))
+    tl.store(out_ptr + 2 * row * out_dist + word, value, word < {2 * n})
+"""
+        return name, body, params, ()
     block = max(16, next_power_of_two(n))
     sign = _sign(spec.direction)
     acc_dtype = spec.real_dtype_str
@@ -3727,6 +3863,37 @@ def _emit_packed_fourstep_boundary(
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Separate or reconstruct both partners of a packed half-length FFT."""
     inverse = spec.kind == "packed_c2r_preprocess"
+    if spec.packed_vector_dif_boundary:
+        half, block = spec.length // 2, cfg.block_size
+        width = half + 1
+        name = f"v2_{spec.kind}_n{spec.length}_b{block}_flat_f32"
+        params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+        lines = [
+            "@triton.jit", f"def {name}({', '.join(params)}):",
+            "    if nbatch == 0:", "        return",
+            "    lead = (out_ptr.to(tl.uint64) % 32).to(tl.int32) // 8",
+            f"    word = 2 * (tl.program_id(0).to(tl.int64) * {block} - lead) + tl.arange(0, {2 * block})",
+            f"    batch, k = word // {2 * width}, (word // 2) % {width}",
+            "    valid = (word >= 0) & (batch < nbatch)",
+            "    base = 2 * batch * in_dist + word % 2",
+            f"    j = tl.where(k == {half}, 0, k)",
+            f"    peer = tl.where(j == 0, 0, {half} - j)",
+            "    a = tl.load(in_ptr + base + 2 * j, valid, 0.0)",
+            "    b = tl.load(in_ptr + base + 2 * peer, valid, 0.0)",
+            "    w = tl.load(roots_ptr + 2 * j + word % 2, valid, 0.0)",
+            f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
+            f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
+            f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
+            f"    k = (tl.program_id(0).to(tl.int64) * {block} - lead + tl.arange(0, {block})) % {width}",
+            "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
+        ]
+        lines += [
+            f"    r = tl.where(k == 0, ar + ai, tl.where(k == {half}, ar - ai, 0.5 * (ar + br + di)))",
+            f"    i = tl.where((k == 0) | (k == {half}), 0.0, 0.5 * (ai - bi - dr))",
+            f"    value = tl.reshape(tl.join(r, i), ({2 * block},))",
+            "    tl.store(out_ptr + word, value, valid)",
+        ]
+        return name, "\n".join(lines) + "\n", params, ()
     if spec.vector_real_boundary and cfg.io_mode == "vector_interleaved":
         return _emit_packed_inverse_windows(spec, cfg) if inverse else _emit_packed_forward_windows(spec, cfg)
     m = spec.length // 2
@@ -4029,6 +4196,8 @@ def generate_kernel(
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
     elif spec.kind == "direct_dft":
         kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
+        if spec.frequency_tile:
+            partitions = (spec.length + spec.frequency_tile - 1) // spec.frequency_tile
     elif spec.kind in ("four_step_twiddle_transpose", "transpose2d"):
         kernel_name, body, params, radices = _emit_four_step_twiddle_transpose(spec, cfg)
     elif spec.kind == "transpose3d":
@@ -4090,7 +4259,7 @@ def generate_kernel(
             "        tl.atomic_add(completion_ptr + tl.program_id(0), 1, sem='release', scope='gpu')\n"
         )
     header = emit_module_header(cfg, radices)
-    source = header + body
+    source = ("from triton.experimental.tle.language import dsa\n" if "dsa." in body else "") + header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
         spec.input_axis or spec.output_axis or spec.stockham_real or spec.kind == "stockham_stage"
@@ -4102,7 +4271,7 @@ def generate_kernel(
         ))
         or (spec.kind == "fused_tensor" and (spec.dtype == "complex128" or spec.tensor_real_forward))
         or (spec.tiled_transpose and spec.dtype == "complex128")
-        or spec.packed_fourstep_axis
+        or spec.packed_fourstep_axis or spec.frequency_tile
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES
         or cfg.io_layout in (
             "fourstep_real_row", "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",

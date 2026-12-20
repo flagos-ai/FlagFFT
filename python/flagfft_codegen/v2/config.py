@@ -492,6 +492,9 @@ class TransformSpec:
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
+    packed_vector_dif_boundary: bool = field(default=False, repr=False)
+    frequency_tile: int = field(default=0, repr=False)
+    vector_structured_axis: bool = field(default=False, repr=False)
     n0: int = 0
     n1: int = 0
     n2: int = 0
@@ -832,9 +835,10 @@ def validate_config(
             (spec.kind in (*VECTOR_CONVOLUTION_EDGES, *VECTOR_REAL_EDGES, "stockham_stage",
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
-            or (spec.kind in PACKED_FOURSTEP_BOUNDARIES and spec.vector_real_boundary
-                and not (spec.input_axis or spec.output_axis) and cfg.twiddle_mode == "table"
-                and spec.length % (2 * cfg.block_size) == 0)
+            or (spec.kind in PACKED_FOURSTEP_BOUNDARIES
+                and (spec.packed_vector_dif_boundary or
+                     (spec.vector_real_boundary and spec.length % (2 * cfg.block_size) == 0))
+                and not (spec.input_axis or spec.output_axis) and cfg.twiddle_mode == "table")
             or (spec.kind == "prime_direct" and (spec.prime_io == "complex" or cfg.algorithm == "dense_direct")
                 and spec.input_axis is None and spec.output_axis is None)
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
@@ -1940,7 +1944,7 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     # Splitting an axis that already fits one butterfly only adds a phase
     # multiply and a layout exchange. Use the balanced tile for more stages.
     algorithm = "vector_ct2d" if short_axis >= 4 and long_axis > 4 else "vector_radix4"
-    if (spec.vector_row_scratch and spec.io_layout == "fourstep_row"
+    if (fourstep and spec.vector_structured_axis) or (spec.vector_row_scratch and spec.io_layout == "fourstep_row"
             and pack * spec.complex_bytes == 4 * VECTOR_DIF_SECTOR_WORDS):
         # Carry a full sector of adjacent FFTs through the row codelet.
         # The native radix path can store the scratch tile without a transpose.
@@ -1965,6 +1969,27 @@ def _select_plane_axis_config(
         or (real_axis.inner_lines > 0 and real_axis.group_pitch % 2)
     ):
         cfg = replace(cfg, io_mode="scalar")
+    if (src and dst and vector_io_supported(caps, spec)
+            and cfg.algorithm == "ct2d_register" and spec.real_boundary != "none"
+            and not src.transposed and not (src.inner_lines or dst.inner_lines)
+            and spec.batch_hint >= 8 * caps.multiprocessor_count):
+        # The scalar mixed-radix leaf otherwise needs one launch block for
+        # each short row. Carry adjacent rows in the same register tile.
+        resident = vector_local_elements(caps, spec) // (4 * cfg.block_size)
+        sector_rows = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
+        if resident >= sector_rows:
+            return replace(cfg, batch_pack=sector_rows)
+    if (src and dst and vector_io_supported(caps, spec) and spec.real_boundary == "none"
+            and src.transposed and dst.transposed and not (src.inner_lines or dst.inner_lines)
+            and src.lines == dst.lines == src.row_pitch == dst.row_pitch
+            and is_power_of_two(spec.length) and spec.length >= 4 and
+            spec.batch_hint >= 8 * caps.multiprocessor_count):
+        local_pack = vector_local_elements(caps, spec) // (2 * spec.length)
+        pack = math.gcd(src.lines, 1 << (max(1, local_pack).bit_length() - 1))
+        if pack * spec.complex_bytes >= 4 * VECTOR_DIF_SECTOR_WORDS:
+            return replace(cfg, algorithm="vector_radix4", exchange="register_permute",
+                           io_mode="vector_interleaved", twiddle_mode="table",
+                           batch_pack=pack, block_size=spec.length, num_warps=1)
     if (src and dst and vector_io_supported(caps, spec)
             and not src.transposed and not dst.transposed
             and not src.inner_lines and not dst.inner_lines
@@ -2190,7 +2215,20 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if spec.tiled_transpose:
+    if spec.frequency_tile:
+        if spec.kind != "direct_dft" or not vector_io_supported(caps, spec):
+            raise ValueError("a frequency tile requires a vector FP32 direct DFT")
+        cfg = replace(fallback_config(caps, spec), twiddle_mode="table")
+    elif spec.packed_vector_dif_boundary:
+        if spec.kind != "packed_r2c_postprocess" or not vector_io_supported(caps, spec):
+            raise ValueError("packed vector DIF recombination requires vector FP32 IO")
+        cfg = fallback_config(caps, spec)
+        elements = min(vector_local_elements(caps, spec) // 8,
+                       max(cfg.block_size, math.ceil(spec.length * spec.batch_hint /
+                                                     (8 * caps.multiprocessor_count))))
+        cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
+                      io_mode="vector_interleaved", twiddle_mode="table")
+    elif spec.tiled_transpose:
         tile = 32 if (spec.dtype == "complex64" and
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
@@ -2205,7 +2243,11 @@ def select_config(
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)
         elif spec.vector_dif_layout == "compact":
-            cfg = replace(cfg, block_size=max(8, min(512, cfg.block_size * 4)))
+            if spec.vector_dif_flat_output and spec.output_axis:
+                resident = max(1, vector_local_elements(caps, spec) // 2)
+                cfg = replace(cfg, block_size=1 << (resident.bit_length() - 1))
+            else:
+                cfg = replace(cfg, block_size=max(8, min(512, cfg.block_size * 4)))
         else:
             radix, prefix = spec.stage_radix, spec.stage_span
             remaining = spec.length // (radix * prefix)
