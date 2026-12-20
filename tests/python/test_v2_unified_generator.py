@@ -723,6 +723,22 @@ class TestV2ArchitectureGates(unittest.TestCase):
                     self.assertEqual(cfg.algorithm, "dif_register")
                     self.assertEqual(cfg.io_mode, "packed_u64")
 
+    def test_dense_mixed_leaf_uses_output_width_to_bound_pack(self) -> None:
+        caps = capabilities_from_device({
+            "warp_size": 64, "max_threads_per_block": 1024,
+            "max_dynamic_shared_memory": 131072, "register_file_bytes_per_thread": 256,
+            "multiprocessor_count": 16, "supports_fast_trig": True,
+            "supports_tle_smem": True, "supports_packed_u64_io": True,
+        })
+        for boundary, direction, pack in (("none", "forward", 8), ("c2r_direct", "inverse", 16)):
+            with self.subTest(boundary=boundary):
+                spec = TransformSpec(kind="leaf_c2c", length=210, direction=direction,
+                                     dtype="complex64", batch_hint=64, real_boundary=boundary)
+                cfg = select_config(caps, spec)
+                self.assertEqual((cfg.leaf_pack, cfg.num_warps), (pack, pack))
+                self.assertEqual(cfg.stage_radices, (7, 6, 5))
+                self._assert_triton_source_hygiene(generate_kernel(spec, cfg, caps).source, cfg)
+
     def test_fallback_ignores_tuning_overrides_and_unknown_fp64_is_opt_in(self) -> None:
         caps = capabilities_from_device({"backend": "future_gpu"})
         spec = TransformSpec(kind="leaf_c2c", length=32, dtype="complex128")

@@ -708,7 +708,7 @@ class _LeafIO:
         return "_pr", "_pi"
 
 
-def _emit_selected_bin(lines, spec, cfg, values, frequency, name):
+def _emit_selected_bin(lines, spec, cfg, values, frequency, name, *, reuse_phase=False):
     """Evaluate one small DFT bin, combining symmetric input positions."""
     radix = len(values)
     r, i = f"{name}r", f"{name}i"
@@ -716,10 +716,17 @@ def _emit_selected_bin(lines, spec, cfg, values, frequency, name):
     for j in range(1, (radix + 1) // 2):
         ar, ai = values[j]
         br, bi = values[-j]
-        phase = phase_angle(f"({frequency} * {j}) % {radix}",
-                            _fmt_float(_sign(spec.direction) * math.tau / radix), spec.dtype)
-        lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
-                               angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+        if reuse_phase and j > 1:
+            left = j // 2
+            right = j - left
+            lines.append(f"    _wr, _wi = _cmul(_br{left}, _bi{left}, _br{right}, _bi{right})")
+        else:
+            phase = phase_angle(f"({frequency} * {j}) % {radix}",
+                                _fmt_float(_sign(spec.direction) * math.tau / radix), spec.dtype)
+            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                   angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+        if reuse_phase:
+            lines.append(f"    _br{j}, _bi{j} = _wr, _wi")
         lines.extend([
             f"    {r} = {r} + _wr * ({ar} + {br}) - _wi * ({ai} - {bi})",
             f"    {i} = {i} + _wr * ({ai} + {bi}) + _wi * ({ar} - {br})",
@@ -822,6 +829,8 @@ def _emit_wave_dif_leaf(
         name += f"_groups{groups}"
     if bands > 1:
         name += f"_bands{bands}"
+        if cfg.real_boundary == "packed_r2c_direct":
+            name += "_band_phase_ladder"
 
     lines = [
         "@triton.jit",
@@ -884,7 +893,8 @@ def _emit_wave_dif_leaf(
             values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
             for j, (r, i) in enumerate(values):
                 io.load(f"{q * w + n * j} + lane", "valid", r, i, f"_in_band_{j}")
-            r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_")
+            r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
+                                      reuse_phase=cfg.real_boundary == "packed_r2c_direct")
             phase = phase_angle(f"({q * w} + lane) * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
             lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
                                    angle_expr=phase, cos_var="_wr", sin_var="_wi"))
@@ -2716,6 +2726,11 @@ def _emit_coop_smem_leaf(
         and cfg.io_mode == "packed_u64" and cfg.real_boundary == "none"
         and cfg.twiddle_mode == "table_recurrence"
     )
+    mixed_inverse_banks = (
+        cfg.io_layout == "contiguous" and cfg.stage_radices and not is_power_of_two(n)
+        and not (spec.input_axis or spec.output_axis) and cfg.io_mode == "packed_u64"
+        and cfg.real_boundary == "c2r_direct" and caps.warp_size > 32 and pack > 1
+    )
     phase_ladder = (
         cfg.real_boundary in ("packed_r2c", "packed_c2r") and cfg.io_layout == "contiguous"
         and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
@@ -2729,7 +2744,7 @@ def _emit_coop_smem_leaf(
         and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
         and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
     )
-    if fold_banks:
+    if fold_banks or mixed_inverse_banks:
         layout += "_fold_banks"
     if phase_ladder or short_phase_ladder:
         layout += "_phase_ladder"
@@ -2780,7 +2795,7 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if fold_banks:
+        if fold_banks or mixed_inverse_banks:
             # Fold the bank-line number into the lane index on every edge.
             # This permutation is bijective over the power-of-two tile.
             index = f"(({index}) ^ (({index}) // {caps.warp_size // 2}))"

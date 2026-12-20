@@ -865,8 +865,8 @@ def validate_config(
         raise ValueError("vector_interleaved requires a supported FP32 vector FFT")
     if cfg.stage_radices and (
         (cfg.algorithm == "coop_smem" and (
-            spec.kind != "leaf_c2c" or not is_power_of_two(spec.length)
-            or any(radix not in (2, 4, 8, 16) or radix > cooperative_radix_limit(caps, spec)
+            spec.kind != "leaf_c2c"
+            or any(radix not in SUPPORTED_CODELET_RADICES or radix > cooperative_radix_limit(caps, spec)
                    for radix in cfg.stage_radices)
             or math.prod(cfg.stage_radices) != spec.length
         ))
@@ -1627,6 +1627,26 @@ def _select_fourstep_config(
                 cfg = _fit_fourstep_register_tile(caps, spec, replace(cfg, inner_pack=pack))
     elif cfg.batch_pack != 1:
         cfg = replace(cfg, inner_pack=cfg.batch_pack, batch_pack=1)
+    if (cfg.algorithm == "coop_smem" and caps.warp_size >= 64 and caps.supports_fast_trig
+            and cfg.io_mode == "packed_u64" and spec.io_layout in ("fourstep_row", "fourstep_col")
+            and spec.batch_hint == other and spec.n2 % 2 and spec.length >= 4 * caps.warp_size
+            and not (spec.input_axis or spec.output_axis or spec.packed_fourstep_axis)
+            and not is_power_of_two(spec.length)):
+        factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+        lanes = next_power_of_two(spec.length // min(factors))
+        pack = 64 // spec.complex_bytes
+        warps = math.ceil(lanes * pack / caps.warp_size)
+        if (len(factors) == 2 and cfg.inner_pack < pack and other >= 2 * pack * caps.multiprocessor_count
+                and warps in caps.legal_num_warps()
+                and lanes * pack * max(factors) * spec.complex_bytes
+                <= warps * caps.warp_size * cooperative_register_budget(caps, spec)
+                and cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers)
+                <= caps.max_shared_memory_bytes // 2
+                and spec.n1 * spec.n2 * spec.complex_bytes <= 16 * 1024 * 1024):
+            row_axis = spec.io_layout == "fourstep_row"
+            return replace(cfg, inner_pack=pack, block_size=lanes * pack,
+                           num_warps=warps, fourstep_twiddle="table" if row_axis else "compute",
+                           reuse_fourstep_table=row_axis)
     packed_forward = spec.packed_fourstep_axis and spec.direction == "forward"
     dense_packed_inverse = (spec.packed_fourstep_axis and spec.direction == "inverse"
                             and spec.batch_hint >= other * caps.warp_size // 2)
@@ -2375,6 +2395,43 @@ def _select_plane_axis_config(
     return cfg
 
 
+def _select_dense_standalone_cooperative(
+    caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
+) -> OptimizationConfig:
+    wave = caps.warp_size
+    if (cfg.algorithm != "coop_smem" or cfg.io_mode != "packed_u64" or wave < 64
+            or not caps.supports_fast_trig
+            or spec.io_layout != "contiguous" or spec.input_axis or spec.output_axis
+            or spec.completion_signal or spec.batch_hint < 2 * caps.multiprocessor_count):
+        return cfg
+
+    if (spec.real_boundary == "packed_r2c" and cfg.smem_buffers == 2
+            and len(cfg.stage_radices) >= 3 and wave < spec.length <= 8 * wave):
+        # Keep the Hermitian exchange on a compact CTA. A short real row
+        # fits in full-wave butterflies with no separate radix-two pass.
+        factors = cooperative_radices(spec.length, 8)
+        warps = _clamp_warps(caps, min(cfg.num_warps, 2))
+        return replace(cfg, stage_radices=factors, num_warps=warps, block_size=warps * wave)
+
+    if is_power_of_two(spec.length) or spec.real_boundary not in ("none", "c2r_direct"):
+        return cfg
+    factors = cooperative_radices(spec.length)
+    if len(factors) < 2 or next_power_of_two(spec.length // min(factors)) != wave:
+        return cfg
+    # One wave handles the butterflies of each row. Reserve shared memory
+    # for two resident tiles and keep independent CTAs in the batch.
+    tile_bytes = cooperative_smem_bytes(spec, 1, len(factors), 2)
+    scalar_bytes = spec.complex_bytes // 2
+    output_bytes = scalar_bytes if spec.real_boundary == "c2r_direct" else spec.complex_bytes
+    wave_limit = caps.max_warps_per_block * scalar_bytes // output_bytes
+    limit = min(wave_limit, spec.batch_hint // 4, caps.max_shared_memory_bytes // (2 * tile_bytes))
+    if limit <= cfg.leaf_pack:
+        return cfg
+    pack = 1 << (limit.bit_length() - 1)
+    return replace(cfg, stage_radices=factors, batch_pack=pack, num_warps=pack,
+                   block_size=pack * wave, smem_buffers=2, twiddle_mode="table_recurrence")
+
+
 def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
@@ -2453,6 +2510,8 @@ def select_config(
         cfg = _select_plane_axis_config(caps, spec, cfg)
     if mode != "fallback":
         cfg = _select_vector_config(caps, spec, cfg)
+        if spec.kind == "leaf_c2c":
+            cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
     if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous":
         pack = cfg.leaf_pack
         for axis in (spec.input_axis, spec.output_axis):
@@ -2515,6 +2574,13 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 bulk, tail = divmod(spec.length.bit_length() - 1, limit.bit_length() - 1)
                 if spec.real_boundary == "none":
                     factors = (limit,) * bulk + ((1 << tail,) if tail else ())
+                    if (tail == 2 and bulk >= 2 and limit >= 8
+                            and spec.batch_hint >= 2 * caps.multiprocessor_count):
+                        # Spread the two-bit tail across the earlier register
+                        # banks while keeping a wide final exchange.
+                        bits = limit.bit_length() - 1 + tail
+                        small, large = 1 << (bits // 2), 1 << ((bits + 1) // 2)
+                        factors = (limit, small, large, *((limit,) * (bulk - 2)))
                 elif spec.real_boundary == "packed_c2r" and 0 < tail <= 2 and bulk >= 2:
                     short = 1 << tail
                     wide = (limit,) * bulk
