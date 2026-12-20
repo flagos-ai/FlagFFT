@@ -1396,6 +1396,18 @@ def _emit_structured_axis(spec, cfg, name, params, lines):
         "    raw = tl.load(in_ptr + 2 * outer * in_dist + src)",
         f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
     ]
+    if spec.bluestein_middle:
+        # Forward and inverse FFTs along the same axis surround a
+        # pointwise multiply. The spectrum follows the forward output order.
+        stage = replace(cfg, io_layout="contiguous")
+        _emit_dif_register_stages(lines, replace(spec, direction="forward"), stage,
+                                  autosort=True, trailing=pack, slices=True, expanded_roots=True)
+        lines += [
+            "    spectrum = tl.load(spectrum_ptr + src)",
+            f"    wr, wi = tl.split(tl.reshape(spectrum, ({n * pack}, 2)))",
+            "    real, imag = _cmul(real, imag, wr, wi)",
+            "    roots_ptr = reciprocal_roots_ptr",
+        ]
     _emit_dif_register_stages(lines, spec, replace(cfg, io_layout="contiguous"),
                               autosort=True, trailing=pack, slices=True,
                               expanded_roots=spec.vector_expanded_roots)
@@ -1482,9 +1494,33 @@ def _emit_vector_leaf(spec, cfg):
     lines.extend(io.bases())
     if spec.vector_structured_axis and spec.io_layout != "contiguous":
         name += "_expanded" if spec.vector_expanded_roots else "_sliced"
+        if spec.bluestein_middle:
+            name += "_bluestein_middle"
+            params[4:4] = ["reciprocal_roots_ptr", "spectrum_ptr"]
         lines[1] = f"def {name}({', '.join(params)}):"
         return _emit_structured_axis(spec, cfg, name, params, lines)
     src, dst = spec.input_axis, spec.output_axis
+    if (cfg.algorithm == "vector_radix4" and spec.vector_structured_axis
+            and src and dst and not src.transposed and dst.transposed):
+        entry = name + "_cyclic_store"
+        lines = [
+            "@triton.jit", f"def {entry}({', '.join(params)}):",
+            f"    tile = tl.program_id(0).to(tl.int64) * {pack}",
+            f"    row = tile % {src.lines}",
+            f"    batch = tile // {src.lines}",
+            f"    src = 2 * (batch * {src.plane_pitch} + (row + tl.arange(0, {pack})[:, None]) * {n})",
+            f"    raw = tl.load(in_ptr + src + tl.arange(0, {2 * n})[None, :], tile < nbatch, 0.0)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({pack}, {n}, 2)))",
+            "    real, imag = tl.trans(real), tl.trans(imag)",
+        ]
+        _emit_dif_register_stages(lines, spec, replace(cfg, batch_pack=1),
+                                  autosort=True, trailing=pack, slices=True, expanded_roots=True)
+        lines += [
+            f"    dst = 2 * (batch * {dst.plane_pitch} + row + tl.arange(0, {n})[:, None] * {dst.row_pitch})",
+            f"    raw = tl.reshape(tl.join(real, imag), ({n}, {2 * pack}))",
+            f"    tl.store(out_ptr + dst + tl.arange(0, {2 * pack})[None, :], raw, tile < nbatch)",
+        ]
+        return entry, "\n".join(lines) + "\n", params, ()
     if cfg.algorithm == "vector_radix4" and src and dst and src.transposed and dst.transposed:
         entry = name + "_strided"
         lines[1] = f"def {entry}({', '.join(params)}):"
@@ -4517,7 +4553,7 @@ def generate_kernel(
             kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)
             vector_expanded_roots = _vector_ct_expanded_roots(spec, cfg) or (
                 cfg.algorithm == "vector_radix4" and spec.vector_structured_axis and spec.vector_expanded_roots
-                and cfg.io_layout in ("fourstep_row", "fourstep_col")
+                and (cfg.io_layout in ("fourstep_row", "fourstep_col") or kernel_name.endswith("_cyclic_store"))
             )
         elif cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)

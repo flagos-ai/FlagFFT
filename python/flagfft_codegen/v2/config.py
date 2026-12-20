@@ -529,6 +529,7 @@ class TransformSpec:
     conv_length: int = 0
     bluestein_chirp_table: bool = False
     bluestein_flat_finish_i32: bool = field(default=False, repr=False)
+    bluestein_middle: bool = field(default=False, repr=False)
     vector_real_boundary: bool = False
     vector_row_scratch: bool = field(default=False, repr=False)
     prime_io: Literal["complex", "real_forward", "real_inverse"] = "complex"
@@ -954,6 +955,12 @@ def validate_config(
               or cfg not in _vector_tensor_configs(caps, spec)):
             raise ValueError("unsupported fused tensor shape, layout, or resource budget")
     elif spec.kind == "leaf_c2c":
+        if spec.bluestein_middle and (
+            cfg.algorithm != "vector_radix4" or not spec.vector_structured_axis or not spec.vector_expanded_roots
+            or spec.direction != "inverse" or spec.io_layout != "fourstep_row" or spec.length != spec.n1
+            or cfg.fourstep_twiddle != "table" or cfg.twiddle_mode != "table"
+        ):
+            raise ValueError("Bluestein middle pass requires paired expanded vector axes")
         if not caps.is_simt and is_power_of_two(spec.length) and spec.length > 1:
             if cfg.algorithm in ("dit_register", "ct2d_register"):
                 raise ValueError("power-of-two vector blocks require the DIF register layout")
@@ -1938,8 +1945,7 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         resident = vector_local_elements(caps, spec)
         if spec.prime_io == "real_inverse":
             # Bound live address state for reflected and compact IO.
-            if (spec.kind == "bluestein_prepare" and spec.bluestein_chirp_table
-                    and spec.batch_hint >= caps.multiprocessor_count):
+            if spec.kind == "bluestein_prepare" and spec.bluestein_chirp_table:
                 resident //= 2
             else:
                 resident //= 4 if spec.bluestein_flat_finish_i32 else 8
@@ -2046,6 +2052,21 @@ def _select_plane_axis_config(
         sector_rows = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
         if resident >= sector_rows:
             return replace(cfg, batch_pack=sector_rows)
+    if (src and dst and vector_io_supported(caps, spec) and spec.vector_structured_axis
+            and spec.real_boundary == "none" and not spec.completion_signal
+            and not src.transposed and dst.transposed and not (src.inner_lines or dst.inner_lines)
+            and src.lines == dst.lines == dst.row_pitch and src.row_pitch == spec.length
+            and is_power_of_two(spec.length)):
+        local_pack = vector_local_elements(caps, spec) // spec.length
+        sector_rows = 2 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
+        if local_pack >= sector_rows:
+            pack = math.gcd(src.lines, 1 << (local_pack.bit_length() - 1))
+            if (pack >= sector_rows and dst.plane_pitch % sector_rows == 0
+                    and src.plane_pitch >= src.lines * spec.length
+                    and dst.plane_pitch >= dst.lines * spec.length):
+                return replace(cfg, algorithm="vector_radix4", exchange="register_permute",
+                               io_mode="vector_interleaved", twiddle_mode="table",
+                               batch_pack=pack, block_size=spec.length, num_warps=1)
     if (src and dst and vector_io_supported(caps, spec) and spec.real_boundary == "none"
             and src.transposed and dst.transposed and not (src.inner_lines or dst.inner_lines)
             and src.lines == dst.lines == src.row_pitch == dst.row_pitch
