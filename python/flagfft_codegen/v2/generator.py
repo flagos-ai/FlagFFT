@@ -3061,97 +3061,6 @@ def _emit_vector_power_axis(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_vector_dif_prefix_pair(spec: TransformSpec, cfg: OptimizationConfig):
-    """Keep two coprime butterflies in one planar frequency-prefix tile."""
-    n, prefix = spec.length, spec.stage_span
-    a, b = spec.factors
-    radix = a * b
-    pa, pb = next_power_of_two(a), next_power_of_two(b)
-    remaining = n // (prefix * radix)
-    axis, block = spec.vector_dif_padded_prefix, cfg.block_size
-    pitch = prefix // axis * vector_dif_align(axis) if axis else prefix
-    plane = pitch * radix * remaining
-    tiles = (pitch + block - 1) // block
-    final = remaining == 1 and not axis
-    dst_base = spec.output_axis.base("batch") if spec.output_axis else "batch * out_dist"
-    name = f"v2_vector_dif_{spec.direction}_n{n}_r{a}x{b}_p{prefix}_b{block}_prefix_pair"
-    if axis:
-        name += f"_padded{axis}"
-    if spec.stockham_real:
-        name += "_half"
-    params = ["in_ptr", "out_ptr"] + (["roots_ptr"] if remaining > 1 else [])
-    params += ["nbatch", "in_dist", "out_dist"]
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    if nbatch == 0:",
-        "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
-        f"    tile = tl.program_id(0) % {tiles}",
-        f"    j = tl.program_id(0) // {tiles}",
-        f"    p = tile * {block} + tl.arange(0, {block})[None, :]",
-        f"    jb = tl.arange(0, {pb})[:, None]",
-        f"    source = 2 * batch * {plane}",
-        f"    dst_base = 2 * ({dst_base})" if final else "    dst_base = source",
-        f"    valid = (jb < {b}) & (p < {pitch})",
-    ]
-    for ia in range(a):
-        lines.extend([
-            f"    digit = ({b * ia} + jb * {a}) % {radix}",
-            f"    src = source + (digit * {remaining} + j) * {pitch} + p",
-            f"    ar_{ia} = tl.load(in_ptr + src, valid, 0.0)",
-            f"    ai_{ia} = tl.load(in_ptr + src + {plane}, valid, 0.0)",
-        ])
-    lines.extend(emit_codelet_call("    ", a, spec.direction,
-                                  [f"ar_{ia}" for ia in range(a)], [f"ai_{ia}" for ia in range(a)],
-                                  out_r_vars=[f"kar_{ia}" for ia in range(a)],
-                                  out_i_vars=[f"kai_{ia}" for ia in range(a)]))
-    for part in ("r", "i"):
-        inputs = [f"ka{part}_{ia}" for ia in range(a)]
-        if pa > a:
-            inputs += [f"tl.zeros(({pb}, {block}), tl.float32)"] * (pa - a)
-        bank = _join_register_columns(inputs, 1, pb * block)
-        exchanged = f"tl.permute(tl.reshape({bank}, ({pb}, {block}, {pa})), (2, 1, 0))"
-        _split_register_columns(lines, exchanged, f"b{part}", 1, pa * block, pb)
-    lines.extend(emit_codelet_call("    ", b, spec.direction,
-                                  [f"br_{ib}" for ib in range(b)], [f"bi_{ib}" for ib in range(b)],
-                                  out_r_vars=[f"kbr_{ib}" for ib in range(b)],
-                                  out_i_vars=[f"kbi_{ib}" for ib in range(b)]))
-    crt_a, crt_b = b * pow(b, -1, a), a * pow(a, -1, b)
-    lines += [f"    ka = tl.arange(0, {pa})[:, None]", f"    valid = (ka < {a}) & (p < {pitch})"]
-    for kb in range(b):
-        lines += [
-            f"    d = (ka * {crt_a} + {(kb * crt_b) % radix}) % {radix}",
-            f"    r = tl.reshape(kbr_{kb}, ({pa}, {block}))",
-            f"    i = tl.reshape(kbi_{kb}, ({pa}, {block}))",
-        ]
-        if remaining > 1:
-            base = 2 * (n - n // prefix) - 2 * remaining
-            lines += [
-                f"    phase = {base} + 2 * d * {remaining} + j",
-                f"    wr = tl.load(roots_ptr + phase, (ka < {a}) & (d > 0), 1.0)",
-                f"    wi = tl.load(roots_ptr + phase + {remaining}, (ka < {a}) & (d > 0), 0.0)",
-                "    r, i = _cmul(r, i, wr, wi)",
-            ]
-        if final:
-            lines.append(f"    q = 2 * d * {prefix} + tile * {2 * block} + tl.arange(0, {2 * block})[None, :]")
-            mask = f"(ka < {a}) & (q < 2 * (d + 1) * {prefix})"
-            if spec.stockham_real:
-                lines += [f"    k = d * {prefix} + p",
-                          f"    i = tl.where((k == 0) | (({n} % 2 == 0) & (k == {n // 2})), 0.0, i)"]
-                mask += f" & (q < {2 * (n // 2 + 1)})"
-            lines += [
-                f"    raw = tl.reshape(tl.join(r, i), ({pa}, {2 * block}))",
-                f"    tl.store(out_ptr + dst_base + q, raw, {mask})",
-            ]
-        else:
-            lines += [
-                f"    dst = dst_base + (j * {radix} + d) * {pitch} + p",
-                "    tl.store(out_ptr + dst, r, valid)",
-                f"    tl.store(out_ptr + dst + {plane}, i, valid)",
-            ]
-    return name, "\n".join(lines) + "\n", params, (a, b)
-
-
 def _emit_vector_dif_trim(spec: TransformSpec, cfg: OptimizationConfig):
     n, rows, pitch, block = spec.length, spec.n1, spec.n2, cfg.block_size
     name = f"v2_vector_dif_trim_n{n}_r{rows}_p{pitch}_b{block}"
@@ -3227,8 +3136,6 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     layout = spec.vector_dif_layout
     if layout == "power_axis":
         return _emit_vector_power_axis(spec, cfg)
-    if layout == "prefix_pair":
-        return _emit_vector_dif_prefix_pair(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
     axis = spec.vector_dif_padded_prefix

@@ -4422,13 +4422,11 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     roots.reserve(2 * length);
     int64_t prefix = 1;
     bool switched = false;
-    const auto compile = [&](int64_t radix, const char *layout, int64_t a = 0, int64_t b = 0,
-                             bool padded_rows = false) {
+    const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false) {
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
       if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
-      if (a) spec["factors"] = {a, b};
       if (radix > 0) {
         const bool first = prefix == 1;
         const bool last = prefix * radix == length;
@@ -4463,8 +4461,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       return compile_v2_kernel(spec, device_arch, mode);
     };
     const double sign = direction == "inverse" ? 1.0 : -1.0;
-    for (auto factor = factors.begin(); factor != factors.end(); ++factor) {
-      auto radix = *factor;
+    for (const auto radix : factors) {
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
         if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
@@ -4482,26 +4479,9 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         }
         switched = true;
       }
-      std::optional<V2CompiledKernel> pair;
-      if (dense && switched && !exchange && (padded || prefix % sector_words == 0)) {
-        const auto mate = std::find_if(factor + 1, factors.end(), [&](auto other) {
-          return std::gcd(radix, other) == 1 &&
-                 ceil_power_of_two(radix) * ceil_power_of_two(other) <= local / (32 * bytes * sector_words);
-        });
-        if (mate != factors.end()) {
-          try {
-            pair.emplace(compile(radix * *mate, "prefix_pair", radix, *mate));
-            radix *= *mate;
-            std::rotate(factor + 1, mate, mate + 1);
-            ++factor;
-          } catch (const std::exception &error) {
-            if (trace_planning()) plan_event("fused vector DIF codelets unavailable: %s", error.what());
-          }
-        }
-      }
       const auto remaining = length / (prefix * radix);
       const auto layout = switched ? "prefix" : "sample";
-      auto stage = exchange ? std::move(*exchange) : pair ? std::move(*pair) : compile(radix, layout);
+      auto stage = exchange ? std::move(*exchange) : compile(radix, layout);
       const auto gx = exchange
           ? ceil_div(prefix_pitch, stage.tile_size) * ceil_div(remaining, stage.block_size)
           : switched ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
@@ -4524,7 +4504,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       std::optional<V2CompiledKernel> rotated, trim;
       if (padded_output_pitch) {
         try {
-          rotated.emplace(compile(0, "compact", 0, 0, true));
+          rotated.emplace(compile(0, "compact", true));
           trim.emplace(compile(0, "trim"));
         } catch (const std::exception &error) {
           if (trace_planning()) plan_event("padded vector DIF output unavailable: %s", error.what());

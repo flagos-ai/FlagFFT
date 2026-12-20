@@ -536,7 +536,7 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "prefix_pair", "transpose", "compact", "trim", "power_axis"] = ""
+    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
@@ -586,7 +586,7 @@ class TransformSpec:
             raise ValueError("flat complex chirp requires dense output rows")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "prefix_pair", "transpose", "compact", "trim", "power_axis")
+                "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -1139,12 +1139,7 @@ def validate_config(
                     or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length):
                 raise ValueError("invalid vector power DIF axis")
             return
-        if spec.vector_dif_layout == "prefix_pair":
-            if (len(spec.factors) != 2 or any(r not in SUPPORTED_CODELET_RADICES for r in spec.factors)
-                    or math.gcd(*spec.factors) != 1 or math.prod(spec.factors) != spec.stage_radix
-                    or spec.input_axis):
-                raise ValueError("fused vector DIF requires two coprime codelets and planar input")
-        elif spec.stage_radix not in SUPPORTED_CODELET_RADICES:
+        if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
         if spec.length % spec.stage_radix != 0:
             raise ValueError(f"length {spec.length} not divisible by radix {spec.stage_radix}")
@@ -2448,15 +2443,6 @@ def select_config(
                 raise ValueError("fused DIF exchange exceeds the local tile budget")
             cfg = replace(cfg, tile_size=tile, block_size=min(tile, 1 << (lanes.bit_length() - 1)),
                           io_mode="vector_interleaved", twiddle_mode="table")
-        elif spec.vector_dif_layout == "prefix_pair":
-            a, b = spec.factors
-            plane = next_power_of_two(a) * next_power_of_two(b)
-            lanes = caps.max_shared_memory_bytes // (8 * plane * spec.complex_bytes)
-            if lanes < VECTOR_DIF_SECTOR_WORDS:
-                raise ValueError("fused vector DIF exceeds the local tile budget")
-            remaining = spec.length // (spec.stage_span * spec.stage_radix)
-            cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
-                          io_mode="vector_interleaved", twiddle_mode="table" if remaining > 1 else "compute")
         elif spec.vector_dif_layout == "trim":
             lanes = max(1, vector_local_elements(caps, spec))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1), io_mode="vector_interleaved")
