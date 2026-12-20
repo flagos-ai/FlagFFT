@@ -123,6 +123,20 @@ def _row_chirp_edge(spec: TransformSpec) -> bool:
     return False
 
 
+def _vector_mixed_rows(spec: TransformSpec) -> bool:
+    src, dst = spec.input_axis, spec.output_axis
+    if not (src and dst and spec.real_boundary in ("packed_c2r", "packed_r2c_direct")
+            and not (spec.completion_signal or src.transposed or dst.transposed or src.inner_lines
+                     or dst.inner_lines)):
+        return False
+    inverse = spec.real_boundary == "packed_c2r"
+    input_width = spec.length + 1 if inverse else spec.length
+    output_width = 2 * spec.length if inverse else spec.length // 2 + 1
+    return (src.row_pitch == input_width and dst.row_pitch == output_width
+            and src.plane_pitch == src.lines * input_width
+            and dst.plane_pitch == dst.lines * output_width)
+
+
 def vector_ct_factors(length: int) -> tuple[int, int]:
     log_length = length.bit_length() - 1
     return 1 << (log_length // 2), 1 << ((log_length + 1) // 2)
@@ -511,7 +525,7 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "prefix", "transpose", "compact", "power_axis"] = ""
+    vector_dif_layout: Literal["", "sample", "prefix", "prefix_pair", "transpose", "compact", "power_axis"] = ""
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
@@ -529,6 +543,7 @@ class TransformSpec:
     conv_length: int = 0
     bluestein_chirp_table: bool = False
     bluestein_flat_finish_i32: bool = field(default=False, repr=False)
+    bluestein_flat_complex_finish: bool = field(default=False, repr=False)
     bluestein_middle: bool = field(default=False, repr=False)
     vector_real_boundary: bool = False
     vector_row_scratch: bool = field(default=False, repr=False)
@@ -551,8 +566,16 @@ class TransformSpec:
     tensor_real_inverse: bool = field(default=False, repr=False)
 
     def __post_init__(self) -> None:
+        if self.bluestein_flat_complex_finish and (
+            self.kind != "bluestein_finish" or self.prime_io != "complex" or self.input_axis
+            or not _row_chirp_edge(self)
+            or self.output_axis.row_pitch != self.length
+            or self.output_axis.plane_pitch != self.output_axis.lines * self.length
+        ):
+            raise ValueError("flat complex chirp requires dense output rows")
         if self.vector_dif_layout and (
-            self.kind != "stockham_stage" or self.vector_dif_layout not in ("sample", "prefix", "transpose", "compact", "power_axis")
+            self.kind != "stockham_stage" or self.vector_dif_layout not in (
+                "sample", "prefix", "prefix_pair", "transpose", "compact", "power_axis")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -868,6 +891,7 @@ def validate_config(
             (spec.kind in (*VECTOR_CONVOLUTION_EDGES, *VECTOR_REAL_EDGES, "stockham_stage",
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
+            or bool(spec.vector_dif_layout)
             or (_row_chirp_edge(spec) and cfg.twiddle_mode == "table"
                 and cfg.block_size <= vector_local_elements(caps, spec) // 2)
             or (spec.kind in PACKED_FOURSTEP_BOUNDARIES
@@ -878,7 +902,8 @@ def validate_config(
                 and spec.input_axis is None and spec.output_axis is None)
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
             or (spec.kind == "leaf_c2c" and cfg.algorithm == "ct2d_register"
-                and spec.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+                and spec.io_layout == "contiguous"
+                and (not (spec.input_axis or spec.output_axis) or _vector_mixed_rows(spec))
                 and cfg.leaf_pack * cfg.block_size <= vector_local_elements(caps, spec))
             or cfg.algorithm == "fused_tensor"
         )
@@ -1093,7 +1118,12 @@ def validate_config(
                     or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length):
                 raise ValueError("invalid vector power DIF axis")
             return
-        if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
+        if spec.vector_dif_layout == "prefix_pair":
+            if (len(spec.factors) != 2 or any(r not in SUPPORTED_CODELET_RADICES for r in spec.factors)
+                    or math.gcd(*spec.factors) != 1 or math.prod(spec.factors) != spec.stage_radix
+                    or spec.input_axis):
+                raise ValueError("fused vector DIF requires two coprime codelets and planar input")
+        elif spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
         if spec.length % spec.stage_radix != 0:
             raise ValueError(f"length {spec.length} not divisible by radix {spec.stage_radix}")
@@ -1931,6 +1961,12 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
         if spec.batch_hint > 1 and _row_chirp_edge(spec) and vector_io_supported(caps, spec):
             elements = min(vector_local_elements(caps, spec) // 2, spec.conv_length // 2)
+            if spec.bluestein_flat_complex_finish:
+                elements = min(vector_local_elements(caps, spec) // 8, next_power_of_two(spec.length))
+                if elements < VECTOR_DIF_SECTOR_WORDS:
+                    raise ValueError("flat chirp exceeds the local tile budget")
+                return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
+                               block_size=1 << (elements.bit_length() - 1))
             if elements > cfg.block_size:
                 return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
                                block_size=1 << (elements.bit_length() - 1))
@@ -2051,6 +2087,11 @@ def _select_plane_axis_config(
         resident = vector_local_elements(caps, spec) // (4 * cfg.block_size)
         sector_rows = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
         if resident >= sector_rows:
+            if _vector_mixed_rows(spec):
+                # Pack complete sectors even when the row width is odd.
+                available = min(resident * 2, spec.batch_hint // (2 * caps.multiprocessor_count))
+                pack = 1 << (available.bit_length() - 1)
+                return replace(cfg, io_mode="vector_interleaved", batch_pack=pack, use_pfa=True)
             return replace(cfg, batch_pack=sector_rows)
     if (src and dst and vector_io_supported(caps, spec) and spec.vector_structured_axis
             and spec.real_boundary == "none" and not spec.completion_signal
@@ -2353,6 +2394,15 @@ def select_config(
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
+        elif spec.vector_dif_layout == "prefix_pair":
+            a, b = spec.factors
+            plane = next_power_of_two(a) * next_power_of_two(b)
+            lanes = caps.max_shared_memory_bytes // (8 * plane * spec.complex_bytes)
+            if lanes < VECTOR_DIF_SECTOR_WORDS:
+                raise ValueError("fused vector DIF exceeds the local tile budget")
+            remaining = spec.length // (spec.stage_span * spec.stage_radix)
+            cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
+                          io_mode="vector_interleaved", twiddle_mode="table" if remaining > 1 else "compute")
         elif spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)
