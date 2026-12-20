@@ -123,11 +123,13 @@ def _row_chirp_edge(spec: TransformSpec) -> bool:
     return False
 
 
-def _vector_mixed_rows(spec: TransformSpec) -> bool:
+def dense_vector_real_rows(spec: TransformSpec) -> bool:
     src, dst = spec.input_axis, spec.output_axis
-    if not (src and dst and spec.real_boundary in ("packed_c2r", "packed_r2c_direct")
-            and not (spec.completion_signal or src.transposed or dst.transposed or src.inner_lines
-                     or dst.inner_lines)):
+    if spec.real_boundary not in ("packed_c2r", "packed_r2c_direct") or spec.completion_signal:
+        return False
+    if not (src or dst):
+        return spec.vector_real_boundary and spec.io_layout == "contiguous"
+    if not (src and dst) or src.transposed or dst.transposed or src.inner_lines or dst.inner_lines:
         return False
     inverse = spec.real_boundary == "packed_c2r"
     input_width = spec.length + 1 if inverse else spec.length
@@ -531,6 +533,8 @@ class TransformSpec:
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
     vector_dif_i32_compact: bool = field(default=False, repr=False)
+    vector_dif_sector_transpose: bool = field(default=False, repr=False)
+    vector_dif_matrix_offset: int = field(default=0, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     matrix_dft: bool = field(default=False, repr=False)
@@ -593,8 +597,16 @@ class TransformSpec:
         if self.vector_hermitian_padded and (self.kind != "c2r_hermitian_expand"
                 or self.input_axis or self.output_axis):
             raise ValueError("Hermitian expansion requires continuous scratch rows")
-        if self.vector_dif_flat_output and not (compact and (self.output_axis or self.vector_dif_inverse_real)):
-            raise ValueError("flat DIF compaction requires a transposed or real output")
+        if self.vector_dif_flat_output and not compact:
+            raise ValueError("flat DIF compaction requires a compact output stage")
+        if self.vector_dif_sector_transpose and (not compact or not self.output_axis or self.vector_dif_flat_output
+                                                 or self.output_axis.lines < VECTOR_DIF_SECTOR_WORDS // 2):
+            raise ValueError("sector transpose requires a dense transposed output")
+        if self.vector_dif_matrix_offset and (
+            self.vector_dif_layout not in ("sample", "prefix") or self.vector_dif_matrix_offset < 2 * self.length
+            or (self.input_axis and self.input_axis.transposed)
+        ):
+            raise ValueError("matrix DIF requires a contiguous sample or frequency-prefix tile")
         if compact and self.output_axis:
             out = self.output_axis
             if (not out.transposed or out.inner_lines or out.row_pitch != out.lines
@@ -877,7 +889,7 @@ def validate_config(
     if spec.tiled_transpose and (
         (not caps.is_simt and (spec.kind != "transpose3d" or spec.perm not in ("120", "201")
                               or not vector_io_supported(caps, spec)))
-        or cfg.tile_size not in (16, 32)
+        or cfg.tile_size not in ((16, 32, 64) if vector_io_supported(caps, spec) else (16, 32))
         or 2 * cfg.tile_size ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes
     ):
         raise ValueError("cyclic transpose tile exceeds the shared-memory budget")
@@ -892,6 +904,7 @@ def validate_config(
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
             or bool(spec.vector_dif_layout)
+            or (spec.kind == "transpose3d" and spec.tiled_transpose)
             or (_row_chirp_edge(spec) and cfg.twiddle_mode == "table"
                 and cfg.block_size <= vector_local_elements(caps, spec) // 2)
             or (spec.kind in PACKED_FOURSTEP_BOUNDARIES
@@ -903,7 +916,7 @@ def validate_config(
             or (spec.kind == "leaf_c2c" and cfg.algorithm in ("dif_register", *VECTOR_LEAVES))
             or (spec.kind == "leaf_c2c" and cfg.algorithm == "ct2d_register"
                 and spec.io_layout == "contiguous"
-                and (not (spec.input_axis or spec.output_axis) or _vector_mixed_rows(spec))
+                and (not (spec.input_axis or spec.output_axis) or dense_vector_real_rows(spec))
                 and cfg.leaf_pack * cfg.block_size <= vector_local_elements(caps, spec))
             or cfg.algorithm == "fused_tensor"
         )
@@ -2051,6 +2064,9 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     # Splitting an axis that already fits one butterfly only adds a phase
     # multiply and a layout exchange. Use the balanced tile for more stages.
     algorithm = "vector_ct2d" if short_axis >= 4 and long_axis > 4 else "vector_radix4"
+    if dense_vector_real_rows(spec) and spec.real_boundary == "packed_c2r":
+        algorithm = "vector_radix4"
+        pack = min(pack, 1 << (max(1, available // 2).bit_length() - 1))
     if (fourstep and spec.vector_structured_axis) or (spec.vector_row_scratch and spec.io_layout == "fourstep_row"
             and pack * spec.complex_bytes == 4 * VECTOR_DIF_SECTOR_WORDS):
         # Carry a full sector of adjacent FFTs through the row codelet.
@@ -2087,7 +2103,7 @@ def _select_plane_axis_config(
         resident = vector_local_elements(caps, spec) // (4 * cfg.block_size)
         sector_rows = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
         if resident >= sector_rows:
-            if _vector_mixed_rows(spec):
+            if dense_vector_real_rows(spec):
                 # Pack complete sectors even when the row width is odd.
                 available = min(resident * 2, spec.batch_hint // (2 * caps.multiprocessor_count))
                 pack = 1 << (available.bit_length() - 1)
@@ -2143,6 +2159,8 @@ def _select_plane_axis_config(
             pack = 1 << (available.bit_length() - 1)
             short, long = vector_ct_factors(spec.length)
             algorithm = "vector_ct2d" if short >= 4 and long >= 16 else "vector_radix4"
+            if dense_vector_real_rows(spec) and spec.real_boundary == "packed_c2r":
+                algorithm = "vector_radix4"
             return replace(cfg, algorithm=algorithm, exchange="register_permute",
                            io_mode="vector_interleaved", twiddle_mode="table",
                            batch_pack=pack, block_size=spec.length, num_warps=1)
@@ -2380,9 +2398,19 @@ def select_config(
     elif spec.tiled_transpose:
         tile = 32 if (spec.dtype == "complex64" and
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
+        vector = vector_io_supported(caps, spec)
+        if vector and spec.kind == "transpose3d":
+            rows, cols = ((spec.n0 * spec.n1, spec.n2) if spec.perm == "201"
+                          else (spec.n0, spec.n1 * spec.n2))
+            # Full tiles avoid a masked vector transfer on either side.
+            if (rows % 64 == 0 and cols % 64 == 0 and
+                    4 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
+                    rows * cols * spec.batch_hint >= 4 * caps.multiprocessor_count * 64 ** 2):
+                tile = 64
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
                       else "interleaved_pair" if spec.dtype == "complex128" and spec.perm == "210"
+                      else "vector_interleaved" if vector and spec.kind == "transpose3d"
                       else "scalar", num_warps=_clamp_warps(caps, 4))
     elif spec.vector_dif_layout:
         if not vector_io_supported(caps, spec):
@@ -2394,6 +2422,16 @@ def select_config(
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
+        elif spec.vector_dif_matrix_offset:
+            if not caps.supports_matrix_unit:
+                raise ValueError("matrix DIF requires a matrix unit")
+            columns = 2 * next_power_of_two(spec.stage_radix)
+            resident = (caps.max_shared_memory_bytes - 8 * columns ** 2) // (16 * columns)
+            if resident < 32:
+                raise ValueError("matrix DIF tile exceeds the local memory budget")
+            cfg = replace(cfg, block_size=min(256, 1 << (resident.bit_length() - 1)),
+                          io_mode="vector_interleaved", twiddle_mode="table",
+                          num_warps=_clamp_warps(caps, 4))
         elif spec.vector_dif_layout == "prefix_pair":
             a, b = spec.factors
             plane = next_power_of_two(a) * next_power_of_two(b)
@@ -2403,6 +2441,13 @@ def select_config(
             remaining = spec.length // (spec.stage_span * spec.stage_radix)
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table" if remaining > 1 else "compute")
+        elif spec.vector_dif_sector_transpose:
+            columns = next_power_of_two(spec.output_axis.lines)
+            resident = vector_local_elements(caps, spec)
+            tile = min(32, resident // (4 * columns))
+            if tile < VECTOR_DIF_SECTOR_WORDS:
+                raise ValueError("sector transpose exceeds the local tile budget")
+            cfg = replace(cfg, tile_size=1 << (tile.bit_length() - 1), io_mode="vector_interleaved")
         elif spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             cfg = replace(cfg, tile_size=tile, block_size=tile)

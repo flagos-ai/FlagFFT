@@ -4408,15 +4408,18 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   try {
     std::vector<V2StockhamNode::Stage> stages;
     std::vector<float> roots;
+    std::vector<float> matrices;
     roots.reserve(2 * length);
     int64_t prefix = 1;
     bool switched = false;
-    const auto compile = [&](int64_t radix, const char *layout, int64_t a = 0, int64_t b = 0) {
+    const auto compile = [&](int64_t radix, const char *layout, int64_t a = 0, int64_t b = 0,
+                             bool sector_transpose = false, int64_t matrix_offset = 0) {
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
       if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (a) spec["factors"] = {a, b};
+      if (matrix_offset) spec["vector_dif_matrix_offset"] = matrix_offset;
       if (radix > 0) {
         const bool first = prefix == 1;
         const bool last = prefix * radix == length;
@@ -4427,7 +4430,9 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       if (std::string_view(layout) == "compact") {
         if (real_inverse) spec["vector_dif_inverse_real"] = true;
         if (transpose_output) spec["output_axis"] = axis_spec(endpoints->output);
-        if (flat_output) {
+        if (sector_transpose) {
+          spec["vector_dif_sector_transpose"] = true;
+        } else if (flat_output) {
           spec["vector_dif_flat_output"] = true;
           // This launch consumes the workspace planes of a single chunk.
           // Reserve space for the rounded tail of its final output block.
@@ -4451,7 +4456,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       if (dense && switched && (padded || prefix % sector_words == 0)) {
         const auto mate = std::find_if(factor + 1, factors.end(), [&](auto other) {
           return std::gcd(radix, other) == 1 &&
-                 ceil_power_of_two(radix) * ceil_power_of_two(other) <= local / (8 * bytes * sector_words);
+                 ceil_power_of_two(radix) * ceil_power_of_two(other) <= local / (32 * bytes * sector_words);
         });
         if (mate != factors.end()) {
           try {
@@ -4465,7 +4470,34 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         }
       }
       const auto remaining = length / (prefix * radix);
-      auto stage = pair ? std::move(*pair) : compile(radix, switched ? "prefix" : "sample");
+      const auto layout = switched ? "prefix" : "sample";
+      const auto contiguous = switched ? prefix : remaining;
+      auto stage = [&] {
+        if (pair) return std::move(*pair);
+        if (dense && radix > sector_words && contiguous >= 4 * sector_words &&
+            (padded || contiguous % sector_words == 0) && !(prefix == 1 && transpose_input) &&
+            caps.value("supports_matrix_unit", false)) {
+          try {
+            const auto offset = static_cast<int64_t>(matrices.size());
+            auto matrix = compile(radix, layout, 0, 0, false, 2 * length + offset);
+            const auto words = 2 * ceil_power_of_two(radix);
+            matrices.resize(offset + words * words);
+            for (int64_t k = 0; k < radix; ++k) {
+              for (int64_t j = 0; j < radix; ++j) {
+                const auto angle = sign * 2.0 * kPi * k * j / radix;
+                auto *entry = matrices.data() + offset + 2 * k * words + 2 * j;
+                entry[0] = entry[words + 1] = static_cast<float>(std::cos(angle));
+                entry[words] = static_cast<float>(std::sin(angle));
+                entry[1] = -entry[words];
+              }
+            }
+            return matrix;
+          } catch (const std::runtime_error &error) {
+            if (trace_planning()) plan_event("matrix vector DIF unavailable: %s", error.what());
+          }
+        }
+        return compile(radix, layout);
+      }();
       const auto gx = switched
           ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
           : prefix * ceil_div(padded ? align(remaining) : remaining, stage.block_size);
@@ -4484,8 +4516,22 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       prefix *= radix;
     }
     if (padded) {
-      auto compact = compile(0, "compact");
-      if (flat_output) {
+      const bool sector_transpose = transpose_output && flat_output &&
+          endpoints->output.lines >= sector_words / 2 &&
+          ceil_power_of_two(endpoints->output.lines) <= local / (48 * bytes * sector_words);
+      std::optional<V2CompiledKernel> sector;
+      if (sector_transpose) {
+        try {
+          sector.emplace(compile(0, "compact", 0, 0, true));
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("sector transpose unavailable: %s", error.what());
+        }
+      }
+      auto compact = sector ? std::move(*sector) : compile(0, "compact");
+      if (sector) {
+        const auto gx = ceil_div(length, compact.tile_size);
+        stages.push_back({0, prefix, std::move(compact), gx, 0, true, endpoints->output.lines});
+      } else if (flat_output) {
         stages.push_back({0, prefix, std::move(compact), 1, 0, true, 0, real_inverse ? 1 : 2});
       } else {
         const auto tile = compact.tile_size;
@@ -4497,6 +4543,10 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     if (std::any_of(stages.begin(), stages.end(), [&](const auto &stage) {
           return stage.blocks(length, 1) > max_grid_blocks() || stage.transpose_grid_y > kV2MaxGridYZ;
         })) return {};
+    if (!matrices.empty()) {
+      roots.resize(2 * length);
+      roots.insert(roots.end(), matrices.begin(), matrices.end());
+    }
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
@@ -6115,6 +6165,8 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
     spec["input_axis"] = axis_spec({lines, in_width, PlaneSide::checked_product(lines, in_width), false});
     spec["output_axis"] = axis_spec({lines, out_width, PlaneSide::checked_product(lines, out_width), false});
   }
+  if (io != FourStepIO::Complex && leaf_length <= local_bytes / (32 * complex_bytes_for(dtype)))
+    spec["vector_real_boundary"] = true;
   auto leaf = [&] {
     if (!spec.contains("input_axis")) {
       auto expanded = spec;
