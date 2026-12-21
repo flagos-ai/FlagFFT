@@ -605,7 +605,8 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c":
             assert peer is not None
             pr, pi = peer
-            self._real_phase(index)
+            if not phase_prepared:
+                self._real_phase(index)
             lines.extend([
                 f"    _dr = {r} - {pr}",
                 f"    _di = {i} + {pi}",
@@ -2577,10 +2578,21 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     factors = cfg.stage_radices
     tag = "x".join(map(str, factors))
     name = f"v2_stockham_reg_{spec.direction}_n{n}_f{tag}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    uniform_batch = (
+        cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        and cfg.real_boundary == "none" and cfg.io_mode == "packed_u64" and pack == 1
+        and caps.warp_size >= 64 and spec.length >= 16 * caps.warp_size
+        and spec.batch_hint >= caps.multiprocessor_count
+    )
+    if uniform_batch:
+        name += "_uniform_batch"
     params = _leaf_parameters(spec, cfg, cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1)
     rolling_phase = (
         cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle == "fast_trig"
-        and n >= 8 * caps.warp_size and not (spec.input_axis or spec.output_axis)
+        and (n >= 8 * caps.warp_size or (
+            spec.direction == "inverse" and pack * spec.complex_bytes >= 64
+            and spec.n1 == spec.n2 and n >= 2 * caps.warp_size
+        )) and not (spec.input_axis or spec.output_axis)
         and (spec.fused_packed_inverse_row or
              (not spec.packed_fourstep_axis and spec.batch_hint == spec.n2))
     )
@@ -2596,10 +2608,14 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
         # The warmup launch passes null pointers and zero work.
         lines.extend(["    if nbatch == 0:", "        return"])
 
+    if uniform_batch:
+        lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
+
     def setup(slot, mask):
+        valid = "True" if uniform_batch else f"(row < {bound})"
         lines.extend([
             f"    row = tl.program_id(0).to(tl.int64) * {pack} + {slot}",
-            f"    valid = (row < {bound}){mask}",
+            f"    valid = {valid}{mask}",
             *io.bases(),
         ])
 
@@ -2693,6 +2709,51 @@ def _emit_paired_inverse_first_stage(io, shared_index, threads):
     lines.append(emit_smem_barrier())
 
 
+def _emit_paired_forward_tail(io, shared_index, buffer):
+    """Consume conjugate radix-two butterflies with one real root per pair."""
+    spec, lines = io.spec, io.lines
+    half = spec.length // 2
+    lines.extend([
+        f"    k = tl.arange(0, {half // 2}) + 1",
+        "    slot = 0",
+        "    batch = tl.program_id(0).to(tl.int64)",
+        "    mask = True",
+        *io.bases("batch"),
+    ])
+
+    def load(index, name, mask):
+        for digit in range(2):
+            offset = shared_index(f"({index}) + {digit * half}", 1, 2)
+            for component in "ri":
+                ptr = smem_ptr(f"smem_{buffer}_{component}", offset)
+                lines.append(f"    {name}{digit}{component} = tl.load({ptr}, mask={mask}, other=0.0)")
+
+    load("k", "a", "mask")
+    load(f"{half} - k", "b", "mask")
+    io._real_phase("k")
+    lines.extend([
+        "    wr, wi = _wr, _wi",
+        "    tr, ti = _cmul(wr, wi, wr, wi)",
+        "    a1r, a1i = _cmul(a1r, a1i, tr, ti)",
+        "    b1r, b1i = _cmul(b1r, b1i, -tr, ti)",
+    ])
+    io.store("k", "mask", "(a0r + a1r)", "(a0i + a1i)", "_lower",
+             peer=("(b0r - b1r)", "(b0i - b1i)"), may_store_dc=False,
+             reflected_pair=True, phase_prepared=True)
+    lines.append("    _wr, _wi = -wi, -wr")
+    io.store(f"{half} - k", f"mask & (k < {half // 2})", "(b0r + b1r)", "(b0i + b1i)", "_upper",
+             peer=("(a0r - a1r)", "(a0i - a1i)"), may_store_dc=False,
+             reflected_pair=True, phase_prepared=True)
+    # At zero residue the DC and midpoint inputs are their own mirrors.
+    end = "mask & (k == 1)"
+    load("k * 0", "edge", end)
+    for index, op, root in ((0, "+", (1, 0)), (half, "-", (0, -1))):
+        lines.append(f"    _wr, _wi = {float(root[0])}, {float(root[1])}")
+        pair = tuple(f"(edge0{c} {op} edge1{c})" for c in "ri")
+        io.store(f"k * 0 + {index}", end, *pair, "_edge",
+                 peer=pair, may_store_dc=index == 0, phase_prepared=True)
+
+
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -2731,6 +2792,23 @@ def _emit_coop_smem_leaf(
         and not (spec.input_axis or spec.output_axis) and cfg.io_mode == "packed_u64"
         and cfg.real_boundary == "c2r_direct" and caps.warp_size > 32 and pack > 1
     )
+    paired_forward = (
+        cfg.real_boundary == "packed_r2c" and cfg.io_layout == "contiguous"
+        and not (spec.input_axis or spec.output_axis) and pack == 1
+        and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "table_recurrence"
+        and cfg.swizzle_smem and caps.warp_size >= 64 and factors[-1] == 2
+        and cfg.real_pair_exchange == "smem" and spec.batch_hint >= 2 * caps.multiprocessor_count
+    )
+    uniform_batch = (
+        cfg.real_boundary == "packed_r2c" and cfg.io_layout == "contiguous"
+        and not (spec.input_axis or spec.output_axis) and pack == 1
+        and cfg.io_mode == "packed_u64" and caps.warp_size >= 64
+        and n >= 8 * caps.warp_size and spec.batch_hint >= 2 * caps.multiprocessor_count
+    )
+    if uniform_batch:
+        layout += "_uniform_batch"
+    if paired_forward:
+        layout += "_paired_tail"
     phase_ladder = (
         cfg.real_boundary in ("packed_r2c", "packed_c2r") and cfg.io_layout == "contiguous"
         and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
@@ -2751,7 +2829,7 @@ def _emit_coop_smem_leaf(
     if wide_real_stripes:
         layout += "_stripes"
     if paired_inverse:
-        layout += "_paired_input"
+        layout += "_paired_input_fold_banks"
     reflected_pair = (
         phase_ladder and cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem"
         and spec.batch_hint >= 2 * caps.multiprocessor_count
@@ -2773,7 +2851,7 @@ def _emit_coop_smem_leaf(
     pitch = cooperative_smem_pitch(spec, pack)
     allocation_size = pack * next_power_of_two(n)
     pair_in_wave = cfg.real_pair_exchange == "wave"
-    unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
+    unpack = cfg.real_boundary == "packed_r2c" and not (pair_in_wave or paired_forward)
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
     transpose_row = cfg.swizzle_smem and not is_power_of_two(n)
     skew_columns = (
@@ -2784,6 +2862,8 @@ def _emit_coop_smem_leaf(
     if skew_columns:
         name += "_skew_slots"
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
+    if uniform_batch or paired_forward:
+        lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
     io = _LeafIO(spec, cfg, lines)
     for buf in range(buffer_count):
         for component in ("r", "i"):
@@ -2795,7 +2875,9 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if fold_banks or mixed_inverse_banks:
+        if paired_forward or paired_inverse:
+            index = f"(({index}) ^ (({index}) // {caps.warp_size // 4}))"
+        elif fold_banks or mixed_inverse_banks:
             # Fold the bank-line number into the lane index on every edge.
             # This permutation is bijective over the power-of-two tile.
             index = f"(({index}) ^ (({index}) // {caps.warp_size // 2}))"
@@ -2834,6 +2916,9 @@ def _emit_coop_smem_leaf(
         stride_b = a * pow(a, -1, b)
     for stage, radix in enumerate(factors):
         first, last = stage == 0, stage == len(factors) - 1
+        if last and paired_forward:
+            _emit_paired_forward_tail(io, shared_index, (stage - 1) % buffer_count)
+            break
         if first and paired_inverse:
             _emit_paired_inverse_first_stage(io, shared_index, cfg.num_warps * caps.warp_size)
             span *= radix
@@ -2869,7 +2954,7 @@ def _emit_coop_smem_leaf(
         else:
             lines.extend([
                 f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
-                f"    mask = (batch < {batch_bound}) & (k < {m})",
+                f"    mask = k < {m}" if uniform_batch else f"    mask = (batch < {batch_bound}) & (k < {m})",
             ])
         if first or last:
             lines.extend(io.bases("batch"))
@@ -3011,7 +3096,7 @@ def _emit_coop_smem_leaf(
             f"    slot = {slot}",
             f"    idx = {idx}",
             f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
-            f"    mask = (batch < nbatch) & (idx < {n})",
+            f"    mask = idx < {n}" if uniform_batch else f"    mask = (batch < nbatch) & (idx < {n})",
         ])
         lines.extend(io.bases("batch"))
         for k, index in (("z", "idx"), ("p", f"({n} - idx) % {n}")):

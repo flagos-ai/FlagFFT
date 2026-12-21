@@ -1929,6 +1929,56 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     self.assertEqual(output[2 * (row * out_dist + bins):2 * (row + 1) * out_dist],
                                      [sentinel] * 4)
 
+    def test_disjoint_complex_bands_cover_full_padded_spectrum(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    supports_fast_trig=True, supports_wave_gather=True)
+        n, sentinel = 1024, 72.0
+        for direction, sign in (("forward", -1), ("inverse", 1)):
+            with self.subTest(direction=direction):
+                spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True)
+                kernel = generate_kernel(spec, select_config(caps, spec), caps)
+                self.assertGreater(kernel.blocks_per_transform, 1)
+                src = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
+                dst = [sentinel] * (2 * n + 6)
+                self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, n + 2, n + 3)
+                actual = _unpack_complex_flat(dst, 1, n, n + 3)
+                expected = [[(1 + 2j) * complex(math.cos(a), math.sin(a))
+                             for a in (sign * math.tau * k / n for k in range(n))]]
+                self.assertLess(_max_rel_error(actual, expected), 4e-6)
+                self.assertEqual(src[-4:], [sentinel] * 4)
+                self.assertEqual(dst[-6:], [sentinel] * 6)
+
+    def test_shared_radix_two_finish_preserves_self_paired_bins_and_padding(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    register_file_bytes_per_thread=256, max_shared_memory_bytes=131072,
+                                    supports_tle_smem=True, supports_fast_trig=True)
+        half, batch, sentinel = 1024, 2, 73.0
+        n = 2 * half
+        spec = TransformSpec("leaf_c2c", half, batch_hint=64, real_boundary="packed_r2c")
+        cfg = select_config(caps, spec)
+        kernel = generate_kernel(spec, cfg, caps)
+        self.assertEqual(cfg.stage_radices[-1], 2)
+        self.assertIn("_paired_tail", kernel.kernel_name)
+        in_dist, out_dist = n + 4, half + 2
+        for inplace in (False, True):
+            with self.subTest(inplace=inplace):
+                src = [0.0] * (batch * in_dist)
+                for row in range(batch):
+                    src[row * in_dist + row + 1] = 1.0
+                    src[row * in_dist + n: (row + 1) * in_dist] = [sentinel] * 4
+                dst = src if inplace else [sentinel] * (batch * 2 * out_dist)
+                self._launch(kernel, spec, src, dst, (batch, 1, 1), batch, in_dist, out_dist)
+                actual = _unpack_complex_flat(dst, batch, half + 1, out_dist)
+                expected = [[complex(math.cos(a), math.sin(a)) for a in
+                             (-math.tau * (row + 1) * k / n for k in range(half + 1))]
+                            for row in range(batch)]
+                self.assertLess(_max_rel_error(actual, expected), 4e-6)
+                for row in range(batch):
+                    self.assertEqual(actual[row][0].imag, 0.0)
+                    self.assertEqual(actual[row][-1].imag, 0.0)
+                    self.assertEqual(dst[2 * ((row + 1) * out_dist - 1):2 * (row + 1) * out_dist],
+                                     [sentinel, sentinel])
+
     def test_packed_real_independent_oracles_and_padded_inplace(self):
         batch = 3
         for n, dtype, shared in itertools.product(

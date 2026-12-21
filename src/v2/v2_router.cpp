@@ -1769,12 +1769,13 @@ class V2LeafNode final : public CompiledRawNode {
              V2CompiledKernel compiled,
              ConstantTable roots,
              std::optional<PlaneLayout> tensor_layout = std::nullopt,
-             std::shared_ptr<CompiledRawNode> aliased_tensor = {})
+             std::shared_ptr<CompiledRawNode> aliased_tensor = {},
+             std::optional<V2CompiledKernel> disjoint = std::nullopt)
       : length_(length),
         elem_bytes_(complex_bytes_for(dtype)),
         compiled_(std::move(compiled)),
         roots_(std::move(roots)), workspace_(roots_.owns_uncached_buffer()), tensor_layout_(tensor_layout),
-        aliased_tensor_(std::move(aliased_tensor)),
+        aliased_tensor_(std::move(aliased_tensor)), disjoint_(std::move(disjoint)),
         batch_limit_(std::max<int64_t>(1, std::max<int64_t>(1, compiled_.kernel->batch_per_block) *
                                            (max_grid_blocks() / compiled_.blocks_per_transform))) {}
 
@@ -1907,14 +1908,25 @@ class V2LeafNode final : public CompiledRawNode {
             launch_leaf(compiled_, roots_, ctx.stream, input, output, ctx.batch, in_dist, out_dist);
           })) return FLAGFFT_SUCCESS;
 
+      const V2CompiledKernel *selected = &compiled_;
+      int64_t limit = batch_limit_;
+      if (disjoint_ && input != output) {
+        const PlaneLayout placement {{length_, length_, in_dist, elem_bytes_},
+                                     {length_, length_, out_dist, elem_bytes_}};
+        if (placement.accepts(input, output, ctx.batch)) {
+          selected = &*disjoint_;
+          limit = std::min(limit, max_grid_blocks() / selected->blocks_per_transform);
+        }
+      }
+
       const int64_t in_stride = in_dist * (tensor_layout_ ? tensor_layout_->input.element_bytes : elem_bytes_);
       const int64_t out_stride = out_dist * elem_bytes_;
       workspace_.submit(ctx.stream, {}, [&](const auto &) {
-        for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit_) {
-          const int64_t chunk = std::min(batch_limit_, ctx.batch - offset);
+        for (int64_t offset = 0; offset < ctx.batch; offset += limit) {
+          const int64_t chunk = std::min(limit, ctx.batch - offset);
           const adaptor::DevicePtr in_ptr = input + offset * in_stride;
           const adaptor::DevicePtr out_ptr = output + offset * out_stride;
-          launch_leaf(compiled_, roots_, ctx.stream, in_ptr, out_ptr, chunk, in_dist, out_dist);
+          launch_leaf(*selected, roots_, ctx.stream, in_ptr, out_ptr, chunk, in_dist, out_dist);
         }
       });
       return FLAGFFT_SUCCESS;
@@ -1931,7 +1943,9 @@ class V2LeafNode final : public CompiledRawNode {
           << compiled_.blocks_per_transform << ", submission=" << (replay_ ? "graph" : "direct")
           << ", " << compiled_.describe() << ")";
     } else {
-      oss << "V2Leaf(n=" << length_ << ", " << compiled_.describe() << ")";
+      oss << "V2Leaf(n=" << length_ << ", " << compiled_.describe();
+      if (disjoint_) oss << ", disjoint_axis=[" << disjoint_->describe() << "]";
+      oss << ")";
     }
     return oss.str();
   }
@@ -1946,6 +1960,7 @@ class V2LeafNode final : public CompiledRawNode {
   NodeWorkspace<0> workspace_;
   std::optional<PlaneLayout> tensor_layout_;
   std::shared_ptr<CompiledRawNode> aliased_tensor_;
+  std::optional<V2CompiledKernel> disjoint_;
   const int64_t batch_limit_;
   std::unique_ptr<LeafGraphReplay> replay_;
   int64_t replay_batch_ = 0;
@@ -4323,7 +4338,27 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
     if (compiled.requires_root_table) {
       roots = build_standalone_leaf_roots(compiled, length, direction, dtype);
     }
-    return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots));
+    std::optional<V2CompiledKernel> disjoint;
+    if (batch_hint == 1 && dtype == "complex64" && is_pow2(length)) {
+      const auto caps = json::parse(adaptor::device_capabilities_json());
+      const auto wave = caps.value("warp_size", int64_t{32});
+      const auto units = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
+      const auto bands = std::min(wave / 4, units);
+      if (wave >= 64 && bands > 1 && length >= wave * bands && length <= 2 * wave * bands
+          && caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false)
+          && caps.value("supports_packed_u64_io", false)) {
+        spec["disjoint_complex_bands"] = true;
+        spec["preflight_launch"] = true;
+        try {
+          auto kernel = compile_v2_kernel(spec, device_arch, mode);
+          if (kernel.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(kernel);
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("complex band candidate unavailable: %s", error.what());
+        }
+      }
+    }
+    return std::make_shared<V2LeafNode>(length, dtype, std::move(compiled), std::move(roots),
+                                        std::nullopt, nullptr, std::move(disjoint));
   }
 
   const auto caps = json::parse(adaptor::device_capabilities_json());
