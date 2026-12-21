@@ -3665,40 +3665,13 @@ def _emit_matrix_fourstep(spec, cfg):
     name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
             f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
     params = ["in_ptr", "out_ptr"]
-    if stage in ("mix", "finish", "short_axis", "short_rotate"):
+    if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
     params += ["nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
     ]
-    if stage == "short_rotate":
-        axis, short = spec.output_axis, spec.n0
-        rows, tile = cfg.block_size, cfg.tile_size
-        inputs = next_power_of_two(axis.lines)
-        words = 2 if short == axis.lines else 1
-        logical_columns = short * words
-        columns = next_power_of_two(logical_columns)
-        column_tiles = math.ceil(logical_columns / tile)
-        lines += [
-            "    plane = tl.program_id(1).to(tl.int64)",
-            "    program = tl.program_id(0)",
-            f"    first = program // {column_tiles} * {rows}",
-            f"    line = tl.arange(0, {inputs})",
-            f"    word = 2 * first + tl.arange(0, {2 * rows})",
-            f"    src = (plane * {axis.lines} + line[:, None]) * {compact_pitch} + word[None, :]",
-            f"    raw = tl.load(in_ptr + src, (line[:, None] < {axis.lines}) & (word[None, :] < {2 * width}), 0.0)",
-            f"    lhs = tl.reshape(tl.permute(tl.reshape(raw, ({inputs}, {rows}, 2)), (1, 0, 2)), ({rows}, {2 * inputs}))",
-            f"    reduction = tl.arange(0, {2 * inputs})",
-            f"    column = program % {column_tiles} * {tile} + tl.arange(0, {tile})",
-            f"    rhs = tl.load(roots_ptr + reduction[:, None] * {columns} + column[None, :])",
-            '    value = tl.dot(lhs, rhs, input_precision="ieee")',
-            f"    k = first + tl.arange(0, {rows})",
-            f"    dst = {words} * (plane * {axis.plane_pitch} + k[:, None] * {axis.row_pitch}) + column[None, :]",
-            f"    tl.store(out_ptr + dst, value, (k[:, None] < {width}) & (column[None, :] < {logical_columns}))",
-        ]
-        return name, "\n".join(lines) + "\n", params, ()
-
     if stage == "short_axis":
         axis, rows, tile = spec.output_axis, cfg.block_size, cfg.tile_size
         lines += [
