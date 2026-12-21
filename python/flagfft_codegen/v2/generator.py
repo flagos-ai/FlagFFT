@@ -3181,71 +3181,10 @@ def _emit_resident_dif_butterfly(lines, spec):
     return size
 
 
-def _emit_vector_dif_suffix(spec, cfg):
-    """Keep two terminal frequency digits in one local tile."""
-    n, prefix = spec.length, spec.stage_span
-    a, b, block = spec.stage_radix, spec.vector_dif_suffix, cfg.block_size
-    pa, pb = next_power_of_two(a), next_power_of_two(b)
-    name = f"v2_vector_dif_{spec.direction}_n{n}_r{a}x{b}_p{prefix}_b{block}_suffix"
-    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    if nbatch == 0:", "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
-        f"    p = tl.program_id(0) * {block} + tl.arange(0, {block})",
-        f"    j = tl.arange(0, {pb})",
-        f"    src = 2 * batch * in_dist + j[:, None] * {prefix} + p[None, :]",
-        f"    valid = (p[None, :] < {prefix}) & (j[:, None] < {b})",
-    ]
-    for digit in range(a):
-        off = digit * b * prefix
-        lines += [
-            f"    r{digit} = tl.load(in_ptr + src + {off}, valid, 0.0)",
-            f"    i{digit} = tl.load(in_ptr + src + {n + off}, valid, 0.0)",
-        ]
-    codelet = _emit_resident_dif_butterfly(lines, spec)
-    for digit in range(1, a):
-        offset = 2 * (n - n // prefix + (digit - 1) * b)
-        lines += [
-            f"    wr = tl.load(roots_ptr + {offset} + j, j < {b}, 0.0)",
-            f"    wi = tl.load(roots_ptr + {offset + b} + j, j < {b}, 0.0)",
-            f"    r{digit}, i{digit} = _cmul(r{digit}, i{digit}, wr[:, None], wi[:, None])",
-        ]
-    lines.append(f"    zero = tl.zeros(({pb}, {block}), tl.float32)")
-    for part in ("r", "i"):
-        values = [f"{part}{digit}" for digit in range(a)] + ["zero"] * (pa - a)
-        lines += [
-            f"    {part} = tl.permute(tl.reshape({_join_register_bank(values)},"
-            f" ({pb}, {block}, {pa})), (0, 2, 1))",
-        ]
-        for digit in range(b):
-            lines += [
-                f"    {part}{digit} = tl.reshape(dsa.extract_slice({part},"
-                f" [{digit}, 0, 0], [1, {pa}, {block}], [1, 1, 1]), ({pa}, {block}))",
-            ]
-    lines.extend(emit_codelet_call("    ", b, spec.direction,
-                                  [f"r{digit}" for digit in range(b)],
-                                  [f"i{digit}" for digit in range(b)]))
-    lines += [
-        f"    f = tl.arange(0, {pa})",
-        f"    q = tl.program_id(0) * {2 * block} + tl.arange(0, {2 * block})",
-        f"    live = (f[:, None] < {a}) & (q[None, :] < {2 * prefix})",
-    ]
-    for digit in range(b):
-        lines += [
-            f"    words = tl.reshape(tl.join(r{digit}, i{digit}), ({pa}, {2 * block}))",
-            f"    dst = 2 * (batch * out_dist + (f[:, None] + {a * digit}) * {prefix}) + q[None, :]",
-            "    tl.store(out_ptr + dst, words, live)",
-        ]
-    return name, "\n".join(lines) + "\n", params, tuple(dict.fromkeys((codelet, b)))
-
-
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
     layout = spec.vector_dif_layout
-    if spec.vector_dif_suffix:
-        return _emit_vector_dif_suffix(spec, cfg)
     if layout == "power_axis":
         return _emit_vector_power_axis(spec, cfg)
     if layout == "exchange":

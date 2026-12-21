@@ -4456,14 +4456,13 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     roots.reserve(2 * length);
     int64_t prefix = 1;
     bool switched = false;
-    const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false, bool wide = false, int64_t suffix = 0) {
+    const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false, bool wide = false) {
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
       if (dense && (std::string_view(layout) == "sample" || std::string_view(layout) == "prefix"))
         spec["vector_dif_resident"] = true;
       if (wide) spec["vector_dif_wide"] = true;
-      if (suffix) spec["vector_dif_suffix"] = suffix;
       if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (radix > 0) {
         const bool first = prefix == 1;
@@ -4500,39 +4499,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       return compile_v2_kernel(spec, device_arch, mode);
     };
     const double sign = direction == "inverse" ? 1.0 : -1.0;
-    const auto append_roots = [&](int64_t radix, int64_t remaining) {
-      const double phase = sign * 2.0 * kPi / (radix * remaining);
-      if (remaining > 1) {
-        for (int64_t d = 1; d < radix; ++d) {
-          for (bool imag : {false, true}) {
-            for (int64_t j = 0; j < remaining; ++j) {
-              const double angle = phase * d * j;
-              roots.push_back(static_cast<float>(imag ? std::sin(angle) : std::cos(angle)));
-            }
-          }
-        }
-      }
-    };
-    for (auto it = factors.begin(); it != factors.end(); ++it) {
-      const auto radix = *it;
-      if (switched && factors.end() - it == 2 && dense && !padded && !endpoints &&
-          !real_forward && !packed_real && prefix % sector_words == 0) {
-        const auto suffix = *(it + 1);
-        const auto points = ceil_power_of_two(radix) * ceil_power_of_two(suffix);
-        // The terminal tile shares its lanes with all digit codelets.
-        // Larger inner butterflies already use the high-occupancy stages.
-        if (radix < 13 && suffix < 13 && points <= local / (6 * bytes * 4 * sector_words)) {
-          try {
-            auto joined = compile(radix, "prefix", false, false, suffix);
-            const auto gx = ceil_div(prefix, joined.block_size);
-            stages.push_back({radix * suffix, prefix, std::move(joined), gx});
-            append_roots(radix, suffix);
-            break;
-          } catch (const std::exception &error) {
-            if (trace_planning()) plan_event("joined DIF suffix unavailable: %s", error.what());
-          }
-        }
-      }
+    for (const auto radix : factors) {
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
         if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
@@ -4572,7 +4539,17 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           : switched ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
                      : prefix * ceil_div(padded ? align(remaining) : remaining, stage.block_size);
       stages.push_back({radix, prefix, std::move(stage), gx});
-      append_roots(radix, remaining);
+      const double phase = sign * 2.0 * kPi / (radix * remaining);
+      if (remaining > 1) {
+        for (int64_t d = 1; d < radix; ++d) {
+          for (bool imag : {false, true}) {
+            for (int64_t j = 0; j < remaining; ++j) {
+              const double angle = phase * d * j;
+              roots.push_back(static_cast<float>(imag ? std::sin(angle) : std::cos(angle)));
+            }
+          }
+        }
+      }
       prefix *= radix;
     }
     if (padded) {

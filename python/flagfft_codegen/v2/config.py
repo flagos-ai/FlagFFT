@@ -540,7 +540,6 @@ class TransformSpec:
     vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
-    vector_dif_suffix: int = field(default=0, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
@@ -1171,13 +1170,6 @@ def validate_config(
             raise ValueError(
                 f"invalid stage_span={spec.stage_span} for length={spec.length}, radix={spec.stage_radix}"
             )
-        if spec.vector_dif_suffix and (
-            spec.vector_dif_layout != "prefix" or spec.vector_dif_suffix not in SUPPORTED_CODELET_RADICES
-            or spec.stage_radix * spec.vector_dif_suffix * spec.stage_span != spec.length
-            or spec.stage_span % VECTOR_DIF_SECTOR_WORDS or spec.vector_dif_padded_prefix
-            or spec.input_axis or spec.output_axis or spec.stockham_real
-        ):
-            raise ValueError("joined DIF suffix requires two complete planar factors")
         if spec.vector_dif_layout == "exchange" and (
             spec.stage_span <= 1 or spec.length == spec.stage_span * spec.stage_radix
             or spec.input_axis or spec.output_axis or spec.stockham_real
@@ -2495,14 +2487,7 @@ def select_config(
         if not vector_io_supported(caps, spec):
             raise ValueError("vector DIF requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
-        if spec.vector_dif_suffix:
-            points = next_power_of_two(spec.stage_radix) * next_power_of_two(spec.vector_dif_suffix)
-            lanes = caps.max_shared_memory_bytes // (6 * points * spec.complex_bytes)
-            if lanes < VECTOR_DIF_SECTOR_WORDS:
-                raise ValueError("joined DIF suffix exceeds the local tile budget")
-            cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
-                          io_mode="vector_interleaved", twiddle_mode="table")
-        elif spec.vector_dif_layout == "power_axis":
+        if spec.vector_dif_layout == "power_axis":
             radix = spec.stage_radix
             local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
             lanes = min(spec.length // radix, max(1, local))
