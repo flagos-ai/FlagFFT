@@ -1395,8 +1395,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     out_length = length / n2 * (n2 / 2 + 1);
   } else if (spec.value("tensor_real_inverse", false)) {
     real_output = true;
-    if (spec.value("tensor_packed_inverse", false)) out_length = 2 * length;
-    in_length = out_length / n2 * (n2 / 2 + 1);
+    in_length = length / n2 * (n2 / 2 + 1);
   } else if (boundary != "none") {
     real_input = boundary != "packed_c2r";
     real_output = !real_input;
@@ -6970,11 +6969,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
         {"n0", desc.rank == 3 ? desc.n[0] : 0}, {"n1", desc.n[desc.rank - 2]},
         {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch},
         {"tensor_real_forward", desc.real_input}};
-    if (desc.real_output) {
-      spec["tensor_real_inverse"] = true;
-      spec["tensor_packed_inverse"] = true;
-      spec["length"] = length / 2;
-    }
+    if (desc.real_output) spec["tensor_real_inverse"] = true;
     return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
   };
   const auto make_node = [&](V2CompiledKernel kernel, const char *direction, std::shared_ptr<CompiledRawNode> placed) {

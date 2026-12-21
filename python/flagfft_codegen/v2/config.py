@@ -502,7 +502,6 @@ class TransformSpec:
     volume_rotation: bool = False
     tensor_real_forward: bool = False
     tensor_real_inverse: bool = False
-    tensor_packed_inverse: bool = False
     tensor_plane_columns: int = 0
 
     def __post_init__(self) -> None:
@@ -521,8 +520,6 @@ class TransformSpec:
         if self.tensor_real_inverse and (self.kind != "fused_tensor" or self.direction != "inverse"
                                          or self.n0 < 1 or self.n1 < 1 or self.n2 < 2):
             raise ValueError("compact Hermitian input requires an inverse volume tensor")
-        if self.tensor_packed_inverse and (not self.tensor_real_inverse or not is_power_of_two(self.n2)):
-            raise ValueError("packed inverse volume requires a binary Hermitian axis")
         if self.tensor_plane_columns and (self.kind != "fused_tensor" or self.n0
                                           or self.tensor_plane_columns < 2
                                           or self.tensor_real_forward or self.tensor_real_inverse):
@@ -556,8 +553,7 @@ class TransformSpec:
 
     @property
     def tensor_shape(self) -> tuple[int, ...]:
-        last = self.n2 // 2 if self.tensor_packed_inverse else self.n2
-        return (self.n0, self.n1, last) if self.n0 else (self.n1, last)
+        return (self.n0, self.n1, self.n2) if self.n0 else (self.n1, self.n2)
 
     @property
     def prime_axis(self) -> int:

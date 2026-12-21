@@ -126,17 +126,14 @@ def test_fused_tensor_frequency_partitions_cover_each_output_once():
 
 
 @pytest.mark.parametrize("partitions,slabs", [(1, 1), (4, 1), (4, 4)])
-@pytest.mark.parametrize("packed", [False, True])
-def test_fused_inverse_tensor_expands_hermitian_axes(partitions, slabs, packed):
+def test_fused_inverse_tensor_expands_hermitian_axes(partitions, slabs):
     shape = (4, 8, 8)
     n = math.prod(shape)
     caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
                                 supports_tle_smem=False, supports_wave_gather=False)
-    length = n // 2 if packed else n
-    spec = TransformSpec("fused_tensor", length, "inverse", "complex128",
-                         n0=shape[0], n1=shape[1], n2=shape[2], tensor_real_inverse=True,
-                         tensor_packed_inverse=packed)
-    cfg = replace(select_config(caps, spec), block_size=length // partitions,
+    spec = TransformSpec("fused_tensor", n, "inverse", "complex128",
+                         n0=shape[0], n1=shape[1], n2=shape[2], tensor_real_inverse=True)
+    cfg = replace(select_config(caps, spec), block_size=n // partitions,
                   tile_size=slabs, num_warps=1)
     artifact = generate_kernel(spec, cfg, caps)
     rng = np.random.default_rng(417)
