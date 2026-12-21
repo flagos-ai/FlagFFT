@@ -536,7 +536,9 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
+    vector_dif_layout: Literal[
+        "", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis", "matrix_suffix"
+    ] = ""
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
@@ -1144,6 +1146,14 @@ def validate_config(
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
+            return
+        if spec.vector_dif_layout == "matrix_suffix":
+            if (not caps.supports_matrix_unit or spec.stage_span % VECTOR_DIF_SECTOR_WORDS
+                    or spec.stage_span * spec.stage_radix != spec.length
+                    or not 2 <= spec.stage_radix <= 256
+                    or spec.input_axis or spec.output_axis or spec.stockham_real
+                    or spec.vector_dif_padded_prefix):
+                raise ValueError("matrix DIF suffix requires a dense planar input")
             return
         if spec.vector_dif_layout == "power_axis":
             if (not is_power_of_two(spec.length) or not is_power_of_two(spec.stage_span)
@@ -2451,6 +2461,9 @@ def select_config(
             local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
+                          io_mode="vector_interleaved", twiddle_mode="table")
+        elif spec.vector_dif_layout == "matrix_suffix":
+            cfg = replace(cfg, tile_size=16, block_size=32,
                           io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "exchange":
             tile = 2 * VECTOR_DIF_SECTOR_WORDS

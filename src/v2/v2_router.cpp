@@ -4472,7 +4472,41 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       return compile_v2_kernel(spec, device_arch, mode);
     };
     const double sign = direction == "inverse" ? 1.0 : -1.0;
-    for (const auto radix : factors) {
+    for (auto factor = factors.begin(); factor != factors.end(); ++factor) {
+      const auto radix = *factor;
+      if (switched && factors.end() - factor == 2 && dense && !padded &&
+          !endpoints && !real_forward && !packed_real && prefix % sector_words == 0 &&
+          caps.value("supports_matrix_unit", false)) {
+        const auto suffix = length / prefix;
+        if (suffix <= 256 && std::max(radix, factors.back()) * bytes >= 3 * sector_words * sizeof(float)) {
+          std::optional<V2CompiledKernel> matrix;
+          try {
+            matrix.emplace(compile(suffix, "matrix_suffix"));
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("vector DIF matrix suffix unavailable: %s", error.what());
+          }
+          if (matrix) {
+            const auto reduction = ceil_power_of_two(2 * suffix);
+            const auto gx = ceil_div(prefix, matrix->block_size) * ceil_div(suffix, matrix->tile_size);
+            // Two output rows per bin encode real and imaginary parts.
+            // Input rows contain the real plane followed by the imaginary plane.
+            for (int64_t k = 0; k < suffix; ++k) {
+              for (bool imag : {false, true}) {
+                for (int64_t sample = 0; sample < 2 * suffix; ++sample) {
+                  const double angle = sign * 2.0 * kPi * ((k * (sample % suffix)) % suffix) / suffix;
+                  const bool input_imag = sample >= suffix;
+                  const double value = imag == input_imag ? std::cos(angle)
+                                      : input_imag ? -std::sin(angle) : std::sin(angle);
+                  roots.push_back(static_cast<float>(value));
+                }
+                roots.resize(roots.size() + reduction - 2 * suffix, 0.0f);
+              }
+            }
+            stages.push_back({suffix, prefix, std::move(*matrix), gx});
+            break;
+          }
+        }
+      }
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
         if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
@@ -7914,6 +7948,8 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const bool sliced = caps.value("warp_size", int64_t{32}) == 1 &&
       !caps.value("supports_packed_u64_io", true) && dtype == "complex64";
+  // The contiguous radix-4 wings fill entire FP32 transfer sectors.
+  const bool wide_square = n1 == n2 && n2 / 4 * sizeof(float) >= 32;
   const auto node = [&](const char *direction) {
     auto kernel = compile_v2_kernel(
         {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
@@ -7935,7 +7971,7 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
     const AxisEndpoints endpoints{{plane, plane, length, true}, {plane, plane, desc.odist, true}};
     auto outer = compile_slice4_axis(n0, endpoints, FourStepIO::Complex, direction, dtype,
                                      desc, *storage, init, false, false, 0, false,
-                                     sliced && n1 == n2 && plane % 4 == 0 && is_pow2(n0));
+                                     sliced && wide_square && is_pow2(n0));
     return std::make_shared<Slice4TwoDimNode>(
         Slice4Passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget),
         std::nullopt, desc.batch, storage, true);
@@ -7994,7 +8030,7 @@ std::optional<V2CompiledPlan> compile_vector_real_planes(const FlagFFTPlanDesc &
   const AxisPitch columns{spectrum, spectrum, PlaneSide::checked_product(n0, spectrum), true};
   auto outer = compile_slice4_axis(n0, {columns, columns}, FourStepIO::Complex, direction, dtype,
                                    desc, *storage, init, false, false, 0, false,
-                                   n1 == n2 && spectrum % 4 == 0);
+                                   n1 == n2 && n2 / 4 * sizeof(float) >= 32 && spectrum % 4 == 0);
   auto first = inverse ? Slice4Passes::Pass{spectrum, std::move(outer)} : Slice4Passes::Pass{n0, std::move(inner)};
   auto second = inverse ? Slice4Passes::Pass{n0, std::move(inner)} : Slice4Passes::Pass{spectrum, std::move(outer)};
   const auto bytes = PlaneSide::checked_product(columns.plane_pitch, elem_bytes);

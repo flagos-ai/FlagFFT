@@ -1914,7 +1914,8 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     )
     if sliced:
         name += "_sliced"
-    native_plane = sliced and len(shape) == 2 and shape[0] == shape[1]
+    native_plane = (sliced and len(shape) == 2 and shape[0] == shape[1]
+                    and shape[1] // 4 >= VECTOR_DIF_SECTOR_WORDS)
     if native_plane:
         name += "_native"
     if slabs > 1:
@@ -3147,6 +3148,39 @@ def _emit_resident_dif_butterfly(lines, spec):
     return size
 
 
+def _emit_vector_dif_matrix_suffix(spec, cfg):
+    n, prefix, suffix = spec.length, spec.stage_span, spec.stage_radix
+    lanes, words = cfg.block_size, 2 * cfg.tile_size
+    reduction = next_power_of_two(2 * suffix)
+    prefix_tiles = (prefix + lanes - 1) // lanes
+    root_start = 2 * (n - suffix)
+    name = f"v2_vector_dif_{spec.direction}_n{n}_p{prefix}_r{suffix}_matrix_suffix"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        "    tile = tl.program_id(0)",
+        f"    start = tile % {prefix_tiles} * {lanes}",
+        f"    p = start + tl.arange(0, {lanes})",
+        f"    k = tile // {prefix_tiles} * {words} + tl.arange(0, {words})",
+        f"    q = tl.arange(0, {reduction})",
+        f"    src = 2 * batch * in_dist + q[:, None] * {prefix} + p[None, :]",
+        f"    value = tl.load(in_ptr + src, (q[:, None] < {2 * suffix}) & (p[None, :] < {prefix}), 0.0)",
+        f"    coeff = tl.load(roots_ptr + {root_start} + k[:, None] * {reduction} + q[None, :],"
+        f" k[:, None] < {2 * suffix}, 0.0)",
+        '    result = tl.dot(coeff, value, input_precision="ieee")',
+        f"    result = tl.permute(tl.reshape(result, ({words // 2}, 2, {lanes})), (0, 2, 1))",
+        f"    result = tl.reshape(result, ({words // 2}, {2 * lanes}))",
+        f"    freq = tile // {prefix_tiles} * {words // 2} + tl.arange(0, {words // 2})",
+        f"    word = 2 * start + tl.arange(0, {2 * lanes})",
+        f"    dst = 2 * (batch * out_dist + freq[:, None] * {prefix}) + word[None, :]",
+        f"    tl.store(out_ptr + dst, result, (freq[:, None] < {suffix}) & (word[None, :] < {2 * prefix}))",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -3155,6 +3189,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_power_axis(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
+    if layout == "matrix_suffix":
+        return _emit_vector_dif_matrix_suffix(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
