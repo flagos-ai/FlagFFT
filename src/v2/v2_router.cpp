@@ -4884,7 +4884,7 @@ std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
               {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
               {"preflight_launch", true}};
     auto kernel = [&] {
-      if (wide_rows && io == FourStepIO::Complex) {
+      if (wide_rows) {
         try {
           auto tiled = spec;
           tiled["matrix_dft_wide_rows"] = true;

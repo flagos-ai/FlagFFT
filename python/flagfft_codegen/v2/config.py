@@ -2487,8 +2487,10 @@ def select_config(
             raise ValueError("matrix DFT requires a supported FP32 matrix unit and contiguous layout")
         columns = 32 if spec.real_boundary == "none" else 64
         rows = 16
-        if spec.matrix_dft_wide_rows and spec.real_boundary == "none":
-            reduction = next_power_of_two(2 * spec.length)
+        if spec.matrix_dft_wide_rows:
+            input_words = (spec.length if spec.real_boundary == "packed_r2c_direct" else
+                           2 * (spec.length // 2 + 1) if spec.real_boundary == "packed_c2r" else 2 * spec.length)
+            reduction = next_power_of_two(input_words)
             scalars = 32 * reduction + reduction * 64 + 32 * 64
             if 3 * scalars * spec.complex_bytes // 2 <= caps.max_shared_memory_bytes:
                 rows, columns = 32, 64
