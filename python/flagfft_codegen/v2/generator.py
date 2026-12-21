@@ -1523,7 +1523,7 @@ def _emit_vector_leaf(spec, cfg):
         ]
         return entry, "\n".join(lines) + "\n", params, ()
     if cfg.algorithm == "vector_radix4" and src and dst and src.transposed and dst.transposed:
-        entry = name + "_strided"
+        entry = name + ("_strided_expanded" if spec.vector_expanded_roots else "_strided")
         lines[1] = f"def {entry}({', '.join(params)}):"
         lines += [
             f"    tile = tl.program_id(0).to(tl.int64) * {pack}",
@@ -1535,7 +1535,8 @@ def _emit_vector_leaf(spec, cfg):
             f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
         ]
         _emit_dif_register_stages(lines, spec, replace(cfg, batch_pack=1),
-                                  autosort=True, trailing=pack, slices=True)
+                                  autosort=True, trailing=pack, slices=True,
+                                  expanded_roots=spec.vector_expanded_roots)
         lines += [
             f"    dst = 2 * (tile // {dst.lines}) * {dst.plane_pitch} + pos",
             f"    value = tl.reshape(tl.join(real, imag), ({n}, {2 * pack}))",
@@ -1913,6 +1914,9 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     )
     if sliced:
         name += "_sliced"
+    native_plane = sliced and len(shape) == 2 and shape[0] == shape[1]
+    if native_plane:
+        name += "_native"
     if slabs > 1:
         name += f"_dft{slabs}"
     if spec.tensor_real_forward:
@@ -2005,13 +2009,14 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     order = tuple(range(len(shape)))
     # End in physical row order so the full-complex and real-inverse
     # kernels can write the resident tile in one contiguous store.
-    axes = reversed(order) if sliced and not spec.tensor_real_forward else order
+    axes = reversed(order) if sliced and (native_plane or not spec.tensor_real_forward) else order
     for axis in axes:
         length = shape[axis]
         if length == 1:
             continue
         others = tuple(i for i in order if i != axis)
-        next_order = (axis, *others) if sliced else (*others, axis)
+        native_rows = native_plane and axis == order[-1]
+        next_order = (axis, *others) if sliced and not native_rows else (*others, axis)
         perm = tuple(order.index(i) for i in next_order)
         old_shape = tuple(shape[i] for i in order)
         for component in ("real", "imag"):
@@ -2020,8 +2025,12 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                 value = f"tl.permute(tl.reshape({value}, {old_shape}), {perm})"
             lines.append(f"    {component} = tl.reshape({value}, ({n // length}, {length}))")
         if sliced:
-            _emit_dif_register_stages(lines, replace(spec, length=length), cfg, autosort=True,
-                                      root_offset=offset, trailing=n // length, slices=True)
+            # For the physically contiguous axis, each row is already a
+            # complete FFT. The other axis carries columns as vector lanes.
+            fft = replace(spec, length=length)
+            tile = replace(cfg, batch_pack=n // length) if native_rows else cfg
+            _emit_dif_register_stages(lines, fft, tile, autosort=True, root_offset=offset,
+                                      trailing=1 if native_rows else n // length, slices=True)
             offset += _vector_root_elements(length)
         else:
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)

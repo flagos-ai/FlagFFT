@@ -5639,7 +5639,8 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
                               const std::string &direction, const std::string &dtype,
                               const FlagFFTPlanDesc &desc, Slice4Storage &storage,
                               adaptor::Stream &init, bool signal, bool full_real_forward = false,
-                              int64_t batch_lines_override = 0, bool cyclic_store = false) {
+                              int64_t batch_lines_override = 0, bool cyclic_store = false,
+                              bool expanded_column_roots = false) {
   const auto lines = batch_lines_override > 0
       ? batch_lines_override
       : PlaneSide::checked_product(endpoints.input.lines, desc.batch);
@@ -5714,7 +5715,20 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       spec["vector_expanded_roots"] = true;
       spec["preflight_launch"] = true;
     }
-    auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+    auto kernel = [&] {
+      if (expanded_column_roots) {
+        auto expanded = spec;
+        expanded["vector_structured_axis"] = true;
+        expanded["vector_expanded_roots"] = true;
+        expanded["preflight_launch"] = true;
+        try {
+          return compile_v2_kernel(expanded, desc.device_arch, V2Mode::Slice4);
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("expanded column leaf unavailable: %s", error.what());
+        }
+      }
+      return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+    }();
     if (cyclic_store && !kernel.vector_expanded_roots) {
       throw std::invalid_argument("cyclic vector store is unavailable for this layout");
     }
@@ -7920,7 +7934,8 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
         max_lines, 0, 1, name};
     const AxisEndpoints endpoints{{plane, plane, length, true}, {plane, plane, desc.odist, true}};
     auto outer = compile_slice4_axis(n0, endpoints, FourStepIO::Complex, direction, dtype,
-                                     desc, *storage, init, false);
+                                     desc, *storage, init, false, false, 0, false,
+                                     sliced && n1 == n2 && plane % 4 == 0 && is_pow2(n0));
     return std::make_shared<Slice4TwoDimNode>(
         Slice4Passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget),
         std::nullopt, desc.batch, storage, true);
@@ -7978,7 +7993,8 @@ std::optional<V2CompiledPlan> compile_vector_real_planes(const FlagFFTPlanDesc &
       max_lines, 0, 1, name};
   const AxisPitch columns{spectrum, spectrum, PlaneSide::checked_product(n0, spectrum), true};
   auto outer = compile_slice4_axis(n0, {columns, columns}, FourStepIO::Complex, direction, dtype,
-                                   desc, *storage, init, false);
+                                   desc, *storage, init, false, false, 0, false,
+                                   n1 == n2 && spectrum % 4 == 0);
   auto first = inverse ? Slice4Passes::Pass{spectrum, std::move(outer)} : Slice4Passes::Pass{n0, std::move(inner)};
   auto second = inverse ? Slice4Passes::Pass{n0, std::move(inner)} : Slice4Passes::Pass{spectrum, std::move(outer)};
   const auto bytes = PlaneSide::checked_product(columns.plane_pitch, elem_bytes);

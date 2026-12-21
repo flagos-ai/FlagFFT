@@ -2464,6 +2464,10 @@ def select_config(
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1), io_mode="vector_interleaved")
         elif spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
+            if spec.vector_dif_padded_prefix:
+                if 4 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes:
+                    tile = 64
+                cfg = replace(cfg, io_mode="vector_interleaved")
             cfg = replace(cfg, tile_size=tile, block_size=tile)
         elif spec.vector_dif_layout == "compact":
             if spec.vector_dif_flat_output and spec.vector_dif_inverse_real:
