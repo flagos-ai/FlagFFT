@@ -3217,55 +3217,6 @@ def _emit_resident_dif_butterfly(lines, spec):
     return size
 
 
-def _emit_vector_dif_tail(spec: TransformSpec, cfg: OptimizationConfig):
-    """Fuse the coprime terminal digits over a tile of contiguous prefixes."""
-    n, prefix = spec.length, spec.stage_span
-    a, b, block = spec.stage_radix, spec.vector_dif_tail_radix, cfg.block_size
-    pa, pb = next_power_of_two(a), next_power_of_two(b)
-    radix = a * b
-    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_pfa{a}x{b}_crt"
-    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    if nbatch == 0:", "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
-        f"    p = tl.program_id(0) * {block} + tl.arange(0, {block})",
-        f"    ja = tl.arange(0, {pa})",
-        f"    live = (ja[:, None] < {a}) & (p[None, :] < {prefix})",
-    ]
-    for jb in range(b):
-        lines += [
-            f"    src = 2 * batch * in_dist + (({b} * ja[:, None] + {a * jb}) % {radix}) * {prefix} + p[None, :]",
-            f"    r{jb} = tl.load(in_ptr + src, live, 0.0)",
-            f"    i{jb} = tl.load(in_ptr + src + {n}, live, 0.0)",
-        ]
-    first = _emit_resident_dif_butterfly(lines, replace(spec, stage_radix=b))
-    lines.append(f"    zero = tl.zeros(({pa}, {block}), tl.float32)")
-    for component in "ri":
-        bank = _join_register_bank([f"{component}{k}" for k in range(b)] + ["zero"] * (pb - b))
-        lines.append(f"    _bank = tl.permute(tl.reshape({bank}, ({pa}, {block}, {pb})), (0, 2, 1))")
-        for ja in range(a):
-            lines.append(f"    {component}{ja} = tl.reshape(dsa.extract_slice(_bank, "
-                         f"[{ja}, 0, 0], [1, {pb}, {block}], [1, 1, 1]), ({pb}, {block}))")
-    second = _emit_resident_dif_butterfly(lines, spec)
-    lines.append(f"    zero = tl.zeros(({pb}, {block}), tl.float32)")
-    for component in "ri":
-        bank = _join_register_bank([f"{component}{k}" for k in range(a)] + ["zero"] * (pa - a))
-        lines.append(f"    {component} = tl.permute(tl.reshape({bank}, ({pb}, {block}, {pa})), (0, 2, 1))")
-    crt_a, crt_b = b * pow(b, -1, a), a * pow(a, -1, b)
-    lines += [
-        f"    ka = tl.arange(0, {pa})[None, :]",
-        f"    kb = tl.arange(0, {pb})[:, None]",
-        f"    k = (ka * {crt_a} + kb * {crt_b}) % {radix}",
-        f"    words = tl.reshape(tl.join(r, i), ({pb}, {pa}, {2 * block}))",
-        f"    q = tl.program_id(0) * {2 * block} + tl.arange(0, {2 * block})",
-        f"    dst = 2 * (batch * out_dist + k[:, :, None] * {prefix}) + q[None, None, :]",
-        f"    live = ((ka < {a}) & (kb < {b}))[:, :, None] & (q[None, None, :] < {2 * prefix})",
-        "    tl.store(out_ptr + dst, words, live)",
-    ]
-    return name, "\n".join(lines) + "\n", params, (first, second)
-
-
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -3274,8 +3225,6 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_power_axis(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
-    if spec.vector_dif_tail_radix:
-        return _emit_vector_dif_tail(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
