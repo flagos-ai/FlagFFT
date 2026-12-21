@@ -8801,7 +8801,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         const auto axis_bits = n > 4 * local / elem_bytes
             ? std::clamp(int(std::bit_width(static_cast<uint64_t>(resident_radix))) - 1, 5, 7) : 5;
         if (auto forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits)) {
-          if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits)) {
+          if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch)) {
             out.forward = std::move(forward);
             out.inverse = std::move(inverse);
             return out;
