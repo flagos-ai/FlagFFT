@@ -6799,7 +6799,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           return CyclicTranspose{std::move(kernel), blocks, plane, plane};
         };
         auto to_columns = make_rotation(n0, width);
-        if (outer_first && short_real_rows && desc.batch < ceil_div(8 * cores, width) &&
+        // For a full wave of eight-row tiles, rotate back once so the
+        // terminal C2R leaf can use contiguous loads and its wider row pack.
+        if (outer_first && short_real_rows && desc.batch < ceil_div(8 * cores, std::max(width, n0)) &&
             n0 % sector_bins == 0 && sides.output.row_pitch == n1) {
           try {
             const AxisPitch columns_pitch{n0, n0, plane, true};
