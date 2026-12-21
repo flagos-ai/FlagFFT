@@ -3810,11 +3810,12 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    word = tl.program_id(1) * {m * components} + tl.arange(0, {m * components})",
         ]
         if spec.output_axis:
+            mask = f"live & (offset < {width * components})" if real_in else "live"
             lines += [
                 f"    base = {spec.output_axis.base('batch')}",
                 f"    offset = freq[:, None] * {a * components} + word[None, :]",
                 f"    live = (freq[:, None] < {b}) & (word[None, :] < {a * components})",
-                f"    tl.store(out_ptr + base * {components} + offset, value, live & (offset < {width * components}))",
+                f"    tl.store(out_ptr + base * {components} + offset, value, {mask})",
             ]
         else:
             lines += [

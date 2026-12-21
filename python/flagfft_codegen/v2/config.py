@@ -538,6 +538,7 @@ class TransformSpec:
     stockham_real: bool = False
     vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
     vector_dif_resident: bool = field(default=False, repr=False)
+    vector_dif_wide: bool = field(default=False, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
@@ -2512,7 +2513,8 @@ def select_config(
                 axis = spec.vector_dif_padded_prefix
                 contiguous = (vector_dif_align(remaining) if spec.vector_dif_layout == "sample"
                               else prefix // axis * vector_dif_align(axis))
-            local = caps.max_shared_memory_bytes // (8 * radix * spec.complex_bytes)
+            live = 5 if spec.vector_dif_wide else 8
+            local = caps.max_shared_memory_bytes // (live * radix * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
                           io_mode="vector_interleaved" if spec.vector_dif_resident else cfg.io_mode,

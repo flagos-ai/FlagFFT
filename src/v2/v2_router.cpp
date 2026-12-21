@@ -4436,12 +4436,13 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     roots.reserve(2 * length);
     int64_t prefix = 1;
     bool switched = false;
-    const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false) {
+    const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false, bool wide = false) {
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
       if (dense && (std::string_view(layout) == "sample" || std::string_view(layout) == "prefix"))
         spec["vector_dif_resident"] = true;
+      if (wide) spec["vector_dif_wide"] = true;
       if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (radix > 0) {
         const bool first = prefix == 1;
@@ -4498,7 +4499,21 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       }
       const auto remaining = length / (prefix * radix);
       const auto layout = switched ? "prefix" : "sample";
-      auto stage = exchange ? std::move(*exchange) : compile(radix, layout);
+      std::optional<V2CompiledKernel> wider;
+      const auto contiguous = switched ? prefix : remaining;
+      const auto narrow = std::bit_floor(static_cast<uint64_t>(std::max(int64_t{1}, local / (8 * bytes * radix))));
+      const auto wide = std::bit_floor(static_cast<uint64_t>(std::max(int64_t{1}, local / (5 * bytes * radix))));
+      if (!exchange && dense && !padded && !endpoints && !real_forward && !packed_real &&
+          radix * bytes >= 3 * sector_words * int64_t{sizeof(float)} &&
+          wide > narrow && contiguous >= static_cast<int64_t>(wide) &&
+          ceil_div(contiguous, static_cast<int64_t>(wide)) < ceil_div(contiguous, static_cast<int64_t>(narrow))) {
+        try {
+          wider = compile(radix, layout, false, true);
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("wide vector DIF stage unavailable: %s", error.what());
+        }
+      }
+      auto stage = exchange ? std::move(*exchange) : wider ? std::move(*wider) : compile(radix, layout);
       const auto gx = exchange
           ? ceil_div(prefix_pitch, stage.tile_size) * ceil_div(remaining, stage.block_size)
           : switched ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
@@ -5581,7 +5596,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           const auto samples = planes * output.plane_pitch;
           const auto lead = (dst % sector_bytes) / scalar_bytes;
           write->kernel->launch(stream, {JitKernelArg::device(packed), JitKernelArg::device(dst), nb, zero, zero},
-                               ceil_div(samples * out_words + lead, write.block_size), 1, 1);
+                               ceil_div(samples * out_words + lead, write->block_size), 1, 1);
         }, line_limit, bytes, ends.output.transposed ? 4 : 3, name, 0, fingerprints.dump()};
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("matrix FourStep unavailable: %s", error.what());
