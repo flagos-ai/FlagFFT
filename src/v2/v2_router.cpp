@@ -8798,7 +8798,8 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         // while reserving a complete vector transfer tile for each digit.
         constexpr int64_t axis_lanes = 32;
         const auto resident_radix = std::max(int64_t{1}, local / (6 * elem_bytes * axis_lanes));
-        const auto axis_bits = n > 4 * local / elem_bytes
+        const auto dense = desc.batch >= ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2);
+        const auto axis_bits = dense && n > 4 * local / elem_bytes
             ? std::clamp(int(std::bit_width(static_cast<uint64_t>(resident_radix))) - 1, 5, 7) : 5;
         auto forward = axis_bits > 5
             ? try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits) : nullptr;
