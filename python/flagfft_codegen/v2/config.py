@@ -1175,7 +1175,9 @@ def validate_config(
                     or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length):
                 raise ValueError("invalid vector power DIF axis")
             return
-        if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
+        if spec.stage_radix not in SUPPORTED_CODELET_RADICES and not (
+            spec.vector_dif_layout == "exchange" and spec.stage_radix in COMPOSITE_CODELET_AXES
+        ):
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
         if spec.length % spec.stage_radix != 0:
             raise ValueError(f"length {spec.length} not divisible by radix {spec.stage_radix}")
@@ -1186,6 +1188,9 @@ def validate_config(
         if spec.vector_dif_layout == "exchange" and (
             spec.stage_span <= 1 or spec.length == spec.stage_span * spec.stage_radix
             or spec.input_axis or spec.output_axis or spec.stockham_real
+            or (spec.stage_span % VECTOR_DIF_SECTOR_WORDS
+                and (spec.stage_span > cfg.tile_size
+                     or spec.stage_span * spec.stage_radix % VECTOR_DIF_SECTOR_WORDS))
         ):
             raise ValueError("fused DIF exchange requires an intermediate planar axis")
 

@@ -4485,26 +4485,43 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       return compile_v2_kernel(spec, device_arch, mode);
     };
     const double sign = direction == "inverse" ? 1.0 : -1.0;
+    const auto append_roots = [&](int64_t radix, int64_t remaining) {
+      const double phase = sign * 2.0 * kPi / (radix * remaining);
+      if (remaining > 1) {
+        for (int64_t d = 1; d < radix; ++d) {
+          for (bool imag : {false, true}) {
+            for (int64_t j = 0; j < remaining; ++j) {
+              const double angle = phase * d * j;
+              roots.push_back(static_cast<float>(imag ? std::sin(angle) : std::cos(angle)));
+            }
+          }
+        }
+      }
+    };
     for (auto digit = factors.begin(); digit != factors.end(); ++digit) {
       const auto radix = *digit;
-      if (dense && !padded && !endpoints && !packed_real && !real_forward && switched &&
-          factors.size() >= 5 && factors.end() - digit == 2) {
-        const auto tail = digit[1];
-        const auto merged = radix * tail;
-        const auto tile = ceil_power_of_two(radix) * ceil_power_of_two(tail);
-        if (prefix % sector_words == 0 && std::gcd(radix, tail) == 1 &&
-            local / (5 * bytes * tile) >= sector_words) {
+      // A short incoming prefix fits one exchange tile. Grouping both
+      // digits lets that tile own complete output sectors for every sample.
+      constexpr int64_t exchange_tile = 2 * sector_words;
+      if (dense && !padded && !endpoints && !packed_real && !real_forward && !switched &&
+          prefix > 1 && prefix <= exchange_tile && prefix * radix == exchange_prefix &&
+          factors.end() - digit >= 3) {
+        const auto next = digit[1];
+        const auto merged = radix * next;
+        if (std::gcd(radix, next) == 1 && prefix * merged % sector_words == 0 &&
+            local / (8 * bytes * exchange_tile * merged) >= sector_words) {
           try {
-            auto kernel = compile_v2_kernel(
-                {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
-                 {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
-                 {"vector_dif_layout", "prefix"}, {"vector_dif_resident", true},
-                 {"vector_dif_tail_radix", tail}, {"preflight_launch", true}}, device_arch, mode);
-            const auto grid = ceil_div(prefix, kernel.block_size);
+            auto kernel = compile(merged, "exchange");
+            const auto remaining = length / (prefix * merged);
+            const auto grid = ceil_div(prefix, kernel.tile_size) * ceil_div(remaining, kernel.block_size);
             stages.push_back({merged, prefix, std::move(kernel), grid});
-            break;
+            append_roots(merged, remaining);
+            prefix *= merged;
+            switched = true;
+            ++digit;
+            continue;
           } catch (const std::exception &error) {
-            if (trace_planning()) plan_event("resident DIF tail unavailable: %s", error.what());
+            if (trace_planning()) plan_event("merged DIF exchange unavailable: %s", error.what());
           }
         }
       }
@@ -4548,17 +4565,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           : switched ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
                      : prefix * ceil_div(padded ? align(remaining) : remaining, stage.block_size);
       stages.push_back({radix, prefix, std::move(stage), gx});
-      const double phase = sign * 2.0 * kPi / (radix * remaining);
-      if (remaining > 1) {
-        for (int64_t d = 1; d < radix; ++d) {
-          for (bool imag : {false, true}) {
-            for (int64_t j = 0; j < remaining; ++j) {
-              const double angle = phase * d * j;
-              roots.push_back(static_cast<float>(imag ? std::sin(angle) : std::cos(angle)));
-            }
-          }
-        }
-      }
+      append_roots(radix, remaining);
       prefix *= radix;
     }
     if (padded) {
