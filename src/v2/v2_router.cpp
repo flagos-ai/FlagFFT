@@ -7057,7 +7057,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
           CyclicTranspose transpose{std::move(kernel), blocks, plane, plane};
-          if (!desc.real_input && !is_pow2(n1) && n1 >= 16 && n1 <= kMaxThreadLocalMixedLength &&
+          if (!desc.real_input && (!inverse || outer_first) &&
+              !is_pow2(n1) && n1 >= 16 && n1 <= kMaxThreadLocalMixedLength &&
               out.row_pitch == n1 && out.batch_pitch == n0 * n1) {
             const AxisPitch final{width, out.row_pitch, out.batch_pitch, true};
             if (auto fused = compile_matrix_fourstep_axis(n0, {columns, final}, FourStepIO::Complex,
