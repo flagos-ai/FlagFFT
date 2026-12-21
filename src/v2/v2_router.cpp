@@ -4748,8 +4748,11 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   if (!fft) {
     auto dif = is_pow2(half) && half > local / (2 * elem_bytes)
         ? try_vector_power_axes(half, direction, dtype, desc.device_arch) : nullptr;
+    // Packed spectra on long mixed axes feed the same contiguous rows as
+    // complex batches. Use their occupancy when choosing resident stages.
+    const auto axis_batch = !is_pow2(half) && half > local / elem_bytes ? desc.batch : int64_t{1};
     if (!dif) dif = try_vector_dif(half, direction, dtype, desc.device_arch, V2Mode::Slice2,
-                                   nullptr, false, 0, false, true);
+                                   nullptr, false, 0, false, true, axis_batch);
     if (!dif) return {};
     scratch = 2 * dif->scratch_length() * elem_bytes;
     fft_limit = dif->outer_limit(1);
