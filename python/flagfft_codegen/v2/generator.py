@@ -3649,6 +3649,34 @@ def _emit_matrix_fourstep(spec, cfg):
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
     ]
+    if stage == "pack" and spec.input_axis and spec.input_axis.transposed:
+        axis, t, lanes = spec.input_axis, cfg.tile_size, cfg.block_size
+        groups = (axis.lines + lanes - 1) // lanes
+        lines += [
+            "    tile = tl.program_id(2)",
+            f"    plane = (tile // {groups}).to(tl.int64)",
+            f"    start = (tile % {groups}) * {lanes}",
+            f"    r = tl.program_id(0) * {t} + tl.arange(0, {t})",
+            f"    c = tl.program_id(1) * {t} + tl.arange(0, {t})",
+            f"    word = tl.arange(0, {2 * lanes})",
+            f"    sample = r[:, None] * {b} + c[None, :]",
+            f"    src = 2 * (plane * {axis.plane_pitch} + sample * {axis.row_pitch} + start)",
+            f"    live = (r[:, None] < {a}) & (c[None, :] < {b})",
+            f"    keep = start + word // 2 < {axis.lines}",
+            "    pairs = tl.load(in_ptr + src[:, :, None] + word[None, None, :],"
+            " live[:, :, None] & keep[None, None, :], 0.0)",
+            f"    data = tl.permute(tl.reshape(pairs, ({t}, {t}, {lanes}, 2)), (2, 1, 0, 3))",
+            "    re, im = tl.split(data)",
+            f"    row = start + tl.arange(0, {lanes})",
+            f"    line = plane * {axis.lines} + row",
+            f"    dst = (line[:, None, None] * {b} + c[None, :, None]) * {2 * pa} + r[None, None, :]",
+            f"    valid = (row[:, None, None] < {axis.lines}) & (c[None, :, None] < {b})"
+            f" & (r[None, None, :] < {pa})",
+            "    tl.store(out_ptr + dst, re, valid)",
+            f"    tl.store(out_ptr + dst + {pa}, im, valid)",
+        ]
+        return name, "\n".join(lines) + "\n", params, ()
+
     if stage == "pack":
         t = cfg.tile_size
         axis = spec.input_axis
