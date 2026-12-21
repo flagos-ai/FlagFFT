@@ -5455,10 +5455,12 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   const auto pa = ceil_power_of_two(a), pb = ceil_power_of_two(b);
   const auto out_words = real_out ? 1 : 2;
   const auto pack_stride = (real_in ? 1 : 2) * pa;
-  const auto first_plane = std::max(pack_stride, out_words * pa) * b;
-  const auto second_plane = 2 * pb * a;
   constexpr int64_t scalar_bytes = sizeof(float);
   constexpr int64_t sector_bytes = 32;
+  constexpr int64_t sector_words = sector_bytes / scalar_bytes;
+  const auto compact_stride = ceil_div(output_width * out_words, sector_words) * sector_words;
+  const auto first_plane = std::max(pack_stride * b, compact_stride);
+  const auto second_plane = 2 * pb * a;
   const auto bytes = (first_plane + second_plane) * scalar_bytes + sector_bytes;
   if (budget / bytes < ends.input.lines) return {};
 
@@ -5557,7 +5559,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     return Slice4Axis{
         [pack = std::move(pack), mix = std::move(mix), finish = std::move(finish), write = std::move(write),
          rotate = std::move(rotate), mix_roots, finish_roots, pack_grid, mix_grid, finish_grid,
-         rotate_grid, first_plane, out_words,
+         rotate_grid, first_plane, compact_stride, out_words,
          output = ends.output](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
           const auto packed = (tmp + sector_bytes - 1) & ~adaptor::DevicePtr{sector_bytes - 1};
           const auto rotated = packed + count * first_plane * scalar_bytes;
@@ -5586,7 +5588,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
             }
             if (output.row_pitch % 2 && dst % (2 * scalar_bytes) == 0) {
               for (int64_t plane = 0; plane < planes; ++plane) {
-                rotate_launch(packed + plane * output.lines * first_plane * scalar_bytes,
+                rotate_launch(packed + plane * output.lines * compact_stride * scalar_bytes,
                               dst + plane * output.plane_pitch * out_words * scalar_bytes, 1);
               }
               return;

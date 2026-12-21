@@ -3638,6 +3638,7 @@ def _emit_matrix_fourstep(spec, cfg):
     components = 1 if real_out else 2
     first_k = pa if real_in else 2 * pa
     width = spec.length // 2 + 1 if real_in else spec.length
+    compact_pitch = vector_dif_align(width * components)
     name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
             f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
     params = ["in_ptr", "out_ptr"]
@@ -3714,8 +3715,7 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    shift = {shift}",
             f"    word = (tl.program_id(1) * {tile} - shift) * {components} + tl.arange(0, {tile * components})",
             f"    k = word // {components}",
-            f"    src = ((plane * {axis.lines} + row[:, None]) * {b} + k[None, :] // {a}) * {pa * components}"
-            f" + (k[None, :] % {a}) * {components} + word[None, :] % {components}",
+            f"    src = (plane * {axis.lines} + row[:, None]) * {compact_pitch} + word[None, :]",
             f"    live = (row[:, None] < {axis.lines}) & (word[None, :] >= 0) & (k[None, :] < {width})",
             "    raw = tl.load(in_ptr + src, live, 0.0)",
             f"    value = tl.reshape(tl.permute(tl.reshape(raw, ({rows}, {tile}, {components})), (1, 0, 2)),"
@@ -3751,7 +3751,7 @@ def _emit_matrix_fourstep(spec, cfg):
                 f"    valid = (word >= 0) & (batch < nbatch) & (k < {width})",
             ]
         lines += [
-            f"    addr = ((batch * {b} + k // {a}) * {pa} + k % {a}) * {components} + word % {components}",
+            f"    addr = batch * {compact_pitch} + k * {components} + word % {components}",
             "    val = tl.load(in_ptr + addr, valid, 0.0)",
             "    tl.store(out_ptr + word, val, valid)",
         ]
@@ -3819,8 +3819,10 @@ def _emit_matrix_fourstep(spec, cfg):
             ]
         else:
             lines += [
-                f"    dst = (batch * {b} + freq[:, None]) * {pa * components} + word[None, :]",
-                f"    tl.store(out_ptr + dst, value, (freq[:, None] < {b}) & (word[None, :] < {pa * components}))",
+                f"    offset = freq[:, None] * {a * components} + word[None, :]",
+                f"    live = (freq[:, None] < {b}) & (word[None, :] < {a * components})",
+                f"    tl.store(out_ptr + batch * {compact_pitch} + offset, value, live"
+                + (f" & (offset < {width * components}))" if real_in else ")"),
             ]
     return name, "\n".join(lines) + "\n", params, ()
 
