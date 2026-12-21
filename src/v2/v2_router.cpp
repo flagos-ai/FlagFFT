@@ -4519,6 +4519,11 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           prefix % sector_words == 0 && prefix / 4 >= short_tail_tile;
       const auto wide = short_tail ? short_tail_tile : static_cast<int64_t>(std::bit_floor(
           static_cast<uint64_t>(std::max(int64_t{1}, local / (5 * bytes * radix)))));
+      const bool prefer_wide = !exchange && dense && !padded && !endpoints && !real_forward &&
+          (!packed_real || length > local / bytes) &&
+          radix * bytes >= 3 * sector_words * int64_t{sizeof(float)} &&
+          wide > narrow && contiguous >= wide &&
+          ceil_div(contiguous, wide) < ceil_div(contiguous, narrow);
       // Charge three resident complex tiles and, on sample-major passes,
       // two additional vectors for phase and edge temporaries.
       if (!exchange && dense && !padded && !endpoints && !real_forward && length > local / bytes) {
@@ -4528,8 +4533,9 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         const auto tile = static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(bound)));
         const bool aligned = contiguous % (switched ? sector_words : sector_words / 2) == 0;
         const bool single_prefix_tile = switched && tile >= contiguous;
-        if ((aligned || single_prefix_tile) && tile > wide &&
-            ceil_div(contiguous, tile) < ceil_div(contiguous, std::max(narrow, wide))) {
+        const auto incumbent = prefer_wide ? wide : narrow;
+        if ((aligned || single_prefix_tile) && tile > incumbent &&
+            ceil_div(contiguous, tile) < ceil_div(contiguous, incumbent)) {
           try {
             wider = compile(radix, layout, false, false, tile);
           } catch (const std::exception &error) {
@@ -4537,11 +4543,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           }
         }
       }
-      if (!wider && !exchange && dense && !padded && !endpoints && !real_forward &&
-          (!packed_real || length > local / bytes) &&
-          radix * bytes >= 3 * sector_words * int64_t{sizeof(float)} &&
-          wide > narrow && contiguous >= wide &&
-          ceil_div(contiguous, wide) < ceil_div(contiguous, narrow)) {
+      if (!wider && prefer_wide) {
         try {
           wider = compile(radix, layout, false, true);
         } catch (const std::exception &error) {
@@ -5519,7 +5521,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
 
   try {
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
-    const auto compile = [&](const char *stage) {
+    const auto compile = [&](const char *stage, bool wide_short_tile = false) {
       json spec{{"kind", "direct_dft"}, {"length", length}, {"n1", a}, {"n2", b},
                 {"direction", direction}, {"dtype", dtype}, {"real_boundary", boundary},
                 {"matrix_fourstep_stage", stage}, {"preflight_launch", true}};
@@ -5529,13 +5531,25 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           (std::string_view(stage) == "finish" && !ends.output.transposed && !short_axis)) {
         spec["output_axis"] = axis_spec(ends.output);
       }
+      if (wide_short_tile) spec["matrix_fourstep_wide_short_tile"] = true;
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
     auto pack = compile("pack");
     auto mix = compile("mix");
     auto finish = compile("finish");
     std::optional<V2CompiledKernel> write, rotate, short_fft;
-    if (short_axis) short_fft = compile("short_axis");
+    if (short_axis) {
+      const auto width = ends.output.lines * complex_bytes_for(dtype);
+      if (local / (6 * width) >= 128 && local / (12 * width) < 128 &&
+          output_width / 128 >= caps.value("multiprocessor_count", int64_t{1})) {
+        try {
+          short_fft = compile("short_axis", true);
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("wide matrix short axis unavailable: %s", error.what());
+        }
+      }
+      if (!short_fft) short_fft = compile("short_axis");
+    }
     if (ends.output.transposed) {
       write = compile("write");
       if (ends.output.row_pitch % (sector_bytes / (2 * scalar_bytes)) == 0 ||

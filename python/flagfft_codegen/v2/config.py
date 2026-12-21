@@ -552,6 +552,7 @@ class TransformSpec:
     matrix_dft: bool = field(default=False, repr=False)
     matrix_dft_wide_rows: bool = field(default=False, repr=False)
     matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
+    matrix_fourstep_wide_short_tile: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     n0: int = 0
@@ -2459,7 +2460,8 @@ def select_config(
         tile = 32 if stage == "pack" else 64
         if stage == "short_axis":
             block = spec.output_axis.lines
-            lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))
+            live_tiles = 6 if spec.matrix_fourstep_wide_short_tile else 12
+            lanes = min(128, caps.max_shared_memory_bytes // (live_tiles * block * spec.complex_bytes))
             if lanes < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("short matrix axis does not fit a vector tile")
             tile = 1 << (lanes.bit_length() - 1)
