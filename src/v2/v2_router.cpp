@@ -5497,7 +5497,6 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};
-    const auto output_pitch = ends.output.row_pitch;
     const auto output_plane_words = ends.output.plane_pitch * out_words;
     const auto write_grid = write
         ? ceil_div(output_plane_words + sector_bytes / scalar_bytes - 1, write->block_size) : 1;
