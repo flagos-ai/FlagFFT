@@ -5524,7 +5524,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
 
   try {
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
-    const auto compile = [&](const char *stage, bool wide_short_tile = false) {
+    const auto compile = [&](const char *stage, bool wide_output_tile = false) {
       json spec{{"kind", "direct_dft"}, {"length", length}, {"n1", a}, {"n2", b},
                 {"direction", direction}, {"dtype", dtype}, {"real_boundary", boundary},
                 {"matrix_fourstep_stage", stage}, {"preflight_launch", true}};
@@ -5534,7 +5534,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           (std::string_view(stage) == "finish" && !ends.output.transposed && !short_axis)) {
         spec["output_axis"] = axis_spec(ends.output);
       }
-      if (wide_short_tile) spec["matrix_fourstep_wide_short_tile"] = true;
+      if (wide_output_tile) spec["matrix_fourstep_wide_output_tile"] = true;
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
     auto pack = compile("pack");
@@ -5558,10 +5558,21 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       if (ends.output.row_pitch % (sector_bytes / (2 * scalar_bytes)) == 0 ||
           (ends.output.row_pitch % 2 && ends.output.lines == ends.output.row_pitch &&
            ends.output.lines <= 32)) {
-        try {
-          rotate = compile("rotate");
-        } catch (const std::exception &error) {
-          if (trace_planning()) plan_event("matrix FourStep output rotation unavailable: %s", error.what());
+        if (out_words == 2 && ends.output.row_pitch == ends.output.lines &&
+            ends.output.lines > 32 && ends.output.lines <= 64 &&
+            local / (6 * complex_bytes_for(dtype)) >= 64 * 64) {
+          try {
+            rotate = compile("rotate", true);
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("wide matrix output rotation unavailable: %s", error.what());
+          }
+        }
+        if (!rotate) {
+          try {
+            rotate = compile("rotate");
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("matrix FourStep output rotation unavailable: %s", error.what());
+          }
         }
       }
     }
