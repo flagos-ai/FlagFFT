@@ -1147,10 +1147,12 @@ def validate_config(
             if (spec.vector_dif_layout != "prefix" or spec.stage_span <= 1
                     or (a not in SUPPORTED_CODELET_RADICES or b not in SUPPORTED_CODELET_RADICES)
                     or math.gcd(a, b) != 1 or spec.stage_span * a * b != spec.length
+                    or spec.stage_span % VECTOR_DIF_SECTOR_WORDS
                     or spec.vector_dif_padded_prefix or spec.input_axis or spec.output_axis
                     or spec.stockham_real or not spec.vector_dif_resident
                     or cfg.block_size < VECTOR_DIF_SECTOR_WORDS
-                    or 5 * a * b * cfg.block_size * spec.complex_bytes > caps.max_shared_memory_bytes):
+                    or 5 * next_power_of_two(a) * next_power_of_two(b) * cfg.block_size
+                    * spec.complex_bytes > caps.max_shared_memory_bytes):
                 raise ValueError("fused DIF tail requires a sector-aligned resident coprime tile")
             return
         if spec.vector_dif_layout == "compact":
@@ -2577,7 +2579,9 @@ def select_config(
                 contiguous = (vector_dif_align(remaining) if spec.vector_dif_layout == "sample"
                               else prefix // axis * vector_dif_align(axis))
             live = 5 if spec.vector_dif_wide or spec.vector_dif_tail_radix else 8
-            local = caps.max_shared_memory_bytes // (live * radix * spec.complex_bytes)
+            tile = (next_power_of_two(spec.stage_radix) * next_power_of_two(spec.vector_dif_tail_radix)
+                    if spec.vector_dif_tail_radix else radix)
+            local = caps.max_shared_memory_bytes // (live * tile * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
                           io_mode="vector_interleaved" if spec.vector_dif_resident else cfg.io_mode,

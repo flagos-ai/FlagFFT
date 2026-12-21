@@ -3217,6 +3217,59 @@ def _emit_resident_dif_butterfly(lines, spec):
     return size
 
 
+def _emit_vector_dif_tail(spec: TransformSpec, cfg: OptimizationConfig):
+    """Fuse the coprime terminal digits over a tile of contiguous prefixes."""
+    n, prefix = spec.length, spec.stage_span
+    a, b, block = spec.stage_radix, spec.vector_dif_tail_radix, cfg.block_size
+    pa, pb = next_power_of_two(a), next_power_of_two(b)
+    radix = a * b
+    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_pfa{a}x{b}_tile"
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    p = tl.program_id(0) * {block} + tl.arange(0, {block})",
+        f"    ja = tl.arange(0, {pa})",
+        f"    live = (ja[:, None] < {a}) & (p[None, :] < {prefix})",
+    ]
+    for jb in range(b):
+        lines += [
+            f"    src = 2 * batch * in_dist + (({b} * ja[:, None] + {a * jb}) % {radix}) * {prefix} + p[None, :]",
+            f"    r{jb} = tl.load(in_ptr + src, live, 0.0)",
+            f"    i{jb} = tl.load(in_ptr + src + {n}, live, 0.0)",
+        ]
+    first = _emit_resident_dif_butterfly(lines, replace(spec, stage_radix=b))
+    lines.append(f"    zero = tl.zeros(({pa}, {block}), tl.float32)")
+    for component in "ri":
+        bank = _join_register_bank([f"{component}{k}" for k in range(b)] + ["zero"] * (pb - b))
+        lines.append(f"    _bank = tl.permute(tl.reshape({bank}, ({pa}, {block}, {pb})), (0, 2, 1))")
+        for ja in range(a):
+            lines.append(f"    {component}{ja} = tl.reshape(dsa.extract_slice(_bank, "
+                         f"[{ja}, 0, 0], [1, {pb}, {block}], [1, 1, 1]), ({pb}, {block}))")
+    second = _emit_resident_dif_butterfly(lines, spec)
+    width = pa * pb
+    lines += [
+        f"    zero = tl.zeros(({pb}, {block}), tl.float32)",
+        f"    k = tl.arange(0, {width})",
+        f"    slot = (k % {a}) * {pb} + k % {b}",
+        f"    slots = tl.broadcast_to(slot[:, None], ({width}, {block}))",
+    ]
+    for component in "ri":
+        bank = _join_register_bank([f"{component}{k}" for k in range(a)] + ["zero"] * (pa - a))
+        lines += [
+            f"    _bank = tl.permute(tl.reshape({bank}, ({pb}, {block}, {pa})), (2, 0, 1))",
+            f"    {component} = tl.gather(tl.reshape(_bank, ({width}, {block})), slots, 0)",
+        ]
+    lines += [
+        f"    words = tl.reshape(tl.join(r, i), ({width}, {2 * block}))",
+        f"    q = tl.program_id(0) * {2 * block} + tl.arange(0, {2 * block})",
+        f"    dst = 2 * (batch * out_dist + k[:, None] * {prefix}) + q[None, :]",
+        f"    tl.store(out_ptr + dst, words, (k[:, None] < {radix}) & (q[None, :] < {2 * prefix}))",
+    ]
+    return name, "\n".join(lines) + "\n", params, (first, second)
+
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -3225,6 +3278,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_power_axis(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
+    if spec.vector_dif_tail_radix:
+        return _emit_vector_dif_tail(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
@@ -3331,8 +3386,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
             ]
         return name, "\n".join(lines) + "\n", params, ()
 
-    a, b = spec.stage_radix, spec.vector_dif_tail_radix
-    radix, block = a * (b or 1), cfg.block_size
+    radix, block = spec.stage_radix, cfg.block_size
     remaining = n // (prefix * radix)
     early = layout == "sample"
     first = prefix == 1
@@ -3355,8 +3409,6 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{block}_{layout}"
     if spec.vector_dif_resident:
         name += "_resident"
-    if b:
-        name += f"_pfa{a}x{b}"
     if spec.vector_dif_hermitian_input:
         name += "_hermitian"
     if axis:
@@ -3416,23 +3468,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    r{d} = tl.load(in_ptr + src, valid, 0.0)",
                 f"    i{d} = tl.load(in_ptr + src + {src_plane}, valid, 0.0)",
             ]
-    if b:
-        # CRT input indexing turns the last two DIF digits into two small
-        # DFTs with no inter-digit twiddle or intermediate global store.
-        def crt(ja, jb):
-            return (b * ja + a * jb) % radix
-
-        first_groups = [[crt(ja, jb) for jb in range(b)] for ja in range(a)]
-        second_groups = [[crt(ja, kb) for ja in range(a)] for kb in range(b)]
-        for size, groups in ((b, first_groups), (a, second_groups)):
-            for group in groups:
-                lines.extend(emit_codelet_call("    ", size, spec.direction,
-                                              [f"r{j}" for j in group], [f"i{j}" for j in group]))
-        order = [crt(k % a, k % b) for k in range(radix)]
-        codelets = (a, b)
-    else:
-        order = range(radix)
-        codelets = (_emit_resident_dif_butterfly(lines, spec),)
+    codelet = _emit_resident_dif_butterfly(lines, spec)
     for d in range(radix):
         if d and remaining > 1:
             base = 2 * (n - n // prefix + (d - 1) * remaining)
@@ -3453,7 +3489,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 lines.append(f"    i{d} = tl.where(p == {n // 2 - d * prefix}, 0.0, i{d})")
             lines += [
                 f"    q = program % {tiles} * {2 * block} + tl.arange(0, {2 * block})",
-                f"    pair = tl.reshape(tl.join(r{order[d]}, i{order[d]}), ({2 * block},))",
+                f"    pair = tl.reshape(tl.join(r{d}, i{d}), ({2 * block},))",
                 f"    tl.store(out_ptr + dst_base + {2 * d * prefix} + q, pair, q < {2 * count})",
             ]
         else:
@@ -3466,7 +3502,7 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
                 f"    tl.store(out_ptr + dst, r{d}, {mask})",
                 f"    tl.store(out_ptr + dst + {dst_plane}, i{d}, {mask})",
             ]
-    return name, "\n".join(lines) + "\n", params, codelets
+    return name, "\n".join(lines) + "\n", params, (codelet,)
 
 
 def _emit_stockham_stage(

@@ -4491,8 +4491,9 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           factors.size() >= 5 && factors.end() - digit == 2) {
         const auto tail = digit[1];
         const auto merged = radix * tail;
+        const auto tile = ceil_power_of_two(radix) * ceil_power_of_two(tail);
         if (prefix % sector_words == 0 && std::gcd(radix, tail) == 1 &&
-            local / (5 * bytes * merged) >= sector_words) {
+            local / (5 * bytes * tile) >= sector_words) {
           try {
             auto kernel = compile_v2_kernel(
                 {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
