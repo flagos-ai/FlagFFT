@@ -6851,8 +6851,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           ends.output.row_pitch == lines && ends.output.plane_pitch >= plane) {
         const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
             {"n1", lines}, {"n2", length}, {"dtype", dtype}, {"perm", "201"},
-            {"tiled_transpose", true}, {"batch_hint", desc.batch},
-            {"vector_dense_rotation", true}};
+            {"tiled_transpose", true}, {"batch_hint", desc.batch}};
         try {
           auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);

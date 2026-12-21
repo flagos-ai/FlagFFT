@@ -579,7 +579,6 @@ class TransformSpec:
     completion_signal: bool = False
     preflight_launch: bool = False
     tiled_transpose: bool = False
-    vector_dense_rotation: bool = field(default=False, repr=False)
     tight_real_plane: bool = field(default=False, repr=False)
     tensor_real_forward: bool = False
     tensor_real_inverse: bool = field(default=False, repr=False)
@@ -2473,9 +2472,8 @@ def select_config(
             rows, cols = ((spec.n0 * spec.n1, spec.n2) if spec.perm == "201"
                           else (spec.n0, spec.n1 * spec.n2))
             # Full tiles avoid a masked vector transfer on either side.
-            live = 6 if spec.vector_dense_rotation else 8
             if (rows % 64 == 0 and cols % 64 == 0 and
-                    live * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
+                    8 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
                     rows * cols * spec.batch_hint >= 4 * caps.multiprocessor_count * 64 ** 2):
                 tile = 64
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
