@@ -4650,13 +4650,12 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 
 std::shared_ptr<V2StockhamNode> try_vector_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch) {
+    const std::string &device_arch, int max_axis_bits = 5) {
   // Distribute the binary digits across local FFTs rather than leaving a
   // short final pass. A radix-4 butterfly pair plus one binary stage fits
   // each axis and leaves the other dimension available for adjacent lanes.
   const auto sign = direction == "inverse" ? 1 : -1;
   const int bits = std::bit_width(static_cast<uint64_t>(length)) - 1;
-  constexpr int max_axis_bits = 5;
   const int passes = (bits + max_axis_bits - 1) / max_axis_bits;
   if (passes < 2 || bits / passes < 2) return {};
   std::vector<V2StockhamNode::Stage> stages;
@@ -4728,7 +4727,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   const bool resident_axes = is_pow2(half) && half > local / (12 * elem_bytes) &&
                              half <= local / (2 * elem_bytes);
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
-  if (inverse && is_pow2(half) && desc.batch < cores) return {};
+  if (inverse && is_pow2(half) && half <= local / (2 * elem_bytes) && desc.batch < cores) return {};
   std::shared_ptr<CompiledRawNode> fft;
   int64_t fft_limit = 0;
   int64_t scratch = 0;
@@ -8776,11 +8775,18 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       }
       // Wide binary rows use contiguous radix passes once the complete
       // two-axis tile exceeds the vector local memory.
+      const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
       if (is_pow2(n) && dtype == "complex64" && caps.value("warp_size", 32) == 1 &&
           !caps.value("supports_packed_u64_io", true) &&
-          n > caps.value("max_dynamic_shared_memory", int64_t{0}) / (2 * elem_bytes)) {
-        if (auto forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch)) {
-          if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch)) {
+          n > local / (2 * elem_bytes)) {
+        // Once the transform spans several local tiles, widen the radix
+        // while reserving a complete vector transfer tile for each digit.
+        constexpr int64_t axis_lanes = 32;
+        const auto resident_radix = std::max(int64_t{1}, local / (6 * elem_bytes * axis_lanes));
+        const auto axis_bits = n > 4 * local / elem_bytes
+            ? std::clamp(int(std::bit_width(static_cast<uint64_t>(resident_radix))) - 1, 5, 7) : 5;
+        if (auto forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits)) {
+          if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits)) {
             out.forward = std::move(forward);
             out.inverse = std::move(inverse);
             return out;
