@@ -6940,19 +6940,16 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
         length > (budget / 2) / (leading / partitions)) return std::nullopt;
     length = PlaneSide::checked_product(length, leading);
   }
-  if (desc.real_output) {
+  if (desc.real_output && dtype == "complex128") {
     const auto cores = caps.value("multiprocessor_count", int64_t{1});
     const auto exterior = PlaneSide::checked_product(desc.n[0], desc.n[1]);
     const auto columns = desc.n[2] / 2 + 1;
     const bool plane_fits = exterior <= warp * reg_bytes_per_thread / elem_bytes;
-    const bool populated_wide = dtype == "complex128" && length <= budget &&
-        desc.batch >= ceil_div(std::max(int64_t{1}, cores / 4), columns);
-    const bool split_packed = dtype == "complex64" && length > budget &&
-        *std::max_element(desc.n.begin(), desc.n.end()) <= warp;
-    if (autotune_mode_v2() == "off" && plane_fits && (populated_wide || split_packed)) {
+    const bool populated = desc.batch >= ceil_div(std::max(int64_t{1}, cores / 4), columns);
+    if (autotune_mode_v2() == "off" && length <= budget && plane_fits && populated) {
       return compile_hermitian_tensor_planes(desc, dtype);
     }
-    if (dtype == "complex128") return std::nullopt;
+    return std::nullopt;
   }
   if (real && length > budget) return std::nullopt;
   const auto in_length = length / desc.n.back() * input_embed.back();
