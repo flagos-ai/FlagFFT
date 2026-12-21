@@ -4863,7 +4863,7 @@ std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
 std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
     int64_t n, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t batch, FourStepIO io,
-    adaptor::Stream *init = nullptr) {
+    adaptor::Stream *init = nullptr, bool wide_rows = false) {
   if (dtype != "complex64" || n > 256 || is_pow2(n) ||
       (io == FourStepIO::Complex && batch < 16)) return {};
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -4880,10 +4880,21 @@ std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
   const auto reduction = ceil_power_of_two(inputs * in_words);
   const char *boundary = inverse_real ? "packed_c2r" : forward_real ? "packed_r2c_direct" : "none";
   try {
-    auto kernel = compile_v2_kernel(
-        {{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
-         {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
-         {"preflight_launch", true}}, arch, V2Mode::Slice2);
+    json spec{{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
+              {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
+              {"preflight_launch", true}};
+    auto kernel = [&] {
+      if (wide_rows && io == FourStepIO::Complex) {
+        try {
+          auto tiled = spec;
+          tiled["matrix_dft_wide_rows"] = true;
+          return compile_v2_kernel(tiled, arch, V2Mode::Slice2);
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("wide short matrix tile unavailable: %s", error.what());
+        }
+      }
+      return compile_v2_kernel(spec, arch, V2Mode::Slice2);
+    }();
     std::vector<float> table(static_cast<std::size_t>(reduction * columns), 0.0f);
     const auto sign = direction == "inverse" ? 1 : -1;
     for (int64_t j = 0; j < inputs; ++j) {
@@ -6038,7 +6049,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       length >= 32 && length <= kMaxThreadLocalMixedLength && !is_pow2(length) &&
       caps.value("warp_size", int64_t{32}) == 1 && lines >= 8 * caps.value("multiprocessor_count", int64_t{1}) &&
       dense(endpoints.input, in_width) && dense(endpoints.output, out_width)) {
-    if (auto plan = compile_matrix_dft(length, direction, dtype, desc.device_arch, lines, io, &init)) {
+    if (auto plan = compile_matrix_dft(length, direction, dtype, desc.device_arch, lines, io, &init, true)) {
       auto &[kernel, table] = *plan;
       auto roots = std::make_shared<ConstantTable>(std::move(table));
       if (roots->owns_uncached_buffer()) {
@@ -6556,7 +6567,7 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
                                      const std::string &direction, const std::string &dtype,
                                      const std::string &arch, int64_t local_bytes, Slice4Storage &storage,
                                      adaptor::Stream &init, bool linear_rows = false,
-                                     bool direct_real_forward = false, bool preflight = false) {
+                                     bool direct_real_forward = false) {
   const auto leaf_length = io == FourStepIO::Complex || direct_real_forward ? length : length / 2;
   const auto boundary = io == FourStepIO::RealForward
       ? (direct_real_forward ? "packed_r2c_direct" : "packed_r2c") :
@@ -6566,7 +6577,6 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
   auto spec = json{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction},
       {"dtype", dtype}, {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines},
       {"real_boundary", boundary}};
-  if (preflight) spec["preflight_launch"] = true;
   // Short rows can use a smaller table-based vector tile with a static pitch.
   // Use the linear ABI for wide rows and for short dense rows without enough
   // work to select the pitched vector leaf.
@@ -7099,21 +7109,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           const auto row_ends = outer_first
               ? AxisEndpoints{packed_rows, plane_axis(out, n0, false)}
               : AxisEndpoints{plane_axis(in, n0, false), packed_rows};
-          const auto row_lines = PlaneSide::checked_product(n0, desc.batch);
-          auto rows = [&] {
-            if (!real && !is_pow2(n1) && n1 <= kMaxThreadLocalMixedLength &&
-                out.row_pitch == n1 && out.batch_pitch == plane && row_lines >= 8 * cores) {
-              try {
-                return compile_slice4_vector_axis(n1, io, row_lines, direction, dtype,
-                                                  desc.device_arch, local_bytes, *storage, init, true, false, true);
-              } catch (const std::exception &error) {
-                if (trace_planning()) plan_event("dense short vector rows unavailable: %s", error.what());
-              }
-            }
-            return real || !is_pow2(n1) ? compile_axis(n1, row_ends, io, false) :
-                compile_slice4_vector_axis(n1, io, row_lines, direction, dtype,
-                                           desc.device_arch, local_bytes, *storage, init);
-          }();
+          auto rows = real || !is_pow2(n1) ? compile_axis(n1, row_ends, io, false) :
+              compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
+                                          direction, dtype, desc.device_arch, local_bytes, *storage, init);
           tile_plane_axis(rows, row_ends, outer_first ? elem_bytes : in.element_bytes,
                           outer_first ? out.element_bytes : elem_bytes, slot_budget - natural_bytes);
           const auto limit = std::min(dif->line_limit, width * (max_grid_blocks() / blocks));

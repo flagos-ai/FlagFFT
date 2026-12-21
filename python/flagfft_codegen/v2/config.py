@@ -550,6 +550,7 @@ class TransformSpec:
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     matrix_dft: bool = field(default=False, repr=False)
+    matrix_dft_wide_rows: bool = field(default=False, repr=False)
     matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
@@ -2485,8 +2486,14 @@ def select_config(
                 or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"):
             raise ValueError("matrix DFT requires a supported FP32 matrix unit and contiguous layout")
         columns = 32 if spec.real_boundary == "none" else 64
+        rows = 16
+        if spec.matrix_dft_wide_rows and spec.real_boundary == "none":
+            reduction = next_power_of_two(2 * spec.length)
+            scalars = 32 * reduction + reduction * 64 + 32 * 64
+            if 3 * scalars * spec.complex_bytes // 2 <= caps.max_shared_memory_bytes:
+                rows, columns = 32, 64
         cfg = replace(fallback_config(caps, spec), io_mode="vector_interleaved",
-                      twiddle_mode="table", batch_pack=16,
+                      twiddle_mode="table", batch_pack=rows,
                       tile_size=columns, num_warps=_clamp_warps(caps, 4))
     elif spec.frequency_tile:
         if spec.kind != "direct_dft" or not vector_io_supported(caps, spec):
