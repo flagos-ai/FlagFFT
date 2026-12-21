@@ -2575,9 +2575,12 @@ def select_config(
                               else prefix // axis * vector_dif_align(axis))
             live = 8
             if spec.vector_dif_wide:
-                scalar_roots = (spec.vector_dif_layout == "prefix" and 1 < remaining <= radix
-                                and radix >= 13 and prefix % VECTOR_DIF_SECTOR_WORDS == 0)
-                live = 3 if scalar_roots else 5
+                short_tail_limit = max(1, caps.max_shared_memory_bytes // (3 * radix * spec.complex_bytes))
+                short_tail_tile = 1 << (short_tail_limit.bit_length() - 1)
+                short_tail = (spec.vector_dif_layout == "prefix" and 1 < remaining <= radix
+                              and radix >= 13 and prefix % VECTOR_DIF_SECTOR_WORDS == 0
+                              and prefix // 4 >= short_tail_tile)
+                live = 3 if short_tail else 5
             local = caps.max_shared_memory_bytes // (live * radix * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
