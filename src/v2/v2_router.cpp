@@ -4874,7 +4874,6 @@ std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
               {"preflight_launch", true}};
     if (rotation) spec["output_axis"] = axis_spec(*rotation);
     auto kernel = compile_v2_kernel(spec, arch, V2Mode::Slice2);
-    if (rotation && kernel.kernel->device_workspace_per_program()) return {};
     std::vector<float> table(static_cast<std::size_t>(reduction * columns), 0.0f);
     const auto sign = direction == "inverse" ? 1 : -1;
     for (int64_t j = 0; j < inputs; ++j) {
@@ -7017,17 +7016,26 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
             }
             const auto blocks = ceil_div(n0, kernel.kernel->batch_per_block) * kernel.blocks_per_transform;
             const auto limit = std::min(kV2MaxGridYZ, max_grid_blocks() / blocks);
-            auto name = "RotatedMatrixLeaf(n=" + std::to_string(n1) + ", " + kernel.describe() + ")";
-            auto source = kernel.launch_fingerprint().dump();
-            Slice4Axis rows{
-                [kernel = std::move(kernel), roots, blocks, n0, input_pitch = in.row_pitch](
-                    auto stream, auto src, auto, auto dst, auto count, auto) {
-                  kernel.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
-                      JitKernelArg::device(roots->get()), JitKernelArg::i32(static_cast<int32_t>(count)),
-                      JitKernelArg::i64(input_pitch), JitKernelArg::i64(0)}, blocks, count / n0, 1);
-                }, n0 * limit, 0, 1, std::move(name), 0, std::move(source)};
-            return Slice4Passes(sides, {n0, std::move(rows)}, {width, std::move(*long_axis)},
-                                padded_bytes, desc.batch, slot_budget);
+            const auto device_bytes = PlaneSide::checked_product(blocks,
+                static_cast<int64_t>(kernel.kernel->device_workspace_per_program()));
+            constexpr int64_t alignment = 512;
+            const auto scratch = device_bytes ? ceil_div(device_bytes + alignment - 1, n0) : 0;
+            if (limit >= 1 && scratch <= (slot_budget - padded_bytes) / n0) {
+              auto name = "RotatedMatrixLeaf(n=" + std::to_string(n1) + ", " + kernel.describe() + ")";
+              auto source = kernel.launch_fingerprint().dump();
+              Slice4Axis rows{
+                  [kernel = std::move(kernel), roots, blocks, n0, device_bytes, input_pitch = in.row_pitch](
+                      auto stream, auto src, auto tmp, auto dst, auto count, auto) {
+                    const auto work = device_bytes
+                        ? (tmp + alignment - 1) & ~adaptor::DevicePtr{alignment - 1} : adaptor::DevicePtr{0};
+                    const std::array args{JitKernelArg::device(src), JitKernelArg::device(dst),
+                        JitKernelArg::device(roots->get()), JitKernelArg::i32(static_cast<int32_t>(count)),
+                        JitKernelArg::i64(input_pitch), JitKernelArg::i64(0)};
+                    kernel.kernel->launch_args_with_workspace(stream, args, blocks, count / n0, 1, work);
+                  }, n0 * limit, scratch, 1, std::move(name), 0, std::move(source)};
+              return Slice4Passes(sides, {n0, std::move(rows)}, {width, std::move(*long_axis)},
+                                  padded_bytes, desc.batch, slot_budget);
+            }
           }
         }
       }
