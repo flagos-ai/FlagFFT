@@ -6491,9 +6491,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
     const bool resident_prime_middle = !has_single_cta_leaf(n1) && factorize_v2(n1).empty() &&
         n1 > kPrimeDirectLimit && n1 <= kMaxPower2LeafLength / 2;
-    const bool packed_real = real && elem_bytes == sizeof(uint64_t) &&
-        caps.value("supports_packed_u64_io", false);
-    if (mode == "off" && packed_real && wide_register_only_exchange(caps) && resident_prime_middle &&
+    if (mode == "off" && real && wide_register_only_exchange(caps) && resident_prime_middle &&
         is_pow2(n0) && n0 <= wave / 2 && is_pow2(n2) && n2 <= 2 * wave &&
         has_single_cta_leaf(n2 / 2) && two_vol <= slot_budget) {
       // The prime pass already writes a different buffer. Let the two

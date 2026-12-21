@@ -649,7 +649,6 @@ def _short_pitched_stockham_real(caps, spec, cfg):
     # Pitched Stockham IO computes the plane and line for each lane.
     return (cfg.algorithm == "stockham_reg" and spec.input_axis and spec.output_axis
             and not spec.input_axis.transposed and spec.output_axis.transposed
-            and spec.dtype == "complex64" and caps.supports_packed_u64_io
             and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem
             and spec.length <= 2 * caps.warp_size
             and spec.real_boundary == "packed_r2c_direct")
