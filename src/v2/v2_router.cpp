@@ -7081,12 +7081,8 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
-      const auto wave = caps.value("warp_size", int64_t{32});
-      const auto units = caps.value("multiprocessor_count", int64_t{1});
-      const bool packed = elem_bytes == sizeof(uint64_t) && caps.value("supports_packed_u64_io", false);
-      const bool sparse_wide = elem_bytes == 2 * sizeof(uint64_t) &&
-          caps.value("supports_fp64", false) && desc.batch < ceil_div(units, wave);
-      if (split.row == 0 && (packed || sparse_wide) && wide_register_only_exchange(caps)) {
+      if (split.row == 0 && elem_bytes == sizeof(uint64_t) && caps.value("supports_packed_u64_io", false) &&
+          wide_register_only_exchange(caps)) {
         split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
       }
       const auto shared = probe_fourstep_split(n, elem_bytes, desc.batch, split, caps);
