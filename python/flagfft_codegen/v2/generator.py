@@ -3179,75 +3179,6 @@ def _emit_resident_dif_butterfly(lines, spec):
     return size
 
 
-def _emit_vector_dif_matrix_butterfly(spec, cfg):
-    n, prefix, radix = spec.length, spec.stage_span, spec.stage_radix
-    lanes, points = cfg.block_size, next_power_of_two(radix)
-    samples = n // (prefix * radix)
-    first = spec.vector_dif_layout == "matrix_sample"
-    width = samples if first else prefix
-    tiles = (width + lanes - 1) // lanes
-    name = f"v2_vector_dif_{spec.direction}_n{n}_p{prefix}_r{radix}_b{lanes}_{spec.vector_dif_layout}"
-    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    if nbatch == 0:",
-        "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
-        "    tile = tl.program_id(0)",
-        f"    start = tile % {tiles} * {lanes}",
-        f"    lane = start + tl.arange(0, {lanes})",
-        f"    digit = tl.arange(0, {points})[:, None]",
-        f"    q = tl.arange(0, {2 * points})",
-    ]
-    if first:
-        lines += [
-            f"    word = 2 * start + tl.arange(0, {2 * lanes})",
-            f"    offset = 2 * (batch * in_dist + digit * {samples}) + word[None, :]",
-            f"    raw = tl.load(in_ptr + offset, (digit < {radix}) & (word[None, :] < {2 * samples}), 0.0)",
-            f"    raw = tl.reshape(raw, ({points}, {lanes}, 2))",
-            "    j = lane[None, :]",
-        ]
-    else:
-        lines += [
-            f"    j = tile // {tiles}",
-            f"    offset = 2 * batch * in_dist + (digit * {samples} + j) * {prefix} + lane[None, :]",
-            f"    valid = (digit < {radix}) & (lane[None, :] < {prefix})",
-            "    r = tl.load(in_ptr + offset, valid, 0.0)",
-            f"    i = tl.load(in_ptr + offset + {n}, valid, 0.0)",
-            "    raw = tl.join(r, i)",
-        ]
-    lines += [
-        f"    values = tl.reshape(tl.permute(raw, (0, 2, 1)), ({2 * points}, {lanes}))",
-        f"    dft = tl.load(roots_ptr + q[:, None] * {2 * points} + q[None, :])",
-        '    result = tl.dot(dft, values, input_precision="ieee")',
-        f"    r, i = tl.split(tl.permute(tl.reshape(result, ({points}, 2, {lanes})), (0, 2, 1)))",
-    ]
-    if samples > 1:
-        phase = f"{4 * points * points} + digit * {samples} + j"
-        valid = f"(digit < {radix}) & (j < {samples})" if first else f"digit < {radix}"
-        lines += [
-            f"    wr = tl.load(roots_ptr + {phase}, {valid}, 0.0)",
-            f"    wi = tl.load(roots_ptr + {radix * samples} + {phase}, {valid}, 0.0)",
-            "    r, i = _cmul(r, i, wr, wi)",
-        ]
-    if samples == 1:
-        lines += [
-            f"    pair = tl.reshape(tl.join(r, i), ({points}, {2 * lanes}))",
-            f"    word = 2 * start + tl.arange(0, {2 * lanes})",
-            f"    dst = 2 * (batch * out_dist + digit * {prefix}) + word[None, :]",
-            f"    tl.store(out_ptr + dst, pair, (digit < {radix}) & (word[None, :] < {2 * prefix}))",
-        ]
-    else:
-        coord = f"digit * {samples} + j" if first else f"(j * {radix} + digit) * {prefix} + lane[None, :]"
-        lines += [
-            f"    dst = 2 * batch * out_dist + {coord}",
-            f"    valid = (digit < {radix}) & (lane[None, :] < {width})",
-            "    tl.store(out_ptr + dst, r, valid)",
-            f"    tl.store(out_ptr + dst + {n}, i, valid)",
-        ]
-    return name, "\n".join(lines) + "\n", params, ()
-
-
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -3256,8 +3187,6 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_power_axis(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
-    if layout in ("matrix_sample", "matrix_prefix"):
-        return _emit_vector_dif_matrix_butterfly(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
