@@ -5538,7 +5538,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
     auto pack = [&] {
-      if (short_axis && !real_out && pa >= 128 && b >= 128 &&
+      const bool dense_rotation = ends.output.transposed && ends.output.row_pitch == ends.output.lines;
+      if ((short_axis || dense_rotation) && !real_out && pa >= 128 && b >= 128 &&
           local / (4 * complex_bytes_for(dtype)) >= 64 * 64) {
         try {
           return compile("pack", true);
@@ -5557,21 +5558,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       if (ends.output.row_pitch % (sector_bytes / (2 * scalar_bytes)) == 0 ||
           (ends.output.row_pitch % 2 && ends.output.lines == ends.output.row_pitch &&
            ends.output.lines <= 32)) {
-        if (out_words == 2 && ends.output.row_pitch == ends.output.lines &&
-            ends.output.lines > 32 && ends.output.lines <= 64 &&
-            local / (6 * complex_bytes_for(dtype)) >= 64 * 32) {
-          try {
-            rotate = compile("rotate", true);
-          } catch (const std::exception &error) {
-            if (trace_planning()) plan_event("wide matrix output rotation unavailable: %s", error.what());
-          }
-        }
-        if (!rotate) {
-          try {
-            rotate = compile("rotate");
-          } catch (const std::exception &error) {
-            if (trace_planning()) plan_event("matrix FourStep output rotation unavailable: %s", error.what());
-          }
+        try {
+          rotate = compile("rotate");
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("matrix FourStep output rotation unavailable: %s", error.what());
         }
       }
     }
