@@ -537,7 +537,7 @@ class TransformSpec:
     stage_span: int = 0
     stockham_real: bool = False
     vector_dif_layout: Literal[
-        "", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis", "matrix_suffix"
+        "", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis", "matrix_sample", "matrix_prefix"
     ] = ""
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
@@ -596,7 +596,7 @@ class TransformSpec:
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis", "matrix_suffix")
+                "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis", "matrix_sample", "matrix_prefix")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -1148,13 +1148,17 @@ def validate_config(
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
             return
-        if spec.vector_dif_layout == "matrix_suffix":
-            if (not caps.supports_matrix_unit or spec.stage_span % VECTOR_DIF_SECTOR_WORDS
-                    or spec.stage_span * spec.stage_radix != spec.length
-                    or not 2 <= spec.stage_radix <= 256
+        if spec.vector_dif_layout in ("matrix_sample", "matrix_prefix"):
+            samples = spec.length // (spec.stage_span * max(1, spec.stage_radix))
+            sample = spec.vector_dif_layout == "matrix_sample"
+            if (not caps.supports_matrix_unit or not 2 <= spec.stage_radix <= 32
+                    or spec.stage_radix not in SUPPORTED_CODELET_RADICES
+                    or spec.stage_span * spec.stage_radix * samples != spec.length
+                    or (sample and spec.stage_span != 1)
+                    or (not sample and spec.stage_span % VECTOR_DIF_SECTOR_WORDS)
                     or spec.input_axis or spec.output_axis or spec.stockham_real
                     or spec.vector_dif_padded_prefix):
-                raise ValueError("matrix DIF suffix requires a dense planar input")
+                raise ValueError("matrix DIF butterfly requires a supported dense vector tile")
             return
         if spec.vector_dif_layout == "power_axis":
             if (not is_power_of_two(spec.length) or not is_power_of_two(spec.stage_span)
@@ -2464,9 +2468,9 @@ def select_config(
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
-        elif spec.vector_dif_layout == "matrix_suffix":
-            cfg = replace(cfg, tile_size=16, block_size=32,
-                          io_mode="vector_interleaved", twiddle_mode="table")
+        elif spec.vector_dif_layout in ("matrix_sample", "matrix_prefix"):
+            lanes = 128 if 12 * 128 * next_power_of_two(spec.stage_radix) * spec.complex_bytes <= caps.max_shared_memory_bytes else 64
+            cfg = replace(cfg, block_size=lanes, io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "exchange":
             tile = 2 * VECTOR_DIF_SECTOR_WORDS
             lanes = caps.max_shared_memory_bytes // (8 * tile * spec.stage_radix * spec.complex_bytes)

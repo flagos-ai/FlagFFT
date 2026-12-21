@@ -4478,42 +4478,11 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       return compile_v2_kernel(spec, device_arch, mode);
     };
     const double sign = direction == "inverse" ? 1.0 : -1.0;
-    for (auto factor = factors.begin(); factor != factors.end(); ++factor) {
-      const auto radix = *factor;
-      if (switched && factors.end() - factor == 2 && dense && !padded &&
-          !endpoints && !real_forward && !packed_real && prefix % sector_words == 0 &&
-          caps.value("supports_matrix_unit", false)) {
-        const auto suffix = length / prefix;
-        constexpr int64_t scalar_bytes = sizeof(float);
-        if (suffix <= 256 && std::max(radix, factors.back()) * bytes >= 3 * sector_words * scalar_bytes) {
-          std::optional<V2CompiledKernel> matrix;
-          try {
-            matrix.emplace(compile(suffix, "matrix_suffix"));
-          } catch (const std::exception &error) {
-            if (trace_planning()) plan_event("vector DIF matrix suffix unavailable: %s", error.what());
-          }
-          if (matrix) {
-            const auto reduction = ceil_power_of_two(2 * suffix);
-            const auto gx = ceil_div(prefix, matrix->block_size) * ceil_div(suffix, matrix->tile_size);
-            // Two output rows per bin encode real and imaginary parts.
-            // Input rows contain the real plane followed by the imaginary plane.
-            for (int64_t k = 0; k < suffix; ++k) {
-              for (bool imag : {false, true}) {
-                for (int64_t sample = 0; sample < 2 * suffix; ++sample) {
-                  const double angle = sign * 2.0 * kPi * ((k * (sample % suffix)) % suffix) / suffix;
-                  const bool input_imag = sample >= suffix;
-                  const double value = imag == input_imag ? std::cos(angle)
-                                      : input_imag ? -std::sin(angle) : std::sin(angle);
-                  roots.push_back(static_cast<float>(value));
-                }
-                roots.resize(roots.size() + reduction - 2 * suffix, 0.0f);
-              }
-            }
-            stages.push_back({suffix, prefix, std::move(*matrix), gx});
-            break;
-          }
-        }
-      }
+    std::vector<float> matrix_roots;
+    std::vector<std::size_t> matrix_stages;
+    const bool matrix_dif = dense && !padded && !endpoints && !real_forward && !packed_real &&
+                            caps.value("supports_matrix_unit", false);
+    for (const auto radix : factors) {
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
         if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
@@ -4533,12 +4502,50 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       }
       const auto remaining = length / (prefix * radix);
       const auto layout = switched ? "prefix" : "sample";
-      auto stage = exchange ? std::move(*exchange) : compile(radix, layout);
+      std::optional<V2CompiledKernel> matrix;
+      constexpr int64_t scalar_bytes = sizeof(float);
+      if (matrix_dif && !exchange && radix * bytes >= 3 * sector_words * scalar_bytes &&
+          (prefix == 1 || (switched && prefix % sector_words == 0))) {
+        try {
+          matrix.emplace(compile(radix, switched ? "matrix_prefix" : "matrix_sample"));
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("vector DIF matrix butterfly unavailable: %s", error.what());
+        }
+      }
+      auto stage = exchange ? std::move(*exchange) : matrix ? std::move(*matrix) : compile(radix, layout);
       const auto gx = exchange
           ? ceil_div(prefix_pitch, stage.tile_size) * ceil_div(remaining, stage.block_size)
           : switched ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
                      : prefix * ceil_div(padded ? align(remaining) : remaining, stage.block_size);
       stages.push_back({radix, prefix, std::move(stage), gx});
+      if (matrix) {
+        matrix_roots.resize(ceil_div(matrix_roots.size(), std::size_t{sector_words}) * sector_words, 0.0f);
+        matrix_stages.push_back(stages.size() - 1);
+        stages.back().roots_byte_offset = matrix_roots.size() * sizeof(float);
+        const auto words = 2 * ceil_power_of_two(radix);
+        for (int64_t k = 0; k < words; ++k) {
+          for (int64_t q = 0; q < words; ++q) {
+            if (k / 2 >= radix || q / 2 >= radix) {
+              matrix_roots.push_back(0.0f);
+              continue;
+            }
+            const double angle = sign * 2.0 * kPi * ((k / 2) * (q / 2) % radix) / radix;
+            const double value = k % 2 == q % 2 ? std::cos(angle)
+                               : q % 2 == 0 ? std::sin(angle) : -std::sin(angle);
+            matrix_roots.push_back(static_cast<float>(value));
+          }
+        }
+        if (remaining > 1) {
+          for (bool imag : {false, true}) {
+            for (int64_t d = 0; d < radix; ++d) {
+              for (int64_t j = 0; j < remaining; ++j) {
+                const double angle = sign * 2.0 * kPi * d * j / (radix * remaining);
+                matrix_roots.push_back(static_cast<float>(imag ? std::sin(angle) : std::cos(angle)));
+              }
+            }
+          }
+        }
+      }
       const double phase = sign * 2.0 * kPi / (radix * remaining);
       if (remaining > 1) {
         for (int64_t d = 1; d < radix; ++d) {
@@ -4576,6 +4583,11 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     if (std::any_of(stages.begin(), stages.end(), [&](const auto &stage) {
           return stage.blocks(length, 1) > max_grid_blocks() || stage.transpose_grid_y > kV2MaxGridYZ;
         })) return {};
+    if (!matrix_stages.empty()) {
+      roots.resize(ceil_div(roots.size(), std::size_t{sector_words}) * sector_words, 0.0f);
+      for (const auto stage : matrix_stages) stages[stage].roots_byte_offset += roots.size() * sizeof(float);
+      roots.insert(roots.end(), matrix_roots.begin(), matrix_roots.end());
+    }
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
