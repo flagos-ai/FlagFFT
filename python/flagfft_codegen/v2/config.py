@@ -2437,7 +2437,7 @@ def select_config(
                 or (stage == "short_axis" and (not spec.output_axis or spec.output_axis.transposed
                     or not is_power_of_two(spec.output_axis.lines) or spec.real_boundary == "packed_c2r"))
                 or (stage == "short_rotate" and (not spec.output_axis or not spec.output_axis.transposed
-                    or spec.real_boundary != "none" or spec.n0 % 3 or not is_power_of_two(spec.n0 // 3)
+                    or spec.real_boundary != "none" or not 16 <= spec.n0 <= 64
                     or spec.output_axis.row_pitch != spec.n0
                     or spec.output_axis.plane_pitch != spec.length * spec.n0
                     or (spec.output_axis.lines != spec.n0 and
@@ -2456,11 +2456,10 @@ def select_config(
                 raise ValueError("short matrix axis does not fit a vector tile")
             tile = 1 << (lanes.bit_length() - 1)
         if stage == "short_rotate":
-            block = next_power_of_two(spec.n0)
-            lanes = min(64, caps.max_shared_memory_bytes // (16 * block * spec.complex_bytes))
-            if lanes < VECTOR_DIF_SECTOR_WORDS or spec.n0 % (4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes):
-                raise ValueError("mixed short matrix axis needs aligned rows and a resident vector tile")
-            tile = 1 << (lanes.bit_length() - 1)
+            sector = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
+            if spec.n0 % sector:
+                raise ValueError("matrix short rotation requires sector-aligned output rows")
+            block, tile = 16, 64
         cfg = replace(fallback_config(caps, spec), io_mode="vector_interleaved", block_size=block,
                       tile_size=tile, twiddle_mode="table", num_warps=_clamp_warps(caps, 4))
     elif spec.matrix_dft:
