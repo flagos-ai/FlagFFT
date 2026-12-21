@@ -2202,7 +2202,7 @@ def _select_register_exchange_tile(caps, spec, cfg):
         pack_limit = 1
     elif src and dst and dense:
         rotated_tile = (spec.volume_rotation and not src.transposed and not dst.transposed
-                        and (spec.dtype == "complex64" or spec.length >= 16 * wave))
+                        and spec.dtype == "complex64")
         paired_volume = (spec.dtype == "complex128" and spec.length <= 4 * wave
                          and min(src.lines, dst.lines) >= wave * wave)
         if not (spec.real_boundary != "none" or compact_spectrum or paired_volume or rotated_tile):

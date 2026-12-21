@@ -6385,14 +6385,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
         const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
         const AxisPitch rows{plane_20, n1, first_pitch, false};
-        const bool packed_middle = !real && elem_bytes == 2 * sizeof(uint64_t) &&
-            wide_register_only_exchange(caps) && n1 >= 16 * wave && volume_units > 0 &&
-            plane_20 >= 8 * volume_units;
-        auto plain = packed_middle
-            ? compile_slice4_axis(n1, {rows, rows}, FourStepIO::Complex, direction, dtype,
-                                  desc, *storage, init, false, false,
-                                  PlaneSide::checked_product(plane_20, chunk), true)
-            : compile(n1, plane_20, {rows, rows}, FourStepIO::Complex, false);
+        auto plain = compile(n1, plane_20, {rows, rows}, FourStepIO::Complex, false);
         const auto slices = transpose_slices_per_batch(spec);
         if (plain.launches == 1 && plain.line_limit / plane_20 >= chunk &&
             blocks <= max_grid_blocks() / chunk && slices <= kV2MaxGridYZ / chunk) {
