@@ -1210,34 +1210,39 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
+    wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
-            and spec.dtype == "complex64" and caps.supports_packed_u64_io
-            and spec.direction == "forward" and not spec.input_axis.transposed and spec.output_axis.transposed
             and caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
             and spec.batch_hint >= 4 * caps.multiprocessor_count):
-        orders = stockham_factor_orders(caps, spec)
-        wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
         strided = [axis for axis in (spec.input_axis, spec.output_axis) if axis.transposed]
-        pack = 1
-        if strided:
-            limit = min(32 // spec.complex_bytes, max(caps.legal_num_warps()) * wave_bytes // (3 * axis_bytes),
+        packed_forward = (spec.dtype == "complex64" and caps.supports_packed_u64_io
+                          and spec.direction == "forward"
+                          and not spec.input_axis.transposed and spec.output_axis.transposed)
+        compact_inverse = (spec.dtype == "complex64" and caps.supports_packed_u64_io
+                           and spec.direction == "inverse" and len(strided) == 2)
+        wide_values = spec.dtype == "complex128" and len(strided) == 1
+        if packed_forward or compact_inverse or wide_values:
+            orders = stockham_factor_orders(caps, spec)
+            max_warps = min(8 if compact_inverse or wide_values else 16, max(caps.legal_num_warps()))
+            limit = min(32 // spec.complex_bytes, max_warps * wave_bytes // (3 * axis_bytes),
                         caps.max_shared_memory_bytes // axis_bytes,
                         spec.batch_hint // (2 * caps.multiprocessor_count))
             pack = 1 << (max(1, limit).bit_length() - 1)
-            for axis in strided:
-                pack = math.gcd(pack, axis.inner_lines or axis.lines)
-        live = 3 * axis_bytes * pack
-        warps = _clamp_warps(caps, math.ceil(live / wave_bytes))
-        if orders and live <= warps * wave_bytes:
-            order = orders[0]
-            cfg = OptimizationConfig(
-                algorithm="stockham_reg", exchange="register_permute",
-                io_mode="packed_u64",
-                twiddle_mode="table_recurrence", num_warps=warps, batch_pack=pack,
-                block_size=pack * spec.prime_axis // min(order), stage_radices=order, prime_digit_order=True,
-            )
-            _validate_prime_config(caps, spec, cfg)
-            return cfg
+            if not compact_inverse:
+                for axis in strided:
+                    pack = math.gcd(pack, axis.inner_lines or axis.lines)
+            live = 3 * axis_bytes * pack
+            warps = _clamp_warps(caps, math.ceil(live / wave_bytes))
+            if orders and warps <= max_warps and live <= warps * wave_bytes:
+                order = orders[0]
+                cfg = OptimizationConfig(
+                    algorithm="stockham_reg", exchange="register_permute",
+                    io_mode="interleaved_pair" if wide_values else "packed_u64",
+                    twiddle_mode="table_recurrence", num_warps=warps, batch_pack=pack,
+                    block_size=pack * spec.prime_axis // min(order), stage_radices=order, prime_digit_order=True,
+                )
+                _validate_prime_config(caps, spec, cfg)
+                return cfg
     pitched_leaf = (
         spec.kind == "prime_leaf" and (spec.input_axis or spec.output_axis)
         and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
