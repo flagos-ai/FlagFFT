@@ -552,7 +552,7 @@ class TransformSpec:
     matrix_dft: bool = field(default=False, repr=False)
     matrix_dft_wide_rows: bool = field(default=False, repr=False)
     matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
-    matrix_fourstep_wide_tile: bool = field(default=False, repr=False)
+    matrix_fourstep_wide_pack: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     n0: int = 0
@@ -2458,13 +2458,7 @@ def select_config(
         rows = 64 if caps.max_shared_memory_bytes >= 160 * 1024 else 32
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
         tile = 32 if stage == "pack" else 64
-        if stage == "rotate" and spec.matrix_fourstep_wide_tile:
-            if (not 32 < spec.output_axis.lines <= 64
-                    or 6 * 64 * 32 * spec.complex_bytes > caps.max_shared_memory_bytes):
-                raise ValueError("wide matrix rotation exceeds the row or local memory budget")
-            # Span the short output row without growing the transpose area.
-            block, tile = 64, 32
-        if stage == "pack" and spec.matrix_fourstep_wide_tile:
+        if stage == "pack" and spec.matrix_fourstep_wide_pack:
             if (spec.real_boundary == "packed_c2r"
                     or 4 * 64 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
                 raise ValueError("wide matrix pack exceeds its layout or local memory budget")
