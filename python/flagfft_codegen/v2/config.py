@@ -540,6 +540,7 @@ class TransformSpec:
     vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
+    vector_dif_tile_hint: int = field(default=0, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
@@ -2583,6 +2584,15 @@ def select_config(
                 live = 3 if short_tail else 5
             local = caps.max_shared_memory_bytes // (live * radix * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
+            if spec.vector_dif_tile_hint:
+                tile = spec.vector_dif_tile_hint
+                live_vectors = 3 * radix + (2 if spec.vector_dif_layout == "sample" else 0)
+                if (not spec.vector_dif_resident or spec.vector_dif_padded_prefix
+                        or spec.input_axis or spec.output_axis or spec.stockham_real
+                        or not is_power_of_two(tile) or tile > min(1024, next_power_of_two(contiguous))
+                        or tile * live_vectors * spec.complex_bytes > caps.max_shared_memory_bytes):
+                    raise ValueError("resident DIF tile exceeds its layout or local memory budget")
+                elements = tile
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
                           io_mode="vector_interleaved" if spec.vector_dif_resident else cfg.io_mode,
                           twiddle_mode="table" if remaining > 1 else "compute")

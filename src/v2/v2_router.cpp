@@ -4442,13 +4442,15 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     roots.reserve(2 * length);
     int64_t prefix = 1;
     bool switched = false;
-    const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false, bool wide = false) {
+    const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false, bool wide = false,
+                             int64_t tile_hint = 0) {
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
                    {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
                    {"vector_dif_layout", layout}, {"preflight_launch", true}};
       if (dense && (std::string_view(layout) == "sample" || std::string_view(layout) == "prefix"))
         spec["vector_dif_resident"] = true;
       if (wide) spec["vector_dif_wide"] = true;
+      if (tile_hint) spec["vector_dif_tile_hint"] = tile_hint;
       if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (radix > 0) {
         const bool first = prefix == 1;
@@ -4517,7 +4519,25 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           prefix % sector_words == 0 && prefix / 4 >= short_tail_tile;
       const auto wide = short_tail ? short_tail_tile : static_cast<int64_t>(std::bit_floor(
           static_cast<uint64_t>(std::max(int64_t{1}, local / (5 * bytes * radix)))));
-      if (!exchange && dense && !padded && !endpoints && !real_forward &&
+      // Charge three resident complex tiles and, on sample-major passes,
+      // two additional vectors for phase and edge temporaries.
+      if (!exchange && dense && !padded && !endpoints && !real_forward && length > local / bytes) {
+        const auto live_vectors = 3 * radix + (switched ? 0 : 2);
+        const auto bound = std::min({int64_t{1024}, local / (live_vectors * bytes),
+                                     ceil_power_of_two(contiguous)});
+        const auto tile = static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(bound)));
+        const bool aligned = contiguous % (switched ? sector_words : sector_words / 2) == 0;
+        const bool single_prefix_tile = switched && tile >= contiguous;
+        if ((aligned || single_prefix_tile) && tile > wide &&
+            ceil_div(contiguous, tile) < ceil_div(contiguous, std::max(narrow, wide))) {
+          try {
+            wider = compile(radix, layout, false, false, tile);
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("larger resident DIF tile unavailable: %s", error.what());
+          }
+        }
+      }
+      if (!wider && !exchange && dense && !padded && !endpoints && !real_forward &&
           (!packed_real || length > local / bytes) &&
           radix * bytes >= 3 * sector_words * int64_t{sizeof(float)} &&
           wide > narrow && contiguous >= wide &&
