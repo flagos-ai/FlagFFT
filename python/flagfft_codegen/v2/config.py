@@ -1231,7 +1231,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         # Group adjacent frequency bins. Keep an inverse block with two
         # pitched endpoints within the smaller register budget.
         packed_forward = (not spec.input_axis.transposed and spec.output_axis.transposed
-                          and (spec.direction == "forward" or not spec.input_axis.inner_lines))
+                          and bool(spec.input_axis.inner_lines) == (spec.direction == "forward"))
         packed_inverse = (spec.direction == "inverse" and spec.input_axis.transposed
                           and spec.output_axis.transposed)
         if packed_forward or packed_inverse:
