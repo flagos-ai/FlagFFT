@@ -5302,10 +5302,16 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         intermediate <= slot_budget / 2 && desc.batch >= ceil_div(8 * cores, width);
     constexpr int64_t sector = 64;
     const auto column_bytes = std::gcd(width, sector / elem_bytes) * elem_bytes;
+    const auto wave_registers = wave * caps.value("register_file_bytes_per_thread", int64_t{128});
+    const bool packed_spectrum_columns = real && wide_register_only_exchange(caps) &&
+        is_pow2(n0) && is_pow2(n1) && n0 > wave && n1 > wave && has_single_cta_leaf(n0) &&
+        PlaneSide::checked_product(width, desc.batch) >= 8 * cores &&
+        n0 <= std::min(int64_t{8}, caps.value("max_threads_per_block", int64_t{1024}) / wave) *
+                  wave_registers / (2 * 32);
     // Compact odd spectra expose only a fraction of a sector to a strided leaf
     // on each edge. Tiled rotations pay for an extra plane with coalesced IO.
     const bool short_real_edge = real && n1 <= wave;
-    const bool tiled_register_real = (outer_first || short_real_edge) && !signal &&
+    const bool tiled_register_real = (outer_first || short_real_edge) && !packed_spectrum_columns && !signal &&
         wide_register_only_exchange(caps) && n0 >= 16 * wave &&
         (has_single_cta_leaf(n0) || (short_real_edge &&
             fused_fourstep_split(n0, elem_bytes, PlaneSide::checked_product(width, desc.batch)).row != 0)) &&
@@ -5399,12 +5405,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave &&
         desc.batch > 2 * cores / n0;
     // Keep the compact spectrum in row order for the coalesced row stores.
-    const auto wave_registers = wave * caps.value("register_file_bytes_per_thread", int64_t{128});
-    const bool packed_spectrum_columns = desc.real_input && wide_register_only_exchange(caps) &&
-        is_pow2(n0) && is_pow2(n1) && n0 > wave && n1 > wave && has_single_cta_leaf(n0) &&
-        PlaneSide::checked_product(width, desc.batch) >= 8 * cores &&
-        n0 <= std::min(int64_t{8}, caps.value("max_threads_per_block", int64_t{1024}) / wave) *
-                  wave_registers / (2 * 32);
     const bool row_major_spectrum = (compact_real_forward && n1 <= wave) || packed_spectrum_columns;
     const auto short_axis = std::min(n0, n1);
     const bool transposed_dense_complex = short_axis > wave &&
