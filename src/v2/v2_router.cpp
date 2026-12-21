@@ -762,8 +762,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   prepare_unaligned_io(result, meta.at("config"), command,
                        meta.contains("unaligned") ? &meta.at("unaligned") : nullptr);
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
-    warmup_v2_kernel(result, meta, spec_json.contains("matrix_fourstep_stage") ||
-        (spec_json.value("matrix_dft", false) && spec_json.contains("output_axis")));
+    warmup_v2_kernel(result, meta, spec_json.contains("matrix_fourstep_stage"));
   }
   if (!analytic) {
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
@@ -4839,7 +4838,7 @@ std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
 std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
     int64_t n, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t batch, FourStepIO io,
-    adaptor::Stream *init = nullptr, const AxisPitch *rotation = nullptr) {
+    adaptor::Stream *init = nullptr) {
   if (dtype != "complex64" || n > 256 || is_pow2(n) ||
       (io == FourStepIO::Complex && batch < 16)) return {};
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -4856,11 +4855,10 @@ std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
   const auto reduction = ceil_power_of_two(inputs * in_words);
   const char *boundary = inverse_real ? "packed_c2r" : forward_real ? "packed_r2c_direct" : "none";
   try {
-    json spec{{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
-              {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
-              {"preflight_launch", true}};
-    if (rotation) spec["output_axis"] = axis_spec(*rotation);
-    auto kernel = compile_v2_kernel(spec, arch, V2Mode::Slice2);
+    auto kernel = compile_v2_kernel(
+        {{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
+         {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
+         {"preflight_launch", true}}, arch, V2Mode::Slice2);
     std::vector<float> table(static_cast<std::size_t>(reduction * columns), 0.0f);
     const auto sign = direction == "inverse" ? 1 : -1;
     for (int64_t j = 0; j < inputs; ++j) {
@@ -5602,16 +5600,16 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
               : adaptor::DevicePtr{0};
           const auto nb = JitKernelArg::i32(static_cast<int32_t>(count));
           const auto zero = JitKernelArg::i64(0);
-          const auto run = [&](const auto &kernel, const auto &grid, auto in, auto out, int64_t grid_z,
+          const auto run = [&](const auto &kernel, const auto &grid, auto in, auto out,
                                const ConstantTable *roots = nullptr) {
             std::vector<JitKernelArg> args{JitKernelArg::device(in), JitKernelArg::device(out)};
             if (roots) args.push_back(JitKernelArg::device(roots->get()));
             args.insert(args.end(), {nb, zero, zero});
-            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], grid_z, workspace);
+            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], count, workspace);
           };
-          run(pack, pack_grid, src, packed, count);
-          run(mix, mix_grid, packed, rotated, count, mix_roots.get());
-          run(finish, finish_grid, rotated, write || short_fft ? packed : dst, count, finish_roots.get());
+          run(pack, pack_grid, src, packed);
+          run(mix, mix_grid, packed, rotated, mix_roots.get());
+          run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get());
           const auto planes = count / output.lines;
           if (short_fft) {
             const std::array args{JitKernelArg::device(packed), JitKernelArg::device(dst),
@@ -6980,53 +6978,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool vector_tall_plane = (dense_vector_complex || dense_spectrum) &&
         n0 > local_bytes / elem_bytes && !factorize_v2(n0).empty() &&
         has_single_cta_leaf(n1) && n1 <= local_bytes / (48 * elem_bytes);
-    if (vector_tall_plane && !outer_first && !is_pow2(n1) &&
-        in.row_pitch == n1 && in.batch_pitch == n0 * n1) {
-      constexpr int64_t sector_bytes = 32;
-      const auto pitch = ceil_div(n0, sector_bytes / elem_bytes) * (sector_bytes / elem_bytes);
-      const auto padded = PlaneSide::checked_product(width, pitch);
-      const auto padded_bytes = PlaneSide::checked_product(padded, elem_bytes);
-      if (padded_bytes < slot_budget) {
-        const AxisPitch rotated{n0, pitch, padded, true};
-        const AxisPitch columns{width, pitch, padded, false};
-        const auto io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
-        auto packed = compile_matrix_dft(n1, direction, dtype, desc.device_arch, n0 * desc.batch, io, &init, &rotated);
-        if (packed) {
-          auto long_axis = compile_matrix_fourstep_axis(
-              n0, {columns, plane_axis(out, width, true)}, FourStepIO::Complex, direction,
-              dtype, desc.device_arch, width * desc.batch, slot_budget - padded_bytes, caps, *storage, init);
-          if (long_axis) {
-            auto &[kernel, table] = *packed;
-            auto roots = std::make_shared<ConstantTable>(std::move(table));
-            if (roots->owns_uncached_buffer()) {
-              storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
-            }
-            const auto blocks = ceil_div(n0, kernel.kernel->batch_per_block) * kernel.blocks_per_transform;
-            const auto limit = std::min(kV2MaxGridYZ, max_grid_blocks() / blocks);
-            const auto device_bytes = PlaneSide::checked_product(blocks,
-                static_cast<int64_t>(kernel.kernel->device_workspace_per_program()));
-            constexpr int64_t alignment = 512;
-            const auto scratch = device_bytes ? ceil_div(device_bytes + alignment - 1, n0) : 0;
-            if (limit >= 1 && scratch <= (slot_budget - padded_bytes) / n0) {
-              auto name = "RotatedMatrixLeaf(n=" + std::to_string(n1) + ", " + kernel.describe() + ")";
-              auto source = kernel.launch_fingerprint().dump();
-              Slice4Axis rows{
-                  [kernel = std::move(kernel), roots, blocks, n0, device_bytes, input_pitch = in.row_pitch](
-                      auto stream, auto src, auto tmp, auto dst, auto count, auto) {
-                    const auto work = device_bytes
-                        ? (tmp + alignment - 1) & ~adaptor::DevicePtr{alignment - 1} : adaptor::DevicePtr{0};
-                    const std::array args{JitKernelArg::device(src), JitKernelArg::device(dst),
-                        JitKernelArg::device(roots->get()), JitKernelArg::i32(static_cast<int32_t>(count)),
-                        JitKernelArg::i64(input_pitch), JitKernelArg::i64(0)};
-                    kernel.kernel->launch_args_with_workspace(stream, args, blocks, count / n0, 1, work);
-                  }, n0 * limit, scratch, 1, std::move(name), 0, std::move(source)};
-              return Slice4Passes(sides, {n0, std::move(rows)}, {width, std::move(*long_axis)},
-                                  padded_bytes, desc.batch, slot_budget);
-            }
-          }
-        }
-      }
-    }
     if (vector_tall_plane) {
       const AxisPitch columns {width, n0, plane, false};
       constexpr int64_t sector_bytes = 32;

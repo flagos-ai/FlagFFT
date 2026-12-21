@@ -3607,18 +3607,13 @@ def _emit_matrix_dft(spec, cfg):
         f"    row = (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {rows})",
         f"    col = (block % {tiles}) * {columns} + tl.arange(0, {columns})",
     ]
-    axis = spec.output_axis
-    if axis:
-        lines[2:2] = ["    if nbatch == 0:", "        return", "    plane = tl.program_id(1).to(tl.int64)"]
     # Narrow complex output tiles fit the full real embedding in one dot.
     step = reduction if spec.real_boundary == "none" else min(256, reduction)
     for offset in range(0, reduction, step):
         lines.extend([
             f"    j = {offset} + tl.arange(0, {step})",
-            f"    lhs = tl.load(in_ptr + " +
-            (f"(plane * {axis.lines} + row[:, None])" if axis else "row[:, None]") +
-            f" * in_dist * {input_scale} + j[None, :],"
-            f" (row[:, None] < {axis.lines if axis else 'nbatch'}) & (j[None, :] < {inputs}), 0.0)",
+            f"    lhs = tl.load(in_ptr + row[:, None] * in_dist * {input_scale} + j[None, :],"
+            f" (row[:, None] < nbatch) & (j[None, :] < {inputs}), 0.0)",
             f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :], col[None, :] < {stride}, 0.0)",
             '    partial = tl.dot(lhs, rhs, input_precision="ieee")',
         ])
@@ -3631,20 +3626,8 @@ def _emit_matrix_dft(spec, cfg):
                 "    residual = (result - (rounded - virtual)) + (partial - virtual)",
                 "    result = rounded + residual",
             ])
-    if axis:
-        bins = columns // 2
-        lines += [
-            f"    freq = block % {tiles} * {bins} + tl.arange(0, {bins})",
-            f"    word = block // {tiles} * {2 * rows} + tl.arange(0, {2 * rows})",
-            f"    value = tl.reshape(tl.permute(tl.reshape(result, ({rows}, {bins}, 2)), (1, 0, 2)),"
-            f" ({bins}, {2 * rows}))",
-            f"    dst = 2 * (plane * {axis.plane_pitch} + freq[:, None] * {axis.row_pitch}) + word[None, :]",
-            f"    live = (freq[:, None] < {outputs // 2}) & (word[None, :] < {2 * axis.lines})",
-            "    tl.store(out_ptr + dst, value, live)",
-        ]
-    else:
-        lines.append(f"    tl.store(out_ptr + row[:, None] * out_dist * {output_scale} + col[None, :], result,"
-                     f" (row[:, None] < nbatch) & (col[None, :] < {outputs}))")
+    lines.append(f"    tl.store(out_ptr + row[:, None] * out_dist * {output_scale} + col[None, :], result,"
+                 f" (row[:, None] < nbatch) & (col[None, :] < {outputs}))")
     return name, "\n".join(lines) + "\n", params, ()
 
 

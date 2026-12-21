@@ -2428,10 +2428,7 @@ def select_config(
                       tile_size=tile, twiddle_mode="table", num_warps=_clamp_warps(caps, 4))
     elif spec.matrix_dft:
         if (not caps.supports_matrix_unit or not vector_io_supported(caps, spec)
-                or spec.kind != "direct_dft" or spec.length > 256 or spec.input_axis
-                or (spec.output_axis and (not spec.output_axis.transposed or spec.output_axis.inner_lines
-                    or spec.output_axis.row_pitch % (VECTOR_DIF_SECTOR_WORDS // 2)
-                    or spec.real_boundary == "packed_c2r"))
+                or spec.kind != "direct_dft" or spec.length > 256 or spec.input_axis or spec.output_axis
                 or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
                 or spec.real_boundary == "packed_r2c_direct" and spec.direction != "forward"
                 or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"):
