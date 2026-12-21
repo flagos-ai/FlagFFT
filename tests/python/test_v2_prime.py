@@ -336,8 +336,8 @@ def test_pitched_bluestein_digit_order(direction):
     spec = TransformSpec("prime_leaf", n, direction=direction, conv_length=m, dtype="complex128",
                          batch_hint=4 * caps.multiprocessor_count, input_axis=axis, output_axis=axis)
     kernel = artifact(spec, caps, algorithm="stockham_reg", exchange="register_permute",
-                      io_mode="interleaved_pair", twiddle_mode="table_recurrence",
-                      prime_digit_order=True, batch_pack=2, block_size=64, stage_radices=(8, 4, 4))
+                      twiddle_mode="table_recurrence", prime_digit_order=True,
+                      batch_pack=2, block_size=64, stage_radices=(8, 4, 4))
     sign = -1 if direction == "forward" else 1
     t = np.arange(n)
     chirp = np.exp(sign * 1j * np.pi * ((t * t) % (2 * n)) / n)

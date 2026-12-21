@@ -646,7 +646,9 @@ def _clamp_warps(caps: HardwareCapabilities, wanted: int) -> int:
 
 
 def _short_pitched_stockham_real(caps, spec, cfg):
+    # Pitched Stockham IO computes the plane and line for each lane.
     return (cfg.algorithm == "stockham_reg" and spec.input_axis and spec.output_axis
+            and not spec.input_axis.transposed and spec.output_axis.transposed
             and spec.dtype == "complex64" and caps.supports_packed_u64_io
             and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem
             and spec.length <= 2 * caps.warp_size
@@ -773,9 +775,9 @@ def validate_config(
         )
     if cfg.batch_pack < 1 or not is_power_of_two(cfg.batch_pack):
         raise ValueError(f"batch_pack must be a positive power of two, got {cfg.batch_pack}")
-    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous" and not _short_pitched_stockham_real(caps, spec, cfg) and any(
-        axis and axis.inner_lines % cfg.leaf_pack for axis in (spec.input_axis, spec.output_axis)
-    ):
+    if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
+            and not _short_pitched_stockham_real(caps, spec, cfg)
+            and any(axis and axis.inner_lines % cfg.leaf_pack for axis in (spec.input_axis, spec.output_axis))):
         raise ValueError("leaf pack must divide the number of lines in each axis group")
     if cfg.block_size < 1 or not is_power_of_two(cfg.block_size):
         raise ValueError(f"block_size must be a positive power of two, got {cfg.block_size}")
@@ -1210,39 +1212,32 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
-    wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
+            and spec.dtype == "complex64" and caps.supports_packed_u64_io
             and caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
             and spec.batch_hint >= 4 * caps.multiprocessor_count):
-        strided = [axis for axis in (spec.input_axis, spec.output_axis) if axis.transposed]
-        packed_forward = (spec.dtype == "complex64" and caps.supports_packed_u64_io
-                          and spec.direction == "forward"
-                          and not spec.input_axis.transposed and spec.output_axis.transposed)
-        compact_inverse = (spec.dtype == "complex64" and caps.supports_packed_u64_io
-                           and spec.direction == "inverse" and len(strided) == 2)
-        wide_values = spec.dtype == "complex128" and len(strided) == 1
-        if packed_forward or compact_inverse or wide_values:
-            orders = stockham_factor_orders(caps, spec)
-            max_warps = min(8 if compact_inverse or wide_values else 16, max(caps.legal_num_warps()))
-            limit = min(32 // spec.complex_bytes, max_warps * wave_bytes // (3 * axis_bytes),
+        orders = stockham_factor_orders(caps, spec)
+        wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+        pack = 1
+        # Group neighboring column stores only when the pitched output can
+        # keep the whole pack inside a plane and the CTA tile fits.
+        if spec.direction == "forward" and not spec.input_axis.transposed and spec.output_axis.transposed:
+            limit = min(32 // spec.complex_bytes, max(caps.legal_num_warps()) * wave_bytes // (3 * axis_bytes),
                         caps.max_shared_memory_bytes // axis_bytes,
                         spec.batch_hint // (2 * caps.multiprocessor_count))
             pack = 1 << (max(1, limit).bit_length() - 1)
-            if not compact_inverse:
-                for axis in strided:
-                    pack = math.gcd(pack, axis.inner_lines or axis.lines)
-            live = 3 * axis_bytes * pack
-            warps = _clamp_warps(caps, math.ceil(live / wave_bytes))
-            if orders and warps <= max_warps and live <= warps * wave_bytes:
-                order = orders[0]
-                cfg = OptimizationConfig(
-                    algorithm="stockham_reg", exchange="register_permute",
-                    io_mode="interleaved_pair" if wide_values else "packed_u64",
-                    twiddle_mode="table_recurrence", num_warps=warps, batch_pack=pack,
-                    block_size=pack * spec.prime_axis // min(order), stage_radices=order, prime_digit_order=True,
-                )
-                _validate_prime_config(caps, spec, cfg)
-                return cfg
+            pack = math.gcd(pack, spec.output_axis.inner_lines or spec.output_axis.lines)
+        live = 3 * axis_bytes * pack
+        warps = _clamp_warps(caps, math.ceil(live / wave_bytes))
+        if orders and live <= warps * wave_bytes:
+            order = orders[0]
+            cfg = OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", num_warps=warps, batch_pack=pack,
+                block_size=pack * spec.prime_axis // min(order), stage_radices=order, prime_digit_order=pack > 1,
+            )
+            _validate_prime_config(caps, spec, cfg)
+            return cfg
     pitched_leaf = (
         spec.kind == "prime_leaf" and (spec.input_axis or spec.output_axis)
         and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
@@ -2681,10 +2676,6 @@ def _interleaved_pair_supported(caps, spec, cfg):
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
     if spec.tiled_transpose or spec.kind == "fused_tensor":
-        return True
-    if (spec.kind == "prime_leaf" and cfg.algorithm == "stockham_reg"
-            and spec.input_axis and spec.output_axis and caps.warp_size > 32
-            and not caps.supports_tle_smem and not caps.supports_wave_gather):
         return True
     if spec.kind == "stockham_stage" and spec.n1:
         return True
