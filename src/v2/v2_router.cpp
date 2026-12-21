@@ -6503,9 +6503,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const bool resident_prime_middle = !has_single_cta_leaf(n1) && factorize_v2(n1).empty() &&
         n1 > kPrimeDirectLimit && n1 <= kMaxPower2LeafLength / 2;
     const auto middle_lines = PlaneSide::checked_product(plane_20, desc.batch);
-    const bool packed_volume = elem_bytes == sizeof(uint64_t) &&
-        caps.value("supports_packed_u64_io", false) &&
-        (real || (volume_units > 0 && middle_lines >= 4 * volume_units));
+    const bool packed_volume = real && elem_bytes == sizeof(uint64_t) &&
+        caps.value("supports_packed_u64_io", false);
     // Wider values use the original Bluestein codelets. Bound the working
     // set, and reserve the inverse fold for a populated middle-axis grid.
     const bool wide_forward = desc.real_input && elem_bytes == 2 * sizeof(uint64_t) &&
