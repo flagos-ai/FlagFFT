@@ -1103,7 +1103,7 @@ def _emit_dif_register_stages(
             ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
             if slices:
                 for component, c in (("real", "r"), ("imag", "i")):
-                    if expanded_roots and pack == 1:
+                    if expanded_roots:
                         lines.append(f"    {component} = tl.zeros(({n * trailing},), tl.float32)")
                         for digit in range(4):
                             lines.append(f"    {component} = dsa.insert_slice({component}, y{digit}{c}, "
@@ -1133,7 +1133,7 @@ def _emit_dif_register_stages(
                 )
         elif slices:
             for component in ("real", "imag"):
-                if expanded_roots and pack == 1:
+                if expanded_roots:
                     lines.extend([
                         f"    _p = tl.reshape({component}, ({groups}, {2 * trailing}))",
                         f"    _a = tl.reshape(dsa.extract_slice(_p, [0, 0], [{groups}, {trailing}], [1, 1]), ({groups * trailing},))",
@@ -1903,7 +1903,7 @@ def _emit_flat_tensor(spec, cfg, partitions):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _native_vector_plane(spec, cfg, partitions):
+def _expanded_vector_plane(spec, cfg, partitions):
     axes = tensor_axes(spec)
     return (spec.vector_structured_axis and cfg.io_mode == "vector_interleaved"
             and partitions == 1 and len(axes) == 2 and axes[0] == axes[1]
@@ -1921,9 +1921,9 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     )
     if sliced:
         name += "_sliced"
-    native_plane = _native_vector_plane(spec, cfg, partitions)
-    if native_plane:
-        name += "_native_roots"
+    expanded = _expanded_vector_plane(spec, cfg, partitions)
+    if expanded:
+        name += "_expanded_roots"
     if slabs > 1:
         name += f"_dft{slabs}"
     if spec.tensor_real_forward:
@@ -2016,14 +2016,13 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     order = tuple(range(len(shape)))
     # End in physical row order so the full-complex and real-inverse
     # kernels can write the resident tile in one contiguous store.
-    axes = reversed(order) if sliced and (native_plane or not spec.tensor_real_forward) else order
+    axes = reversed(order) if sliced and not expanded and not spec.tensor_real_forward else order
     for axis in axes:
         length = shape[axis]
         if length == 1:
             continue
         others = tuple(i for i in order if i != axis)
-        native_rows = native_plane and axis == order[-1]
-        next_order = (axis, *others) if sliced and not native_rows else (*others, axis)
+        next_order = (axis, *others) if sliced else (*others, axis)
         perm = tuple(order.index(i) for i in next_order)
         old_shape = tuple(shape[i] for i in order)
         for component in ("real", "imag"):
@@ -2032,18 +2031,40 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                 value = f"tl.permute(tl.reshape({value}, {old_shape}), {perm})"
             lines.append(f"    {component} = tl.reshape({value}, ({n // length}, {length}))")
         if sliced:
-            # For the physically contiguous axis, each row is already a
-            # complete FFT. The other axis carries columns as vector lanes.
-            fft = replace(spec, length=length)
-            tile = replace(cfg, batch_pack=n // length) if native_rows else cfg
-            _emit_dif_register_stages(lines, fft, tile, autosort=True, root_offset=offset,
-                                      trailing=1 if native_rows else n // length, slices=True,
-                                      expanded_roots=native_plane)
-            offset += _vector_root_elements(length, n if native_plane else 0)
+            _emit_dif_register_stages(lines, replace(spec, length=length), cfg, autosort=True,
+                                      root_offset=offset, trailing=n // length, slices=True,
+                                      expanded_roots=expanded)
+            offset += _vector_root_elements(length, n if expanded else 0)
         else:
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
     restore = tuple(order.index(i) for i in range(len(shape)))
+    if expanded:
+        # Restore physical order while writing each output tile. This keeps
+        # the full plane permutation and interleave out of the live tile.
+        assert order == (1, 0)
+        columns = spec.n2 // 2 + 1 if spec.tensor_real_forward else spec.n2
+        output = spec.n1 * columns
+        chunk = min(n // 2, 512)
+        lines.extend(f"    {part} = tl.reshape({part}, ({n},))" for part in ("real", "imag"))
+        for start in range(0, output, chunk):
+            count = min(chunk, output - start)
+            tile = next_power_of_two(count)
+            lines.extend([
+                f"    k = {start} + tl.arange(0, {tile})",
+                f"    src = tl.where(k < {output}, (k % {columns}) * {spec.n1} + k // {columns}, 0)",
+                "    r = tl.gather(real, src, 0)",
+            ])
+            if spec.tensor_real_inverse:
+                lines.append(f"    tl.store(out_ptr + row * out_dist + k, r, k < {output})")
+            else:
+                lines.extend([
+                    "    i = tl.gather(imag, src, 0)",
+                    f"    pair = tl.reshape(tl.join(r, i), ({2 * tile},))",
+                    f"    q = tl.arange(0, {2 * tile})",
+                    f"    tl.store(out_ptr + 2 * (row * out_dist + {start}) + q, pair, q < {2 * count})",
+                ])
+        return name, "\n".join(lines) + "\n", params, ()
     if restore != tuple(range(len(shape))):
         for component in ("real", "imag"):
             lines.append(
@@ -2053,24 +2074,6 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     if spec.tensor_real_forward:
         for component in ("real", "imag"):
             lines.append(f"    {component} = tl.reshape({component}, ({n},))")
-        if native_plane:
-            # Gather compact bins into contiguous output sectors.
-            half = spec.n2 // 2 + 1
-            compact = spec.n1 * half
-            chunk = min(n // 2, 512)
-            for start in range(0, compact, chunk):
-                count = min(chunk, compact - start)
-                tile = next_power_of_two(count)
-                lines.extend([
-                    f"    k = {start} + tl.arange(0, {tile})",
-                    f"    src = tl.where(k < {compact}, k // {half} * {spec.n2} + k % {half}, 0)",
-                    f"    r = tl.gather(real, src, 0)",
-                    f"    i = tl.gather(imag, src, 0)",
-                    f"    pair = tl.reshape(tl.join(r, i), ({2 * tile},))",
-                    f"    q = tl.arange(0, {2 * tile})",
-                    f"    tl.store(out_ptr + 2 * (row * out_dist + {start}) + q, pair, q < {2 * count})",
-                ])
-            return name, "\n".join(lines) + "\n", params, ()
         index = f"tl.arange(0, {n})"
         if partitions > 1:
             index = f"(tl.arange(0, {n}) // {plane} * {partitions} + residue) * {plane} + tl.arange(0, {n}) % {plane}"
@@ -2959,26 +2962,29 @@ def _emit_coop_smem_leaf(
 def _emit_vector_dif_transposed_output(spec: TransformSpec, cfg: OptimizationConfig):
     """Compact padded frequency rows in the same tile that transposes the plane."""
     n, axis, tile = spec.length, spec.vector_dif_padded_prefix, cfg.tile_size
+    row_tile = cfg.block_size
     pitch = vector_dif_align(axis)
     plane = n // axis * pitch
     rows = spec.output_axis.lines
     row_pitch = spec.output_axis.row_pitch
     freq_tiles = (axis + tile - 1) // tile
     name = f"v2_vector_dif_compact_transpose_n{n}_p{axis}_r{rows}_t{tile}"
+    if row_tile != tile:
+        name += f"x{row_tile}"
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
         "    batch = tl.program_id(2).to(tl.int64)",
-        f"    row = tl.program_id(0) * {tile} + tl.arange(0, {tile})",
+        f"    row = tl.program_id(0) * {row_tile} + tl.arange(0, {row_tile})",
         f"    wing = tl.program_id(1) // {freq_tiles}",
         f"    lane = tl.program_id(1) % {freq_tiles} * {tile} + tl.arange(0, {tile})",
         f"    src = 2 * (batch * {rows} + row[:, None]) * {plane} + wing * {pitch} + lane[None, :]",
         f"    valid = (row[:, None] < {rows}) & (lane[None, :] < {axis})",
         "    real = tl.load(in_ptr + src, valid, 0.0)",
         f"    imag = tl.load(in_ptr + src + {plane}, valid, 0.0)",
-        f"    paired = tl.reshape(tl.join(tl.trans(real), tl.trans(imag)), ({tile}, {2 * tile}))",
-        f"    word = tl.program_id(0) * {2 * tile} + tl.arange(0, {2 * tile})",
+        f"    paired = tl.reshape(tl.join(tl.trans(real), tl.trans(imag)), ({tile}, {2 * row_tile}))",
+        f"    word = tl.program_id(0) * {2 * row_tile} + tl.arange(0, {2 * row_tile})",
         f"    dst = 2 * ((batch * {n} + wing * {axis} + lane[:, None]) * {row_pitch}) + word[None, :]",
         f"    dst_valid = (lane[:, None] < {axis}) & (word[None, :] < {2 * rows})",
         "    tl.store(out_ptr + dst, paired, dst_valid)",
@@ -4947,7 +4953,7 @@ def generate_kernel(
     vector_expanded_roots = False
     if spec.kind == "fused_tensor":
         partitions = spec.length // cfg.block_size
-        vector_expanded_roots = _native_vector_plane(spec, cfg, partitions)
+        vector_expanded_roots = _expanded_vector_plane(spec, cfg, partitions)
         slabs = cfg.tile_size
         if cfg.exchange == "wave_gather":
             kernel_name, body, params, radices = _emit_flat_tensor(spec, cfg, partitions)
@@ -4958,7 +4964,8 @@ def generate_kernel(
             kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)
             vector_expanded_roots = _vector_ct_expanded_roots(spec, cfg) or (
                 cfg.algorithm == "vector_radix4" and spec.vector_structured_axis and spec.vector_expanded_roots
-                and (cfg.io_layout in ("fourstep_row", "fourstep_col") or kernel_name.endswith("_cyclic_store"))
+                and (cfg.io_layout in ("fourstep_row", "fourstep_col")
+                     or kernel_name.endswith(("_cyclic_store", "_strided_expanded")))
             )
         elif cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)

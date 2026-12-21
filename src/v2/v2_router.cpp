@@ -866,12 +866,12 @@ ConstantTable build_expanded_vector_roots(const V2CompiledKernel &kernel,
     host.push_back(static_cast<float>(std::cos(phase)));
     host.push_back(static_cast<float>(std::sin(phase)));
   }
-  const auto append_axis = [&](int64_t axis, int64_t trailing, int64_t rows = 1) {
+  const auto append_axis = [&](int64_t axis, int64_t trailing) {
     for (auto span = axis; span >= 8; span /= 4) {
       const auto quarter = span / 4;
       for (int64_t harmonic = 1; harmonic < 4; ++harmonic) {
         for (const bool imag : {false, true}) {
-          for (int64_t lane = 0; lane < rows * axis * trailing / 4; ++lane) {
+          for (int64_t lane = 0; lane < axis * trailing / 4; ++lane) {
             const auto sample = lane / trailing % quarter;
             const double phase = phase_scale * static_cast<double>(harmonic * sample) /
                                  static_cast<double>(span);
@@ -884,8 +884,8 @@ ConstantTable build_expanded_vector_roots(const V2CompiledKernel &kernel,
   if (!kernel.vector_ct2d) {
     if (kernel.vector_root_axes.size() == 2) {
       const auto columns = kernel.vector_root_axes[1];
-      append_axis(columns, 1, a);
       append_axis(a, columns);
+      append_axis(columns, a);
     } else {
       append_axis(a, kernel.kernel->batch_per_block);
     }
@@ -4567,7 +4567,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         stages.push_back({0, prefix, std::move(compact), 1, 0, true, 0, real_inverse ? 1 : 2});
       } else {
         const auto tile = compact.tile_size;
-        const auto gx = ceil_div(endpoints->output.lines, tile);
+        const auto gx = ceil_div(endpoints->output.lines, compact.block_size);
         const auto gy = (length / exchange_prefix) * ceil_div(exchange_prefix, tile);
         stages.push_back({0, prefix, std::move(compact), gx, gy, true, endpoints->output.lines});
       }
@@ -5715,12 +5715,12 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{49152});
   const auto in_width = dir ? length / 2 + 1 : length;
-  const auto out_width = dir ? length : length / 2 + 1;
+  const auto out_width = io == FourStepIO::RealForward ? length / 2 + 1 : length;
   const auto dense = [](const AxisPitch &axis, int64_t width) {
     return !axis.transposed && !axis.inner_lines && axis.row_pitch >= width &&
            axis.plane_pitch == axis.lines * axis.row_pitch;
   };
-  if (desc.rank == 2 && io != FourStepIO::Complex && !signal &&
+  if (desc.rank == 2 && !signal &&
       length >= 32 && length <= kMaxThreadLocalMixedLength && !is_pow2(length) &&
       caps.value("warp_size", int64_t{32}) == 1 && lines >= 8 * caps.value("multiprocessor_count", int64_t{1}) &&
       dense(endpoints.input, in_width) && dense(endpoints.output, out_width)) {
@@ -6669,7 +6669,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           const auto row_ends = outer_first
               ? AxisEndpoints{packed_rows, plane_axis(out, n0, false)}
               : AxisEndpoints{plane_axis(in, n0, false), packed_rows};
-          auto rows = real ? compile_axis(n1, row_ends, io, false) :
+          auto rows = real || !is_pow2(n1) ? compile_axis(n1, row_ends, io, false) :
               compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
                                           direction, dtype, desc.device_arch, local_bytes, *storage, init);
           tile_plane_axis(rows, row_ends, outer_first ? elem_bytes : in.element_bytes,

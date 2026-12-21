@@ -596,7 +596,7 @@ class TransformSpec:
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis")
+                "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis", "matrix_suffix")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -921,6 +921,7 @@ def validate_config(
                            "transpose2d", "four_step_twiddle_transpose")
              and not (spec.input_axis or spec.output_axis))
             or bool(spec.vector_dif_layout)
+            or spec.matrix_dft
             or (spec.kind == "transpose3d" and spec.tiled_transpose)
             or (_row_chirp_edge(spec) and cfg.twiddle_mode == "table"
                 and cfg.block_size <= vector_local_elements(caps, spec) // 2)
@@ -2410,7 +2411,8 @@ def select_config(
                 or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"):
             raise ValueError("matrix DFT requires a supported FP32 matrix unit and contiguous layout")
         columns = 32 if spec.real_boundary == "none" else 64
-        cfg = replace(fallback_config(caps, spec), twiddle_mode="table", batch_pack=16,
+        cfg = replace(fallback_config(caps, spec), io_mode="vector_interleaved",
+                      twiddle_mode="table", batch_pack=16,
                       tile_size=columns, num_warps=_clamp_warps(caps, 4))
     elif spec.frequency_tile:
         if spec.kind != "direct_dft" or not vector_io_supported(caps, spec):
@@ -2478,10 +2480,15 @@ def select_config(
         elif spec.vector_dif_layout == "transpose" or (spec.vector_dif_layout == "compact" and spec.output_axis and not spec.vector_dif_flat_output):
             tile = 32 if 4 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes else 16
             if spec.vector_dif_padded_prefix:
-                if 4 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes:
-                    tile = 64
-                cfg = replace(cfg, io_mode="vector_interleaved")
-            cfg = replace(cfg, tile_size=tile, block_size=tile)
+                compact = spec.vector_dif_layout == "compact"
+                # Compaction keeps both transposed planes live while joining
+                # them. Widen the frequency axis independently of the rows.
+                wider = (7 * tile * 64 if compact else 4 * 64 ** 2) * spec.complex_bytes
+                cfg = replace(cfg, io_mode="vector_interleaved",
+                              tile_size=64 if wider <= caps.max_shared_memory_bytes else tile)
+                cfg = replace(cfg, block_size=tile if compact else cfg.tile_size)
+            else:
+                cfg = replace(cfg, tile_size=tile, block_size=tile)
         elif spec.vector_dif_layout == "compact":
             if spec.vector_dif_flat_output and spec.vector_dif_inverse_real:
                 resident = max(1, vector_local_elements(caps, spec) // 2)
