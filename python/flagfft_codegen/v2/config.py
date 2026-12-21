@@ -549,7 +549,9 @@ class TransformSpec:
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     matrix_dft: bool = field(default=False, repr=False)
-    matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
+    matrix_fourstep_stage: Literal[
+        "", "pack", "mix", "finish", "write", "rotate", "short_axis", "short_rotate"
+    ] = field(default="", repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     n0: int = 0
@@ -2404,7 +2406,7 @@ def select_config(
         if (not caps.supports_matrix_unit or not vector_io_supported(caps, spec)
                 or spec.kind != "direct_dft" or not 16 <= min(spec.n1, spec.n2)
                 or max(spec.n1, spec.n2) > 256 or spec.n1 * spec.n2 != spec.length
-                or stage not in ("pack", "mix", "finish", "write", "rotate", "short_axis")
+                or stage not in ("pack", "mix", "finish", "write", "rotate", "short_axis", "short_rotate")
                 or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
                 or spec.real_boundary == "packed_r2c_direct" and spec.direction != "forward"
                 or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"
@@ -2412,8 +2414,15 @@ def select_config(
                 or (stage == "rotate" and (not spec.output_axis or not spec.output_axis.transposed))
                 or (stage == "short_axis" and (not spec.output_axis or spec.output_axis.transposed
                     or not is_power_of_two(spec.output_axis.lines) or spec.real_boundary == "packed_c2r"))
+                or (stage == "short_rotate" and (not spec.output_axis or not spec.output_axis.transposed
+                    or spec.real_boundary != "none" or spec.n0 % 3 or not is_power_of_two(spec.n0 // 3)
+                    or spec.output_axis.row_pitch != spec.n0
+                    or spec.output_axis.plane_pitch != spec.length * spec.n0
+                    or (spec.output_axis.lines != spec.n0 and
+                        (spec.direction != "inverse" or spec.output_axis.lines != spec.n0 // 2 + 1))))
                 or (spec.output_axis and (
-                    stage not in ("finish", "write", "rotate", "short_axis") or spec.output_axis.inner_lines))):
+                    stage not in ("finish", "write", "rotate", "short_axis", "short_rotate") or
+                    spec.output_axis.inner_lines))):
             raise ValueError("matrix FourStep requires bounded FP32 matrix axes and dense input lines")
         rows = 64 if caps.max_shared_memory_bytes >= 160 * 1024 else 32
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
@@ -2423,6 +2432,12 @@ def select_config(
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))
             if lanes < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("short matrix axis does not fit a vector tile")
+            tile = 1 << (lanes.bit_length() - 1)
+        if stage == "short_rotate":
+            block = next_power_of_two(spec.n0)
+            lanes = min(64, caps.max_shared_memory_bytes // (16 * block * spec.complex_bytes))
+            if lanes < VECTOR_DIF_SECTOR_WORDS or spec.n0 % (4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes):
+                raise ValueError("mixed short matrix axis needs aligned rows and a resident vector tile")
             tile = 1 << (lanes.bit_length() - 1)
         cfg = replace(fallback_config(caps, spec), io_mode="vector_interleaved", block_size=block,
                       tile_size=tile, twiddle_mode="table", num_warps=_clamp_warps(caps, 4))

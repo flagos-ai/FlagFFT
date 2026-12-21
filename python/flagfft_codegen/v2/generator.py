@@ -1325,6 +1325,8 @@ def _vector_root_elements(length: int, points: int = 0) -> int:
 def _vector_root_axes(spec: TransformSpec, cfg: OptimizationConfig, partitions: int) -> tuple[int, ...]:
     if spec.matrix_fourstep_stage == "short_axis":
         return (spec.output_axis.lines,)
+    if spec.matrix_fourstep_stage == "short_rotate":
+        return (spec.n0 // 3,)
     if cfg.twiddle_mode not in ("table", "table_recurrence"):
         return ()
     if cfg.algorithm == "vector_ct2d":
@@ -3644,13 +3646,79 @@ def _emit_matrix_fourstep(spec, cfg):
     name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
             f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
     params = ["in_ptr", "out_ptr"]
-    if stage in ("mix", "finish", "short_axis"):
+    if stage in ("mix", "finish", "short_axis", "short_rotate"):
         params.append("roots_ptr")
     params += ["nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
     ]
+    if stage == "short_rotate":
+        axis, short, tile = spec.output_axis, spec.n0, cfg.tile_size
+        size = short // 3
+        inverse_real = axis.lines != short
+        lines += [
+            "    plane = tl.program_id(1).to(tl.int64)",
+            f"    j = 3 * tl.arange(0, {size})",
+            f"    word = tl.program_id(0) * {2 * tile} + tl.arange(0, {2 * tile})",
+        ]
+        # The input CRT maps (j, digit) to 3*j + size*digit.
+        # The output maps frequency k to (k % size, k % 3).
+        for digit in range(3):
+            lines.append(f"    k = (j + {digit * size}) % {short}")
+            if inverse_real:
+                lines += [
+                    f"    reflect = k >= {axis.lines}",
+                    f"    row = tl.where(reflect, {short} - k, k)",
+                ]
+            else:
+                lines.append("    row = k")
+            lines += [
+                f"    src = (plane * {axis.lines} + row[:, None]) * {compact_pitch} + word[None, :]",
+                f"    raw = tl.load(in_ptr + src, word[None, :] < {2 * width}, 0.0)",
+                f"    r{digit}, i{digit} = tl.split(tl.reshape(raw, ({size}, {tile}, 2)))",
+            ]
+            if inverse_real:
+                lines.append(f"    i{digit} = tl.where(((k == 0) | (k == {short // 2}))[:, None],"
+                             f" 0.0, tl.where(reflect[:, None], -i{digit}, i{digit}))")
+        lines.extend(emit_codelet_call("    ", 3, spec.direction, ["r0", "r1", "r2"], ["i0", "i1", "i2"]))
+        for digit in range(3):
+            lines.extend([
+                f"    real = tl.reshape(r{digit}, ({size * tile},))",
+                f"    imag = tl.reshape(i{digit}, ({size * tile},))",
+            ])
+            _emit_dif_register_stages(lines, replace(spec, length=size), cfg, autosort=True,
+                                      trailing=tile, slices=True)
+            lines.append(f"    rr{digit} = real")
+            if not inverse_real:
+                lines.append(f"    ii{digit} = imag")
+        lines += [
+            f"    k = tl.arange(0, {cfg.block_size})",
+            f"    crt = tl.broadcast_to((k % 3 * {size} + k % {size})[:, None], ({cfg.block_size}, {tile}))",
+            f"    freq = tl.program_id(0) * {tile} + tl.arange(0, {tile})",
+        ]
+        for part in ("r",) if inverse_real else ("r", "i"):
+            p = part * 2
+            lines += [
+                f"    bank = tl.cat(tl.cat({p}0, {p}1, can_reorder=False), "
+                f"tl.cat({p}2, tl.full(({size * tile},), 0.0, tl.float32), can_reorder=False), can_reorder=False)",
+                f"    {part} = tl.trans(tl.gather(tl.reshape(bank, ({4 * size}, {tile})), crt, axis=0))",
+            ]
+        base = f"plane * {axis.plane_pitch} + freq[:, None] * {axis.row_pitch}"
+        if inverse_real:
+            lines += [
+                f"    dst = {base} + k[None, :]",
+                f"    tl.store(out_ptr + dst, r, (freq[:, None] < {width}) & (k[None, :] < {short}))",
+            ]
+        else:
+            lines += [
+                f"    value = tl.reshape(tl.join(r, i), ({tile}, {2 * cfg.block_size}))",
+                f"    outword = tl.arange(0, {2 * cfg.block_size})",
+                f"    dst = 2 * ({base}) + outword[None, :]",
+                f"    tl.store(out_ptr + dst, value, (freq[:, None] < {width}) & (outword[None, :] < {2 * short}))",
+            ]
+        return name, "\n".join(lines) + "\n", params, (3,)
+
     if stage == "short_axis":
         axis, rows, tile = spec.output_axis, cfg.block_size, cfg.tile_size
         lines += [
