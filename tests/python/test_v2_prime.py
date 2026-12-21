@@ -341,6 +341,18 @@ def test_direct_fp64_reductions_use_more_waves_on_an_underfilled_grid():
     assert "tl.debug_barrier()" in narrow.source
 
 
+@pytest.mark.parametrize(("boundary", "direction", "warps"), [
+    ("complex", "forward", 2), ("real_forward", "forward", 4), ("real_inverse", "inverse", 4),
+])
+def test_populated_direct_prime_uses_one_dense_row_per_cta(boundary, direction, warps):
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16, register_file_bytes_per_thread=256)
+    spec = TransformSpec("prime_direct", 23, direction, prime_io=boundary, batch_hint=64)
+    cfg = select_config(caps, spec, mode="slice3")
+    assert (cfg.algorithm, cfg.twiddle_mode, cfg.num_warps, cfg.batch_pack) == ("dense_direct", "table", warps, 1)
+    sparse = select_config(caps, replace(spec, batch_hint=1), mode="slice3")
+    assert sparse.algorithm == "direct"
+
+
 @pytest.mark.parametrize("aliased", [False, True])
 def test_dense_prime_direct_reduction_includes_inplace_barrier(aliased):
     n, batch = 23, 8

@@ -427,6 +427,12 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
         units = 1 << (caps.multiprocessor_count.bit_length() - 1)
         bands = min(wave // 4, units, n // wave)
         if bands >= 2 and 2 * spec.batch_hint <= caps.multiprocessor_count and n // bands in (wave, 2 * wave):
+            # For a wider tile, trade redundant input reads for a larger
+            # local codelet when its live complex registers still fit.
+            paired_radix = 2 * (n // (bands * wave))
+            if (bands >= 4 and bands == wave // 4 and paired_radix <= 4
+                    and 4 * paired_radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+                bands //= 2
             return bands, n // bands
         return ()
     if (not spec.disjoint_real_bands or spec.kind != "leaf_c2c"
@@ -1292,6 +1298,23 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         return OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
                                   io_mode="vector_interleaved", twiddle_mode="table",
                                   num_warps=1, batch_pack=1)
+    wide = caps.warp_size
+    if (direct and wide > 32 and caps.supports_wave_gather and caps.supports_packed_u64_io
+            and spec.dtype == "complex64" and not (spec.input_axis or spec.output_axis)
+            and spec.batch_hint >= 4 * caps.multiprocessor_count):
+        width = next_power_of_two(spec.length)
+        if width <= wide // 2 and width * width >= 8 * wide:
+            # Assign one row to each CTA. The dense coefficient tile avoids
+            # cross-row exchanges and shares the reduction across waves.
+            entries_per_thread = 8 if spec.prime_io == "complex" else 4
+            warps = _clamp_warps(caps, math.ceil(width * width / (wide * entries_per_thread)))
+            cfg = OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
+                                     io_mode="packed_u64", twiddle_mode="table", num_warps=warps)
+            try:
+                _validate_prime_config(caps, spec, cfg)
+                return cfg
+            except PrimeCapacityError:
+                pass
     if direct and _prime_direct_needs_gather_free(caps):
         io_mode = "packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar"
         for count in caps.legal_num_warps():
@@ -2498,11 +2521,22 @@ def _select_paired_real_tail(
     factors = cooperative_radices(spec.length // 2, limit)
     if len(factors) >= 3 and factors[-1] < factors[0]:
         factors = (factors[0], factors[-1], *factors[1:-1])
-    if short_row:
-        return replace(cfg, stage_radices=(*factors, 2))
     lanes = spec.length // min(factors)
-    warps = (_clamp_warps(caps, math.ceil(lanes / caps.warp_size))
-             if cfg.smem_buffers == 1 else cfg.num_warps)
+    warps = cfg.num_warps
+    if cfg.smem_buffers == 2:
+        # A compact CTA leaves more independent rows resident. The two
+        # exchange tiles must fit within the active waves' register budget.
+        compact_lanes = spec.length // max(factors)
+        compact_warps = _clamp_warps(caps, math.ceil(compact_lanes / caps.warp_size))
+        if 2 * spec.length * spec.complex_bytes <= (
+            compact_warps * caps.warp_size * caps.register_file_bytes_per_thread
+        ):
+            warps = min(warps, compact_warps)
+    else:
+        warps = _clamp_warps(caps, math.ceil(lanes / caps.warp_size))
+    if short_row:
+        block_size = cfg.block_size if warps == cfg.num_warps else warps * caps.warp_size
+        return replace(cfg, stage_radices=(*factors, 2), block_size=block_size, num_warps=warps)
     return replace(cfg, twiddle_mode="table_recurrence", stage_radices=(*factors, 2),
                    block_size=max(lanes, warps * caps.warp_size), num_warps=warps)
 

@@ -742,18 +742,22 @@ def _emit_selected_bin(lines, spec, cfg, values, frequency, name, *, reuse_phase
     return r, i
 
 
-def _emit_antipodal_real_bin(lines, spec, cfg, values):
+def _emit_antipodal_band_bin(lines, spec, cfg, values, *, complex_input=False):
     """Fold samples a half-band apart before applying their common phase."""
     half = len(values) // 2
     lines.append("    _band_sign = tl.where((band & 1) == 0, 1.0, -1.0)")
     for j in range(half):
-        ar, br = values[j][0], values[j + half][0]
+        ar, ai = values[j]
+        br, bi = values[j + half]
         lines.append(f"    _band_vr = {ar} + _band_sign * {br}")
+        if complex_input:
+            lines.append(f"    _band_vi = {ai} + _band_sign * {bi}")
         if j == 0:
-            lines.append("    _band_binr, _band_bini = _band_vr, 0.0")
+            imag = "_band_vi" if complex_input else "0.0"
+            lines.append(f"    _band_binr, _band_bini = _band_vr, {imag}")
             continue
         if j == 1:
-            phase = phase_angle("band", _fmt_float(-math.tau / (2 * half)), spec.dtype)
+            phase = phase_angle("band", _fmt_float(_sign(spec.direction) * math.tau / (2 * half)), spec.dtype)
             lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
                                    angle_expr=phase, cos_var="_band_wr1", sin_var="_band_wi1"))
         else:
@@ -761,8 +765,12 @@ def _emit_antipodal_real_bin(lines, spec, cfg, values):
             lines.append(
                 f"    _band_wr{j}, _band_wi{j} = _cmul(_band_wr{a}, _band_wi{a}, _band_wr{b}, _band_wi{b})"
             )
+        if complex_input:
+            rotation = f"_cmul(_band_vr, _band_vi, _band_wr{j}, _band_wi{j})"
+        else:
+            rotation = f"_band_vr * _band_wr{j}, _band_vr * _band_wi{j}"
         lines.extend([
-            f"    _band_tr, _band_ti = _band_vr * _band_wr{j}, _band_vr * _band_wi{j}",
+            f"    _band_tr, _band_ti = {rotation}",
             "    _band_binr, _band_bini = _band_binr + _band_tr, _band_bini + _band_ti",
         ])
     return "_band_binr", "_band_bini"
@@ -931,8 +939,10 @@ def _emit_wave_dif_leaf(
             values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
             for j, (r, i) in enumerate(values):
                 io.load(f"{q * w + n * j} + lane", "valid", r, i, f"_in_band_{j}")
-            if fold_bands and n > caps.warp_size:
-                r, i = _emit_antipodal_real_bin(lines, spec, cfg, values)
+            compact_complex_band = (spec.disjoint_complex_bands and bands == caps.warp_size // 8
+                                    and n >= 2 * caps.warp_size)
+            if compact_complex_band or (fold_bands and n > caps.warp_size):
+                r, i = _emit_antipodal_band_bin(lines, spec, cfg, values, complex_input=compact_complex_band)
             else:
                 r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
                                           reuse_phase=cfg.real_boundary == "packed_r2c_direct")
@@ -2505,6 +2515,17 @@ def _emit_padded_bank_split(lines, bank, values, *, pack, lanes, block, interlea
     _split_register_bank(lines, bank, values)
 
 
+def _uses_compact_stockham_tail(spec, cfg, caps):
+    # The last codelet can write a smaller bank directly. Keep the
+    # preceding banks padded so their cross-wave layouts still agree.
+    factors = cfg.stage_radices
+    return (spec.kind == "leaf_c2c" and cfg.real_boundary == "none"
+            and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+            and cfg.leaf_pack == 1 and cfg.io_mode == "packed_u64" and caps.warp_size >= 64
+            and spec.length <= MAX_POWER2_LEAF_LENGTH and spec.batch_hint >= caps.multiprocessor_count
+            and factors[-1] > min(factors) and spec.length // factors[-1] >= 2 * caps.warp_size)
+
+
 def _emit_stockham_register_stages(
     lines, spec, cfg, caps, *, load=None, store=None, conjugate_roots=False,
 ):
@@ -2515,7 +2536,11 @@ def _emit_stockham_register_stages(
         axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)
     )
 
-    def lane_block(radix):
+    compact_tail = _uses_compact_stockham_tail(spec, cfg, caps)
+
+    def lane_block(radix, stage):
+        if compact_tail and stage + 1 == len(factors):
+            return n // radix
         if caps.warp_size > 32:
             # Wide single-row CTAs can change the lane bank at a shorter
             # radix without padding all earlier exchanges to the tail.
@@ -2527,7 +2552,7 @@ def _emit_stockham_register_stages(
     span = 1
     for stage, radix in enumerate(factors):
         lanes = n // radix
-        block = lane_block(radix)
+        block = lane_block(radix, stage)
         last = stage == len(factors) - 1
         reals = [f"r{digit}" for digit in range(radix)]
         imags = [f"i{digit}" for digit in range(radix)]
@@ -2609,7 +2634,7 @@ def _emit_stockham_register_stages(
                 prefix = "r" if bank == "real" else "i"
                 next_values = [f"{prefix}{d}" for d in range(next_radix)]
                 _emit_padded_bank_split(lines, "_bank", next_values, pack=pack, lanes=next_lanes,
-                                        block=lane_block(next_radix), interleaved=interleaved)
+                                        block=lane_block(next_radix, stage + 1), interleaved=interleaved)
         span *= radix
 
 
@@ -2626,6 +2651,8 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     )
     if uniform_batch:
         name += "_uniform_batch"
+    if _uses_compact_stockham_tail(spec, cfg, caps):
+        name += "_compact_tail"
     params = _leaf_parameters(spec, cfg, cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1)
     rolling_phase = (
         cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle == "fast_trig"

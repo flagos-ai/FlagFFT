@@ -1905,6 +1905,26 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     self.assertLess(_max_rel_error(actual, expected), 4e-6)
                     self.assertEqual(output[2 * half:dist], tail)
 
+    def test_compact_stockham_tail_preserves_frequency_order(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    register_file_bytes_per_thread=256, supports_fast_trig=True,
+                                    supports_wave_gather=True, supports_tle_smem=True)
+        n, sentinel = 2048, 43.0
+        for direction, sign in (("forward", -1), ("inverse", 1)):
+            with self.subTest(direction=direction):
+                spec = TransformSpec("leaf_c2c", n, direction, batch_hint=64)
+                cfg = select_config(caps, spec)
+                kernel = generate_kernel(spec, cfg, caps)
+                self.assertIn("_compact_tail", kernel.kernel_name)
+                data = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
+                output = [sentinel] * (2 * n + 6)
+                self._launch(kernel, spec, data, output, (2, 1, 1), 1, n + 2, n + 3)
+                expected = [[(1 + 2j) * complex(math.cos(angle), math.sin(angle))
+                             for angle in (sign * math.tau * k / n for k in range(n))]]
+                actual = _unpack_complex_flat(output, 1, n, n + 3)
+                self.assertLess(_max_rel_error(actual, expected), 4e-6)
+                self.assertEqual(output[-6:], [sentinel] * 6)
+
     def test_wide_cooperative_leaf_guards_the_whole_row(self):
         caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
                                     max_threads_per_block=4096, max_shared_memory_bytes=131072,
@@ -1951,13 +1971,14 @@ class TestV2Slice2Numerical(unittest.TestCase):
 
     def test_disjoint_complex_bands_cover_full_padded_spectrum(self):
         caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
-                                    supports_fast_trig=True, supports_wave_gather=True)
-        n, sentinel = 1024, 72.0
-        for direction, sign in (("forward", -1), ("inverse", 1)):
-            with self.subTest(direction=direction):
+                                    supports_fast_trig=True, supports_wave_gather=True,
+                                    register_file_bytes_per_thread=256)
+        sentinel = 72.0
+        for n, (direction, sign) in itertools.product((1024, 2048), (("forward", -1), ("inverse", 1))):
+            with self.subTest(n=n, direction=direction):
                 spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True)
                 kernel = generate_kernel(spec, select_config(caps, spec), caps)
-                self.assertGreater(kernel.blocks_per_transform, 1)
+                self.assertEqual(kernel.blocks_per_transform, 8)
                 src = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
                 dst = [sentinel] * (2 * n + 6)
                 self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, n + 2, n + 3)
