@@ -125,6 +125,34 @@ def test_fused_tensor_frequency_partitions_cover_each_output_once():
     assert dst[-2:] == [173, 173]
 
 
+@pytest.mark.parametrize("partitions,slabs", [(1, 1), (4, 1), (4, 4)])
+def test_fused_inverse_tensor_expands_hermitian_axes(partitions, slabs):
+    shape = (4, 8, 8)
+    n = math.prod(shape)
+    caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
+                                supports_tle_smem=False, supports_wave_gather=False)
+    spec = TransformSpec("fused_tensor", n, "inverse", "complex128",
+                         n0=shape[0], n1=shape[1], n2=shape[2], tensor_real_inverse=True)
+    cfg = replace(select_config(caps, spec), block_size=n // partitions,
+                  tile_size=slabs, num_warps=1)
+    artifact = generate_kernel(spec, cfg, caps)
+    rng = np.random.default_rng(417)
+    signal = rng.normal(size=(2, *shape))
+    spectrum = np.fft.rfftn(signal, axes=(-3, -2, -1)).reshape(2, -1)
+    in_dist = spectrum.shape[1] + 1
+    src = np.zeros((2, in_dist), dtype=np.complex128)
+    src[:, :spectrum.shape[1]] = spectrum
+    dst = [173.] * (2 * (n + 1))
+    _run_simulated_kernel(
+        artifact.source, artifact.kernel_name, (2 * partitions, 1, 1),
+        _SimPointer(src.ravel().view(np.float64).tolist(), "f64"), _SimPointer(dst, "f64"),
+        _roots(artifact, "inverse"), 2, in_dist, n + 1,
+    )
+    actual = np.asarray(dst).reshape(2, n + 1)
+    np.testing.assert_allclose(actual[:, :n], n * signal.reshape(2, n), atol=2e-12)
+    np.testing.assert_array_equal(actual[:, n], 173.)
+
+
 @pytest.mark.parametrize("shape", [(8, 16), (4, 8, 16)])
 @pytest.mark.parametrize("shared,wave", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
