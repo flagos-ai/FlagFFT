@@ -4485,7 +4485,28 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       return compile_v2_kernel(spec, device_arch, mode);
     };
     const double sign = direction == "inverse" ? 1.0 : -1.0;
-    for (const auto radix : factors) {
+    for (auto digit = factors.begin(); digit != factors.end(); ++digit) {
+      const auto radix = *digit;
+      if (dense && !padded && !endpoints && !packed_real && !real_forward && switched &&
+          factors.size() >= 5 && factors.end() - digit == 2) {
+        const auto tail = digit[1];
+        const auto merged = radix * tail;
+        if (prefix % sector_words == 0 && std::gcd(radix, tail) == 1 &&
+            local / (5 * bytes * merged) >= sector_words) {
+          try {
+            auto kernel = compile_v2_kernel(
+                {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
+                 {"dtype", dtype}, {"stage_radix", radix}, {"stage_span", prefix},
+                 {"vector_dif_layout", "prefix"}, {"vector_dif_resident", true},
+                 {"vector_dif_tail_radix", tail}, {"preflight_launch", true}}, device_arch, mode);
+            const auto grid = ceil_div(prefix, kernel.block_size);
+            stages.push_back({merged, prefix, std::move(kernel), grid});
+            break;
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("resident DIF tail unavailable: %s", error.what());
+          }
+        }
+      }
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
         if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {

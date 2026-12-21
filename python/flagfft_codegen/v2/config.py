@@ -540,6 +540,7 @@ class TransformSpec:
     vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
+    vector_dif_tail_radix: int = field(default=0, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
@@ -1141,6 +1142,17 @@ def validate_config(
     elif spec.kind in PRIME_KERNELS:
         _validate_prime_config(caps, spec, cfg)
     elif spec.kind == "stockham_stage":
+        if spec.vector_dif_tail_radix:
+            a, b = spec.stage_radix, spec.vector_dif_tail_radix
+            if (spec.vector_dif_layout != "prefix" or spec.stage_span <= 1
+                    or (a not in SUPPORTED_CODELET_RADICES or b not in SUPPORTED_CODELET_RADICES)
+                    or math.gcd(a, b) != 1 or spec.stage_span * a * b != spec.length
+                    or spec.vector_dif_padded_prefix or spec.input_axis or spec.output_axis
+                    or spec.stockham_real or not spec.vector_dif_resident
+                    or cfg.block_size < VECTOR_DIF_SECTOR_WORDS
+                    or 5 * a * b * cfg.block_size * spec.complex_bytes > caps.max_shared_memory_bytes):
+                raise ValueError("fused DIF tail requires a sector-aligned resident coprime tile")
+            return
         if spec.vector_dif_layout == "compact":
             return
         if spec.vector_dif_layout == "trim":
@@ -2542,14 +2554,14 @@ def select_config(
             else:
                 cfg = replace(cfg, block_size=max(8, min(512, cfg.block_size * 4)))
         else:
-            radix, prefix = spec.stage_radix, spec.stage_span
+            radix, prefix = spec.stage_radix * (spec.vector_dif_tail_radix or 1), spec.stage_span
             remaining = spec.length // (radix * prefix)
             contiguous = remaining if spec.vector_dif_layout == "sample" else prefix
             if spec.vector_dif_padded_prefix:
                 axis = spec.vector_dif_padded_prefix
                 contiguous = (vector_dif_align(remaining) if spec.vector_dif_layout == "sample"
                               else prefix // axis * vector_dif_align(axis))
-            live = 5 if spec.vector_dif_wide else 8
+            live = 5 if spec.vector_dif_wide or spec.vector_dif_tail_radix else 8
             local = caps.max_shared_memory_bytes // (live * radix * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
