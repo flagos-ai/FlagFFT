@@ -742,6 +742,32 @@ def _emit_selected_bin(lines, spec, cfg, values, frequency, name, *, reuse_phase
     return r, i
 
 
+def _emit_antipodal_real_bin(lines, spec, cfg, values):
+    """Fold samples a half-band apart before applying their common phase."""
+    half = len(values) // 2
+    lines.append("    _band_sign = tl.where((band & 1) == 0, 1.0, -1.0)")
+    for j in range(half):
+        ar, br = values[j][0], values[j + half][0]
+        lines.append(f"    _band_vr = {ar} + _band_sign * {br}")
+        if j == 0:
+            lines.append("    _band_binr, _band_bini = _band_vr, 0.0")
+            continue
+        if j == 1:
+            phase = phase_angle("band", _fmt_float(-math.tau / (2 * half)), spec.dtype)
+            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                   angle_expr=phase, cos_var="_band_wr1", sin_var="_band_wi1"))
+        else:
+            a, b = j // 2, j - j // 2
+            lines.append(
+                f"    _band_wr{j}, _band_wi{j} = _cmul(_band_wr{a}, _band_wi{a}, _band_wr{b}, _band_wi{b})"
+            )
+        lines.extend([
+            f"    _band_tr, _band_ti = _band_vr * _band_wr{j}, _band_vr * _band_wi{j}",
+            "    _band_binr, _band_bini = _band_binr + _band_tr, _band_bini + _band_ti",
+        ])
+    return "_band_binr", "_band_bini"
+
+
 def _emit_real_band_leaf(spec, cfg, caps):
     bands, *axes = real_band_factors(caps, spec)
     if len(axes) == 1:
@@ -787,6 +813,11 @@ def _emit_real_band_leaf(spec, cfg, caps):
         ])
     io.store("frequency", "valid", r, i, "_out")
     return name, "\n".join(lines) + "\n", params, ()
+
+
+def _folds_binary_real_bands(spec: TransformSpec, caps: HardwareCapabilities, bands: int) -> bool:
+    return (spec.real_boundary == "packed_r2c_direct" and bands > 1
+            and (bands > caps.warp_size // 4 or spec.length // bands > caps.warp_size))
 
 
 def _emit_wave_dif_leaf(
@@ -840,13 +871,19 @@ def _emit_wave_dif_leaf(
         f"    lane = tl.arange(0, {w})[{lane_dims}]",
         "    valid = row < nbatch",
     ]
-    fold_bands = cfg.real_boundary == "packed_r2c_direct" and bands > caps.warp_size // 4
+    fold_bands = _folds_binary_real_bands(spec, caps, bands)
     if bands > 1:
         blocks = bands // 2 + 1 if fold_bands else bands
         lines[2:3] = [
             f"    band = tl.program_id(0) % {blocks}",
             f"    row = (tl.program_id(0) // {blocks}).to(tl.int64) + tl.arange(0, 1)[:, None]",
         ]
+        if fold_bands and n > caps.warp_size:
+            lines[-1:] = [
+                f"    if tl.program_id(0) // {blocks} >= nbatch:",
+                "        return",
+                "    valid = True",
+            ]
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
@@ -894,8 +931,11 @@ def _emit_wave_dif_leaf(
             values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
             for j, (r, i) in enumerate(values):
                 io.load(f"{q * w + n * j} + lane", "valid", r, i, f"_in_band_{j}")
-            r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
-                                      reuse_phase=cfg.real_boundary == "packed_r2c_direct")
+            if fold_bands and n > caps.warp_size:
+                r, i = _emit_antipodal_real_bin(lines, spec, cfg, values)
+            else:
+                r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
+                                          reuse_phase=cfg.real_boundary == "packed_r2c_direct")
             phase = phase_angle(f"({q * w} + lane) * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
             lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
                                    angle_expr=phase, cos_var="_wr", sin_var="_wi"))
@@ -2795,15 +2835,21 @@ def _emit_coop_smem_leaf(
     paired_forward = (
         cfg.real_boundary == "packed_r2c" and cfg.io_layout == "contiguous"
         and not (spec.input_axis or spec.output_axis) and pack == 1
-        and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "table_recurrence"
+        and cfg.io_mode == "packed_u64"
+        and (cfg.twiddle_mode == "table_recurrence"
+             or (cfg.twiddle_mode == "fast_trig" and cfg.smem_buffers == 2
+                 and 4 * caps.warp_size < n <= 8 * caps.warp_size))
         and cfg.swizzle_smem and caps.warp_size >= 64 and factors[-1] == 2
         and cfg.real_pair_exchange == "smem" and spec.batch_hint >= 2 * caps.multiprocessor_count
     )
+    # The CTA owns a complete row, so bounds on a wide binary leaf can be
+    # enforced once before its shared-memory exchanges.
     uniform_batch = (
-        cfg.real_boundary == "packed_r2c" and cfg.io_layout == "contiguous"
-        and not (spec.input_axis or spec.output_axis) and pack == 1
-        and cfg.io_mode == "packed_u64" and caps.warp_size >= 64
+        cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        and pack == 1 and cfg.io_mode == "packed_u64" and caps.warp_size >= 64
         and n >= 8 * caps.warp_size and spec.batch_hint >= 2 * caps.multiprocessor_count
+        and (cfg.real_boundary == "packed_r2c"
+             or (cfg.real_boundary == "none" and n > MAX_POWER2_LEAF_LENGTH and is_power_of_two(n)))
     )
     if uniform_batch:
         layout += "_uniform_batch"
@@ -4031,7 +4077,7 @@ def generate_kernel(
         elif cfg.algorithm == "real_band":
             kernel_name, body, params, radices = _emit_real_band_leaf(spec, cfg, caps)
             bands, *axes = real_band_factors(caps, spec)
-            folded = len(axes) != 1 or bands > caps.warp_size // 4
+            folded = len(axes) != 1 or _folds_binary_real_bands(spec, caps, bands)
             partitions = bands // 2 + 1 if folded and spec.direction == "forward" else bands
         elif cfg.algorithm == "wave_dif":
             kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)

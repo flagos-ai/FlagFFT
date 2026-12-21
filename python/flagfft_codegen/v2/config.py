@@ -436,6 +436,15 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
             or not (caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_packed_u64_io)):
         return ()
     if is_power_of_two(n):
+        # Fewer forward bands read fewer copies of the real input. Each
+        # block owns a conjugate pair and can keep several bins per lane.
+        compact = min(wave // 8, n // wave)
+        if (spec.real_boundary == "packed_r2c_direct" and compact >= 2
+                and 2 * spec.batch_hint <= caps.multiprocessor_count):
+            per_lane = n // (compact * wave)
+            band_budget = caps.register_file_bytes_per_thread // (8 * spec.complex_bytes)
+            if 2 <= per_lane <= min(4, band_budget):
+                return compact, n // compact
         bands = min(wave // 4, n // wave)
         if (spec.real_boundary == "packed_r2c_direct" and n == 2 * wave * bands
                 and bands * 2 <= 2 * caps.register_file_bytes_per_thread // spec.complex_bytes):
@@ -2477,7 +2486,10 @@ def _select_paired_real_tail(
             or spec.input_axis or spec.output_axis or not is_power_of_two(spec.length)
             or cfg.leaf_pack != 1 or cfg.real_pair_exchange != "smem"
             or caps.warp_size < 64 or not caps.supports_fast_trig or not caps.supports_smem_swizzle
-            or spec.length <= 8 * caps.warp_size or spec.batch_hint < 2 * caps.multiprocessor_count):
+            or spec.length <= 4 * caps.warp_size or spec.batch_hint < 2 * caps.multiprocessor_count):
+        return cfg
+    short_row = spec.length <= 8 * caps.warp_size
+    if short_row and (cfg.smem_buffers != 2 or cfg.twiddle_mode != "fast_trig"):
         return cfg
 
     # Leave a radix-two terminal butterfly so conjugate pairs can read
@@ -2486,6 +2498,8 @@ def _select_paired_real_tail(
     factors = cooperative_radices(spec.length // 2, limit)
     if len(factors) >= 3 and factors[-1] < factors[0]:
         factors = (factors[0], factors[-1], *factors[1:-1])
+    if short_row:
+        return replace(cfg, stage_radices=(*factors, 2))
     lanes = spec.length // min(factors)
     warps = (_clamp_warps(caps, math.ceil(lanes / caps.warp_size))
              if cfg.smem_buffers == 1 else cfg.num_warps)

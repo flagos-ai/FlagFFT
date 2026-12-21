@@ -1905,16 +1905,36 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     self.assertLess(_max_rel_error(actual, expected), 4e-6)
                     self.assertEqual(output[2 * half:dist], tail)
 
+    def test_wide_cooperative_leaf_guards_the_whole_row(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    max_threads_per_block=4096, max_shared_memory_bytes=131072,
+                                    register_file_bytes_per_thread=256, supports_tle_smem=True,
+                                    supports_fast_trig=True, supports_wave_gather=True)
+        n, sentinel = 16384, 31.0
+        spec = TransformSpec("leaf_c2c", n, batch_hint=32)
+        kernel = generate_kernel(spec, select_config(caps, spec), caps)
+        self.assertIn("_uniform_batch", kernel.kernel_name)
+        data = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
+        output = [sentinel] * (2 * n + 6)
+        self._launch(kernel, spec, data, output, (2, 1, 1), 1, n + 2, n + 3)
+        expected = [[(1 + 2j) * complex(math.cos(angle), math.sin(angle))
+                     for angle in (-math.tau * k / n for k in range(n))]]
+        self.assertLess(_max_rel_error(_unpack_complex_flat(output, 1, n, n + 3), expected), 4e-6)
+        self.assertEqual(output[-6:], [sentinel] * 6)
+
     def test_disjoint_real_output_bands_respect_padded_distances(self):
         caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
                                     supports_fast_trig=True, supports_wave_gather=True,
-                                    supports_packed_u64_io=True)
+                                    supports_packed_u64_io=True, register_file_bytes_per_thread=256)
         batch, sentinel = 3, 172.25
         for n in (210, 1024, 2048):
             with self.subTest(n=n):
                 spec = TransformSpec("leaf_c2c", n, batch_hint=batch,
                                      real_boundary="packed_r2c_direct", disjoint_real_bands=True)
                 kernel = generate_kernel(spec, select_config(caps, spec), caps)
+                if n % caps.warp_size == 0:
+                    folded_blocks = (caps.warp_size // 8) // 2 + 1
+                    self.assertEqual(kernel.blocks_per_transform, folded_blocks)
                 rows = [[z.real for z in row] for row in _random_complex_batch(batch, n)]
                 bins = n // 2 + 1
                 expected = [_naive_dft_1d(row, "forward")[:bins] for row in rows]
@@ -1952,32 +1972,33 @@ class TestV2Slice2Numerical(unittest.TestCase):
         caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
                                     register_file_bytes_per_thread=256, max_shared_memory_bytes=131072,
                                     supports_tle_smem=True, supports_fast_trig=True)
-        half, batch, sentinel = 1024, 2, 73.0
-        n = 2 * half
-        spec = TransformSpec("leaf_c2c", half, batch_hint=64, real_boundary="packed_r2c")
-        cfg = select_config(caps, spec)
-        kernel = generate_kernel(spec, cfg, caps)
-        self.assertEqual(cfg.stage_radices[-1], 2)
-        self.assertIn("_paired_tail", kernel.kernel_name)
-        in_dist, out_dist = n + 4, half + 2
-        for inplace in (False, True):
-            with self.subTest(inplace=inplace):
-                src = [0.0] * (batch * in_dist)
-                for row in range(batch):
-                    src[row * in_dist + row + 1] = 1.0
-                    src[row * in_dist + n: (row + 1) * in_dist] = [sentinel] * 4
-                dst = src if inplace else [sentinel] * (batch * 2 * out_dist)
-                self._launch(kernel, spec, src, dst, (batch, 1, 1), batch, in_dist, out_dist)
-                actual = _unpack_complex_flat(dst, batch, half + 1, out_dist)
-                expected = [[complex(math.cos(a), math.sin(a)) for a in
-                             (-math.tau * (row + 1) * k / n for k in range(half + 1))]
-                            for row in range(batch)]
-                self.assertLess(_max_rel_error(actual, expected), 4e-6)
-                for row in range(batch):
-                    self.assertEqual(actual[row][0].imag, 0.0)
-                    self.assertEqual(actual[row][-1].imag, 0.0)
-                    self.assertEqual(dst[2 * ((row + 1) * out_dist - 1):2 * (row + 1) * out_dist],
-                                     [sentinel, sentinel])
+        batch, sentinel = 2, 73.0
+        for half in (512, 1024):
+            n = 2 * half
+            spec = TransformSpec("leaf_c2c", half, batch_hint=64, real_boundary="packed_r2c")
+            cfg = select_config(caps, spec)
+            kernel = generate_kernel(spec, cfg, caps)
+            self.assertEqual(cfg.stage_radices[-1], 2)
+            self.assertIn("_paired_tail", kernel.kernel_name)
+            in_dist, out_dist = n + 4, half + 2
+            for inplace in (False, True):
+                with self.subTest(half=half, inplace=inplace):
+                    src = [0.0] * (batch * in_dist)
+                    for row in range(batch):
+                        src[row * in_dist + row + 1] = 1.0
+                        src[row * in_dist + n: (row + 1) * in_dist] = [sentinel] * 4
+                    dst = src if inplace else [sentinel] * (batch * 2 * out_dist)
+                    self._launch(kernel, spec, src, dst, (batch, 1, 1), batch, in_dist, out_dist)
+                    actual = _unpack_complex_flat(dst, batch, half + 1, out_dist)
+                    expected = [[complex(math.cos(a), math.sin(a)) for a in
+                                 (-math.tau * (row + 1) * k / n for k in range(half + 1))]
+                                for row in range(batch)]
+                    self.assertLess(_max_rel_error(actual, expected), 4e-6)
+                    for row in range(batch):
+                        self.assertEqual(actual[row][0].imag, 0.0)
+                        self.assertEqual(actual[row][-1].imag, 0.0)
+                        self.assertEqual(dst[2 * ((row + 1) * out_dist - 1):2 * (row + 1) * out_dist],
+                                         [sentinel, sentinel])
 
     def test_packed_real_independent_oracles_and_padded_inplace(self):
         batch = 3
