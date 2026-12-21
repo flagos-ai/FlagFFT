@@ -5396,7 +5396,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave &&
         desc.batch > 2 * cores / n0;
     // Keep the compact spectrum in row order for the coalesced row stores.
-    const bool row_major_spectrum = compact_real_forward && n1 <= wave;
+    const auto wave_registers = wave * caps.value("register_file_bytes_per_thread", int64_t{128});
+    const bool packed_spectrum_columns = desc.real_input && wide_register_only_exchange(caps) &&
+        is_pow2(n0) && is_pow2(n1) && n0 > wave && n1 > wave && has_single_cta_leaf(n0) &&
+        PlaneSide::checked_product(width, desc.batch) >= 8 * cores &&
+        n0 <= std::min(int64_t{8}, caps.value("max_threads_per_block", int64_t{1024}) / wave) *
+                  wave_registers / (2 * 32);
+    const bool row_major_spectrum = (compact_real_forward && n1 <= wave) || packed_spectrum_columns;
     const auto short_axis = std::min(n0, n1);
     const bool transposed_dense_complex = short_axis > wave &&
         is_pow2(n0) && is_pow2(n1) && desc.batch >= ceil_div(4 * cores, short_axis);
@@ -6483,6 +6489,24 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto &in = sides.input;
     const auto &out = sides.output;
     const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
+    const bool resident_prime_middle = !has_single_cta_leaf(n1) && factorize_v2(n1).empty() &&
+        n1 > kPrimeDirectLimit && n1 <= kMaxPower2LeafLength / 2;
+    const bool packed_forward = desc.real_input && elem_bytes == sizeof(uint64_t) &&
+        caps.value("supports_packed_u64_io", false);
+    if (mode == "off" && packed_forward && wide_register_only_exchange(caps) && resident_prime_middle &&
+        is_pow2(n0) && n0 <= wave / 2 && is_pow2(n2) && n2 <= 2 * wave &&
+        has_single_cta_leaf(n2 / 2) && two_vol <= slot_budget) {
+      // The prime pass already writes a different buffer. Let the two
+      // short axes fold the boundary rotations into their pitched IO.
+      const auto buffers = !for_inplace && out_is_compact ? 1 : 2;
+      try {
+        return build_plane_local(sides, direction, for_inplace, buffers, Slice4ThreeDimMode::PlaneLocalCyclic);
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &e) {
+        if (trace_planning()) plan_event("pitched prime volume unavailable: %s", e.what());
+      }
+    }
     const bool compact_tiled_inverse = tiled_inverse_volume && in.row_pitch == w2 && in.slice_pitch == plane_12;
     if (plane_local && (!compact_tiled_inverse || split_grouped_middle)) {
       const auto buffers = !desc.real_output && !for_inplace && out_is_compact ? 1 : 2;
@@ -7021,9 +7045,8 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
-      if (split.row == 0 && elem_bytes == 8 && caps.value("supports_packed_u64_io", false) &&
-          desc.batch >= ceil_div(caps.value("multiprocessor_count", int64_t{1}),
-                                 caps.value("warp_size", int64_t{32}))) {
+      if (split.row == 0 && elem_bytes == sizeof(uint64_t) && caps.value("supports_packed_u64_io", false) &&
+          wide_register_only_exchange(caps)) {
         split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
       }
       const auto shared = probe_fourstep_split(n, elem_bytes, desc.batch, split, caps);

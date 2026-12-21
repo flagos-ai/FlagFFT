@@ -327,6 +327,35 @@ def test_bluestein_stockham_register_uses_natural_frequency_order():
                                np.fft.fft(signal), atol=4e-12)
 
 
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_pitched_bluestein_digit_order(direction):
+    n, m, rows, pitch = 37, 128, 6, 8
+    caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
+                                supports_tle_smem=False, supports_wave_gather=False)
+    axis = AxisLayout(rows, pitch, n * pitch, True)
+    spec = TransformSpec("prime_leaf", n, direction=direction, conv_length=m, dtype="complex128",
+                         batch_hint=4 * caps.multiprocessor_count, input_axis=axis, output_axis=axis)
+    kernel = artifact(spec, caps, algorithm="stockham_reg", exchange="register_permute",
+                      io_mode="interleaved_pair", twiddle_mode="table_recurrence",
+                      prime_digit_order=True, batch_pack=2, block_size=64, stage_radices=(8, 4, 4))
+    sign = -1 if direction == "forward" else 1
+    t = np.arange(n)
+    chirp = np.exp(sign * 1j * np.pi * ((t * t) % (2 * n)) / n)
+    conv = np.zeros(m, dtype=np.complex128)
+    conv[:n] = chirp.conj()
+    conv[-(n - 1):] = chirp[:0:-1].conj()
+    values = np.random.default_rng(43).normal(size=(n, pitch)) * (1 - 0.5j)
+    src = fp64(values)
+    dst = fp64(np.zeros_like(values))
+    active = rows - 1
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, ((active + 1) // 2, 1, 1), src, dst,
+                          roots(m), fp64(chirp), fp64(np.fft.fft(conv) / m), fp64([]), active, n, n)
+    actual = np.asarray(dst.buf).view(np.complex128).reshape(n, pitch)
+    expected = np.fft.fft(values[:, :active], axis=0) if sign == -1 else n * np.fft.ifft(values[:, :active], axis=0)
+    np.testing.assert_allclose(actual[:, :active], expected, atol=2e-12)
+    np.testing.assert_array_equal(actual[:, active:], 0)
+
+
 @pytest.mark.parametrize("n", [23, 29])
 @pytest.mark.parametrize("inverse", [False, True])
 def test_scalar_wave_fourstep_real_guards(n, inverse):

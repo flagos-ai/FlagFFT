@@ -3621,6 +3621,7 @@ def generate_kernel(
         kernel_name, body, params, radices = emit_prime(
             spec, cfg, caps, _emit_dif_register_stages, _power2_radix4_factors,
             _radix_split_lines, _radix_join_expr, _emit_stockham_register_stages,
+            _split_register_bank, _join_register_bank,
         )
     elif spec.kind == "stockham_stage":
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)

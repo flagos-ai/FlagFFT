@@ -581,6 +581,7 @@ class OptimizationConfig:
     tile_size: int = 16
     transpose_order: Literal["destination", "diagonal", "source"] = "destination"
     prime_natural_order: bool = False
+    prime_digit_order: bool = False
     num_warps: int = 4
     num_stages: int = 1
     reorder_output_in_wave: bool = False
@@ -631,6 +632,8 @@ class OptimizationConfig:
             result["stage_radices"] = list(self.stage_radices)
         else:
             del result["stage_radices"]
+        if not self.prime_digit_order:
+            del result["prime_digit_order"]
         return result
 
 
@@ -640,6 +643,14 @@ def _clamp_warps(caps: HardwareCapabilities, wanted: int) -> int:
         if candidate >= wanted:
             return candidate
     return legal[-1]
+
+
+def _short_pitched_stockham_real(caps, spec, cfg):
+    return (cfg.algorithm == "stockham_reg" and spec.input_axis and spec.output_axis
+            and spec.dtype == "complex64" and caps.supports_packed_u64_io
+            and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem
+            and spec.length <= 2 * caps.warp_size
+            and spec.real_boundary == "packed_r2c_direct")
 
 
 def fallback_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
@@ -762,7 +773,7 @@ def validate_config(
         )
     if cfg.batch_pack < 1 or not is_power_of_two(cfg.batch_pack):
         raise ValueError(f"batch_pack must be a positive power of two, got {cfg.batch_pack}")
-    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous" and any(
+    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous" and not _short_pitched_stockham_real(caps, spec, cfg) and any(
         axis and axis.inner_lines % cfg.leaf_pack for axis in (spec.input_axis, spec.output_axis)
     ):
         raise ValueError("leaf pack must divide the number of lines in each axis group")
@@ -777,6 +788,11 @@ def validate_config(
         or spec.prime_axis > MAX_POWER2_LEAF_LENGTH
     ):
         raise ValueError("natural-order prime DIF requires a single register transform")
+    if cfg.prime_digit_order and (
+        spec.kind != "prime_leaf" or cfg.algorithm != "stockham_reg"
+        or cfg.twiddle_mode != "table_recurrence" or not (spec.input_axis and spec.output_axis)
+    ):
+        raise ValueError("digit-order convolution requires a pitched register prime leaf")
     if cfg.transpose_order not in ("destination", "diagonal", "source"):
         raise ValueError("invalid cyclic transpose traversal")
     if spec.tiled_transpose and (
@@ -1196,18 +1212,29 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     axis_bytes = spec.prime_axis * spec.complex_bytes
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
             and spec.dtype == "complex64" and caps.supports_packed_u64_io
+            and spec.direction == "forward" and not spec.input_axis.transposed and spec.output_axis.transposed
             and caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
             and spec.batch_hint >= 4 * caps.multiprocessor_count):
         orders = stockham_factor_orders(caps, spec)
-        warps = _clamp_warps(caps, math.ceil(
-            3 * axis_bytes / (caps.warp_size * caps.register_file_bytes_per_thread)
-        ))
-        if orders and 3 * axis_bytes <= warps * caps.warp_size * caps.register_file_bytes_per_thread:
+        wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+        strided = [axis for axis in (spec.input_axis, spec.output_axis) if axis.transposed]
+        pack = 1
+        if strided:
+            limit = min(32 // spec.complex_bytes, max(caps.legal_num_warps()) * wave_bytes // (3 * axis_bytes),
+                        caps.max_shared_memory_bytes // axis_bytes,
+                        spec.batch_hint // (2 * caps.multiprocessor_count))
+            pack = 1 << (max(1, limit).bit_length() - 1)
+            for axis in strided:
+                pack = math.gcd(pack, axis.inner_lines or axis.lines)
+        live = 3 * axis_bytes * pack
+        warps = _clamp_warps(caps, math.ceil(live / wave_bytes))
+        if orders and live <= warps * wave_bytes:
             order = orders[0]
             cfg = OptimizationConfig(
-                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
-                twiddle_mode="table_recurrence", num_warps=warps,
-                block_size=spec.prime_axis // min(order), stage_radices=order,
+                algorithm="stockham_reg", exchange="register_permute",
+                io_mode="packed_u64",
+                twiddle_mode="table_recurrence", num_warps=warps, batch_pack=pack,
+                block_size=pack * spec.prime_axis // min(order), stage_radices=order, prime_digit_order=True,
             )
             _validate_prime_config(caps, spec, cfg)
             return cfg
@@ -2296,7 +2323,8 @@ def select_config(
     if mode != "fallback":
         cfg = _select_register_exchange_tile(caps, spec, cfg)
         cfg = _select_vector_config(caps, spec, cfg)
-    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous":
+    if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
+            and not _short_pitched_stockham_real(caps, spec, cfg)):
         pack = cfg.leaf_pack
         for axis in (spec.input_axis, spec.output_axis):
             if axis:
@@ -2648,6 +2676,10 @@ def _interleaved_pair_supported(caps, spec, cfg):
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
     if spec.tiled_transpose or spec.kind == "fused_tensor":
+        return True
+    if (spec.kind == "prime_leaf" and cfg.algorithm == "stockham_reg"
+            and spec.input_axis and spec.output_axis and caps.warp_size > 32
+            and not caps.supports_tle_smem and not caps.supports_wave_gather):
         return True
     if spec.kind == "stockham_stage" and spec.n1:
         return True
@@ -3022,7 +3054,7 @@ def enumerate_configs(
             ]
     elif spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES:
         if spec.kind == "prime_leaf":
-            stockham = _stockham_candidates(caps, spec, base, False)
+            stockham = _stockham_candidates(caps, spec, replace(base, prime_digit_order=False), False)
             if base.algorithm == "dif_register":
                 smaller = [replace(base, num_warps=count) for count in warps if count < base.num_warps]
                 natural = [replace(cfg, prime_natural_order=True) for cfg in (*smaller, base)]
