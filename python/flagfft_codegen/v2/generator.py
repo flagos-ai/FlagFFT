@@ -3719,12 +3719,11 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    freq = tl.program_id(0) * {tile} + tl.arange(0, {tile})",
         ]
         for part in ("r",) if inverse_real else ("r", "i"):
-            p = part * 2
-            lines += [
-                f"    bank = tl.cat(tl.cat({p}0, {p}1, can_reorder=False), "
-                f"tl.cat({p}2, tl.full(({size * tile},), 0.0, tl.float32), can_reorder=False), can_reorder=False)",
-                f"    {part} = tl.trans(tl.gather(tl.reshape(bank, ({4 * size}, {tile})), crt, axis=0))",
-            ]
+            lines.append(f"    bank = tl.zeros(({4 * size}, {tile}), tl.float32)")
+            for digit in range(3):
+                lines.append(f"    bank = dsa.insert_slice(bank, tl.reshape({part * 2}{digit}, ({size}, {tile})),"
+                             f" [{digit * size}, 0], [{size}, {tile}], [1, 1])")
+            lines.append(f"    {part} = tl.trans(tl.gather(bank, crt, axis=0))")
         base = f"plane * {axis.plane_pitch} + freq[:, None] * {axis.row_pitch}"
         if inverse_real:
             lines += [
