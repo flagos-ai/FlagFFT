@@ -5607,18 +5607,19 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
 
 class V2MatrixFourStepNode final : public CompiledRawNode {
  public:
-  V2MatrixFourStepNode(int64_t length, Slice4Axis axis, std::shared_ptr<Slice4Storage> storage)
-      : length_(length), axis_(std::move(axis)), storage_(std::move(storage)) {}
+  V2MatrixFourStepNode(int64_t input_pitch, int64_t output_pitch, Slice4Axis axis,
+                       std::shared_ptr<Slice4Storage> storage)
+      : input_pitch_(input_pitch), output_pitch_(output_pitch), axis_(std::move(axis)),
+        storage_(std::move(storage)) {}
 
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
-      const auto pitch = length_ * complex_bytes_for("complex64");
       const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, axis_.line_limit) * axis_.scratch_per_line);
       const auto lease = storage_->workspace.acquire(ctx.stream, {bytes}, workspace_stream_id(ctx.stream));
       flagfftResult status;
       try {
-        status = execute_chunks(input, output, ctx, axis_.line_limit, pitch, pitch,
+        status = execute_chunks(input, output, ctx, axis_.line_limit, input_pitch_, output_pitch_,
             [&](auto src, auto dst, const auto &sub) {
               axis_.launch(sub.stream, src, lease.buffers[0].get(), dst, sub.batch, 0);
               return FLAGFFT_SUCCESS;
@@ -5638,10 +5639,30 @@ class V2MatrixFourStepNode final : public CompiledRawNode {
   std::string describe() const override { return axis_.description; }
 
  private:
-  int64_t length_;
+  int64_t input_pitch_, output_pitch_;
   Slice4Axis axis_;
   std::shared_ptr<Slice4Storage> storage_;
 };
+
+std::shared_ptr<CompiledRawNode> try_dense_matrix_fourstep(
+    const FlagFFTPlanDesc &desc, FourStepIO io, const std::string &direction,
+    const std::string &dtype, const json &caps) {
+  const auto length = desc.n[0];
+  const bool real_inverse = io == FourStepIO::RealInverse;
+  const auto input_width = real_inverse ? length / 2 + 1 : length;
+  if (desc.idist != input_width || desc.odist != length || !adaptor::supports_ordered_memory()) return {};
+  const AxisPitch input{1, input_width, input_width, false};
+  const AxisPitch output{1, length, length, false};
+  const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes) / Slice4Storage::kSlots;
+  auto storage = std::make_shared<Slice4Storage>();
+  adaptor::Stream init;
+  auto axis = compile_matrix_fourstep_axis(length, {input, output}, io, direction, dtype,
+      desc.device_arch, desc.batch, budget, caps, *storage, init);
+  if (!axis) return {};
+  const auto elem_bytes = complex_bytes_for(dtype);
+  return std::make_shared<V2MatrixFourStepNode>(input_width * elem_bytes,
+      length * (real_inverse ? elem_bytes / 2 : elem_bytes), std::move(*axis), std::move(storage));
+}
 
 // Dense plane and volume passes can rebase independent lines. Keep the
 // full intermediate live and reuse only the per-tile scratch.
@@ -8525,6 +8546,11 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
     const int64_t n = desc.n[0];
     if (real_fwd || real_inv) {
       auto &node = real_inv ? out.inverse : out.forward;
+      if (real_inv) {
+        const auto caps = json::parse(adaptor::device_capabilities_json());
+        node = try_dense_matrix_fourstep(desc, FourStepIO::RealInverse, "inverse", dtype, caps);
+        if (node) return out;
+      }
       if (n > kMaxPower2LeafLength) {
         node = compile_large_real_fourstep(desc, real_inv, dtype);
         if (!node) return std::nullopt;
@@ -8548,23 +8574,11 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
-      if (desc.idist == n && desc.odist == n && adaptor::supports_ordered_memory()) {
-        const AxisPitch rows{1, n, n, false};
-        const auto build_matrix = [&](const char *direction) -> std::shared_ptr<CompiledRawNode> {
-          auto storage = std::make_shared<Slice4Storage>();
-          adaptor::Stream init;
-          auto axis = compile_matrix_fourstep_axis(n, {rows, rows}, FourStepIO::Complex,
-              direction, dtype, desc.device_arch, desc.batch,
-              workspace_budget(kFusedFourStepWorkspaceBytes) / Slice4Storage::kSlots,
-              caps, *storage, init);
-          return axis ? std::make_shared<V2MatrixFourStepNode>(n, std::move(*axis), std::move(storage)) : nullptr;
-        };
-        if (auto forward = build_matrix("forward")) {
-          if (auto inverse = build_matrix("inverse")) {
-            out.forward = std::move(forward);
-            out.inverse = std::move(inverse);
-            return out;
-          }
+      if (auto forward = try_dense_matrix_fourstep(desc, FourStepIO::Complex, "forward", dtype, caps)) {
+        if (auto inverse = try_dense_matrix_fourstep(desc, FourStepIO::Complex, "inverse", dtype, caps)) {
+          out.forward = std::move(forward);
+          out.inverse = std::move(inverse);
+          return out;
         }
       }
       // Wide binary rows use contiguous radix passes once the complete
