@@ -89,6 +89,12 @@ void JitKernel::launch(adaptor::StreamHandle, const std::vector<JitKernelArg> &,
 void JitKernel::launch_args(adaptor::StreamHandle, std::span<const JitKernelArg>, int64_t, int64_t, int64_t) {
   unexpected_device_operation();
 }
+std::size_t JitKernel::device_workspace_per_program() const { return 0; }
+void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream, std::span<const JitKernelArg> args,
+                                           int64_t x, int64_t y, int64_t z, adaptor::DevicePtr workspace) {
+  assert(workspace == 0);
+  launch(stream, {args.begin(), args.end()}, x, y, z);
+}
 JitKernelArg JitKernelArg::device(adaptor::DevicePtr value) { return {JitArgKind::DevicePtr, value}; }
 JitKernelArg JitKernelArg::i32(int32_t value) { return {JitArgKind::Int32, 0, value}; }
 JitKernelArg JitKernelArg::i64(int64_t value) { return {JitArgKind::Int64, 0, 0, value}; }
