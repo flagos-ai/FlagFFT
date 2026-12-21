@@ -5538,8 +5538,11 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
     auto pack = [&] {
-      const bool dense_rotation = ends.output.transposed && ends.output.row_pitch == ends.output.lines;
-      if ((short_axis || dense_rotation) && !real_out && pa >= 128 && b >= 128 &&
+      // The wider input pack helps when the output rotation already owns a
+      // full row. Larger rows instead use the wider output tile below.
+      const bool single_row_tile = ends.output.transposed && ends.output.row_pitch == ends.output.lines &&
+          ends.output.lines <= 32;
+      if ((short_axis || single_row_tile) && !real_out && pa >= 128 && b >= 128 &&
           local / (4 * complex_bytes_for(dtype)) >= 64 * 64) {
         try {
           return compile("pack", true);
