@@ -4508,7 +4508,11 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       std::optional<V2CompiledKernel> wider;
       const auto contiguous = switched ? prefix : remaining;
       const auto narrow = std::bit_floor(static_cast<uint64_t>(std::max(int64_t{1}, local / (8 * bytes * radix))));
-      const auto wide = std::bit_floor(static_cast<uint64_t>(std::max(int64_t{1}, local / (5 * bytes * radix))));
+      // Prefix-major stages broadcast one complex coefficient per wing.
+      // The short remaining digit leaves room for wider aligned DMA tiles.
+      const auto live = switched && remaining > 1 && remaining <= radix && radix >= 13 &&
+          prefix % sector_words == 0 ? 3 : 5;
+      const auto wide = std::bit_floor(static_cast<uint64_t>(std::max(int64_t{1}, local / (live * bytes * radix))));
       if (!exchange && dense && !padded && !endpoints && !real_forward &&
           (!packed_real || length > local / bytes) &&
           radix * bytes >= 3 * sector_words * int64_t{sizeof(float)} &&

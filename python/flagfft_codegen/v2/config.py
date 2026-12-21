@@ -2577,7 +2577,11 @@ def select_config(
                 axis = spec.vector_dif_padded_prefix
                 contiguous = (vector_dif_align(remaining) if spec.vector_dif_layout == "sample"
                               else prefix // axis * vector_dif_align(axis))
-            live = 5 if spec.vector_dif_wide else 8
+            live = 8
+            if spec.vector_dif_wide:
+                scalar_roots = (spec.vector_dif_layout == "prefix" and 1 < remaining <= radix
+                                and radix >= 13 and prefix % VECTOR_DIF_SECTOR_WORDS == 0)
+                live = 3 if scalar_roots else 5
             local = caps.max_shared_memory_bytes // (live * radix * spec.complex_bytes)
             elements = max(1, min(next_power_of_two(contiguous), local))
             cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
