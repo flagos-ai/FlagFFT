@@ -2194,10 +2194,15 @@ def _select_register_exchange_tile(caps, spec, cfg):
         populated_complex = (spec.real_boundary == "none" and spec.dtype == "complex64"
                              and 2 * spec.batch_hint >= caps.multiprocessor_count
                              and 2 * line_bytes >= wave_bytes)
+        # Keep a populated inverse boundary within half of a wave's registers.
+        # The retained headroom covers Hermitian loads and the local FFT banks.
+        populated_inverse = (spec.real_boundary == "packed_c2r" and cfg.io_mode == "packed_u64"
+                             and 2 * spec.batch_hint >= caps.multiprocessor_count
+                             and 2 * line_bytes < wave_bytes <= 4 * line_bytes)
         direct_double = (spec.real_boundary == "packed_r2c_direct" and spec.dtype == "complex128"
                          and line_bytes == wave_bytes)
         if ((spec.real_boundary == "packed_r2c_direct" and not direct_double) or
-                (2 * line_bytes <= wave_bytes and not populated_complex)
+                (2 * line_bytes <= wave_bytes and not (populated_complex or populated_inverse))
                 or spec.length < 8 * wave):
             return cfg
         pack_limit = 1

@@ -7133,6 +7133,29 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
+      if (split.row == 0 && elem_bytes > int64_t{sizeof(uint64_t)} &&
+          wide_register_only_exchange(caps) &&
+          desc.batch >= ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2)) {
+        const auto mixed = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
+        const auto [a, b] = register_ct_split(mixed.row);
+        const auto wave_register_bytes = caps.value("warp_size", int64_t{32}) *
+            caps.value("register_file_bytes_per_thread", int64_t{128});
+        // Reserve space for the row's live codelet values and its strided edge.
+        const bool row_fits = a && ceil_power_of_two(a) * ceil_power_of_two(b) <=
+                                  wave_register_bytes / (2 * elem_bytes);
+        if (row_fits && mixed.split_column) {
+          try {
+            out.forward = compile_fused_four_step(mixed, "forward", dtype, desc.device_arch,
+                                                 desc.batch, FourStepIO::Complex);
+            out.inverse = compile_fused_four_step(mixed, "inverse", dtype, desc.device_arch,
+                                                 desc.batch, FourStepIO::Complex);
+            return out;
+          } catch (const std::runtime_error &error) {
+            out.forward.reset();
+            if (trace_planning()) plan_event("mixed FourStep row unavailable: %s", error.what());
+          }
+        }
+      }
       if (split.row == 0 && elem_bytes == sizeof(uint64_t) && caps.value("supports_packed_u64_io", false) &&
           wide_register_only_exchange(caps)) {
         split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
