@@ -4390,6 +4390,19 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   const bool padded = transpose_output || real_inverse;
   const bool flat_output = real_inverse ||
                            (transpose_output && endpoints->output.row_pitch % (sector_words / 2) != 0);
+  if (dense && !padded && !endpoints && !real_forward && !packed_real &&
+      factors.size() >= 5) {
+    auto pair = std::find_if(factors.begin(), factors.end(), [&](int64_t radix) {
+      return radix >= 3 && radix % 2 && radix * radix <= 32 &&
+          std::count(factors.begin(), factors.end(), radix) >= 2 &&
+          length / (radix * radix) % sector_words == 0;
+    });
+    if (pair != factors.end()) {
+      const auto radix = *pair;
+      *pair = radix * radix;
+      factors.erase(std::find(std::next(pair), factors.end(), radix));
+    }
+  }
   // Larger radices keep each early contiguous sample wing busy while
   // growing enough frequency prefixes for the subsequent transpose.
   std::sort(factors.begin(), factors.end(), std::greater<>());
@@ -4506,7 +4519,9 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           !real_forward && !packed_real && prefix % sector_words == 0) {
         const auto suffix = *(it + 1);
         const auto points = ceil_power_of_two(radix) * ceil_power_of_two(suffix);
-        if (points <= local / (6 * bytes * 4 * sector_words)) {
+        // The terminal tile shares its lanes with all digit codelets.
+        // Larger inner butterflies already use the high-occupancy stages.
+        if (radix < 13 && suffix < 13 && points <= local / (6 * bytes * 4 * sector_words)) {
           try {
             auto joined = compile(radix, "prefix", false, false, suffix);
             const auto gx = ceil_div(prefix, joined.block_size);
