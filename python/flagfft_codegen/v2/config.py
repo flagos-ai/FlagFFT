@@ -1160,9 +1160,7 @@ def validate_config(
                     or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length):
                 raise ValueError("invalid vector power DIF axis")
             return
-        stage_radices = (COOPERATIVE_CODELET_RADICES if spec.vector_dif_layout in ("sample", "prefix", "exchange")
-                         else SUPPORTED_CODELET_RADICES)
-        if spec.stage_radix not in stage_radices:
+        if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
         if spec.length % spec.stage_radix != 0:
             raise ValueError(f"length {spec.length} not divisible by radix {spec.stage_radix}")
