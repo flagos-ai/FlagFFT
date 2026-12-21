@@ -594,7 +594,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   return result;
 }
 
-void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta) {
+void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta, bool bind_workspace = false) {
   const auto args = meta.at("arg_names").get<std::vector<std::string>>();
 
   // The JIT compiles the binary at plan time but may defer native module
@@ -614,7 +614,13 @@ void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta) {
   adaptor::Stream init;
   const bool trace = trace_planning();
   if (trace) plan_event("preflight.begin kernel=%s", compiled.kernel->kernel_name.c_str());
-  compiled.kernel->launch(init.get(), warmup_args, 1, 1, 1);
+  adaptor::Memory workspace;
+  if (bind_workspace) {
+    auto bytes = compiled.kernel->device_workspace_per_program();
+    if (bytes) workspace.allocate_ordered(bytes, init.get());
+  }
+  compiled.kernel->launch_args_with_workspace(init.get(), warmup_args, 1, 1, 1, workspace.get());
+  if (workspace.get()) workspace.release_ordered(init.get());
   init.sync();
   if (trace) plan_event("preflight.end kernel=%s", compiled.kernel->kernel_name.c_str());
 }
@@ -756,7 +762,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   prepare_unaligned_io(result, meta.at("config"), command,
                        meta.contains("unaligned") ? &meta.at("unaligned") : nullptr);
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
-    warmup_v2_kernel(result, meta);
+    warmup_v2_kernel(result, meta, spec_json.contains("matrix_fourstep_stage"));
   }
   if (!analytic) {
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
@@ -5465,8 +5471,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   const auto compact_stride = ceil_div(output_width * out_words, sector_words) * sector_words;
   const auto first_plane = std::max(pack_stride * b, compact_stride);
   const auto second_plane = 2 * pb * a;
-  const auto bytes = (first_plane + second_plane) * scalar_bytes + sector_bytes;
-  if (budget / bytes < ends.input.lines) return {};
+  const auto plane_bytes = (first_plane + second_plane) * scalar_bytes;
+  constexpr int64_t workspace_alignment = 512;
+  if (budget / plane_bytes < ends.input.lines) return {};
 
   try {
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
@@ -5509,6 +5516,17 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const std::array rotate_grid{
         rotate ? ceil_div(ends.output.lines, rotate->block_size) : 1,
         rotate ? ceil_div(output_width + sector_bytes / (2 * scalar_bytes) - 1, rotate->tile_size) : 1};
+    const auto device_bytes = [](const V2CompiledKernel &compiled, int64_t blocks) {
+      return PlaneSide::checked_product(static_cast<int64_t>(compiled.kernel->device_workspace_per_program()), blocks);
+    };
+    const auto device_per_line = std::max({
+        device_bytes(pack, pack_grid[0] * pack_grid[1]),
+        device_bytes(mix, mix_grid[0] * mix_grid[1]),
+        device_bytes(finish, finish_grid[0] * finish_grid[1]),
+        write ? ceil_div(device_bytes(*write, write_grid), ends.output.lines) : 0,
+        rotate ? ceil_div(device_bytes(*rotate, rotate_grid[0] * rotate_grid[1]), ends.output.lines) : 0});
+    const auto bytes = plane_bytes + device_per_line + sector_bytes +
+        (device_per_line ? workspace_alignment : 0);
     const auto line_limit = std::min({kV2MaxGridYZ, budget / bytes,
         max_grid_blocks() / std::max({pack_grid[0] * pack_grid[1],
                                      mix_grid[0] * mix_grid[1], finish_grid[0] * finish_grid[1]}),
@@ -5563,10 +5581,14 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     return Slice4Axis{
         [pack = std::move(pack), mix = std::move(mix), finish = std::move(finish), write = std::move(write),
          rotate = std::move(rotate), mix_roots, finish_roots, pack_grid, mix_grid, finish_grid,
-         rotate_grid, first_plane, compact_stride, out_words,
+         rotate_grid, first_plane, compact_stride, out_words, plane_bytes, device_per_line,
          output = ends.output](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
           const auto packed = (tmp + sector_bytes - 1) & ~adaptor::DevicePtr{sector_bytes - 1};
           const auto rotated = packed + count * first_plane * scalar_bytes;
+          const auto workspace = device_per_line
+              ? (packed + count * plane_bytes + workspace_alignment - 1) &
+                  ~adaptor::DevicePtr{workspace_alignment - 1}
+              : adaptor::DevicePtr{0};
           const auto nb = JitKernelArg::i32(static_cast<int32_t>(count));
           const auto zero = JitKernelArg::i64(0);
           const auto run = [&](const auto &kernel, const auto &grid, auto in, auto out,
@@ -5574,7 +5596,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
             std::vector<JitKernelArg> args{JitKernelArg::device(in), JitKernelArg::device(out)};
             if (roots) args.push_back(JitKernelArg::device(roots->get()));
             args.insert(args.end(), {nb, zero, zero});
-            kernel.kernel->launch(stream, args, grid[0], grid[1], count);
+            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], count, workspace);
           };
           run(pack, pack_grid, src, packed);
           run(mix, mix_grid, packed, rotated, mix_roots.get());
@@ -5582,8 +5604,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           if (!write) return;
           const auto planes = count / output.lines;
           const auto rotate_launch = [&](auto in, auto out, auto plane_count) {
-            rotate->kernel->launch(stream, {JitKernelArg::device(in), JitKernelArg::device(out),
-                                   nb, zero, zero}, rotate_grid[0], rotate_grid[1], plane_count);
+            const std::array args{JitKernelArg::device(in), JitKernelArg::device(out), nb, zero, zero};
+            rotate->kernel->launch_args_with_workspace(stream, args, rotate_grid[0], rotate_grid[1],
+                                                       plane_count, workspace);
           };
           if (rotate) {
             if (output.row_pitch % (sector_bytes / (2 * scalar_bytes)) == 0 && dst % sector_bytes == 0) {
@@ -5600,8 +5623,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           }
           const auto samples = planes * output.plane_pitch;
           const auto lead = (dst % sector_bytes) / scalar_bytes;
-          write->kernel->launch(stream, {JitKernelArg::device(packed), JitKernelArg::device(dst), nb, zero, zero},
-                               ceil_div(samples * out_words + lead, write->block_size), 1, 1);
+          const std::array args{JitKernelArg::device(packed), JitKernelArg::device(dst), nb, zero, zero};
+          write->kernel->launch_args_with_workspace(stream, args,
+              ceil_div(samples * out_words + lead, write->block_size), 1, 1, workspace);
         }, line_limit, bytes, ends.output.transposed ? 4 : 3, name, 0, fingerprints.dump()};
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("matrix FourStep unavailable: %s", error.what());
