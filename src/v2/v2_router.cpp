@@ -1393,6 +1393,9 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   } else if (spec.value("tensor_real_forward", false)) {
     real_input = true;
     out_length = length / n2 * (n2 / 2 + 1);
+  } else if (spec.value("tensor_real_inverse", false)) {
+    real_output = true;
+    in_length = length / n2 * (n2 / 2 + 1);
   } else if (boundary != "none") {
     real_input = boundary != "packed_c2r";
     real_output = !real_input;
@@ -1908,7 +1911,7 @@ class V2LeafNode final : public CompiledRawNode {
           })) return FLAGFFT_SUCCESS;
 
       const int64_t in_stride = in_dist * (tensor_layout_ ? tensor_layout_->input.element_bytes : elem_bytes_);
-      const int64_t out_stride = out_dist * elem_bytes_;
+      const int64_t out_stride = out_dist * (tensor_layout_ ? tensor_layout_->output.element_bytes : elem_bytes_);
       workspace_.submit(ctx.stream, {}, [&](const auto &) {
         for (int64_t offset = 0; offset < ctx.batch; offset += batch_limit_) {
           const int64_t chunk = std::min(batch_limit_, ctx.batch - offset);
@@ -6826,18 +6829,22 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
 
 std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                                   bool planes_only, bool forced) {
+  auto input_embed = desc.n;
   auto output_embed = desc.n;
   if (desc.real_input) output_embed.back() = desc.n.back() / 2 + 1;
+  if (desc.real_output) input_embed.back() = desc.n.back() / 2 + 1;
+  const bool real = desc.real_input || desc.real_output;
   const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
-  if (desc.real_output || (desc.real_input && (desc.rank != 3 || planes_only || desc.n.back() < 2 ||
+  if ((real && (desc.rank != 3 || planes_only || desc.n.back() < 2 ||
        (replay && std::string_view(replay) == "1") || forced)) ||
-      desc.inembed != desc.n || desc.onembed != output_embed ||
+      desc.inembed != input_embed || desc.onembed != output_embed ||
       !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto warp = caps.value("warp_size", int64_t{32});
   const bool simt = warp >= 16;
+  if (desc.real_output && !wide_register_only_exchange(caps)) return std::nullopt;
   if (!simt && (warp != 1 || caps.value("supports_packed_u64_io", true) ||
-                dtype != "complex64" || planes_only || desc.real_input)) {
+                dtype != "complex64" || planes_only || real)) {
     return std::nullopt;
   }
   // Match the generator's reserve for live FFT, permutation and I/O tiles.
@@ -6880,13 +6887,14 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
         length > (budget / 2) / (leading / partitions)) return std::nullopt;
     length = PlaneSide::checked_product(length, leading);
   }
-  if (desc.real_input && length > budget) return std::nullopt;
+  if (real && length > budget) return std::nullopt;
+  const auto in_length = length / desc.n.back() * input_embed.back();
   const auto out_length = length / desc.n.back() * output_embed.back();
-  if (desc.idist < length || desc.odist < out_length) {
+  if (desc.idist < in_length || desc.odist < out_length) {
     throw std::invalid_argument("tensor batch pitch overlaps transforms");
   }
-  const PlaneLayout layout {{length, length, desc.idist, desc.real_input ? elem_bytes / 2 : elem_bytes},
-                            {out_length, out_length, desc.odist, elem_bytes}};
+  const PlaneLayout layout {{in_length, in_length, desc.idist, desc.real_input ? elem_bytes / 2 : elem_bytes},
+                            {out_length, out_length, desc.odist, desc.real_output ? elem_bytes / 2 : elem_bytes}};
   layout.input.span_bytes(desc.batch);
   layout.output.span_bytes(desc.batch);
   const auto dispatch_bound = 64 * warp * caps.value("multiprocessor_count", int64_t{1});
@@ -6899,16 +6907,17 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     // A wide leading-axis DFT would reread a large volume in each CTA.
     if (planes_only || outer > max_grid_blocks() ||
         prefer_split_simt_volume(length, outer, budget, warp)) {
-      if (forced) return std::nullopt;
+      if (forced || desc.real_output) return std::nullopt;
       return compile_fused_planes(desc, dtype, layout);
     }
   }
   const auto compile = [&](const char *direction) {
-    return compile_v2_kernel(
-        {{"kind", "fused_tensor"}, {"length", length}, {"dtype", dtype}, {"direction", direction},
-         {"n0", desc.rank == 3 ? desc.n[0] : 0}, {"n1", desc.n[desc.rank - 2]},
-         {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch},
-         {"tensor_real_forward", desc.real_input}}, desc.device_arch, V2Mode::Slice4);
+    auto spec = json{{"kind", "fused_tensor"}, {"length", length}, {"dtype", dtype}, {"direction", direction},
+        {"n0", desc.rank == 3 ? desc.n[0] : 0}, {"n1", desc.n[desc.rank - 2]},
+        {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch},
+        {"tensor_real_forward", desc.real_input}};
+    if (desc.real_output) spec["tensor_real_inverse"] = true;
+    return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
   };
   const auto make_node = [&](V2CompiledKernel kernel, const char *direction, std::shared_ptr<CompiledRawNode> placed) {
     auto roots = build_standalone_leaf_roots(kernel, length, direction, dtype);
@@ -6919,6 +6928,12 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     }
     return node;
   };
+  if (desc.real_output) {
+    auto inverse = compile("inverse");
+    auto placement = compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));
+    placement.inverse = make_node(std::move(inverse), "inverse", std::move(placement.inverse));
+    return placement;
+  }
   auto forward = compile("forward");
   if (desc.real_input) {
     auto placement = compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));

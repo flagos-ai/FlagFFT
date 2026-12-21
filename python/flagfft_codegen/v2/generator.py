@@ -1667,6 +1667,28 @@ def _emit_flat_tensor(spec, cfg, partitions):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_tensor_hermitian_load(lines, indent, spec, cfg, index):
+    """Expand the compact spectrum at the input boundary of a tensor CTA."""
+    plane = spec.n1 * spec.n2
+    half = spec.n2 // 2 + 1
+    lines.extend([
+        f"{indent}freq = {index}",
+        f"{indent}kx = freq // {plane}",
+        f"{indent}ky = freq // {spec.n2} % {spec.n1}",
+        f"{indent}kz = freq % {spec.n2}",
+        f"{indent}mirror = kz >= {half}",
+        f"{indent}sx = tl.where(mirror, ({spec.n0} - kx) % {spec.n0}, kx)",
+        f"{indent}sy = tl.where(mirror, ({spec.n1} - ky) % {spec.n1}, ky)",
+        f"{indent}sz = tl.where(mirror, {spec.n2} - kz, kz)",
+        f"{indent}packed = row * in_dist + (sx * {spec.n1} + sy) * {half} + sz",
+    ])
+    lines.extend(emit_complex_load(
+        indent, io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", idx_expr="packed",
+        mask_expr=None, r_var="r", i_var="i", pair_var="_spectrum",
+    ))
+    lines.append(f"{indent}i = tl.where(mirror, -i, i)")
+
+
 def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     first, *rest = tensor_axes(spec)
     width, plane = first // partitions, math.prod(rest)
@@ -1677,6 +1699,8 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         name += f"_dft{slabs}"
     if spec.tensor_real_forward:
         name += "_r2c"
+    if spec.tensor_real_inverse:
+        name += "_c2r"
     params = _leaf_parameters(spec, cfg, True)
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -1687,6 +1711,9 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     offset = 0
     if partitions == 1 and spec.tensor_real_forward:
         _emit_tensor_real_load(lines, "    ", f"row * in_dist + tl.arange(0, {n})", "real", "imag")
+    elif partitions == 1 and spec.tensor_real_inverse:
+        _emit_tensor_hermitian_load(lines, "    ", spec, cfg, f"tl.arange(0, {n})")
+        lines.append("    real, imag = r, i")
     elif partitions == 1:
         lines.extend([
             f"    raw = tl.load(in_ptr + row * in_dist * 2 + tl.arange(0, {2 * n}))",
@@ -1697,22 +1724,29 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         offset = 2 * partitions * first
         lines.extend([
             f"    residue = tl.program_id(0).to(tl.int32) % {partitions}",
-            f"    lane = tl.arange(0, {n if spec.tensor_real_forward else 2 * n})",
+            f"    lane = tl.arange(0, {n if spec.tensor_real_forward or spec.tensor_real_inverse else 2 * n})",
             f"    q = tl.arange(0, {width})[:, None]",
             f"    real = tl.zeros(({width}, {plane}), {spec.real_dtype_str})",
             f"    imag = tl.zeros(({width}, {plane}), {spec.real_dtype_str})",
         ])
         if slabs == 1:
+            if spec.tensor_real_inverse:
+                lines.append(f"    for slab in range(0, {partitions}):")
+                _emit_tensor_hermitian_load(lines, "        ", spec, cfg, f"slab * {n} + lane")
+                lines.append(f"        r, i = tl.reshape(r, {(width, plane)}), tl.reshape(i, {(width, plane)})")
+            else:
+                lines.extend([
+                    f"    for slab in range(0, {partitions}):",
+                    *([
+                        f"        raw = tl.load(in_ptr + row * in_dist + slab * {n} + lane)",
+                        f"        r = tl.reshape(raw, ({width}, {plane}))",
+                        "        i = tl.full(r.shape, 0.0, r.dtype)",
+                    ] if spec.tensor_real_forward else [
+                        f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab * {2 * n} + lane)",
+                        f"        r, i = tl.split(tl.reshape(raw, ({width}, {plane}, 2)))",
+                    ]),
+                ])
             lines.extend([
-                f"    for slab in range(0, {partitions}):",
-                *([
-                    f"        raw = tl.load(in_ptr + row * in_dist + slab * {n} + lane)",
-                    f"        r = tl.reshape(raw, ({width}, {plane}))",
-                    "        i = tl.full(r.shape, 0.0, r.dtype)",
-                ] if spec.tensor_real_forward else [
-                    f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab * {2 * n} + lane)",
-                    f"        r, i = tl.split(tl.reshape(raw, ({width}, {plane}, 2)))",
-                ]),
                 f"        phase = (residue * {partitions} + slab) * {2 * width} + q",
                 "        wr = tl.load(roots_ptr + phase)",
                 f"        wi = tl.load(roots_ptr + phase + {width})",
@@ -1723,17 +1757,28 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         else:
             # Load several slabs together so the leading-axis reduction can
             # overlap memory accesses without keeping the entire volume live.
+            if spec.tensor_real_inverse:
+                lines.extend([
+                    f"    for group in range(0, {partitions // slabs}):",
+                    f"        slab = group * {slabs} + tl.arange(0, {slabs})",
+                ])
+                _emit_tensor_hermitian_load(lines, "        ", spec, cfg, f"slab[:, None] * {n} + lane[None, :]")
+                tile = (slabs, width, plane)
+                lines.append(f"        r, i = tl.reshape(r, {tile}), tl.reshape(i, {tile})")
+            else:
+                lines.extend([
+                    f"    for group in range(0, {partitions // slabs}):",
+                    f"        slab = group * {slabs} + tl.arange(0, {slabs})",
+                    *([
+                        f"        raw = tl.load(in_ptr + row * in_dist + slab[:, None] * {n} + lane[None, :])",
+                        f"        r = tl.reshape(raw, ({slabs}, {width}, {plane}))",
+                        "        i = tl.full(r.shape, 0.0, r.dtype)",
+                    ] if spec.tensor_real_forward else [
+                        f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab[:, None] * {2 * n} + lane[None, :])",
+                        f"        r, i = tl.split(tl.reshape(raw, ({slabs}, {width}, {plane}, 2)))",
+                    ]),
+                ])
             lines.extend([
-                f"    for group in range(0, {partitions // slabs}):",
-                f"        slab = group * {slabs} + tl.arange(0, {slabs})",
-                *([
-                    f"        raw = tl.load(in_ptr + row * in_dist + slab[:, None] * {n} + lane[None, :])",
-                    f"        r = tl.reshape(raw, ({slabs}, {width}, {plane}))",
-                    "        i = tl.full(r.shape, 0.0, r.dtype)",
-                ] if spec.tensor_real_forward else [
-                    f"        raw = tl.load(in_ptr + row * in_dist * 2 + slab[:, None] * {2 * n} + lane[None, :])",
-                    f"        r, i = tl.split(tl.reshape(raw, ({slabs}, {width}, {plane}, 2)))",
-                ]),
                 f"        phase = (residue * {partitions} + slab[:, None]) * {2 * width} + tl.trans(q)",
                 "        wr = tl.load(roots_ptr + phase)[:, :, None]",
                 f"        wi = tl.load(roots_ptr + phase + {width})[:, :, None]",
@@ -1769,6 +1814,12 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         if partitions > 1:
             index = f"(tl.arange(0, {n}) // {plane} * {partitions} + residue) * {plane} + tl.arange(0, {n}) % {plane}"
         _emit_tensor_spectrum_store(lines, spec, cfg, index)
+        return name, "\n".join(lines) + "\n", params, ()
+    if spec.tensor_real_inverse:
+        index = f"tl.arange(0, {n})"
+        if partitions > 1:
+            index = f"({index} // {plane} * {partitions} + residue) * {plane} + {index} % {plane}"
+        lines.append(f"    tl.store(out_ptr + row * out_dist + {index}, tl.reshape(real, ({n},)))")
         return name, "\n".join(lines) + "\n", params, ()
     output = "row * out_dist * 2"
     if partitions > 1:
@@ -3701,7 +3752,8 @@ def generate_kernel(
             "transpose2d", "four_step_twiddle_transpose", "real_to_complex",
             "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand",
         ))
-        or (spec.kind == "fused_tensor" and (spec.dtype == "complex128" or spec.tensor_real_forward))
+        or (spec.kind == "fused_tensor" and
+            (spec.dtype == "complex128" or spec.tensor_real_forward or spec.tensor_real_inverse))
         or (spec.tiled_transpose and spec.dtype == "complex128")
         or spec.packed_fourstep_axis
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES

@@ -130,7 +130,7 @@ def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
 
 
 def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
-    if spec.tensor_real_forward:
+    if spec.tensor_real_forward or spec.tensor_real_inverse:
         return
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
@@ -194,6 +194,8 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
 
 
 def _flat_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
+    if spec.tensor_real_inverse:
+        return
     if not caps.is_simt or not caps.supports_wave_gather:
         return
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
@@ -499,6 +501,7 @@ class TransformSpec:
     tiled_transpose: bool = False
     volume_rotation: bool = False
     tensor_real_forward: bool = False
+    tensor_real_inverse: bool = False
 
     def __post_init__(self) -> None:
         if self.stockham_real and self.kind != "stockham_stage":
@@ -513,6 +516,9 @@ class TransformSpec:
         if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
                                          or self.n0 < 1 or self.n2 < 2):
             raise ValueError("compact real output requires a forward volume tensor")
+        if self.tensor_real_inverse and (self.kind != "fused_tensor" or self.direction != "inverse"
+                                         or self.n0 < 1 or self.n1 < 1 or self.n2 < 2):
+            raise ValueError("compact Hermitian input requires an inverse volume tensor")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")
         if self.dtype not in ("complex64", "complex128"):
