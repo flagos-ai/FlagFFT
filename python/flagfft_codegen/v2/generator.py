@@ -1732,6 +1732,8 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         name += "_r2c"
     if spec.tensor_real_inverse:
         name += "_packed_c2r" if spec.tensor_packed_inverse else "_c2r"
+    if spec.tensor_plane_columns:
+        name += f"_columns{spec.tensor_plane_columns}"
     params = _leaf_parameters(spec, cfg, True)
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -1747,7 +1749,17 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         else:
             _emit_tensor_hermitian_load(lines, indent, spec, cfg, index)
 
-    if partitions == 1 and spec.tensor_real_forward:
+    if spec.tensor_plane_columns:
+        columns = spec.tensor_plane_columns
+        lines.extend([
+            f"    volume, column = row // {columns}, row % {columns}",
+            f"    cell = tl.arange(0, {n}) * {columns} + column",
+        ])
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+            idx_expr="volume * in_dist + cell", mask_expr=None, r_var="real", i_var="imag",
+        ))
+    elif partitions == 1 and spec.tensor_real_forward:
         _emit_tensor_real_load(lines, "    ", f"row * in_dist + tl.arange(0, {n})", "real", "imag")
     elif partitions == 1 and spec.tensor_real_inverse:
         load_inverse("    ", f"tl.arange(0, {n})")
@@ -1846,6 +1858,13 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                 f"    {component} = tl.permute(tl.reshape({component}, "
                 f"{tuple(shape[i] for i in order)}), {restore})"
             )
+    if spec.tensor_plane_columns:
+        lines.extend(emit_complex_store(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+            idx_expr="volume * out_dist + cell", mask_expr=None,
+            r_expr=f"tl.reshape(real, ({n},))", i_expr=f"tl.reshape(imag, ({n},))",
+        ))
+        return name, "\n".join(lines) + "\n", params, ()
     if spec.tensor_real_forward:
         for component in ("real", "imag"):
             lines.append(f"    {component} = tl.reshape({component}, ({n},))")

@@ -194,7 +194,7 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
 
 
 def _flat_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
-    if spec.tensor_real_inverse:
+    if spec.tensor_real_inverse or spec.tensor_plane_columns:
         return
     if not caps.is_simt or not caps.supports_wave_gather:
         return
@@ -503,6 +503,7 @@ class TransformSpec:
     tensor_real_forward: bool = False
     tensor_real_inverse: bool = False
     tensor_packed_inverse: bool = False
+    tensor_plane_columns: int = 0
 
     def __post_init__(self) -> None:
         if self.stockham_real and self.kind != "stockham_stage":
@@ -522,6 +523,10 @@ class TransformSpec:
             raise ValueError("compact Hermitian input requires an inverse volume tensor")
         if self.tensor_packed_inverse and (not self.tensor_real_inverse or not is_power_of_two(self.n2)):
             raise ValueError("packed inverse volume requires a binary Hermitian axis")
+        if self.tensor_plane_columns and (self.kind != "fused_tensor" or self.n0
+                                          or self.tensor_plane_columns < 2
+                                          or self.tensor_real_forward or self.tensor_real_inverse):
+            raise ValueError("pitched tensor planes require a complex matrix and multiple columns")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")
         if self.dtype not in ("complex64", "complex128"):

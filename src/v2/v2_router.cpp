@@ -6828,6 +6828,59 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
   return result;
 }
 
+V2CompiledPlan compile_hermitian_tensor_planes(const FlagFFTPlanDesc &desc, const std::string &dtype) {
+  const auto shape = volume_layout(desc, dtype);
+  const auto n2 = desc.n[2];
+  const auto columns = n2 / 2 + 1;
+  const auto plane = PlaneSide::checked_product(desc.n[0], desc.n[1]);
+  const auto cells = PlaneSide::checked_product(plane, columns);
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const auto bytes = PlaneSide::checked_product(cells, elem_bytes);
+  const auto budget = workspace_budget(kVolumeWorkspaceBytes) / Slice4Storage::kSlots;
+  auto storage = std::make_shared<Slice4Storage>();
+  adaptor::Stream init;
+  auto kernel = compile_v2_kernel(
+      {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", "inverse"},
+       {"n1", desc.n[0]}, {"n2", desc.n[1]}, {"tensor_plane_columns", columns},
+       {"batch_hint", PlaneSide::checked_product(desc.batch, columns)}},
+      desc.device_arch, V2Mode::Slice4);
+  auto roots = std::make_shared<ConstantTable>();
+  *roots = build_leaf_roots(kernel, plane, "inverse", dtype, &init);
+  if (roots->owns_uncached_buffer()) {
+    storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+  }
+  const auto make_passes = [&](const VolumeSide &output) {
+    const auto name = "FusedHermitianPlane(" + kernel.describe() + ")";
+    Slice4Axis first{
+        [kernel, roots, dist = shape.input.batch_pitch, cells](auto stream, auto input, auto,
+                                                              auto output, auto count, auto) {
+          launch_leaf(kernel, *roots, stream, input, output, count, dist, cells);
+        }, max_grid_blocks(), 0, 1, name};
+    const AxisEndpoints endpoints{{plane, columns, cells, false},
+                                  volume_inner_axis(output, desc.n[0], desc.n[1])};
+    auto last = compile_slice4_axis(n2, endpoints, FourStepIO::RealInverse, "inverse", dtype,
+                                    desc, *storage, init, false);
+    const PlaneLayout layout{
+        {shape.input.row_pitch, shape.input.volume_pitch, shape.input.batch_pitch, elem_bytes},
+        {output.row_pitch, output.volume_pitch, output.batch_pitch, elem_bytes / 2}};
+    return Slice4Passes(layout, {columns, std::move(first)}, {plane, std::move(last)},
+                        bytes, desc.batch, budget);
+  };
+  std::optional<Slice4Passes> inplace;
+  const auto padded = PlaneSide::checked_product(2, cells);
+  if (shape.input.batch_pitch == cells &&
+      (shape.output.batch_pitch == shape.output.volume_pitch || shape.output.batch_pitch == padded)) {
+    inplace.emplace(make_passes({2 * columns, 2 * columns * desc.n[1], padded, padded, elem_bytes / 2}));
+  }
+  auto node = std::make_shared<Slice4TwoDimNode>(make_passes(shape.output), std::move(inplace),
+                                                desc.batch, storage, true);
+  init.sync();
+  V2CompiledPlan result;
+  result.inverse = std::move(node);
+  result.summary = "V2Router(mode=slice4)";
+  return result;
+}
+
 std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                                   bool planes_only, bool forced) {
   auto input_embed = desc.n;
@@ -6934,6 +6987,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     return node;
   };
   if (desc.real_output) {
+    if (dtype == "complex128" && autotune_mode_v2() == "off") return compile_hermitian_tensor_planes(desc, dtype);
     auto inverse = compile("inverse");
     auto placement = compile_slice4_3d(desc, dtype, workspace_budget(kVolumeWorkspaceBytes));
     placement.inverse = make_node(std::move(inverse), "inverse", std::move(placement.inverse));
