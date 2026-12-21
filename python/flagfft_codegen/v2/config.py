@@ -2403,6 +2403,8 @@ def select_config(
                 or max(spec.n1, spec.n2) > 256 or spec.n1 * spec.n2 != spec.length
                 or stage not in ("pack", "mix", "finish", "write", "rotate")
                 or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
+                or spec.real_boundary == "packed_r2c_direct" and spec.direction != "forward"
+                or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"
                 or (spec.input_axis and (stage != "pack" or spec.input_axis.transposed or spec.input_axis.inner_lines))
                 or (stage == "rotate" and (not spec.output_axis or not spec.output_axis.transposed))
                 or (spec.output_axis and (stage not in ("finish", "write", "rotate") or spec.output_axis.inner_lines))):

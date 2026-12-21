@@ -5416,13 +5416,17 @@ struct Slice4Axis {
   int64_t tile_lines = 0;
 };
 
+bool supports_vector_matrix_fourstep(const std::string &dtype, const json &caps) {
+  return dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
+      !caps.value("supports_packed_u64_io", true) && caps.value("supports_matrix_unit", false);
+}
+
 std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     int64_t length, const AxisEndpoints &ends, FourStepIO io, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t lines, int64_t budget,
     const json &caps, Slice4Storage &storage, adaptor::Stream &init) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
-  if (dtype != "complex64" || caps.value("warp_size", int64_t{32}) != 1 ||
-      caps.value("supports_packed_u64_io", true) || !caps.value("supports_matrix_unit", false) ||
+  if (!supports_vector_matrix_fourstep(dtype, caps) ||
       length <= local / complex_bytes_for(dtype) || is_pow2(length) ||
       lines < ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2) ||
       ends.input.transposed || ends.input.inner_lines || ends.output.inner_lines ||
@@ -5650,7 +5654,8 @@ std::shared_ptr<CompiledRawNode> try_dense_matrix_fourstep(
   const auto length = desc.n[0];
   const bool real_inverse = io == FourStepIO::RealInverse;
   const auto input_width = real_inverse ? length / 2 + 1 : length;
-  if (desc.idist != input_width || desc.odist != length || !adaptor::supports_ordered_memory()) return {};
+  if (desc.idist != input_width || desc.odist != length || !supports_vector_matrix_fourstep(dtype, caps) ||
+      !adaptor::supports_ordered_memory()) return {};
   const AxisPitch input{1, input_width, input_width, false};
   const AxisPitch output{1, length, length, false};
   const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes) / Slice4Storage::kSlots;
