@@ -6066,7 +6066,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
          {"completion_signal", signal}};
     if (cyclic_store) {
       spec["vector_structured_axis"] = true;
-      spec["vector_expanded_roots"] = true;
+      if (io == FourStepIO::Complex) spec["vector_expanded_roots"] = true;
       spec["preflight_launch"] = true;
     }
     auto kernel = [&] {
@@ -6083,7 +6083,8 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       }
       return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
     }();
-    if (cyclic_store && !kernel.vector_expanded_roots) {
+    if (cyclic_store && (io == FourStepIO::Complex
+        ? !kernel.vector_expanded_roots : !kernel.vector_io)) {
       throw std::invalid_argument("cyclic vector store is unavailable for this layout");
     }
     auto roots = std::make_shared<ConstantTable>();
@@ -6554,7 +6555,7 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
                                      const std::string &direction, const std::string &dtype,
                                      const std::string &arch, int64_t local_bytes, Slice4Storage &storage,
                                      adaptor::Stream &init, bool linear_rows = false,
-                                     bool direct_real_forward = false) {
+                                     bool direct_real_forward = false, bool preflight = false) {
   const auto leaf_length = io == FourStepIO::Complex || direct_real_forward ? length : length / 2;
   const auto boundary = io == FourStepIO::RealForward
       ? (direct_real_forward ? "packed_r2c_direct" : "packed_r2c") :
@@ -6564,6 +6565,7 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
   auto spec = json{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction},
       {"dtype", dtype}, {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines},
       {"real_boundary", boundary}};
+  if (preflight) spec["preflight_launch"] = true;
   // Short rows can use a smaller table-based vector tile with a static pitch.
   // Use the linear ABI for wide rows and for short dense rows without enough
   // work to select the pitched vector leaf.
@@ -6804,6 +6806,32 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           return CyclicTranspose{std::move(kernel), blocks, plane, plane};
         };
         auto to_columns = make_rotation(n0, width);
+        if (outer_first && short_real_rows && desc.batch < ceil_div(8 * cores, width) &&
+            n0 % sector_bins == 0 && sides.output.row_pitch == n1) {
+          try {
+            const AxisPitch columns_pitch{n0, n0, plane, true};
+            const auto rows_pitch = plane_axis(sides.output, n0, false);
+            auto inner = compile_slice4_axis(n1, {columns_pitch, rows_pitch}, FourStepIO::RealInverse,
+                direction, dtype, desc, *storage, init, false, false, 0, true);
+            auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
+                PlaneSide::checked_product(width, desc.batch), direction, dtype,
+                desc.device_arch, local_bytes, *storage, init, true);
+            const auto limit = std::min(columns.line_limit, width *
+                std::min(to_columns.batch_limit(), max_grid_blocks() / to_columns.blocks));
+            auto digest = json::array({to_columns.compiled.launch_fingerprint(), columns.source_digest}).dump();
+            auto name = "Transpose2D(" + to_columns.compiled.describe() + ") + " + columns.description;
+            Slice4Axis outer{
+                [columns = std::move(columns), transpose = to_columns, width](
+                    auto stream, auto src, auto, auto dst, auto count, auto) {
+                  transpose.launch(stream, src, dst, count / width);
+                  columns.launch(stream, dst, 0, dst, count, 0);
+                }, limit, 0, 2, std::move(name), 0, std::move(digest)};
+            return Slice4Passes(sides, {width, std::move(outer)}, {n0, std::move(inner)},
+                                intermediate, desc.batch, slot_budget);
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("transposed real row unavailable: %s", error.what());
+          }
+        }
         auto to_rows = make_rotation(width, n0);
         auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
             PlaneSide::checked_product(width, desc.batch), direction, dtype,
@@ -7070,9 +7098,21 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           const auto row_ends = outer_first
               ? AxisEndpoints{packed_rows, plane_axis(out, n0, false)}
               : AxisEndpoints{plane_axis(in, n0, false), packed_rows};
-          auto rows = real || !is_pow2(n1) ? compile_axis(n1, row_ends, io, false) :
-              compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
-                                          direction, dtype, desc.device_arch, local_bytes, *storage, init);
+          const auto row_lines = PlaneSide::checked_product(n0, desc.batch);
+          auto rows = [&] {
+            if (!real && !is_pow2(n1) && n1 <= kMaxThreadLocalMixedLength &&
+                out.row_pitch == n1 && out.batch_pitch == plane && row_lines >= 8 * cores) {
+              try {
+                return compile_slice4_vector_axis(n1, io, row_lines, direction, dtype,
+                                                  desc.device_arch, local_bytes, *storage, init, true, false, true);
+              } catch (const std::exception &error) {
+                if (trace_planning()) plan_event("dense short vector rows unavailable: %s", error.what());
+              }
+            }
+            return real || !is_pow2(n1) ? compile_axis(n1, row_ends, io, false) :
+                compile_slice4_vector_axis(n1, io, row_lines, direction, dtype,
+                                           desc.device_arch, local_bytes, *storage, init);
+          }();
           tile_plane_axis(rows, row_ends, outer_first ? elem_bytes : in.element_bytes,
                           outer_first ? out.element_bytes : elem_bytes, slot_budget - natural_bytes);
           const auto limit = std::min(dif->line_limit, width * (max_grid_blocks() / blocks));

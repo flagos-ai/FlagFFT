@@ -2154,6 +2154,21 @@ def _select_plane_axis_config(
         or (real_axis.inner_lines > 0 and real_axis.group_pitch % 2)
     ):
         cfg = replace(cfg, io_mode="scalar")
+    if (src and dst and vector_io_supported(caps, spec) and spec.vector_structured_axis
+            and spec.real_boundary == "packed_c2r" and is_power_of_two(spec.length)
+            and src.transposed and not dst.transposed and not (src.inner_lines or dst.inner_lines)
+            and src.lines == dst.lines == src.row_pitch
+            and src.plane_pitch == src.lines * (spec.length + 1)
+            and dst.row_pitch == 2 * spec.length and dst.plane_pitch == dst.lines * dst.row_pitch):
+        # Read adjacent transforms from the column FFT output and unpack the
+        # Hermitian half-spectrum after rotating the tile in local memory.
+        available = min(src.lines, caps.max_shared_memory_bytes // (24 * spec.length * spec.complex_bytes))
+        if available:
+            pack = math.gcd(src.lines, 1 << min(3, available.bit_length() - 1))
+            if pack >= VECTOR_DIF_SECTOR_WORDS // 2:
+                return replace(cfg, algorithm="vector_radix4", exchange="register_permute",
+                               io_mode="vector_interleaved", twiddle_mode="table", batch_pack=pack,
+                               block_size=spec.length, num_warps=1)
     if vector_io_supported(caps, spec) and vector_padded_columns(spec):
         sector = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
         local = caps.max_shared_memory_bytes // (12 * spec.length * spec.complex_bytes)

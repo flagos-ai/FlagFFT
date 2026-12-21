@@ -387,14 +387,29 @@ class _LeafIO:
                     f"    {i} = tl.load(in_ptr + {second}, mask={mask}, other=0.0)",
                 ])
             return
-        if cfg.io_mode == "vector_interleaved" and cfg.real_boundary == "packed_c2r" and index == "idx" and (
-            not spec.input_axis or not spec.input_axis.transposed
-        ):
-            self.load_contiguous_pairs(r, i)
+        if (cfg.io_mode == "vector_interleaved" and cfg.real_boundary == "packed_c2r" and index == "idx"
+                and (not spec.input_axis or not spec.input_axis.transposed
+                     or spec.vector_structured_axis and cfg.algorithm == "vector_radix4")):
             n = spec.length
-            pr, pi = self.gather_pair(r, i, f"({n} - idx) % {n}", (cfg.leaf_pack, next_power_of_two(n)))
+            pack = cfg.leaf_pack
+            if spec.input_axis and spec.input_axis.transposed:
+                stride = spec.input_axis.row_pitch
+                lines.extend([
+                    f"    _row0 = tl.program_id(0).to(tl.int64) * {pack}",
+                    f"    _col_word = 2 * ({spec.input_axis.base('_row0')}) + tl.arange(0, {2 * pack})[None, :]",
+                    f"    _bin_word = 2 * {stride} * tl.arange(0, {n})[:, None]",
+                    "    _raw = tl.load(in_ptr + _col_word + _bin_word, _row0 < nbatch, 0.0)",
+                    f"    _rr, _ii = tl.split(tl.reshape(_raw, ({n}, {pack}, 2)))",
+                    f"    {r}, {i} = tl.trans(_rr), tl.trans(_ii)",
+                ])
+                # Every pack is contained in a single plane.
+                nyquist = f"in_base + {n * stride}"
+            else:
+                self.load_contiguous_pairs(r, i)
+                nyquist = f"in_base + {n}"
+            pr, pi = self.gather_pair(r, i, f"({n} - idx) % {n}", (pack, next_power_of_two(n)))
             lines.extend([
-                f"    _nyquist = tl.load(in_ptr + 2 * (in_base + {n}), mask=valid, other=0.0)",
+                f"    _nyquist = tl.load(in_ptr + 2 * ({nyquist}), mask=valid, other=0.0)",
                 f"    _peer_r = tl.where(idx == 0, _nyquist, {pr})",
                 f"    _peer_i = tl.where(idx == 0, 0.0, {pi})",
             ])
