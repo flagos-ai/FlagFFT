@@ -6547,12 +6547,12 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
                                      const std::string &direction, const std::string &dtype,
                                      const std::string &arch, int64_t local_bytes, Slice4Storage &storage,
                                      adaptor::Stream &init, bool linear_rows = false,
-                                     bool direct_real_forward = false, int64_t input_pitch = 0) {
+                                     bool direct_real_forward = false) {
   const auto leaf_length = io == FourStepIO::Complex || direct_real_forward ? length : length / 2;
   const auto boundary = io == FourStepIO::RealForward
       ? (direct_real_forward ? "packed_r2c_direct" : "packed_r2c") :
                         io == FourStepIO::RealInverse ? "packed_c2r" : "none";
-  const auto in_width = input_pitch ? input_pitch : io == FourStepIO::RealInverse ? length / 2 + 1 : length;
+  const auto in_width = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
   const auto out_width = io == FourStepIO::RealForward ? length / 2 + 1 : length;
   auto spec = json{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction},
       {"dtype", dtype}, {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines},
@@ -6735,27 +6735,19 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     constexpr int64_t transfer_bytes = 32;
     const auto sector_bins = transfer_bytes / elem_bytes;
     const auto padded_width = ceil_div(width, sector_bins) * sector_bins;
-    const bool local_real_rows = is_pow2(n1) && n0 * n1 > local_bytes / (6 * elem_bytes) &&
-                                 n0 * n1 <= local_bytes / elem_bytes;
     if (outer_first && !signal && supports_vector_matrix_fourstep(dtype, caps) &&
         padded_width > width && is_pow2(n0) && n0 >= 2 && n0 <= local_bytes / (12 * transfer_bytes) &&
         spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
         real_width == n1 && sides.output.batch_pitch == n0 * n1 &&
-        (local_real_rows || n1 > local_bytes / elem_bytes)) {
+        n1 > local_bytes / elem_bytes) {
       try {
         const auto padded_plane = PlaneSide::checked_product(n0, padded_width);
         const auto padded_bytes = PlaneSide::checked_product(padded_plane, elem_bytes);
         const AxisPitch padded_columns{width, padded_width, padded_plane, true};
         const AxisPitch padded_rows{n0, padded_width, padded_plane, false};
         const AxisEndpoints row_ends{padded_rows, plane_axis(sides.output, n0, false)};
-        auto rows = local_real_rows
-            ? std::optional{compile_slice4_vector_axis(n1, FourStepIO::RealInverse, n0 * desc.batch,
-                                  direction, dtype, desc.device_arch, local_bytes, *storage, init,
-                                  true, false, padded_width)}
-            : compile_matrix_fourstep_axis(n1, row_ends, FourStepIO::RealInverse, direction, dtype,
-                                          desc.device_arch, n0 * desc.batch, slot_budget - padded_bytes,
-                                          caps, *storage, init);
-        if (rows) {
+        if (auto rows = compile_matrix_fourstep_axis(n1, row_ends, FourStepIO::RealInverse, direction, dtype,
+                              desc.device_arch, n0 * desc.batch, slot_budget - padded_bytes, caps, *storage, init)) {
           auto columns = compile_v2_kernel(
               {{"kind", "leaf_c2c"}, {"length", n0}, {"direction", direction}, {"dtype", dtype},
                {"batch_hint", width * desc.batch}, {"input_axis", axis_spec(plane_axis(spectrum, width, true))},
