@@ -5557,14 +5557,19 @@ class V2MatrixFourStepNode final : public CompiledRawNode {
     try {
       const auto pitch = length_ * complex_bytes_for("complex64");
       const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, axis_.line_limit) * axis_.scratch_per_line);
-      flagfftResult status = FLAGFFT_SUCCESS;
-      storage_->workspace.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
+      const auto lease = storage_->workspace.acquire(ctx.stream, {bytes}, workspace_stream_id(ctx.stream));
+      flagfftResult status;
+      try {
         status = execute_chunks(input, output, ctx, axis_.line_limit, pitch, pitch,
             [&](auto src, auto dst, const auto &sub) {
-              axis_.launch(sub.stream, src, buffers[0], dst, sub.batch, 0);
+              axis_.launch(sub.stream, src, lease.buffers[0].get(), dst, sub.batch, 0);
               return FLAGFFT_SUCCESS;
             });
-      });
+      } catch (...) {
+        lease.completion.record(ctx.stream);
+        throw;
+      }
+      lease.completion.record(ctx.stream);
       return status;
     } catch (const std::exception &error) {
       std::fprintf(stderr, "[flagfft-v2] matrix FourStep execute failed: %s\n", error.what());
@@ -6436,6 +6441,21 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
           }, limit, 0, 1, std::move(name), 0, std::move(digest)};
 }
 
+bool prefer_split_vector_plane(const FlagFFTPlanDesc &desc, const std::string &dtype, const json &caps) {
+  if (desc.rank != 2 || desc.real_input || desc.real_output || dtype != "complex64" ||
+      caps.value("warp_size", int64_t{32}) != 1 || caps.value("supports_packed_u64_io", true)) return false;
+  const auto n0 = desc.n[0], n1 = desc.n[1];
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto bytes = complex_bytes_for(dtype);
+  if (!is_pow2(n0) || !is_pow2(n1) || std::min(n0, n1) * bytes < 32 ||
+      std::max(n0, n1) > local / (16 * bytes)) return false;
+  // Once the plane must be split, frequency residues repeatedly read it.
+  // Two rotated axes have one read and one write each and use full sectors.
+  const auto points = PlaneSide::checked_product(n0, n1);
+  return points > local / (12 * bytes) &&
+      desc.batch >= ceil_div(caps.value("multiprocessor_count", int64_t{1}), std::min(n0, n1));
+}
+
 V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                  int64_t budget) {
   if (!adaptor::supports_ordered_memory()) {
@@ -6474,6 +6494,24 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto elem_bytes = complex_bytes_for(dtype);
     const auto real_width = outer_first ? sides.output.row_pitch : sides.input.row_pitch;
     const auto &spectrum = outer_first ? sides.input : sides.output;
+    if (!signal && prefer_split_vector_plane(desc, dtype, caps) &&
+        sides.input.row_pitch == n1 && sides.output.row_pitch == n1 &&
+        sides.input.batch_pitch == plane && sides.output.batch_pitch == plane) {
+      try {
+        const AxisPitch rotated{n0, n0, plane, true};
+        const AxisPitch rotated_rows{n1, n0, plane, false};
+        const auto rotate = [&](int64_t length, const AxisEndpoints &ends) {
+          return compile_slice4_axis(length, ends, FourStepIO::Complex, direction, dtype,
+                                     desc, *storage, init, false, false, 0, true);
+        };
+        auto rows = rotate(n1, {plane_axis(sides.input, n0, false), rotated});
+        auto cols = rotate(n0, {rotated_rows, plane_axis(sides.output, n1, true)});
+        return Slice4Passes(sides, {n0, std::move(rows)}, {n1, std::move(cols)},
+                            intermediate, desc.batch, slot_budget);
+      } catch (const std::exception &error) {
+        if (trace_planning()) plan_event("rotated binary plane unavailable: %s", error.what());
+      }
+    }
     const auto long_dif = [&](int64_t length, const AxisEndpoints &ends,
                               bool real_inverse = false, int64_t plane_bytes = 0) -> std::optional<Slice4Axis> {
       const auto available = slot_budget - (plane_bytes ? plane_bytes : intermediate);
@@ -8219,6 +8257,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
       desc.inembed != desc.n || desc.onembed != output_embed ||
       !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
   const auto caps = json::parse(adaptor::device_capabilities_json());
+  if (!forced && prefer_split_vector_plane(desc, dtype, caps)) return std::nullopt;
   const auto warp = caps.value("warp_size", int64_t{32});
   const bool simt = warp >= 16;
   if (!simt && (warp != 1 || caps.value("supports_packed_u64_io", true) ||
