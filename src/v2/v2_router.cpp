@@ -6494,15 +6494,20 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
     const bool resident_prime_middle = !has_single_cta_leaf(n1) && factorize_v2(n1).empty() &&
         n1 > kPrimeDirectLimit && n1 <= kMaxPower2LeafLength / 2;
-    const bool packed_real = real && elem_bytes == sizeof(uint64_t) &&
-        caps.value("supports_packed_u64_io", false);
+    const auto middle_lines = PlaneSide::checked_product(plane_20, desc.batch);
+    const bool packed_volume = elem_bytes == sizeof(uint64_t) &&
+        caps.value("supports_packed_u64_io", false) &&
+        (real || (volume_units > 0 && middle_lines >= 4 * volume_units));
     // Wider values use the original Bluestein codelets. Bound the working
-    // set and fold the rotations only for a lightly populated forward grid.
+    // set, and reserve the inverse fold for a populated middle-axis grid.
     const bool wide_forward = desc.real_input && elem_bytes == 2 * sizeof(uint64_t) &&
-        caps.value("supports_fp64", false) && volume_units > 0 &&
-        desc.batch <= 8 * volume_units / plane_20 && resident_prime_middle &&
+        caps.value("supports_fp64", false) && volume_units > 0 && resident_prime_middle &&
         ceil_power_of_two(2 * n1 - 1) <= registers / (3 * elem_bytes);
-    if (mode == "off" && (packed_real || wide_forward) &&
+    const bool wide_inverse = desc.real_output && elem_bytes == 2 * sizeof(uint64_t) &&
+        caps.value("supports_fp64", false) && volume_units > 0 &&
+        middle_lines >= 8 * volume_units && resident_prime_middle &&
+        ceil_power_of_two(2 * n1 - 1) <= registers / (3 * elem_bytes);
+    if (mode == "off" && (packed_volume || wide_forward || wide_inverse) &&
         wide_register_only_exchange(caps) && resident_prime_middle &&
         is_pow2(n0) && n0 <= wave / 2 && is_pow2(n2) && n2 <= 2 * wave &&
         has_single_cta_leaf(n2 / 2) && two_vol <= slot_budget) {
