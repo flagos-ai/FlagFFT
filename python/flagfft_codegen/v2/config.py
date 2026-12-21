@@ -2458,6 +2458,12 @@ def select_config(
         rows = 64 if caps.max_shared_memory_bytes >= 160 * 1024 else 32
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
         tile = 32 if stage == "pack" else 64
+        if stage == "rotate" and spec.matrix_fourstep_wide_tile:
+            if (not 32 < spec.output_axis.lines <= 64
+                    or 6 * 64 * 32 * spec.complex_bytes > caps.max_shared_memory_bytes):
+                raise ValueError("wide matrix rotation exceeds the row or local memory budget")
+            # Span the short output row without growing the transpose area.
+            block, tile = 64, 32
         if stage == "pack" and spec.matrix_fourstep_wide_tile:
             if (spec.real_boundary == "packed_c2r"
                     or 4 * 64 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
