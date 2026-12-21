@@ -547,6 +547,7 @@ class TransformSpec:
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     matrix_dft: bool = field(default=False, repr=False)
+    matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write"] = field(default="", repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     n0: int = 0
@@ -920,6 +921,7 @@ def validate_config(
              and not (spec.input_axis or spec.output_axis))
             or bool(spec.vector_dif_layout)
             or spec.matrix_dft
+            or bool(spec.matrix_fourstep_stage)
             or (spec.kind == "transpose3d" and spec.tiled_transpose)
             or (_row_chirp_edge(spec) and cfg.twiddle_mode == "table"
                 and cfg.block_size <= vector_local_elements(caps, spec) // 2)
@@ -2393,7 +2395,22 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
-    if spec.matrix_dft:
+    if spec.matrix_fourstep_stage:
+        stage = spec.matrix_fourstep_stage
+        if (not caps.supports_matrix_unit or not vector_io_supported(caps, spec)
+                or spec.kind != "direct_dft" or not 16 <= min(spec.n1, spec.n2)
+                or max(spec.n1, spec.n2) > 1024 or spec.n1 * spec.n2 != spec.length
+                or stage not in ("pack", "mix", "finish", "write")
+                or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
+                or (spec.input_axis and (stage != "pack" or spec.input_axis.transposed or spec.input_axis.inner_lines))
+                or (spec.output_axis and (stage != "write" or spec.output_axis.inner_lines))):
+            raise ValueError("matrix FourStep requires bounded FP32 matrix axes and dense input lines")
+        rows = 64 if caps.max_shared_memory_bytes >= 160 * 1024 else 32
+        block = 512 if stage == "write" else 32 if stage == "pack" else rows
+        tile = 32 if stage == "pack" else 64
+        cfg = replace(fallback_config(caps, spec), io_mode="vector_interleaved", block_size=block,
+                      tile_size=tile, twiddle_mode="table", num_warps=_clamp_warps(caps, 4))
+    elif spec.matrix_dft:
         if (not caps.supports_matrix_unit or not vector_io_supported(caps, spec)
                 or spec.kind != "direct_dft" or spec.length > 256 or spec.input_axis or spec.output_axis
                 or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
@@ -2539,7 +2556,8 @@ def select_config(
         cfg = _select_optimized(caps, spec)
 
     cfg = replace(cfg, io_layout=spec.io_layout,
-                  real_boundary="none" if spec.frequency_tile or spec.matrix_dft else spec.real_boundary)
+                  real_boundary="none" if spec.frequency_tile or spec.matrix_dft or spec.matrix_fourstep_stage
+                  else spec.real_boundary)
     if mode != "fallback" and spec.io_layout != "contiguous":
         cfg = _select_fourstep_config(caps, spec, cfg)
     if mode != "fallback" and cfg.real_boundary != "none":

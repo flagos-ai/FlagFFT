@@ -3629,6 +3629,156 @@ def _emit_matrix_dft(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_matrix_fourstep(spec, cfg):
+    a, b = spec.n1, spec.n2
+    pa, pb = next_power_of_two(a), next_power_of_two(b)
+    stage = spec.matrix_fourstep_stage
+    real_in = spec.real_boundary == "packed_r2c_direct"
+    real_out = spec.real_boundary == "packed_c2r"
+    components = 1 if real_out else 2
+    first_k = pa if real_in else 2 * pa
+    width = spec.length // 2 + 1 if real_in else spec.length
+    name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
+            f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
+    params = ["in_ptr", "out_ptr"]
+    if stage in ("mix", "finish"):
+        params.append("roots_ptr")
+    params += ["nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+    ]
+    if stage == "pack":
+        t = cfg.tile_size
+        axis = spec.input_axis
+        base = axis.base("batch") if axis else "batch * in_dist"
+        lines += [
+            "    batch = tl.program_id(2).to(tl.int64)",
+            f"    r = tl.program_id(0) * {t} + tl.arange(0, {t})",
+            f"    c = tl.program_id(1) * {t} + tl.arange(0, {t})",
+            f"    base = {base}",
+            f"    dst = (batch * {b} + c[:, None]) * {first_k} + r[None, :]",
+            f"    valid = (c[:, None] < {b}) & (r[None, :] < {pa})",
+        ]
+        if real_in:
+            lines += [
+                f"    src = r[:, None] * {b} + c[None, :]",
+                f"    value = tl.load(in_ptr + base + src, (r[:, None] < {a}) & (c[None, :] < {b}), 0.0)",
+                "    tl.store(out_ptr + dst, tl.trans(value), valid)",
+            ]
+        elif real_out:
+            half = spec.length // 2 + 1
+            lines += [
+                f"    src = r[:, None] * {b} + c[None, :]",
+                f"    reflect = src >= {half}",
+                f"    sample = tl.where(reflect, {spec.length} - src, src)",
+                f"    live = (r[:, None] < {a}) & (c[None, :] < {b})",
+                "    pair = tl.arange(0, 2)",
+                "    raw = tl.load(in_ptr + 2 * (base + sample[:, :, None]) + pair, live[:, :, None], 0.0)",
+                "    real, imag = tl.split(raw)",
+                "    imag = tl.where(sample == 0, 0.0, tl.where(reflect, -imag, imag))",
+                "    tl.store(out_ptr + dst, tl.trans(real), valid)",
+                f"    tl.store(out_ptr + dst + {pa}, tl.trans(imag), valid)",
+            ]
+            if spec.length % 2 == 0:
+                lines[-3] = lines[-3].replace("sample == 0", f"(sample == 0) | (sample == {spec.length // 2})")
+        else:
+            lines += [
+                f"    word = 2 * tl.program_id(1) * {t} + tl.arange(0, {2 * t})",
+                f"    off = 2 * (base + r[:, None] * {b}) + word[None, :]",
+                f"    raw = tl.load(in_ptr + off, (r[:, None] < {a}) & (word[None, :] < {2 * b}), 0.0)",
+                f"    real, imag = tl.split(tl.reshape(raw, ({t}, {t}, 2)))",
+                "    tl.store(out_ptr + dst, tl.trans(real), valid)",
+                f"    tl.store(out_ptr + dst + {pa}, tl.trans(imag), valid)",
+            ]
+        return name, "\n".join(lines) + "\n", params, ()
+
+    if stage == "write":
+        axis = spec.output_axis
+        pitch = axis.row_pitch if axis else width
+        block = cfg.block_size
+        lines += [
+            "    lead = (out_ptr.to(tl.uint64) % 32).to(tl.int32) // 4",
+            f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
+            f"    index = word // {components}",
+        ]
+        if axis and axis.transposed:
+            lines += [
+                f"    outer = index // {axis.plane_pitch}",
+                f"    row = index % {pitch}",
+                f"    k = (index % {axis.plane_pitch}) // {pitch}",
+                f"    batch = outer * {axis.lines} + row",
+                f"    valid = (word >= 0) & (batch < nbatch) & (row < {axis.lines}) & (k < {width})",
+            ]
+        else:
+            lines += [
+                f"    batch, k = index // {pitch}, index % {pitch}",
+                f"    valid = (word >= 0) & (batch < nbatch) & (k < {width})",
+            ]
+        lines += [
+            f"    addr = ((batch * {b} + k // {a}) * {pa} + k % {a}) * {components} + word % {components}",
+            "    val = tl.load(in_ptr + addr, valid, 0.0)",
+            "    tl.store(out_ptr + word, val, valid)",
+        ]
+        return name, "\n".join(lines) + "\n", params, ()
+
+    mixing = stage == "mix"
+    m, t = cfg.block_size, cfg.tile_size
+    reduction, stride = (first_k, 2 * pa) if mixing else (2 * pb, components * pb)
+    source_rows = b if mixing else a
+    lines += [
+        "    batch = tl.program_id(2).to(tl.int64)",
+        f"    row = tl.program_id(1) * {m} + tl.arange(0, {m})",
+        f"    col = tl.program_id(0) * {t} + tl.arange(0, {t})",
+    ]
+    step = min(reduction, 256)
+    for start in range(0, reduction, step):
+        lines += [
+            f"    j = {start} + tl.arange(0, {step})",
+            f"    lhs = tl.load(in_ptr + (batch * {source_rows} + row[:, None]) * {reduction} + j[None, :],"
+            f" row[:, None] < {source_rows}, 0.0)",
+            f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :], col[None, :] < {stride}, 0.0)",
+            '    partial = tl.dot(lhs, rhs, input_precision="ieee")',
+        ]
+        if start == 0:
+            lines.append("    result = partial")
+            if step < reduction:
+                lines.append(f"    error = tl.zeros(({m}, {t}), tl.float32)")
+        else:
+            lines += [
+                "    rounded = result + partial",
+                "    rounded_part = rounded - result",
+                "    error += (result - (rounded - rounded_part)) + (partial - rounded_part)",
+                "    result = rounded",
+            ]
+    if step < reduction:
+        lines.append("    result += error")
+    if mixing:
+        lines += [
+            f"    real, imag = tl.split(tl.reshape(result, ({m}, {t // 2}, 2)))",
+            f"    k = tl.program_id(0) * {t // 2} + tl.arange(0, {t // 2})",
+            f"    phase = {reduction * stride} + (row[:, None] * {a} + k[None, :]) * 2",
+            f"    live = (row[:, None] < {b}) & (k[None, :] < {a})",
+            "    wr, wi = tl.split(tl.load(roots_ptr + phase[:, :, None] + tl.arange(0, 2), live[:, :, None], 0.0))",
+            "    real, imag = _cmul(real, imag, wr, wi)",
+            f"    dst = (batch * {a} + k[:, None]) * {2 * pb} + row[None, :]",
+            f"    valid = (k[:, None] < {a}) & (row[None, :] < {pb})",
+            "    tl.store(out_ptr + dst, tl.trans(real), valid)",
+            f"    tl.store(out_ptr + dst + {pb}, tl.trans(imag), valid)",
+        ]
+    else:
+        f = t // components
+        lines += [
+            f"    value = tl.reshape(tl.permute(tl.reshape(result, ({m}, {f}, {components})), (1, 0, 2)),"
+            f" ({f}, {m * components}))" if components == 2 else "    value = tl.trans(result)",
+            f"    freq = tl.program_id(0) * {f} + tl.arange(0, {f})",
+            f"    word = tl.program_id(1) * {m * components} + tl.arange(0, {m * components})",
+            f"    dst = (batch * {b} + freq[:, None]) * {pa * components} + word[None, :]",
+            f"    tl.store(out_ptr + dst, value, (freq[:, None] < {b}) & (word[None, :] < {pa * components}))",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_direct_dft(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -4965,7 +5115,9 @@ def generate_kernel(
     elif spec.kind == "stockham_stage":
         kernel_name, body, params, radices = _emit_stockham_stage(spec, cfg)
     elif spec.kind == "direct_dft":
-        if spec.matrix_dft:
+        if spec.matrix_fourstep_stage:
+            kernel_name, body, params, radices = _emit_matrix_fourstep(spec, cfg)
+        elif spec.matrix_dft:
             kernel_name, body, params, radices = _emit_matrix_dft(spec, cfg)
             _, words, _, _ = _matrix_dft_shape(spec)
             grid_words = next_power_of_two(words) if spec.real_boundary == "none" else words
@@ -5048,7 +5200,7 @@ def generate_kernel(
         or (spec.kind == "fused_tensor" and (
             spec.dtype == "complex128" or spec.tensor_real_forward or spec.tensor_real_inverse))
         or (spec.tiled_transpose and spec.dtype == "complex128")
-        or spec.packed_fourstep_axis or spec.frequency_tile or spec.matrix_dft
+        or spec.packed_fourstep_axis or spec.frequency_tile or spec.matrix_dft or spec.matrix_fourstep_stage
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES
         or cfg.io_layout in (
             "fourstep_real_row", "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",
