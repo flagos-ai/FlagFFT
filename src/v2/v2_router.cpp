@@ -866,12 +866,12 @@ ConstantTable build_expanded_vector_roots(const V2CompiledKernel &kernel,
     host.push_back(static_cast<float>(std::cos(phase)));
     host.push_back(static_cast<float>(std::sin(phase)));
   }
-  const auto append_axis = [&](int64_t axis, int64_t trailing) {
+  const auto append_axis = [&](int64_t axis, int64_t trailing, int64_t rows = 1) {
     for (auto span = axis; span >= 8; span /= 4) {
       const auto quarter = span / 4;
       for (int64_t harmonic = 1; harmonic < 4; ++harmonic) {
         for (const bool imag : {false, true}) {
-          for (int64_t lane = 0; lane < axis * trailing / 4; ++lane) {
+          for (int64_t lane = 0; lane < rows * axis * trailing / 4; ++lane) {
             const auto sample = lane / trailing % quarter;
             const double phase = phase_scale * static_cast<double>(harmonic * sample) /
                                  static_cast<double>(span);
@@ -882,7 +882,13 @@ ConstantTable build_expanded_vector_roots(const V2CompiledKernel &kernel,
     }
   };
   if (!kernel.vector_ct2d) {
-    append_axis(a, kernel.kernel->batch_per_block);
+    if (kernel.vector_root_axes.size() == 2) {
+      const auto columns = kernel.vector_root_axes[1];
+      append_axis(columns, 1, a);
+      append_axis(a, columns);
+    } else {
+      append_axis(a, kernel.kernel->batch_per_block);
+    }
     return upload_table(host, init);
   }
   append_axis(a, b);
@@ -4478,7 +4484,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           !endpoints && !real_forward && !packed_real && prefix % sector_words == 0 &&
           caps.value("supports_matrix_unit", false)) {
         const auto suffix = length / prefix;
-        if (suffix <= 256 && std::max(radix, factors.back()) * bytes >= 3 * sector_words * sizeof(float)) {
+        constexpr int64_t scalar_bytes = sizeof(float);
+        if (suffix <= 256 && std::max(radix, factors.back()) * bytes >= 3 * sector_words * scalar_bytes) {
           std::optional<V2CompiledKernel> matrix;
           try {
             matrix.emplace(compile(suffix, "matrix_suffix"));

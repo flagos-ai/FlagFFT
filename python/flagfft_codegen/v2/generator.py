@@ -1103,7 +1103,7 @@ def _emit_dif_register_stages(
             ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
             if slices:
                 for component, c in (("real", "r"), ("imag", "i")):
-                    if expanded_roots:
+                    if expanded_roots and pack == 1:
                         lines.append(f"    {component} = tl.zeros(({n * trailing},), tl.float32)")
                         for digit in range(4):
                             lines.append(f"    {component} = dsa.insert_slice({component}, y{digit}{c}, "
@@ -1133,7 +1133,7 @@ def _emit_dif_register_stages(
                 )
         elif slices:
             for component in ("real", "imag"):
-                if expanded_roots:
+                if expanded_roots and pack == 1:
                     lines.extend([
                         f"    _p = tl.reshape({component}, ({groups}, {2 * trailing}))",
                         f"    _a = tl.reshape(dsa.extract_slice(_p, [0, 0], [{groups}, {trailing}], [1, 1]), ({groups * trailing},))",
@@ -1903,6 +1903,13 @@ def _emit_flat_tensor(spec, cfg, partitions):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _native_vector_plane(spec, cfg, partitions):
+    axes = tensor_axes(spec)
+    return (spec.vector_structured_axis and cfg.io_mode == "vector_interleaved"
+            and partitions == 1 and len(axes) == 2 and axes[0] == axes[1]
+            and axes[1] // 4 >= VECTOR_DIF_SECTOR_WORDS)
+
+
 def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     first, *rest = tensor_axes(spec)
     width, plane = first // partitions, math.prod(rest)
@@ -1914,10 +1921,9 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     )
     if sliced:
         name += "_sliced"
-    native_plane = (sliced and len(shape) == 2 and shape[0] == shape[1]
-                    and shape[1] // 4 >= VECTOR_DIF_SECTOR_WORDS)
+    native_plane = _native_vector_plane(spec, cfg, partitions)
     if native_plane:
-        name += "_native"
+        name += "_native_roots"
     if slabs > 1:
         name += f"_dft{slabs}"
     if spec.tensor_real_forward:
@@ -2031,8 +2037,9 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
             fft = replace(spec, length=length)
             tile = replace(cfg, batch_pack=n // length) if native_rows else cfg
             _emit_dif_register_stages(lines, fft, tile, autosort=True, root_offset=offset,
-                                      trailing=1 if native_rows else n // length, slices=True)
-            offset += _vector_root_elements(length)
+                                      trailing=1 if native_rows else n // length, slices=True,
+                                      expanded_roots=native_plane)
+            offset += _vector_root_elements(length, n if native_plane else 0)
         else:
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
@@ -2046,6 +2053,24 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     if spec.tensor_real_forward:
         for component in ("real", "imag"):
             lines.append(f"    {component} = tl.reshape({component}, ({n},))")
+        if native_plane:
+            # Gather compact bins into contiguous output sectors.
+            half = spec.n2 // 2 + 1
+            compact = spec.n1 * half
+            chunk = min(n // 2, 512)
+            for start in range(0, compact, chunk):
+                count = min(chunk, compact - start)
+                tile = next_power_of_two(count)
+                lines.extend([
+                    f"    k = {start} + tl.arange(0, {tile})",
+                    f"    src = tl.where(k < {compact}, k // {half} * {spec.n2} + k % {half}, 0)",
+                    f"    r = tl.gather(real, src, 0)",
+                    f"    i = tl.gather(imag, src, 0)",
+                    f"    pair = tl.reshape(tl.join(r, i), ({2 * tile},))",
+                    f"    q = tl.arange(0, {2 * tile})",
+                    f"    tl.store(out_ptr + 2 * (row * out_dist + {start}) + q, pair, q < {2 * count})",
+                ])
+            return name, "\n".join(lines) + "\n", params, ()
         index = f"tl.arange(0, {n})"
         if partitions > 1:
             index = f"(tl.arange(0, {n}) // {plane} * {partitions} + residue) * {plane} + tl.arange(0, {n}) % {plane}"
@@ -4922,6 +4947,7 @@ def generate_kernel(
     vector_expanded_roots = False
     if spec.kind == "fused_tensor":
         partitions = spec.length // cfg.block_size
+        vector_expanded_roots = _native_vector_plane(spec, cfg, partitions)
         slabs = cfg.tile_size
         if cfg.exchange == "wave_gather":
             kernel_name, body, params, radices = _emit_flat_tensor(spec, cfg, partitions)
