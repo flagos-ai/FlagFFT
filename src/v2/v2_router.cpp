@@ -5304,8 +5304,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     constexpr int64_t sector = 64;
     const auto column_bytes = std::gcd(width, sector / elem_bytes) * elem_bytes;
     const auto wave_registers = wave * caps.value("register_file_bytes_per_thread", int64_t{128});
-    const bool packed_spectrum_columns = real && wide_register_only_exchange(caps) &&
-        is_pow2(n0) && is_pow2(n1) && n0 > wave && n1 > wave && has_single_cta_leaf(n0) &&
+    const bool packed_spectrum_columns = (desc.real_input || (outer_first && elem_bytes == sizeof(uint64_t))) &&
+        wide_register_only_exchange(caps) && is_pow2(n0) && is_pow2(n1) && n0 > wave && n1 > wave && has_single_cta_leaf(n0) &&
         PlaneSide::checked_product(width, desc.batch) >= 8 * cores &&
         n0 <= std::min(int64_t{8}, caps.value("max_threads_per_block", int64_t{1024}) / wave) *
                   wave_registers / (2 * 32);
