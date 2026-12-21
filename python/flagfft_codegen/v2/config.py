@@ -2459,7 +2459,8 @@ def select_config(
             sector = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
             if spec.n0 % sector:
                 raise ValueError("matrix short rotation requires sector-aligned output rows")
-            block, tile = 16, 64
+            words = 2 if spec.n0 == spec.output_axis.lines else 1
+            block, tile = 16, min(64, next_power_of_two(words * spec.n0))
         cfg = replace(fallback_config(caps, spec), io_mode="vector_interleaved", block_size=block,
                       tile_size=tile, twiddle_mode="table", num_warps=_clamp_warps(caps, 4))
     elif spec.matrix_dft:
