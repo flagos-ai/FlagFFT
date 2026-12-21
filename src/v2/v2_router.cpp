@@ -3808,7 +3808,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
-    bool probe_fourstep_smem = false, bool preflight_vector = false) {
+    bool probe_fourstep_smem = false, bool preflight_vector = false, bool dense_structured = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
@@ -3822,7 +3822,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool structured = preflight_vector && !packed && !direct && !endpoints &&
       dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
       !caps.value("supports_packed_u64_io", true) && is_pow2(n1) && is_pow2(n2) &&
-      n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / int64_t{sizeof(float)};
+      (dense_structured ||
+       n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / int64_t{sizeof(float)});
   const auto row_count = n2 / 2 + 1;
   const bool fold_hermitian_rows = direct && inverse &&
       batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
@@ -4752,12 +4753,15 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   std::shared_ptr<CompiledRawNode> fft;
   int64_t fft_limit = 0;
   int64_t scratch = 0;
-  if (resident_axes) {
-    const auto bits = std::bit_width(static_cast<uint64_t>(half)) - 1;
-    const auto rows = int64_t{1} << ((bits + 1) / 2);
+  const auto bits = std::bit_width(static_cast<uint64_t>(half)) - 1;
+  const auto rows = int64_t{1} << ((bits + 1) / 2);
+  const bool dense_structured = inverse && is_pow2(half) && half > local / (2 * elem_bytes) &&
+      rows <= local / (24 * elem_bytes) && desc.batch >= cores;
+  if (resident_axes || dense_structured) {
     try {
       auto axes = compile_fused_four_step({rows, half / rows, 0, 0}, direction, dtype, desc.device_arch,
-                                          desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true);
+                                          desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true,
+                                          dense_structured);
       scratch = axes->scratch_per_line();
       fft_limit = axes->line_limit();
       fft = std::move(axes);
