@@ -6818,7 +6818,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           ends.output.row_pitch == lines && ends.output.plane_pitch >= plane) {
         const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
             {"n1", lines}, {"n2", length}, {"dtype", dtype}, {"perm", "201"},
-            {"tiled_transpose", true}, {"batch_hint", desc.batch}};
+            {"tiled_transpose", true}, {"batch_hint", desc.batch},
+            {"vector_dense_rotation", true}};
         try {
           auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
@@ -8375,6 +8376,40 @@ std::optional<V2CompiledPlan> compile_vector_real_planes(const FlagFFTPlanDesc &
 
 std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                                   bool planes_only, bool forced) {
+  if (desc.rank == 2 && (desc.real_input || desc.real_output) && !planes_only && !forced) {
+    const auto caps = json::parse(adaptor::device_capabilities_json());
+    const auto n0 = desc.n[0], n1 = desc.n[1];
+    const auto elem_bytes = complex_bytes_for(dtype);
+    const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+    const auto cores = caps.value("multiprocessor_count", int64_t{1});
+    const auto replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
+    if (dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
+        !caps.value("supports_packed_u64_io", true) && (!replay || std::string_view(replay) != "1") &&
+        is_pow2(n0) && is_pow2(n1) && n0 >= 2 && n1 >= 2 &&
+        n0 <= local / (6 * elem_bytes) / n1 && desc.batch < cores) {
+      const auto layout = plane_layout(desc, dtype);
+      const auto plane = n0 * n1;
+      const auto spectrum = n0 * (n1 / 2 + 1);
+      const bool inverse = desc.real_output;
+      if (layout.input.row_pitch == (inverse ? n1 / 2 + 1 : n1) &&
+          layout.output.row_pitch == (inverse ? n1 : n1 / 2 + 1) &&
+          layout.input.batch_pitch == (inverse ? spectrum : plane) &&
+          layout.output.batch_pitch == (inverse ? plane : spectrum)) {
+        const char *dir = inverse ? "inverse" : "forward";
+        auto kernel = compile_v2_kernel(
+            {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", dir},
+             {"n0", 1}, {"n1", n0}, {"n2", n1}, {"batch_hint", desc.batch},
+             {"tensor_real_forward", !inverse}, {"tensor_real_inverse", inverse}, {"tight_real_plane", true},
+             {"vector_structured_axis", true}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice4);
+        auto roots = build_standalone_leaf_roots(kernel, plane, dir, dtype);
+        auto plan = compile_slice4_2d(desc, dtype, workspace_budget(kFusedFourStepWorkspaceBytes));
+        auto &node = inverse ? plan.inverse : plan.forward;
+        node = std::make_shared<V2LeafNode>(plane, dtype, std::move(kernel), std::move(roots),
+                                           layout, std::move(node));
+        return plan;
+      }
+    }
+  }
   if (desc.rank == 3 && (desc.real_input || desc.real_output) && !planes_only && !forced) {
     const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
     if (!replay || std::string_view(replay) != "1") {

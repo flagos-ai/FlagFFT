@@ -178,7 +178,8 @@ def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
     if spec.tensor_real_forward or spec.tensor_real_inverse:
-        if spec.n0 == 1 and spec.length <= vector_local_elements(caps, spec) // 2:
+        live = 1 if spec.tight_real_plane else 2
+        if spec.n0 == 1 and spec.length <= vector_local_elements(caps, spec) // live:
             yield OptimizationConfig(
                 algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
                 twiddle_mode="table", block_size=spec.length, tile_size=1, num_warps=1,
@@ -578,6 +579,8 @@ class TransformSpec:
     completion_signal: bool = False
     preflight_launch: bool = False
     tiled_transpose: bool = False
+    vector_dense_rotation: bool = field(default=False, repr=False)
+    tight_real_plane: bool = field(default=False, repr=False)
     tensor_real_forward: bool = False
     tensor_real_inverse: bool = field(default=False, repr=False)
 
@@ -2459,8 +2462,9 @@ def select_config(
             rows, cols = ((spec.n0 * spec.n1, spec.n2) if spec.perm == "201"
                           else (spec.n0, spec.n1 * spec.n2))
             # Full tiles avoid a masked vector transfer on either side.
+            live = 6 if spec.vector_dense_rotation else 8
             if (rows % 64 == 0 and cols % 64 == 0 and
-                    8 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
+                    live * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
                     rows * cols * spec.batch_hint >= 4 * caps.multiprocessor_count * 64 ** 2):
                 tile = 64
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
