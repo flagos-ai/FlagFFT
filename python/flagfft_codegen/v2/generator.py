@@ -1323,6 +1323,8 @@ def _vector_root_elements(length: int, points: int = 0) -> int:
 
 
 def _vector_root_axes(spec: TransformSpec, cfg: OptimizationConfig, partitions: int) -> tuple[int, ...]:
+    if spec.matrix_fourstep_stage == "short_axis":
+        return (spec.output_axis.lines,)
     if cfg.twiddle_mode not in ("table", "table_recurrence"):
         return ()
     if cfg.algorithm == "vector_ct2d":
@@ -3703,13 +3705,32 @@ def _emit_matrix_fourstep(spec, cfg):
     name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
             f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
     params = ["in_ptr", "out_ptr"]
-    if stage in ("mix", "finish"):
+    if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
     params += ["nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
     ]
+    if stage == "short_axis":
+        axis, rows, tile = spec.output_axis, cfg.block_size, cfg.tile_size
+        lines += [
+            "    plane = tl.program_id(1).to(tl.int64)",
+            f"    row = tl.arange(0, {rows})",
+            f"    word = tl.program_id(0) * {2 * tile} + tl.arange(0, {2 * tile})",
+            f"    src = (plane * {rows} + row[:, None]) * {compact_pitch} + word[None, :]",
+            f"    raw = tl.load(in_ptr + src, word[None, :] < {2 * width}, 0.0)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({rows * tile}, 2)))",
+        ]
+        _emit_dif_register_stages(lines, replace(spec, length=rows), cfg, autosort=True,
+                                  trailing=tile, slices=True)
+        lines += [
+            f"    value = tl.reshape(tl.join(real, imag), ({rows}, {2 * tile}))",
+            f"    dst = 2 * (plane * {axis.plane_pitch} + row[:, None] * {axis.row_pitch}) + word[None, :]",
+            f"    tl.store(out_ptr + dst, value, word[None, :] < {2 * width})",
+        ]
+        return name, "\n".join(lines) + "\n", params, ()
+
     if stage == "pack" and spec.input_axis and spec.input_axis.transposed:
         axis, t, lanes = spec.input_axis, cfg.tile_size, cfg.block_size
         groups = (axis.lines + lanes - 1) // lanes
