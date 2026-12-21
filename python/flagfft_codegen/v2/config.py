@@ -130,7 +130,7 @@ def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
 
 
 def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
-    if spec.tensor_real_forward or spec.tensor_real_inverse:
+    if spec.tensor_real_forward or spec.tensor_real_inverse or spec.tensor_plane_columns:
         return
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return

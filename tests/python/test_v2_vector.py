@@ -156,6 +156,33 @@ def test_fused_inverse_tensor_expands_hermitian_axes(partitions, slabs, packed):
     np.testing.assert_array_equal(actual[:, n], 173.)
 
 
+def test_fused_inverse_planes_transform_only_exterior_axes():
+    shape = (4, 8)
+    columns, batch = 5, 2
+    n = math.prod(shape)
+    dist = n * columns + 1
+    caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
+                                supports_tle_smem=False, supports_wave_gather=False)
+    spec = TransformSpec("fused_tensor", n, "inverse", "complex128",
+                         n1=shape[0], n2=shape[1], tensor_plane_columns=columns)
+    artifact = generate_kernel(spec, select_config(caps, spec), caps)
+    rng = np.random.default_rng(417)
+    signal = rng.normal(size=(batch, *shape, columns)) + 1j * rng.normal(size=(batch, *shape, columns))
+    src = np.zeros((batch, dist), dtype=np.complex128)
+    src[:, :-1] = signal.reshape(batch, -1)
+    dst = [173.] * (2 * batch * dist)
+    grid = (batch * columns, 1, 1)
+    _run_simulated_kernel(
+        artifact.source, artifact.kernel_name, grid,
+        _SimPointer(src.ravel().view(np.float64).tolist(), "f64"), _SimPointer(dst, "f64"),
+        _roots(artifact, "inverse"), batch * columns, dist, dist,
+    )
+    actual = np.asarray(dst).view(np.complex128).reshape(batch, dist)
+    expected = n * np.fft.ifftn(signal, axes=(1, 2)).reshape(batch, -1)
+    np.testing.assert_allclose(actual[:, :-1], expected, atol=2e-12)
+    np.testing.assert_array_equal(actual[:, -1], 173. + 173.j)
+
+
 @pytest.mark.parametrize("shape", [(8, 16), (4, 8, 16)])
 @pytest.mark.parametrize("shared,wave", [(False, False), (False, True), (True, False), (True, True)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])

@@ -6855,7 +6855,7 @@ V2CompiledPlan compile_hermitian_tensor_planes(const FlagFFTPlanDesc &desc, cons
         [kernel, roots, dist = shape.input.batch_pitch, cells](auto stream, auto input, auto,
                                                               auto output, auto count, auto) {
           launch_leaf(kernel, *roots, stream, input, output, count, dist, cells);
-        }, max_grid_blocks(), 0, 1, name};
+        }, std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max()), 0, 1, name};
     const AxisEndpoints endpoints{{plane, columns, cells, false},
                                   volume_inner_axis(output, desc.n[0], desc.n[1])};
     auto last = compile_slice4_axis(n2, endpoints, FourStepIO::RealInverse, "inverse", dtype,
