@@ -2153,7 +2153,11 @@ def _select_plane_axis_config(
         # Hermitian half-spectrum after rotating the tile in local memory.
         available = min(src.lines, caps.max_shared_memory_bytes // (24 * spec.length * spec.complex_bytes))
         if available:
-            pack = math.gcd(src.lines, 1 << min(3, available.bit_length() - 1))
+            # Wider tiles amortize the rotation when there are enough row
+            # blocks to keep at least half of the vector cores occupied.
+            rows_per_block = max(8, spec.batch_hint // max(1, caps.multiprocessor_count // 2))
+            available = min(available, rows_per_block, 16)
+            pack = math.gcd(src.lines, 1 << (available.bit_length() - 1))
             if pack >= VECTOR_DIF_SECTOR_WORDS // 2:
                 return replace(cfg, algorithm="vector_radix4", exchange="register_permute",
                                io_mode="vector_interleaved", twiddle_mode="table", batch_pack=pack,
