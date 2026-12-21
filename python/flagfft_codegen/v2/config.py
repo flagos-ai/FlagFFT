@@ -2119,6 +2119,19 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     )
 
 
+def vector_padded_columns(spec: TransformSpec) -> bool:
+    src, dst = spec.input_axis, spec.output_axis
+    return bool(spec.vector_structured_axis and not spec.vector_expanded_roots and spec.io_layout == "contiguous"
+                and spec.real_boundary == "none" and not spec.completion_signal
+                and is_power_of_two(spec.length) and spec.length >= 2
+                and src and dst and src.transposed and dst.transposed
+                and not (src.inner_lines or dst.inner_lines)
+                and src.lines == dst.lines == src.row_pitch < dst.row_pitch
+                and dst.row_pitch * spec.complex_bytes % (4 * VECTOR_DIF_SECTOR_WORDS) == 0
+                and src.plane_pitch == src.row_pitch * spec.length
+                and dst.plane_pitch == dst.row_pitch * spec.length)
+
+
 def _select_plane_axis_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -2131,6 +2144,15 @@ def _select_plane_axis_config(
         or (real_axis.inner_lines > 0 and real_axis.group_pitch % 2)
     ):
         cfg = replace(cfg, io_mode="scalar")
+    if vector_io_supported(caps, spec) and vector_padded_columns(spec):
+        sector = 4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
+        local = caps.max_shared_memory_bytes // (12 * spec.length * spec.complex_bytes)
+        if local >= sector:
+            work = math.ceil(spec.batch_hint / caps.multiprocessor_count)
+            lanes = min(local, 64, max(sector, work))
+            return replace(cfg, algorithm="vector_radix4", exchange="register_permute",
+                           io_mode="vector_interleaved", twiddle_mode="table", batch_pack=1,
+                           block_size=spec.length, tile_size=1 << (lanes.bit_length() - 1), num_warps=1)
     if (src and dst and vector_io_supported(caps, spec)
             and cfg.algorithm == "ct2d_register" and spec.real_boundary != "none"
             and not src.transposed and not (src.inner_lines or dst.inner_lines)

@@ -63,6 +63,7 @@ from .config import (
     validate_config,
     vector_ct_factors,
     vector_dif_align,
+    vector_padded_columns,
 )
 from .prime import _axis_address, emit_prime
 from .primitives import (
@@ -1505,6 +1506,26 @@ def _emit_vector_leaf(spec, cfg):
         lines[1] = f"def {name}({', '.join(params)}):"
         return _emit_structured_axis(spec, cfg, name, params, lines)
     src, dst = spec.input_axis, spec.output_axis
+    if cfg.algorithm == "vector_radix4" and vector_padded_columns(spec):
+        tile = cfg.tile_size
+        entry = name + f"_padded_columns_t{tile}"
+        lines = [
+            "@triton.jit", f"def {entry}({', '.join(params)}):",
+            "    if nbatch == 0:", "        return",
+            "    plane = tl.program_id(1).to(tl.int64)",
+            f"    row = tl.arange(0, {n})[:, None]",
+            f"    word = tl.program_id(0) * {2 * tile} + tl.arange(0, {2 * tile})",
+            f"    src = 2 * (plane * {src.plane_pitch} + row * {src.row_pitch}) + word[None, :]",
+            f"    raw = tl.load(in_ptr + src, word[None, :] < {2 * src.lines}, 0.0)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({n * tile}, 2)))",
+        ]
+        _emit_dif_register_stages(lines, spec, cfg, autosort=True, trailing=tile, slices=True)
+        lines += [
+            f"    value = tl.reshape(tl.join(real, imag), ({n}, {2 * tile}))",
+            f"    dst = 2 * (plane * {dst.plane_pitch} + row * {dst.row_pitch}) + word[None, :]",
+            f"    tl.store(out_ptr + dst, value, word[None, :] < {2 * dst.row_pitch})",
+        ]
+        return entry, "\n".join(lines) + "\n", params, ()
     if (cfg.algorithm == "vector_radix4" and cfg.real_boundary == "none" and spec.vector_structured_axis
             and src and dst and not src.transposed and dst.transposed):
         entry = name + "_cyclic_store"

@@ -6533,12 +6533,12 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
                                      const std::string &direction, const std::string &dtype,
                                      const std::string &arch, int64_t local_bytes, Slice4Storage &storage,
                                      adaptor::Stream &init, bool linear_rows = false,
-                                     bool direct_real_forward = false) {
+                                     bool direct_real_forward = false, int64_t input_pitch = 0) {
   const auto leaf_length = io == FourStepIO::Complex || direct_real_forward ? length : length / 2;
   const auto boundary = io == FourStepIO::RealForward
       ? (direct_real_forward ? "packed_r2c_direct" : "packed_r2c") :
                         io == FourStepIO::RealInverse ? "packed_c2r" : "none";
-  const auto in_width = io == FourStepIO::RealInverse ? length / 2 + 1 : length;
+  const auto in_width = input_pitch ? input_pitch : io == FourStepIO::RealInverse ? length / 2 + 1 : length;
   const auto out_width = io == FourStepIO::RealForward ? length / 2 + 1 : length;
   auto spec = json{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction},
       {"dtype", dtype}, {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines},
@@ -6716,6 +6716,60 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                          }, limit, 2 * scratch_bytes + 32, node->launches(),
                          node->describe(), 0, node->source_digest()};
     };
+    // A compact Hermitian row can be odd-sized. Group neighboring bins in
+    // each column FFT and write whole sectors into padded matrix input rows.
+    constexpr int64_t transfer_bytes = 32;
+    const auto sector_bins = transfer_bytes / elem_bytes;
+    const auto padded_width = ceil_div(width, sector_bins) * sector_bins;
+    const bool local_real_rows = is_pow2(n1) && n0 * n1 > local_bytes / (6 * elem_bytes) &&
+                                 n0 * n1 <= local_bytes / elem_bytes;
+    if (outer_first && !signal && supports_vector_matrix_fourstep(dtype, caps) &&
+        padded_width > width && is_pow2(n0) && n0 >= 2 && n0 <= local_bytes / (12 * transfer_bytes) &&
+        spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
+        real_width == n1 && sides.output.batch_pitch == n0 * n1 &&
+        (local_real_rows || n1 > local_bytes / elem_bytes)) {
+      try {
+        const auto padded_plane = PlaneSide::checked_product(n0, padded_width);
+        const auto padded_bytes = PlaneSide::checked_product(padded_plane, elem_bytes);
+        const AxisPitch padded_columns{width, padded_width, padded_plane, true};
+        const AxisPitch padded_rows{n0, padded_width, padded_plane, false};
+        const AxisEndpoints row_ends{padded_rows, plane_axis(sides.output, n0, false)};
+        auto rows = local_real_rows
+            ? std::optional{compile_slice4_vector_axis(n1, FourStepIO::RealInverse, n0 * desc.batch,
+                                  direction, dtype, desc.device_arch, local_bytes, *storage, init,
+                                  true, false, padded_width)}
+            : compile_matrix_fourstep_axis(n1, row_ends, FourStepIO::RealInverse, direction, dtype,
+                                          desc.device_arch, n0 * desc.batch, slot_budget - padded_bytes,
+                                          caps, *storage, init);
+        if (rows) {
+          auto columns = compile_v2_kernel(
+              {{"kind", "leaf_c2c"}, {"length", n0}, {"direction", direction}, {"dtype", dtype},
+               {"batch_hint", width * desc.batch}, {"input_axis", axis_spec(plane_axis(spectrum, width, true))},
+               {"output_axis", axis_spec(padded_columns)}, {"vector_structured_axis", true},
+               {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice4);
+          const auto blocks = ceil_div(padded_width, columns.tile_size);
+          if (columns.vector_io && columns.tile_size >= sector_bins && blocks <= max_grid_blocks()) {
+            auto roots = std::make_shared<ConstantTable>(build_leaf_roots(columns, n0, direction, dtype, &init));
+            if (roots->owns_uncached_buffer()) {
+              storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+            }
+            auto name = columns.describe();
+            auto digest = columns.launch_fingerprint().dump();
+            Slice4Axis axis{
+                [columns = std::move(columns), roots, blocks, width](auto stream, auto src, auto, auto dst,
+                                                                     auto count, auto) {
+                  columns.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
+                      JitKernelArg::device(roots->get()), JitKernelArg::i32(static_cast<int32_t>(count)),
+                      JitKernelArg::i64(0), JitKernelArg::i64(0)}, blocks, count / width, 1);
+                }, width * (max_grid_blocks() / blocks), 0, 1, std::move(name), 0, std::move(digest)};
+            return Slice4Passes(sides, {width, std::move(axis)}, {n0, std::move(*rows)},
+                                padded_bytes, desc.batch, slot_budget);
+          }
+        }
+      } catch (const std::exception &error) {
+        if (trace_planning()) plan_event("padded Hermitian columns unavailable: %s", error.what());
+      }
+    }
     const bool short_real_rows = n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 > 1 &&
         n1 / 2 <= local_bytes / (32 * elem_bytes) &&
         desc.batch > dispatch_bound / PlaneSide::checked_product(n0, n1);
@@ -6726,30 +6780,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         (outer_first ? sides.output.batch_pitch : sides.input.batch_pitch) == n0 * n1 &&
         intermediate <= slot_budget / 2 &&
         (desc.batch >= ceil_div(8 * cores, width) || short_real_rows);
-    if (dense_vector_real && is_pow2(n1) && n0 * n1 > local_bytes / (6 * elem_bytes) &&
-        n0 * n1 <= local_bytes / elem_bytes) {
-      try {
-        const auto &real_side = outer_first ? sides.output : sides.input;
-        const auto rows = plane_axis(real_side, n0, false);
-        const AxisPitch temporary_rows{n0, width, plane, false};
-        const AxisPitch temporary_columns{width, width, plane, true};
-        const auto columns = plane_axis(spectrum, width, true);
-        const auto real_io = outer_first ? FourStepIO::RealInverse : FourStepIO::RealForward;
-        auto inner = compile_slice4_axis(n1, outer_first ? AxisEndpoints{temporary_rows, rows}
-                                                         : AxisEndpoints{rows, temporary_rows},
-                                         real_io, direction, dtype, desc, *storage, init, false);
-        auto outer = compile_slice4_axis(n0, outer_first ? AxisEndpoints{columns, temporary_columns}
-                                                         : AxisEndpoints{temporary_columns, columns},
-                                         FourStepIO::Complex, direction, dtype, desc, *storage, init, false);
-        Slice4Passes::Pass row{n0, std::move(inner)};
-        Slice4Passes::Pass column{width, std::move(outer)};
-        return outer_first
-            ? Slice4Passes(sides, std::move(column), std::move(row), intermediate, desc.batch, slot_budget)
-            : Slice4Passes(sides, std::move(row), std::move(column), intermediate, desc.batch, slot_budget);
-      } catch (const std::exception &error) {
-        if (trace_planning()) plan_event("compact real plane unavailable: %s", error.what());
-      }
-    }
     if (dense_vector_real) {
       try {
         const auto make_rotation = [&](int64_t rows, int64_t cols) {
