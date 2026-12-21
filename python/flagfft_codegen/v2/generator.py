@@ -1689,6 +1689,37 @@ def _emit_tensor_hermitian_load(lines, indent, spec, cfg, index):
     lines.append(f"{indent}i = tl.where(mirror, -i, i)")
 
 
+def _emit_tensor_packed_inverse_load(lines, indent, spec, cfg, index, root_offset):
+    """Pair even and odd real samples before the half-length inverse axis."""
+    half = spec.n2 // 2
+    width = half + 1
+    plane = spec.n1 * half
+    lines.extend([
+        f"{indent}freq = {index}",
+        f"{indent}kx = freq // {plane}",
+        f"{indent}ky = freq // {half} % {spec.n1}",
+        f"{indent}kz = freq % {half}",
+        f"{indent}dc = kz == 0",
+        f"{indent}px = tl.where(dc, kx, ({spec.n0} - kx) % {spec.n0})",
+        f"{indent}py = tl.where(dc, ky, ({spec.n1} - ky) % {spec.n1})",
+        f"{indent}cell = row * in_dist + (kx * {spec.n1} + ky) * {width} + kz",
+        f"{indent}peer = row * in_dist + (px * {spec.n1} + py) * {width} + {half} - kz",
+    ])
+    for index_name, real, imag in (("cell", "ar", "ai"), ("peer", "br", "bi")):
+        lines.extend(emit_complex_load(
+            indent, io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", idx_expr=index_name,
+            mask_expr=None, r_var=real, i_var=imag, pair_var=f"_{real}_pair",
+        ))
+    lines.extend([
+        f"{indent}bi = tl.where(dc, bi, -bi)",
+        f"{indent}phase = {root_offset} + 2 * kz",
+        f"{indent}wr = tl.load(roots_ptr + phase)",
+        f"{indent}wi = tl.load(roots_ptr + phase + 1)",
+        f"{indent}pr, pi = _cmul(ar - br, ai - bi, wr, wi)",
+        f"{indent}r, i = ar + br - pi, ai + bi + pr",
+    ])
+
+
 def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     first, *rest = tensor_axes(spec)
     width, plane = first // partitions, math.prod(rest)
@@ -1700,7 +1731,7 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     if spec.tensor_real_forward:
         name += "_r2c"
     if spec.tensor_real_inverse:
-        name += "_c2r"
+        name += "_packed_c2r" if spec.tensor_packed_inverse else "_c2r"
     params = _leaf_parameters(spec, cfg, True)
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -1708,11 +1739,18 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         "    if row >= nbatch:",
         "        return",
     ]
-    offset = 0
+    offset = 2 * partitions * first if partitions > 1 else 0
+
+    def load_inverse(indent, index):
+        if spec.tensor_packed_inverse:
+            _emit_tensor_packed_inverse_load(lines, indent, spec, cfg, index, offset)
+        else:
+            _emit_tensor_hermitian_load(lines, indent, spec, cfg, index)
+
     if partitions == 1 and spec.tensor_real_forward:
         _emit_tensor_real_load(lines, "    ", f"row * in_dist + tl.arange(0, {n})", "real", "imag")
     elif partitions == 1 and spec.tensor_real_inverse:
-        _emit_tensor_hermitian_load(lines, "    ", spec, cfg, f"tl.arange(0, {n})")
+        load_inverse("    ", f"tl.arange(0, {n})")
         lines.append("    real, imag = r, i")
     elif partitions == 1:
         lines.extend([
@@ -1721,7 +1759,6 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         ])
     else:
         # Each program computes one frequency residue on the leading axis.
-        offset = 2 * partitions * first
         lines.extend([
             f"    residue = tl.program_id(0).to(tl.int32) % {partitions}",
             f"    lane = tl.arange(0, {n if spec.tensor_real_forward or spec.tensor_real_inverse else 2 * n})",
@@ -1732,7 +1769,7 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         if slabs == 1:
             if spec.tensor_real_inverse:
                 lines.append(f"    for slab in range(0, {partitions}):")
-                _emit_tensor_hermitian_load(lines, "        ", spec, cfg, f"slab * {n} + lane")
+                load_inverse("        ", f"slab * {n} + lane")
                 lines.append(f"        r, i = tl.reshape(r, {(width, plane)}), tl.reshape(i, {(width, plane)})")
             else:
                 lines.extend([
@@ -1762,7 +1799,7 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                     f"    for group in range(0, {partitions // slabs}):",
                     f"        slab = group * {slabs} + tl.arange(0, {slabs})",
                 ])
-                _emit_tensor_hermitian_load(lines, "        ", spec, cfg, f"slab[:, None] * {n} + lane[None, :]")
+                load_inverse("        ", f"slab[:, None] * {n} + lane[None, :]")
                 tile = (slabs, width, plane)
                 lines.append(f"        r, i = tl.reshape(r, {tile}), tl.reshape(i, {tile})")
             else:
@@ -1786,6 +1823,8 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
                 "        real += tl.sum(r, axis=0)",
                 "        imag += tl.sum(i, axis=0)",
             ])
+    if spec.tensor_packed_inverse:
+        offset += 2 * spec.n2
     order = tuple(range(len(shape)))
     for axis, length in enumerate(shape):
         if length == 1:
@@ -1819,7 +1858,14 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
         index = f"tl.arange(0, {n})"
         if partitions > 1:
             index = f"({index} // {plane} * {partitions} + residue) * {plane} + {index} % {plane}"
-        lines.append(f"    tl.store(out_ptr + row * out_dist + {index}, tl.reshape(real, ({n},)))")
+        if spec.tensor_packed_inverse:
+            lines.extend([
+                f"    dst = row * out_dist + 2 * ({index})",
+                f"    tl.store(out_ptr + dst, tl.reshape(real, ({n},)))",
+                f"    tl.store(out_ptr + dst + 1, tl.reshape(imag, ({n},)))",
+            ])
+        else:
+            lines.append(f"    tl.store(out_ptr + row * out_dist + {index}, tl.reshape(real, ({n},)))")
         return name, "\n".join(lines) + "\n", params, ()
     output = "row * out_dist * 2"
     if partitions > 1:
@@ -3815,6 +3861,7 @@ def generate_kernel(
         vector_root_axes=_vector_root_axes(spec, cfg, partitions),
         blocks_per_transform=partitions,
         vector_root_prefix=(
+            spec.n2 if spec.tensor_packed_inverse else
             max(tensor_axes(spec)[1:] if partitions > 1 else tensor_axes(spec), default=1)
             if cfg.algorithm == "fused_tensor" and cfg.exchange == "wave_gather" else
             2 * spec.length if cfg.algorithm in VECTOR_LEAVES and cfg.uses_real_roots(spec) else 0

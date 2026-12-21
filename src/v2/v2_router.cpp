@@ -1395,7 +1395,8 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
     out_length = length / n2 * (n2 / 2 + 1);
   } else if (spec.value("tensor_real_inverse", false)) {
     real_output = true;
-    in_length = length / n2 * (n2 / 2 + 1);
+    if (spec.value("tensor_packed_inverse", false)) out_length = 2 * length;
+    in_length = out_length / n2 * (n2 / 2 + 1);
   } else if (boundary != "none") {
     real_input = boundary != "packed_c2r";
     real_output = !real_input;
@@ -6910,7 +6911,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   layout.input.span_bytes(desc.batch);
   layout.output.span_bytes(desc.batch);
   const auto dispatch_bound = 64 * warp * caps.value("multiprocessor_count", int64_t{1});
-  const bool probe_replay = (!replay || std::string_view(replay) == "1") &&
+  const bool probe_replay = !desc.real_output && (!replay || std::string_view(replay) == "1") &&
       (forced || desc.batch <= dispatch_bound / length) && adaptor::supports_graph_replay() &&
       adaptor::CudaGraph::can_probe_ordered_replay();
   if (forced && !probe_replay) return std::nullopt;
@@ -6928,7 +6929,11 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
         {"n0", desc.rank == 3 ? desc.n[0] : 0}, {"n1", desc.n[desc.rank - 2]},
         {"n2", desc.n[desc.rank - 1]}, {"batch_hint", desc.batch},
         {"tensor_real_forward", desc.real_input}};
-    if (desc.real_output) spec["tensor_real_inverse"] = true;
+    if (desc.real_output) {
+      spec["tensor_real_inverse"] = true;
+      spec["tensor_packed_inverse"] = true;
+      spec["length"] = length / 2;
+    }
     return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
   };
   const auto make_node = [&](V2CompiledKernel kernel, const char *direction, std::shared_ptr<CompiledRawNode> placed) {
