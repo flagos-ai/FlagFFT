@@ -3668,20 +3668,26 @@ def _emit_matrix_fourstep(spec, cfg):
             ]
         elif real_out:
             half = spec.length // 2 + 1
+            endpoint = "(src == 0)" + (f" | (src == {spec.length // 2})" if spec.length % 2 == 0 else "")
             lines += [
                 f"    src = r[:, None] * {b} + c[None, :]",
                 f"    reflect = src >= {half}",
-                f"    sample = tl.where(reflect, {spec.length} - src, src)",
-                f"    live = (r[:, None] < {a}) & (c[None, :] < {b})",
-                "    pair = tl.arange(0, 2)",
-                "    raw = tl.load(in_ptr + 2 * (base + sample[:, :, None]) + pair, live[:, :, None], 0.0)",
-                "    real, imag = tl.split(raw)",
-                "    imag = tl.where(sample == 0, 0.0, tl.where(reflect, -imag, imag))",
+                f"    word = tl.arange(0, {2 * t})",
+                f"    first = r[:, None] * {b} + tl.program_id(1) * {t}",
+                f"    direct = first + word[None, :] // 2",
+                f"    mirror = {spec.length} - first - {t - 1} + word[None, :] // 2",
+                f"    low = tl.load(in_ptr + 2 * (base + first) + word[None, :],"
+                f" (r[:, None] < {a}) & (direct < {half}), 0.0)",
+                f"    high = tl.load(in_ptr + 2 * (base + {spec.length} - first - {t - 1}) + word[None, :],"
+                f" (r[:, None] < {a}) & (mirror > 0) & (mirror < {half}), 0.0)",
+                f"    low_r, low_i = tl.split(tl.reshape(low, ({t}, {t}, 2)))",
+                f"    high_r, high_i = tl.split(tl.reshape(high, ({t}, {t}, 2)))",
+                f"    reverse = tl.broadcast_to(({t - 1} - tl.arange(0, {t}))[None, :], ({t}, {t}))",
+                "    real = tl.where(reflect, tl.gather(high_r, reverse, 1), low_r)",
+                f"    imag = tl.where({endpoint}, 0.0, tl.where(reflect, -tl.gather(high_i, reverse, 1), low_i))",
                 "    tl.store(out_ptr + dst, tl.trans(real), valid)",
                 f"    tl.store(out_ptr + dst + {pa}, tl.trans(imag), valid)",
             ]
-            if spec.length % 2 == 0:
-                lines[-3] = lines[-3].replace("sample == 0", f"(sample == 0) | (sample == {spec.length // 2})")
         else:
             lines += [
                 f"    word = 2 * tl.program_id(1) * {t} + tl.arange(0, {2 * t})",
@@ -3691,6 +3697,35 @@ def _emit_matrix_fourstep(spec, cfg):
                 "    tl.store(out_ptr + dst, tl.trans(real), valid)",
                 f"    tl.store(out_ptr + dst + {pa}, tl.trans(imag), valid)",
             ]
+        return name, "\n".join(lines) + "\n", params, ()
+
+    if stage == "rotate":
+        axis = spec.output_axis
+        rows, tile = cfg.block_size, cfg.tile_size
+        sector = VECTOR_DIF_SECTOR_WORDS // components
+        pitch = axis.row_pitch
+        # With an odd pitch, rebase the first tile to the output sector.
+        # The launcher submits one plane at a time for this layout.
+        lead = f"(out_ptr.to(tl.uint64) % {4 * VECTOR_DIF_SECTOR_WORDS}).to(tl.int32) // {4 * components}"
+        shift = f"({lead} * {pow(pitch, -1, sector)}) % {sector}" if pitch % 2 else "0"
+        lines += [
+            "    plane = tl.program_id(2).to(tl.int64)",
+            f"    row = tl.program_id(0) * {rows} + tl.arange(0, {rows})",
+            f"    shift = {shift}",
+            f"    word = (tl.program_id(1) * {tile} - shift) * {components} + tl.arange(0, {tile * components})",
+            f"    k = word // {components}",
+            f"    src = ((plane * {axis.lines} + row[:, None]) * {b} + k[None, :] // {a}) * {pa * components}"
+            f" + (k[None, :] % {a}) * {components} + word[None, :] % {components}",
+            f"    live = (row[:, None] < {axis.lines}) & (word[None, :] >= 0) & (k[None, :] < {width})",
+            "    raw = tl.load(in_ptr + src, live, 0.0)",
+            f"    value = tl.reshape(tl.permute(tl.reshape(raw, ({rows}, {tile}, {components})), (1, 0, 2)),"
+            f" ({tile}, {rows * components}))",
+            f"    freq = tl.program_id(1) * {tile} - shift + tl.arange(0, {tile})",
+            f"    outword = tl.program_id(0) * {rows * components} + tl.arange(0, {rows * components})",
+            f"    dst = {components} * (plane * {axis.plane_pitch} + freq[:, None] * {pitch}) + outword[None, :]",
+            f"    valid = (freq[:, None] >= 0) & (freq[:, None] < {width}) & (outword[None, :] < {axis.lines * components})",
+            "    tl.store(out_ptr + dst, value, valid)",
+        ]
         return name, "\n".join(lines) + "\n", params, ()
 
     if stage == "write":
@@ -3773,9 +3808,19 @@ def _emit_matrix_fourstep(spec, cfg):
             f" ({f}, {m * components}))" if components == 2 else "    value = tl.trans(result)",
             f"    freq = tl.program_id(0) * {f} + tl.arange(0, {f})",
             f"    word = tl.program_id(1) * {m * components} + tl.arange(0, {m * components})",
-            f"    dst = (batch * {b} + freq[:, None]) * {pa * components} + word[None, :]",
-            f"    tl.store(out_ptr + dst, value, (freq[:, None] < {b}) & (word[None, :] < {pa * components}))",
         ]
+        if spec.output_axis:
+            lines += [
+                f"    base = {spec.output_axis.base('batch')}",
+                f"    offset = freq[:, None] * {a * components} + word[None, :]",
+                f"    live = (freq[:, None] < {b}) & (word[None, :] < {a * components})",
+                f"    tl.store(out_ptr + base * {components} + offset, value, live & (offset < {width * components}))",
+            ]
+        else:
+            lines += [
+                f"    dst = (batch * {b} + freq[:, None]) * {pa * components} + word[None, :]",
+                f"    tl.store(out_ptr + dst, value, (freq[:, None] < {b}) & (word[None, :] < {pa * components}))",
+            ]
     return name, "\n".join(lines) + "\n", params, ()
 
 
