@@ -4527,7 +4527,10 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       // Charge three resident complex tiles and, on sample-major passes,
       // two additional vectors for phase and edge temporaries.
       if (!exchange && dense && !padded && !endpoints && !real_forward && length > local / bytes) {
-        const auto live_vectors = 3 * radix + (switched ? 0 : 2);
+        // The first interleaved pass of a power-of-two Rader convolution
+        // needs no live planar input tile after unpacking its wings.
+        const bool radix2_rader = !switched && prefix == 1 && radix >= 17 && is_pow2(radix - 1);
+        const auto live_vectors = radix2_rader ? 2 * radix + 10 : 3 * radix + (switched ? 0 : 2);
         const auto bound = std::min({int64_t{1024}, local / (live_vectors * bytes),
                                      ceil_power_of_two(contiguous)});
         const auto tile = static_cast<int64_t>(std::bit_floor(static_cast<uint64_t>(bound)));

@@ -2588,7 +2588,9 @@ def select_config(
             elements = max(1, min(next_power_of_two(contiguous), local))
             if spec.vector_dif_tile_hint:
                 tile = spec.vector_dif_tile_hint
-                live_vectors = 3 * radix + (2 if spec.vector_dif_layout == "sample" else 0)
+                sample = spec.vector_dif_layout == "sample"
+                radix2_rader = sample and prefix == 1 and radix >= 17 and is_power_of_two(radix - 1)
+                live_vectors = 2 * radix + 10 if radix2_rader else 3 * radix + (2 if sample else 0)
                 if (not spec.vector_dif_resident or spec.vector_dif_padded_prefix
                         or spec.input_axis or spec.output_axis or spec.stockham_real
                         or not is_power_of_two(tile) or tile > min(1024, next_power_of_two(contiguous))
