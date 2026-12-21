@@ -4189,6 +4189,8 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None, vector=False):
         # the vector compiler can use its bulk transfers on both endpoints.
         full_tiles = rows % tile == 0 and cols % tile == 0
         name += "_vector" + ("_full" if full_tiles else "")
+        if spec.vector_split_rotation:
+            name += "_split"
         lines[1] = f"def {name}({', '.join(params)}):"
         lines.extend([
             f"    lanes = tl.arange(0, {2 * tile})[None, :]",
@@ -4208,10 +4210,14 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None, vector=False):
                 f"    src_mask = (batch < nbatch) & (row[:, None] < {rows}) & (src_lane < {2 * cols})",
                 "    values = tl.load(in_ptr + src, mask=src_mask, other=0.0)",
             ])
-        lines.extend([
-            f"    pairs = tl.reshape(values, ({tile}, {tile}, 2))",
-            f"    exchanged = tl.reshape(tl.permute(pairs, (1, 0, 2)), ({tile}, {2 * tile}))",
-        ])
+        lines.append(f"    pairs = tl.reshape(values, ({tile}, {tile}, 2))")
+        if spec.vector_split_rotation:
+            lines.extend([
+                "    re, im = tl.split(pairs)",
+                f"    exchanged = tl.reshape(tl.join(tl.trans(re), tl.trans(im)), ({tile}, {2 * tile}))",
+            ])
+        else:
+            lines.append(f"    exchanged = tl.reshape(tl.permute(pairs, (1, 0, 2)), ({tile}, {2 * tile}))")
         if full_tiles:
             lines.append("    tl.store(out_ptr + dst, exchanged)")
         else:

@@ -579,6 +579,7 @@ class TransformSpec:
     completion_signal: bool = False
     preflight_launch: bool = False
     tiled_transpose: bool = False
+    vector_split_rotation: bool = field(default=False, repr=False)
     tight_real_plane: bool = field(default=False, repr=False)
     tensor_real_forward: bool = False
     tensor_real_inverse: bool = field(default=False, repr=False)
