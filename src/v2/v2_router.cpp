@@ -5559,7 +5559,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
            ends.output.lines <= 32)) {
         if (out_words == 2 && ends.output.row_pitch == ends.output.lines &&
             ends.output.lines > 32 && ends.output.lines <= 64 &&
-            local / (6 * complex_bytes_for(dtype)) >= 64 * 64) {
+            local / (6 * complex_bytes_for(dtype)) >= 64 * 32) {
           try {
             rotate = compile("rotate", true);
           } catch (const std::exception &error) {
