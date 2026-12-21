@@ -762,7 +762,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   prepare_unaligned_io(result, meta.at("config"), command,
                        meta.contains("unaligned") ? &meta.at("unaligned") : nullptr);
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
-    warmup_v2_kernel(result, meta, spec_json.contains("matrix_fourstep_stage"));
+    warmup_v2_kernel(result, meta, spec_json.contains("matrix_fourstep_stage") ||
+        (spec_json.value("matrix_dft", false) && spec_json.contains("output_axis")));
   }
   if (!analytic) {
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
@@ -4863,7 +4864,7 @@ std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
 std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
     int64_t n, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t batch, FourStepIO io,
-    adaptor::Stream *init = nullptr) {
+    adaptor::Stream *init = nullptr, const AxisPitch *rotation = nullptr) {
   if (dtype != "complex64" || n > 256 || is_pow2(n) ||
       (io == FourStepIO::Complex && batch < 16)) return {};
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -4880,10 +4881,12 @@ std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
   const auto reduction = ceil_power_of_two(inputs * in_words);
   const char *boundary = inverse_real ? "packed_c2r" : forward_real ? "packed_r2c_direct" : "none";
   try {
-    auto kernel = compile_v2_kernel(
-        {{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
-         {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
-         {"preflight_launch", true}}, arch, V2Mode::Slice2);
+    json spec{{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
+              {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
+              {"preflight_launch", true}};
+    if (rotation) spec["output_axis"] = axis_spec(*rotation);
+    auto kernel = compile_v2_kernel(spec, arch, V2Mode::Slice2);
+    if (rotation && kernel.kernel->device_workspace_per_program()) return {};
     std::vector<float> table(static_cast<std::size_t>(reduction * columns), 0.0f);
     const auto sign = direction == "inverse" ? 1 : -1;
     for (int64_t j = 0; j < inputs; ++j) {
@@ -5460,11 +5463,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   if (!supports_vector_matrix_fourstep(dtype, caps) ||
       length <= local / complex_bytes_for(dtype) || is_pow2(length) ||
       lines < ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2) ||
-      ends.input.inner_lines || ends.output.inner_lines ||
+      ends.input.transposed || ends.input.inner_lines || ends.output.inner_lines ||
       ends.input.lines != ends.output.lines) return {};
   const bool real_in = io == FourStepIO::RealForward;
   const bool real_out = io == FourStepIO::RealInverse;
-  if (ends.input.transposed && io != FourStepIO::Complex) return {};
   const auto input_width = real_out ? length / 2 + 1 : length;
   const auto output_width = real_in ? length / 2 + 1 : length;
   const auto dense = [](const AxisPitch &axis, int64_t width) {
@@ -5534,7 +5536,6 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     }
 
     const std::array pack_grid{ceil_div(pa, pack.tile_size), ceil_div(b, pack.tile_size)};
-    const auto pack_planes = ends.input.transposed ? ceil_div(ends.input.lines, pack.block_size) : 0;
     const std::array mix_grid{ceil_div(2 * a, mix.tile_size), ceil_div(pb, mix.block_size)};
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
@@ -5618,7 +5619,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
          rotate = std::move(rotate), short_fft = std::move(short_fft), mix_roots, finish_roots,
          short_roots, short_grid, pack_grid, mix_grid, finish_grid,
          rotate_grid, first_plane, compact_stride, out_words, plane_bytes, device_per_line,
-         output = ends.output, pack_planes](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
+         output = ends.output](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
           const auto packed = (tmp + sector_bytes - 1) & ~adaptor::DevicePtr{sector_bytes - 1};
           const auto rotated = packed + count * first_plane * scalar_bytes;
           const auto workspace = device_per_line
@@ -5634,7 +5635,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
             args.insert(args.end(), {nb, zero, zero});
             kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], grid_z, workspace);
           };
-          run(pack, pack_grid, src, packed, pack_planes ? count / output.lines * pack_planes : count);
+          run(pack, pack_grid, src, packed, count);
           run(mix, mix_grid, packed, rotated, count, mix_roots.get());
           run(finish, finish_grid, rotated, write || short_fft ? packed : dst, count, finish_roots.get());
           const auto planes = count / output.lines;
@@ -7003,6 +7004,44 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool vector_tall_plane = (dense_vector_complex || dense_spectrum) &&
         n0 > local_bytes / elem_bytes && !factorize_v2(n0).empty() &&
         has_single_cta_leaf(n1) && n1 <= local_bytes / (48 * elem_bytes);
+    if (vector_tall_plane && !outer_first && !is_pow2(n1) &&
+        in.row_pitch == n1 && in.batch_pitch == n0 * n1) {
+      constexpr int64_t sector_bytes = 32;
+      const auto pitch = ceil_div(n0, sector_bytes / elem_bytes) * (sector_bytes / elem_bytes);
+      const auto padded = PlaneSide::checked_product(width, pitch);
+      const auto padded_bytes = PlaneSide::checked_product(padded, elem_bytes);
+      if (padded_bytes < slot_budget) {
+        const AxisPitch rotated{n0, pitch, padded, true};
+        const AxisPitch columns{width, pitch, padded, false};
+        const auto io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
+        auto packed = compile_matrix_dft(n1, direction, dtype, desc.device_arch, n0 * desc.batch, io, &init, &rotated);
+        if (packed) {
+          auto long_axis = compile_matrix_fourstep_axis(
+              n0, {columns, plane_axis(out, width, true)}, FourStepIO::Complex, direction,
+              dtype, desc.device_arch, width * desc.batch, slot_budget - padded_bytes, caps, *storage, init);
+          if (long_axis) {
+            auto &[kernel, table] = *packed;
+            auto roots = std::make_shared<ConstantTable>(std::move(table));
+            if (roots->owns_uncached_buffer()) {
+              storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
+            }
+            const auto blocks = ceil_div(n0, kernel.kernel->batch_per_block) * kernel.blocks_per_transform;
+            const auto limit = std::min(kV2MaxGridYZ, max_grid_blocks() / blocks);
+            auto name = "RotatedMatrixLeaf(n=" + std::to_string(n1) + ", " + kernel.describe() + ")";
+            auto source = kernel.launch_fingerprint().dump();
+            Slice4Axis rows{
+                [kernel = std::move(kernel), roots, blocks, n0, input_pitch = in.row_pitch](
+                    auto stream, auto src, auto, auto dst, auto count, auto) {
+                  kernel.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
+                      JitKernelArg::device(roots->get()), JitKernelArg::i32(static_cast<int32_t>(count)),
+                      JitKernelArg::i64(input_pitch), JitKernelArg::i64(0)}, blocks, count / n0, 1);
+                }, n0 * limit, 0, 1, std::move(name), 0, std::move(source)};
+            return Slice4Passes(sides, {n0, std::move(rows)}, {width, std::move(*long_axis)},
+                                padded_bytes, desc.batch, slot_budget);
+          }
+        }
+      }
+    }
     if (vector_tall_plane) {
       const AxisPitch columns {width, n0, plane, false};
       constexpr int64_t sector_bytes = 32;
@@ -7011,22 +7050,14 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       const auto natural_plane = PlaneSide::checked_product(n0, natural_pitch);
       const auto natural_bytes = PlaneSide::checked_product(natural_plane, elem_bytes);
       const AxisPitch natural {width, natural_pitch, natural_plane, true};
-      const AxisPitch pitched{width, width, plane, true};
-      auto dif = compile_matrix_fourstep_axis(n0, {pitched, natural}, FourStepIO::Complex, direction,
-          dtype, desc.device_arch, width * desc.batch, slot_budget - natural_bytes, caps, *storage, init);
-      const bool packed_input = dif.has_value();
-      if (!dif) dif = long_dif(n0, {columns, natural}, false, natural_bytes);
-      if (dif) {
+      if (auto dif = long_dif(n0, {columns, natural}, false, natural_bytes)) {
         try {
           const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
               {"n1", n0}, {"n2", width}, {"dtype", dtype}, {"perm", "201"},
               {"tiled_transpose", true}, {"batch_hint", desc.batch}};
-          std::optional<CyclicTranspose> transpose;
-          if (!packed_input) {
-            auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
-            const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
-            transpose.emplace(CyclicTranspose{std::move(kernel), blocks, plane, plane});
-          }
+          auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+          const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
+          CyclicTranspose transpose{std::move(kernel), blocks, plane, plane};
           const AxisPitch packed_rows{n0, natural_pitch, natural_plane, false};
           const auto io = outer_first ? FourStepIO::RealInverse :
               real ? FourStepIO::RealForward : FourStepIO::Complex;
@@ -7038,20 +7069,18 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                                           direction, dtype, desc.device_arch, local_bytes, *storage, init);
           tile_plane_axis(rows, row_ends, outer_first ? elem_bytes : in.element_bytes,
                           outer_first ? out.element_bytes : elem_bytes, slot_budget - natural_bytes);
-          if (transpose) {
-            const auto limit = std::min(dif->line_limit, width * (max_grid_blocks() / transpose->blocks));
-            auto name = "Transpose2D(" + transpose->compiled.describe() + ") + " + dif->description;
-            auto digest = json::array({transpose->compiled.launch_fingerprint(), dif->source_digest}).dump();
-            const auto launches = dif->launches + 1;
-            const auto scratch = dif->scratch_per_line;
-            *dif = Slice4Axis{
-                [rotation = std::move(*transpose), pass = std::move(*dif), width](
-                    auto stream, auto src, auto tmp, auto dst, auto count, auto) {
-                  rotation.launch(stream, src, dst, count / width);
-                  pass.launch(stream, dst, tmp, dst, count, 0);
-                }, limit, scratch, launches, std::move(name), 0, std::move(digest)};
-          }
-          Slice4Passes::Pass col{width, std::move(*dif)};
+          const auto limit = std::min(dif->line_limit, width * (max_grid_blocks() / blocks));
+          auto name = "Transpose2D(" + transpose.compiled.describe() + ") + " + dif->description;
+          auto digest = json::array({transpose.compiled.launch_fingerprint(), dif->source_digest}).dump();
+          const auto launches = dif->launches + 1;
+          const auto scratch = dif->scratch_per_line;
+          Slice4Axis first{
+              [transpose = std::move(transpose), dif = std::move(*dif), width](
+                  auto stream, auto src, auto tmp, auto dst, auto count, auto) {
+                transpose.launch(stream, src, dst, count / width);
+                dif.launch(stream, dst, tmp, dst, count, 0);
+              }, limit, scratch, launches, std::move(name), 0, std::move(digest)};
+          Slice4Passes::Pass col{width, std::move(first)};
           Slice4Passes::Pass row{n0, std::move(rows)};
           return desc.real_input
               ? Slice4Passes(sides, std::move(row), std::move(col), intermediate, desc.batch, slot_budget)
