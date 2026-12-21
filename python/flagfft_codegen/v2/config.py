@@ -1219,14 +1219,22 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         orders = stockham_factor_orders(caps, spec)
         wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
         pack = 1
-        # Group neighboring column stores only when the pitched output can
-        # keep the whole pack inside a plane and the CTA tile fits.
-        if spec.direction == "forward" and not spec.input_axis.transposed and spec.output_axis.transposed:
-            limit = min(32 // spec.complex_bytes, max(caps.legal_num_warps()) * wave_bytes // (3 * axis_bytes),
+        # Group adjacent frequency bins. Keep an inverse block with two
+        # pitched endpoints within the smaller register budget.
+        packed_forward = (spec.direction == "forward" and not spec.input_axis.transposed
+                          and spec.output_axis.transposed)
+        packed_inverse = (spec.direction == "inverse" and spec.input_axis.transposed
+                          and spec.output_axis.transposed)
+        if packed_forward or packed_inverse:
+            max_warps = max(caps.legal_num_warps())
+            if packed_inverse:
+                max_warps = min(8, max_warps)
+            limit = min(32 // spec.complex_bytes, max_warps * wave_bytes // (3 * axis_bytes),
                         caps.max_shared_memory_bytes // axis_bytes,
                         spec.batch_hint // (2 * caps.multiprocessor_count))
             pack = 1 << (max(1, limit).bit_length() - 1)
-            pack = math.gcd(pack, spec.output_axis.inner_lines or spec.output_axis.lines)
+            if packed_forward:
+                pack = math.gcd(pack, spec.output_axis.inner_lines or spec.output_axis.lines)
         live = 3 * axis_bytes * pack
         warps = _clamp_warps(caps, math.ceil(live / wave_bytes))
         if orders and live <= warps * wave_bytes:
