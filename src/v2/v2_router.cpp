@@ -7234,9 +7234,10 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           wide_register_only_exchange(caps);
       const auto mixed_packed_split = split.row == 0 && packed_mixed
           ? wide_mixed_fourstep_split(n, elem_bytes, desc.batch) : FourStepSplit{};
-      // Only replace the packed mixed transform when that route already
-      // needs global column stages, or has no resident decomposition.
-      if (split.row == 0 && (!mixed_packed_split.row || mixed_packed_split.split_column)) {
+      // The packed mixed path moves FP32 complex values in one word. The
+      // segmented pair layout pays for a rotation at the row store and
+      // competes with that packed bandwidth even when it saves a launch.
+      if (split.row == 0 && !packed_mixed) {
         const auto segmented = segmented_fourstep_split(n, elem_bytes, desc.batch, caps);
         if (segmented.row) {
           try {
