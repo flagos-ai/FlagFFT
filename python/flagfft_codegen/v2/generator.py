@@ -3154,25 +3154,20 @@ def _emit_vector_power_axis(spec, cfg):
 
 def _emit_vector_dif_matrix_suffix(spec, cfg):
     n, radix, prefix = spec.length, spec.stage_radix, spec.stage_span
-    previous_radix = spec.vector_dif_previous_radix
-    pitch, columns = spec.vector_dif_plane_pitch or n, cfg.block_size
-    previous = prefix // (previous_radix or 1)
+    pitch, columns = spec.vector_dif_plane_pitch, cfg.block_size
+    previous = prefix // spec.vector_dif_previous_radix
     reduction = 1 << (radix - 1).bit_length()
     rows = cfg.tile_size
     tiles = (radix + rows - 1) // rows
     pack = spec.vector_dif_batch_group
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_matrix_{pitch}_g{pack}"
-    digit = f"band // {previous // columns}" if previous_radix else "0"
-    load_mask = f", (k < {radix}) & (col < {prefix}), 0.0" if not previous_radix else ""
-    if not previous_radix:
-        name += f"_mixed_b{columns}_t{rows}"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
         f"    band = tl.program_id(0) // {tiles}",
         f"    freq_tile = tl.program_id(0) % {tiles}",
-        f"    digit = {digit}",
+        f"    digit = band // {previous // columns}",
         f"    col = band * {columns} + tl.arange(0, {columns})[None, :]",
         f"    k = tl.arange(0, {reduction})[:, None]",
         f"    index = k * {prefix} + col",
@@ -3185,15 +3180,13 @@ def _emit_vector_dif_matrix_suffix(spec, cfg):
         f"    while step < tl.minimum({pack}, nbatch - begin):",
         "        batch = (begin + step).to(tl.int64)",
         f"        src = in_ptr + 2 * batch * {pitch} + index",
-        f"        xr = tl.load(src{load_mask})",
-        f"        xi = tl.load(src + {pitch}{load_mask})",
+        "        xr = tl.load(src)",
+        f"        xi = tl.load(src + {pitch})",
         '        value = tl.dot(lhs_r, xr, input_precision="ieee")',
         '        value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
     ]
     strip = min(rows, 32)
     mask = f", freq < {radix}" if radix % rows else ""
-    if not previous_radix:
-        mask = f", (freq < {radix}) & (band * {columns} * 2 + tl.arange(0, {2 * columns})[None, :] < {2 * prefix})"
     for start in range(0, rows, strip):
         lines += [
             f"        re = dsa.extract_slice(value, [{start}, 0], [{strip}, {columns}], [1, 1])",

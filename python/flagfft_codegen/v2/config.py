@@ -1168,12 +1168,12 @@ def validate_config(
         if spec.vector_dif_layout == "matrix_suffix":
             previous = spec.vector_dif_previous_radix
             if (not caps.supports_matrix_unit or spec.length != spec.stage_span * spec.stage_radix
-                    or not 16 <= spec.stage_radix <= 128 or not 16 <= cfg.tile_size <= spec.stage_radix
-                    or spec.input_axis or spec.output_axis or spec.stockham_real
-                    or (previous and (not is_power_of_two(spec.stage_radix) or previous < 2
-                        or spec.stage_span % previous or spec.stage_span // previous % cfg.block_size
-                        or spec.vector_dif_plane_pitch < spec.length))
-                    or (not previous and (spec.vector_dif_plane_pitch or spec.stage_span % VECTOR_DIF_SECTOR_WORDS))):
+                    or not is_power_of_two(spec.stage_radix) or not 16 <= spec.stage_radix <= 128
+                    or previous < 2 or spec.stage_span % previous
+                    or spec.stage_span // previous % cfg.block_size
+                    or not 16 <= cfg.tile_size <= spec.stage_radix
+                    or spec.vector_dif_plane_pitch < spec.length
+                    or spec.input_axis or spec.output_axis or spec.stockham_real):
                 raise ValueError("invalid matrix DIF suffix")
             return
         if spec.vector_dif_layout == "power_axis":
@@ -2601,12 +2601,12 @@ def select_config(
         elif spec.vector_dif_layout == "matrix_suffix":
             radix = spec.stage_radix
             rows = spec.vector_dif_tile_hint
-            previous = spec.stage_span // (spec.vector_dif_previous_radix or 1)
-            reduction = next_power_of_two(radix)
+            if not spec.vector_dif_previous_radix:
+                raise ValueError("matrix DIF suffix requires a previous frequency digit")
+            previous = spec.stage_span // spec.vector_dif_previous_radix
             # The coefficient matrices reside in matrix-engine storage.
             # Reserve vector storage for input planes and output slices.
-            limit = 64 if spec.vector_dif_previous_radix else 128
-            columns = min(previous, limit, caps.max_shared_memory_bytes // (4 * (4 * reduction + 2 * rows)))
+            columns = min(previous, 64, caps.max_shared_memory_bytes // (4 * (4 * radix + 2 * rows)))
             if columns < 16:
                 raise ValueError("matrix DIF suffix exceeds the local tile budget")
             cfg = replace(cfg, block_size=1 << (columns.bit_length() - 1), tile_size=rows,
