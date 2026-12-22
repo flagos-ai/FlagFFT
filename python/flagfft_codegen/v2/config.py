@@ -2573,7 +2573,15 @@ def select_config(
             lanes = caps.max_shared_memory_bytes // (8 * tile * spec.stage_radix * spec.complex_bytes)
             if lanes < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("fused DIF exchange exceeds the local tile budget")
-            cfg = replace(cfg, tile_size=tile, block_size=min(tile, 1 << (lanes.bit_length() - 1)),
+            block = min(tile, 1 << (lanes.bit_length() - 1))
+            if spec.vector_dif_wide:
+                # Retain the same read strips and double the frequency
+                # vector written by each transposed butterfly.
+                tile *= 2
+                if (spec.vector_dif_padded_prefix or spec.stage_span < tile
+                        or 6 * tile * block * spec.stage_radix * spec.complex_bytes > caps.max_shared_memory_bytes):
+                    raise ValueError("wide DIF exchange exceeds the local tile budget")
+            cfg = replace(cfg, tile_size=tile, block_size=block,
                           io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "tail":
             points = spec.length // spec.stage_span

@@ -4529,8 +4529,19 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
         if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
+          constexpr int64_t rows = 4 * sector_words;
+          constexpr int64_t columns = 2 * sector_words;
+          if (tune_large_1d && prefix >= rows && local >= 6 * rows * columns * radix * bytes) {
+            try {
+              exchange.emplace(compile(radix, "exchange", false, true));
+            } catch (const std::bad_alloc &) {
+              throw;
+            } catch (const std::exception &error) {
+              if (trace_planning()) plan_event("wide fused vector DIF exchange unavailable: %s", error.what());
+            }
+          }
           try {
-            exchange.emplace(compile(radix, "exchange"));
+            if (!exchange) exchange.emplace(compile(radix, "exchange"));
           } catch (const std::exception &error) {
             if (trace_planning()) plan_event("fused vector DIF exchange unavailable: %s", error.what());
           }
@@ -4575,7 +4586,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       const bool prefer_wide = !exchange && (dense || wide_sparse) && !padded && !endpoints && !real_forward &&
           (!packed_real || length > local / bytes) &&
           radix * bytes >= 3 * sector_words * int64_t{sizeof(float)} &&
-          wide > narrow && contiguous >= wide &&
+          wide > narrow && (contiguous >= wide || (wide_sparse && switched && contiguous > wide / 2)) &&
           ceil_div(contiguous, wide) < ceil_div(contiguous, narrow) &&
           (!wide_sparse || (switched ? remaining : prefix) * ceil_div(contiguous, wide) >= cores);
       // Charge three resident complex tiles and, on sample-major passes,
