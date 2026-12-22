@@ -6771,6 +6771,30 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto elem_bytes = complex_bytes_for(dtype);
     const auto real_width = outer_first ? sides.output.row_pitch : sides.input.row_pitch;
     const auto &spectrum = outer_first ? sides.input : sides.output;
+    const auto plane_rotation = [&](int64_t rows, int64_t cols, int64_t out_pitch, bool split) {
+      json spec{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
+          {"n1", rows}, {"n2", cols}, {"dtype", dtype}, {"perm", "201"},
+          {"tiled_transpose", true}, {"batch_hint", desc.batch}};
+      if (split) spec["vector_split_rotation"] = true;
+      auto kernel = [&] {
+        if (std::min(rows, cols) >= 4 * 64 && local_bytes >= 8 * 64 * 32 * elem_bytes) {
+          auto wide = spec;
+          wide["vector_split_rotation"] = true;
+          wide["vector_wide_rotation"] = true;
+          wide["preflight_launch"] = true;
+          try {
+            return compile_v2_kernel(wide, desc.device_arch, V2Mode::Slice4);
+          } catch (const std::bad_alloc &) {
+            throw;
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("wide 2D rotation unavailable: %s", error.what());
+          }
+        }
+        return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+      }();
+      const auto blocks = ceil_div(rows, kernel.block_size) * ceil_div(cols, kernel.tile_size);
+      return CyclicTranspose{std::move(kernel), blocks, plane, out_pitch};
+    };
     if (!signal && prefer_split_vector_plane(desc, dtype, caps) &&
         sides.input.row_pitch == n1 && sides.output.row_pitch == n1 &&
         sides.input.batch_pitch == plane && sides.output.batch_pitch == plane) {
@@ -6917,15 +6941,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         (desc.batch >= ceil_div(8 * cores, width) || short_real_rows);
     if (dense_vector_real) {
       try {
-        const auto make_rotation = [&](int64_t rows, int64_t cols) {
-          const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
-              {"n1", rows}, {"n2", cols}, {"dtype", dtype}, {"perm", "201"},
-              {"tiled_transpose", true}, {"batch_hint", desc.batch}};
-          auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
-          const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
-          return CyclicTranspose{std::move(kernel), blocks, plane, plane};
-        };
-        auto to_columns = make_rotation(n0, width);
+        auto to_columns = plane_rotation(n0, width, plane, false);
         // For a full wave of eight-row tiles, rotate back once so the
         // terminal C2R leaf can use contiguous loads and its wider row pack.
         if (outer_first && short_real_rows && desc.batch < ceil_div(8 * cores, std::max(width, n0)) &&
@@ -6954,7 +6970,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
             if (trace_planning()) plan_event("transposed real row unavailable: %s", error.what());
           }
         }
-        auto to_rows = make_rotation(width, n0);
+        auto to_rows = plane_rotation(width, n0, plane, false);
         auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
             PlaneSide::checked_product(width, desc.batch), direction, dtype,
             desc.device_arch, local_bytes, *storage, init, short_real_rows);
@@ -6965,6 +6981,10 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         const auto digest = json::array({columns.source_digest, to_columns.compiled.launch_fingerprint(),
                                         to_rows.compiled.launch_fingerprint()}).dump();
         auto name = columns.description + " + two tiled transposes";
+        if (to_columns.compiled.block_size != to_columns.compiled.tile_size ||
+            to_rows.compiled.block_size != to_rows.compiled.tile_size) {
+          name += " [" + to_columns.compiled.describe() + "] [" + to_rows.compiled.describe() + "]";
+        }
         Slice4Axis outer{
             [columns = std::move(columns), to_columns = std::move(to_columns), to_rows = std::move(to_rows),
              width](auto stream, auto src, auto scratch, auto dst, auto count, auto) {
@@ -7053,37 +7073,15 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           !ends.input.transposed && ends.input.row_pitch == length &&
           ends.input.plane_pitch == plane && ends.output.transposed &&
           ends.output.row_pitch == lines && ends.output.plane_pitch >= plane) {
-        auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
-            {"n1", lines}, {"n2", length}, {"dtype", dtype}, {"perm", "201"},
-            {"tiled_transpose", true}, {"batch_hint", desc.batch}};
-        if (length >= 4 * 32 && lines >= 4 * 32 && lines % 32 == 0) {
-          spec["vector_split_rotation"] = true;
-        }
         try {
-          auto kernel = [&] {
-            if (spec.value("vector_split_rotation", false) && length % 32 == 0 && lines % 64 == 0 &&
-                vector_smem >= 8 * 64 * 32 * elem_bytes) {
-              auto wide = spec;
-              wide["vector_wide_rotation"] = true;
-              wide["preflight_launch"] = true;
-              try {
-                return compile_v2_kernel(wide, desc.device_arch, V2Mode::Slice4);
-              } catch (const std::bad_alloc &) {
-                throw;
-              } catch (const std::exception &error) {
-                if (trace_planning()) plan_event("wide 2D rotation unavailable: %s", error.what());
-              }
-            }
-            return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
-          }();
-          const auto blocks = ceil_div(lines, kernel.block_size) * ceil_div(length, kernel.tile_size);
+          const bool split = length >= 4 * 32 && lines >= 4 * 32 && lines % 32 == 0;
+          auto rotation = plane_rotation(lines, length, ends.output.plane_pitch, split);
           auto leaf = compile_slice4_vector_axis(length, FourStepIO::Complex,
               PlaneSide::checked_product(lines, desc.batch), direction, dtype,
               desc.device_arch, vector_smem, *storage, init);
-          const auto grid_batch = max_grid_blocks() / blocks;
+          const auto grid_batch = max_grid_blocks() / rotation.blocks;
           if (grid_batch && leaf.line_limit >= lines) {
             const auto limit = std::min(leaf.line_limit, PlaneSide::checked_product(lines, grid_batch));
-            CyclicTranspose rotation{std::move(kernel), blocks, plane, ends.output.plane_pitch};
             auto name = leaf.description + " + Transpose2D(" + rotation.compiled.describe() + ")";
             auto digest = json::array({leaf.source_digest, rotation.compiled.launch_fingerprint()}).dump();
             return Slice4Axis{[leaf = std::move(leaf), rotation = std::move(rotation), lines](

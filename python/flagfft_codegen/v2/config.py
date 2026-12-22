@@ -2548,7 +2548,7 @@ def select_config(
         block = tile
         if spec.vector_wide_rotation:
             if (not vector or spec.kind != "transpose3d" or spec.perm != "201"
-                    or not spec.vector_split_rotation or rows % 64 or cols % 32
+                    or not spec.vector_split_rotation or rows < 64 or cols < 32
                     or 8 * 64 * 32 * spec.complex_bytes > caps.max_shared_memory_bytes):
                 raise ValueError("rectangular rotation requires complete vector tiles")
             block, tile = 64, 32

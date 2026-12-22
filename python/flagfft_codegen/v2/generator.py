@@ -4239,9 +4239,18 @@ def _emit_cyclic_transpose(spec, cfg, rows, cols, *, slices=None, vector=False):
     tile = cfg.tile_size
     if spec.vector_wide_rotation:
         height = cfg.block_size
-        row_tiles = rows // height
+        row_tiles = (rows + height - 1) // height
         params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
         name = f"v2_transpose3d_{spec.perm}_{rows}x{cols}_tile{height}x{tile}_vector_split"
+        load = f"values = tl.load(in_ptr + src + tl.arange(0, {2 * tile})[None, :])"
+        store = f"tl.store(out_ptr + dst + tl.arange(0, {2 * height})[None, :], rotated)"
+        if rows % height or cols % tile:
+            load = f"""in_words = tl.arange(0, {2 * tile})[None, :]
+    incoming = (row[:, None] < {rows}) & (2 * col0 + in_words < {2 * cols})
+    values = tl.load(in_ptr + src + in_words, incoming, 0.0)"""
+            store = f"""out_words = tl.arange(0, {2 * height})[None, :]
+    outgoing = (col[:, None] < {cols}) & (2 * row0 + out_words < {2 * rows})
+    tl.store(out_ptr + dst + out_words, rotated, outgoing)"""
         body = f"""@triton.jit
 def {name}({', '.join(params)}):
     batch = tl.program_id(1).to(tl.int64)
@@ -4253,11 +4262,11 @@ def {name}({', '.join(params)}):
     row = row0 + tl.arange(0, {height})
     col = col0 + tl.arange(0, {tile})
     src = 2 * (batch * in_dist + row[:, None] * {cols} + col0)
-    values = tl.load(in_ptr + src + tl.arange(0, {2 * tile})[None, :])
+    {load}
     real, imag = tl.split(tl.reshape(values, ({height}, {tile}, 2)))
     rotated = tl.reshape(tl.join(tl.trans(real), tl.trans(imag)), ({tile}, {2 * height}))
     dst = 2 * (batch * out_dist + col[:, None] * {rows} + row0)
-    tl.store(out_ptr + dst + tl.arange(0, {2 * height})[None, :], rotated)
+    {store}
 """
         return name, body, params, ()
     row_tiles = (rows + tile - 1) // tile
