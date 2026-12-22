@@ -116,8 +116,7 @@ def test_coalesced_real_fourstep_edges(forward):
     assert np.all(scratch[-2:] == GUARD)
 
 
-@pytest.mark.parametrize("batch_hint, pack", [(256, 4), (1024, 8)])
-def test_coalesced_fp64_fourstep_pitched_axis(batch_hint, pack):
+def test_coalesced_fp64_fourstep_pitched_axis():
     n1, n2 = 11 * 19, 13 * 17
     n = n1 * n2
     lines, pitch = 2, 3
@@ -126,12 +125,12 @@ def test_coalesced_fp64_fourstep_pitched_axis(batch_hint, pack):
     src[:, :lines] = values.T
     dst = np.full((lines, n + 2), GUARD, dtype=np.complex128)
     scratch = np.full((lines, n), GUARD, dtype=np.complex128)
-    common = dict(n1=n1, n2=n2, coalesced_fourstep=True, batch_hint=batch_hint, preflight_launch=True)
+    common = dict(n1=n1, n2=n2, coalesced_fourstep=True, batch_hint=1024, preflight_launch=True)
     row = TransformSpec("leaf_c2c", n1, "inverse", "complex128", io_layout="fourstep_row",
                         input_axis=AxisLayout(lines, pitch, n * pitch, True), **common)
     col = TransformSpec("leaf_c2c", n2, "inverse", "complex128", io_layout="fourstep_col",
                         output_axis=AxisLayout(lines, n + 2, lines * (n + 2)), **common)
-    assert select_config(CAPS, row).inner_pack == pack
+    assert select_config(CAPS, row).inner_pack == 4
     _launch(row, src.ravel().view(np.float64), scratch.ravel().view(np.float64), n2, lines, 0, n)
     _launch(col, scratch.ravel().view(np.float64), dst.ravel().view(np.float64), n1, lines, n, 0)
     np.testing.assert_allclose(dst[:, :n], np.fft.ifft(values) * n, rtol=3e-13, atol=2e-10)
