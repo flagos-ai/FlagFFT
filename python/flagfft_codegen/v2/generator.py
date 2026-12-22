@@ -3051,9 +3051,6 @@ def _emit_vector_power_axis(spec, cfg):
     samples = n // radix
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{lanes}_power_axis"
-    phase_stride = spec.vector_power_phase_stride
-    if phase_stride:
-        name += f"_phase{phase_stride}"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
@@ -3069,20 +3066,15 @@ def _emit_vector_power_axis(spec, cfg):
             f"    real, imag = tl.split(tl.reshape(raw, ({points}, 2)))",
         ]
     else:
-        phase_size = n // phase_stride if phase_stride else n
-        phase_src = "src"
-        if phase_stride:
-            phase_src = (f"(digit * {samples} + tile * {lanes}) // {phase_stride}"
-                         if phase_stride >= lanes else f"src // {phase_stride}")
         lines += [
             f"    src = digit * {samples} + tile * {lanes} + lane",
             f"    xr = tl.load(in_ptr + 2 * batch * in_dist + src)",
             f"    xi = tl.load(in_ptr + 2 * batch * in_dist + {n} + src)",
-            f"    wr = tl.load(roots_ptr + {phase_src})",
-            f"    wi = tl.load(roots_ptr + {phase_size} + {phase_src})",
+            "    wr = tl.load(roots_ptr + src)",
+            f"    wi = tl.load(roots_ptr + {n} + src)",
             "    xr, xi = _cmul(xr, xi, wr, wi)",
             f"    real, imag = tl.reshape(xr, ({points},)), tl.reshape(xi, ({points},))",
-            f"    roots_ptr += {2 * phase_size}",
+            f"    roots_ptr += {2 * n}",
         ]
     fft = replace(spec, length=radix, vector_dif_layout="")
     _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True)
