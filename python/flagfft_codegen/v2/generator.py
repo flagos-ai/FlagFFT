@@ -3932,21 +3932,12 @@ def _emit_matrix_fourstep(spec, cfg):
                 f"    high = tl.load(in_ptr + 2 * (base + {spec.length} - first - {t - 1}) + word[None, :],"
                 f" (r[:, None] < {a}) & (mirror > 0) & (mirror < {half}), 0.0)",
             ]
-            if spec.matrix_fourstep_half_rows and spec.matrix_fourstep_wide_pack:
-                lines += [
-                    f"    reverse = tl.broadcast_to((word ^ {2 * (t - 1)})[None, :], ({t}, {2 * t}))",
-                    f"    real, imag = tl.split(tl.reshape(low + tl.gather(high, reverse, 1), ({t}, {t}, 2)))",
-                    f"    imag = tl.where({endpoint}, 0.0, tl.where(reflect, -imag, imag))",
-                ]
-            else:
-                lines += [
-                    f"    low_r, low_i = tl.split(tl.reshape(low, ({t}, {t}, 2)))",
-                    f"    high_r, high_i = tl.split(tl.reshape(high, ({t}, {t}, 2)))",
-                    f"    reverse = tl.broadcast_to(({t - 1} - tl.arange(0, {t}))[None, :], ({t}, {t}))",
-                    "    real = tl.where(reflect, tl.gather(high_r, reverse, 1), low_r)",
-                    f"    imag = tl.where({endpoint}, 0.0, tl.where(reflect, -tl.gather(high_i, reverse, 1), low_i))",
-                ]
             lines += [
+                f"    low_r, low_i = tl.split(tl.reshape(low, ({t}, {t}, 2)))",
+                f"    high_r, high_i = tl.split(tl.reshape(high, ({t}, {t}, 2)))",
+                f"    reverse = tl.broadcast_to(({t - 1} - tl.arange(0, {t}))[None, :], ({t}, {t}))",
+                "    real = tl.where(reflect, tl.gather(high_r, reverse, 1), low_r)",
+                f"    imag = tl.where({endpoint}, 0.0, tl.where(reflect, -tl.gather(high_i, reverse, 1), low_i))",
                 "    tl.store(out_ptr + dst, tl.trans(real), valid)",
                 f"    tl.store(out_ptr + dst + {pa}, tl.trans(imag), valid)",
             ]

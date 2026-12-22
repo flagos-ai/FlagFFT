@@ -2510,9 +2510,8 @@ def select_config(
         if rotated_pack:
             tile = 16
         if stage == "pack" and spec.matrix_fourstep_wide_pack:
-            live_tiles = 6 if spec.matrix_fourstep_half_rows else 4
-            if (spec.real_boundary == "packed_c2r" and not spec.matrix_fourstep_half_rows
-                    or live_tiles * 64 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
+            if (spec.real_boundary == "packed_c2r"
+                    or 4 * 64 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
                 raise ValueError("wide matrix pack exceeds its layout or local memory budget")
             block = tile = 64
         if stage == "short_axis":

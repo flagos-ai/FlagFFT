@@ -5707,7 +5707,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   // pairs after the first transform and its twiddle. Only one is needed
   // by the real-valued inverse.
   const bool half_rows = real_out && a % 2 && b % 2;
-  const bool tiled_mix = half_rows || real_in || short_axis ||
+  const bool tiled_mix = std::min(a, b) >= 128 || half_rows || real_in || short_axis ||
                          ends.input.transposed || ends.output.transposed;
   const auto mix_rows = half_rows ? b / 2 + 1 : b;
   const auto padded_mix_rows = ceil_power_of_two(mix_rows);
@@ -5754,10 +5754,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           ends.output.lines <= 32;
       const bool dense_standalone_real_input = real_in && ends.input.lines == 1 && ends.output.lines == 1 &&
           ends.input.row_pitch == input_width && ends.output.row_pitch == output_width;
-      const auto pack_live_tiles = half_rows ? 6 : 4;
-      if (!ends.input.transposed && pa >= 128 && b >= 128 &&
-          (half_rows || (!real_out && (short_axis || single_row_tile || dense_standalone_real_input))) &&
-          local / (pack_live_tiles * complex_bytes_for(dtype)) >= 64 * 64) {
+      if (!ends.input.transposed && (short_axis || single_row_tile || dense_standalone_real_input) &&
+          !real_out && pa >= 128 && b >= 128 &&
+          local / (4 * complex_bytes_for(dtype)) >= 64 * 64) {
         try {
           return compile("pack", true);
         } catch (const std::exception &error) {
