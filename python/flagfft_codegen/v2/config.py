@@ -542,6 +542,7 @@ class TransformSpec:
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
     vector_dif_tile_hint: int = field(default=0, repr=False)
+    vector_power_phase_stride: int = field(default=0, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
     vector_dif_inverse_real: bool = field(default=False, repr=False)
@@ -1163,6 +1164,10 @@ def validate_config(
                     or spec.input_axis or spec.output_axis or spec.vector_dif_padded_prefix
                     or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length):
                 raise ValueError("invalid vector power DIF axis")
+            if spec.vector_power_phase_stride and (
+                    not is_power_of_two(spec.vector_power_phase_stride)
+                    or spec.stage_span % spec.vector_power_phase_stride):
+                raise ValueError("power-axis phase stride must divide the power-of-two prefix")
             return
         if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
             raise ValueError(f"unsupported stockham stage radix: {spec.stage_radix}")
@@ -2558,7 +2563,8 @@ def select_config(
         cfg = fallback_config(caps, spec)
         if spec.vector_dif_layout == "power_axis":
             radix = spec.stage_radix
-            local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
+            live = 3 if spec.vector_dif_wide and spec.vector_power_phase_stride else 6
+            local = caps.max_shared_memory_bytes // (live * radix * spec.complex_bytes)
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")

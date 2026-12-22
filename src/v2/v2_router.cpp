@@ -4729,7 +4729,7 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 
 std::shared_ptr<V2StockhamNode> try_vector_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int max_axis_bits = 5) {
+    const std::string &device_arch, int max_axis_bits = 5, bool compact_phase = false) {
   // Distribute the binary digits across local FFTs rather than leaving a
   // short final pass. A radix-4 butterfly pair plus one binary stage fits
   // each axis and leaves the other dimension available for adjacent lanes.
@@ -4743,24 +4743,41 @@ std::shared_ptr<V2StockhamNode> try_vector_power_axes(
   try {
     for (int pass = 0; pass < passes; ++pass) {
       const int64_t radix = int64_t{1} << (bits / passes + (pass < bits % passes));
-      auto axis = compile_v2_kernel(
-          {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+      auto spec = json{{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
-           {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
+           {"preflight_launch", true}};
+      const auto phase_stride = compact_phase ? previous_prefix : int64_t{1};
+      if (phase_stride > 1) spec["vector_power_phase_stride"] = phase_stride;
+      auto axis = [&] {
+        if (phase_stride > 1) {
+          auto wide = spec;
+          wide["vector_dif_wide"] = true;
+          try {
+            return compile_v2_kernel(wide, device_arch, V2Mode::Slice2);
+          } catch (const std::bad_alloc &) {
+            throw;
+          } catch (const std::exception &error) {
+            if (trace_planning()) plan_event("wide compact-phase axis unavailable: %s", error.what());
+          }
+        }
+        return compile_v2_kernel(spec, device_arch, V2Mode::Slice2);
+      }();
       const auto grid = length / (radix * axis.block_size);
       if (grid > max_grid_blocks() || axis.block_size * sizeof(float) < 32) return {};
       constexpr std::size_t sector_words = 32 / sizeof(float);
       roots.resize(ceil_div(roots.size(), sector_words) * sector_words);
       const auto offset = roots.size();
       if (prefix > 1) {
-        roots.resize(offset + 2 * length);
+        const auto phase_size = length / phase_stride;
+        const auto repeats = previous_prefix / phase_stride;
+        roots.resize(offset + 2 * phase_size);
         for (int64_t q = 0; q < length / prefix; ++q) {
           for (int64_t digit = 0; digit < prefix / previous_prefix; ++digit) {
             const auto root = prime_phase(2 * q * digit, length / previous_prefix, sign);
-            for (int64_t j = digit * previous_prefix; j < (digit + 1) * previous_prefix; ++j) {
-              const auto index = offset + q * prefix + j;
+            for (int64_t j = digit * repeats; j < (digit + 1) * repeats; ++j) {
+              const auto index = offset + q * (prefix / phase_stride) + j;
               roots[index] = static_cast<float>(root.real());
-              roots[index + length] = static_cast<float>(root.imag());
+              roots[index + phase_size] = static_cast<float>(root.imag());
             }
           }
         }
@@ -4826,7 +4843,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   if (inverse && is_pow2(half) && !fft && half <= local / (2 * elem_bytes)) return {};
   if (!fft) {
     auto dif = is_pow2(half) && half > local / (2 * elem_bytes) && desc.batch >= cores
-        ? try_vector_power_axes(half, direction, dtype, desc.device_arch, 6) : nullptr;
+        ? try_vector_power_axes(half, direction, dtype, desc.device_arch, 6, true) : nullptr;
     if (!dif && is_pow2(half) && half > local / (2 * elem_bytes))
       dif = try_vector_power_axes(half, direction, dtype, desc.device_arch);
     // Packed spectra on long mixed axes feed the same contiguous rows as
@@ -8971,11 +8988,15 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         const auto axis_bits = dense && n > 4 * local / elem_bytes
             ? std::clamp(int(std::bit_width(static_cast<uint64_t>(resident_radix))) - 1, 5, 7) : 5;
         auto forward = axis_bits > 5
-            ? try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits) : nullptr;
+            ? try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits, true) : nullptr;
+        if (!forward && axis_bits > 5)
+          forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits);
         if (!forward) forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch);
         if (forward) {
           auto inverse = axis_bits > 5
-              ? try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits) : nullptr;
+              ? try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits, true) : nullptr;
+          if (!inverse && axis_bits > 5)
+            inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits);
           if (!inverse) inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch);
           if (inverse) {
             out.forward = std::move(forward);
