@@ -5708,6 +5708,12 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   }
   if (a == 0) return {};
   const auto pa = ceil_power_of_two(a), pb = ceil_power_of_two(b);
+  // With two odd factors, nonzero second-axis rows form conjugate
+  // pairs after the first transform and its twiddle. Only one is needed
+  // by the real-valued inverse.
+  const bool half_rows = real_out && a % 2 && b % 2;
+  const auto mix_rows = half_rows ? b / 2 + 1 : b;
+  const auto padded_mix_rows = ceil_power_of_two(mix_rows);
   const auto out_words = real_out ? 1 : 2;
   const auto pack_stride = (real_in ? 1 : 2) * pa;
   constexpr int64_t scalar_bytes = sizeof(float);
@@ -5719,8 +5725,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       (io != FourStepIO::Complex || ends.input.lines % pack_group || ends.input.row_pitch % pack_group))
     return {};
   const auto compact_stride = ceil_div(output_width * out_words, sector_words) * sector_words;
-  const auto first_plane = std::max(pack_stride * b, compact_stride);
-  const auto second_plane = 2 * pb * a;
+  const auto first_plane = std::max(pack_stride * mix_rows, compact_stride);
+  const auto second_plane = 2 * padded_mix_rows * a;
   const auto plane_bytes = (first_plane + second_plane) * scalar_bytes;
   constexpr int64_t workspace_alignment = 512;
   if (budget / plane_bytes < ends.input.lines) return {};
@@ -5738,6 +5744,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         spec["output_axis"] = axis_spec(ends.output);
       }
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
+      if (half_rows) spec["matrix_fourstep_half_rows"] = true;
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
     auto pack = [&] {
@@ -5775,8 +5782,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
     }
 
-    const std::array pack_grid{ceil_div(pa, pack.block_size), ceil_div(b, pack.tile_size)};
-    const std::array mix_grid{ceil_div(2 * a, mix.tile_size), ceil_div(pb, mix.block_size)};
+    const std::array pack_grid{ceil_div(pa, pack.block_size), ceil_div(mix_rows, pack.tile_size)};
+    const std::array mix_grid{ceil_div(2 * a, mix.tile_size), ceil_div(padded_mix_rows, mix.block_size)};
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};
@@ -5806,30 +5813,32 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     if (line_limit < ends.input.lines) return {};
 
     const double sign = direction == "inverse" ? 1.0 : -1.0;
-    const auto basis = [&](int64_t n, int64_t padded, bool input_real, bool output_real) {
+    const auto basis = [&](int64_t n, int64_t inputs, int64_t padded_input, int64_t padded_output,
+                           bool input_real, bool output_real) {
       const auto in = input_real ? 1 : 2;
       const auto out = output_real ? 1 : 2;
-      const auto stride = out * padded;
-      std::vector<float> table(static_cast<std::size_t>(in * padded * stride), 0.0f);
-      for (int64_t j = 0; j < n; ++j) {
+      const auto stride = out * padded_output;
+      std::vector<float> table(static_cast<std::size_t>(in * padded_input * stride), 0.0f);
+      for (int64_t j = 0; j < inputs; ++j) {
         for (int64_t k = 0; k < n; ++k) {
           const double phase = sign * 2.0 * kPi * (j * k % n) / n;
-          const auto wr = static_cast<float>(std::cos(phase));
-          const auto wi = static_cast<float>(std::sin(phase));
+          const double weight = inputs < n && j != 0 ? 2.0 : 1.0;
+          const auto wr = static_cast<float>(weight * std::cos(phase));
+          const auto wi = static_cast<float>(weight * std::sin(phase));
           auto *entry = table.data() + j * stride + k * out;
           entry[0] = wr;
           if (!output_real) entry[1] = wi;
           if (!input_real) {
-            entry[padded * stride] = -wi;
-            if (!output_real) entry[padded * stride + 1] = wr;
+            entry[padded_input * stride] = -wi;
+            if (!output_real) entry[padded_input * stride + 1] = wr;
           }
         }
       }
       return table;
     };
-    auto first = basis(a, pa, real_in, false);
-    first.reserve(first.size() + 2 * length);
-    for (int64_t j = 0; j < b; ++j) {
+    auto first = basis(a, a, pa, pa, real_in, false);
+    first.reserve(first.size() + 2 * a * mix_rows);
+    for (int64_t j = 0; j < mix_rows; ++j) {
       for (int64_t k = 0; k < a; ++k) {
         const auto phase = sign * 2.0 * kPi * (j * k) / length;
         first.push_back(static_cast<float>(std::cos(phase)));
@@ -5837,7 +5846,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
     }
     auto mix_roots = std::make_shared<ConstantTable>(upload_table(first, &init));
-    auto finish_roots = std::make_shared<ConstantTable>(upload_table(basis(b, pb, false, real_out), &init));
+    auto finish_roots = std::make_shared<ConstantTable>(upload_table(basis(b, mix_rows, padded_mix_rows, pb, false, real_out), &init));
     auto short_roots = short_fft ? std::make_shared<ConstantTable>(
         build_leaf_roots(*short_fft, ends.output.lines, direction, dtype, &init)) : nullptr;
     for (const auto &table : {mix_roots, finish_roots, short_roots}) {
@@ -5846,7 +5855,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
     }
     const auto name = "V2MatrixFourStep(" + std::to_string(a) + "x" + std::to_string(b) +
-        ", pack=[" + pack.describe() + "], mix=[" + mix.describe() + "], finish=[" + finish.describe() +
+        (half_rows ? ", hermitian_half_rows=1" : "") + ", pack=[" + pack.describe() + "], mix=[" + mix.describe() + "], finish=[" + finish.describe() +
         "]" + (write ? ", write=[" + write->describe() + "]" : "") +
         (rotate ? ", rotate=[" + rotate->describe() + "]" : "") +
         (short_fft ? ", short=[" + short_fft->describe() + "]" : "") + ")";

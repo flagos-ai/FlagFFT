@@ -3807,6 +3807,8 @@ def _emit_matrix_dft(spec, cfg):
 def _emit_matrix_fourstep(spec, cfg):
     a, b = spec.n1, spec.n2
     pa, pb = next_power_of_two(a), next_power_of_two(b)
+    mix_rows = b // 2 + 1 if spec.matrix_fourstep_half_rows else b
+    padded_mix_rows = next_power_of_two(mix_rows)
     stage = spec.matrix_fourstep_stage
     real_in = spec.real_boundary == "packed_r2c_direct"
     real_out = spec.real_boundary == "packed_c2r"
@@ -3816,6 +3818,8 @@ def _emit_matrix_fourstep(spec, cfg):
     compact_pitch = vector_dif_align(width * components)
     name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
             f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
+    if spec.matrix_fourstep_half_rows:
+        name += "_hermitian"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
@@ -3876,8 +3880,8 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    r = tl.program_id(0) * {t} + tl.arange(0, {t})",
             f"    c = tl.program_id(1) * {t} + tl.arange(0, {t})",
             f"    base = {base}",
-            f"    dst = (batch * {b} + c[:, None]) * {first_k} + r[None, :]",
-            f"    valid = (c[:, None] < {b}) & (r[None, :] < {pa})",
+            f"    dst = (batch * {mix_rows} + c[:, None]) * {first_k} + r[None, :]",
+            f"    valid = (c[:, None] < {mix_rows}) & (r[None, :] < {pa})",
         ]
         if real_in:
             lines += [
@@ -3977,8 +3981,8 @@ def _emit_matrix_fourstep(spec, cfg):
 
     mixing = stage == "mix"
     m, t = cfg.block_size, cfg.tile_size
-    reduction, stride = (first_k, 2 * pa) if mixing else (2 * pb, components * pb)
-    source_rows = b if mixing else a
+    reduction, stride = (first_k, 2 * pa) if mixing else (2 * padded_mix_rows, components * pb)
+    source_rows = mix_rows if mixing else a
     lines += [
         "    batch = tl.program_id(2).to(tl.int64)",
         f"    row = tl.program_id(1) * {m} + tl.arange(0, {m})",
@@ -4011,13 +4015,13 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    real, imag = tl.split(tl.reshape(result, ({m}, {t // 2}, 2)))",
             f"    k = tl.program_id(0) * {t // 2} + tl.arange(0, {t // 2})",
             f"    phase = {reduction * stride} + (row[:, None] * {a} + k[None, :]) * 2",
-            f"    live = (row[:, None] < {b}) & (k[None, :] < {a})",
+            f"    live = (row[:, None] < {mix_rows}) & (k[None, :] < {a})",
             "    wr, wi = tl.split(tl.load(roots_ptr + phase[:, :, None] + tl.arange(0, 2), live[:, :, None], 0.0))",
             "    real, imag = _cmul(real, imag, wr, wi)",
-            f"    dst = (batch * {a} + k[:, None]) * {2 * pb} + row[None, :]",
-            f"    valid = (k[:, None] < {a}) & (row[None, :] < {pb})",
+            f"    dst = (batch * {a} + k[:, None]) * {2 * padded_mix_rows} + row[None, :]",
+            f"    valid = (k[:, None] < {a}) & (row[None, :] < {padded_mix_rows})",
             "    tl.store(out_ptr + dst, tl.trans(real), valid)",
-            f"    tl.store(out_ptr + dst + {pb}, tl.trans(imag), valid)",
+            f"    tl.store(out_ptr + dst + {padded_mix_rows}, tl.trans(imag), valid)",
         ]
     else:
         f = t // components
