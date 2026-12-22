@@ -3357,7 +3357,7 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
     n, first, middle = spec.length, spec.n1, spec.n2
     radix, prefix = spec.stage_radix, spec.stage_span
     pitch = spec.vector_dif_plane_pitch
-    stride = vector_dif_align(first)
+    stride = pitch // (n // first)
     rows, lanes = cfg.tile_size, cfg.block_size
     reduction = next_power_of_two(radix)
     tiles = (radix + rows - 1) // rows
@@ -3365,6 +3365,9 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
     head, tail = prefix == 1, remaining == 1
     column_tiles = ((remaining if head else first) + lanes - 1) // lanes
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_matrix_chain_{first}x{middle}_r{rows}_c{lanes}"
+    phase_pitch = vector_dif_align(remaining) if head and spec.batch_hint > 1 else remaining
+    if spec.batch_hint > 1:
+        name += f"_pitch{stride}"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -3406,14 +3409,20 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
     ]
     if head:
         lines += [
-            f"    phase = {tiles * 4 * rows * reduction} + freq[:, None] * {remaining} + col[None, :]",
+            f"    phase = {tiles * 4 * rows * reduction} + freq[:, None] * {phase_pitch} + col[None, :]",
             f"    live = (freq[:, None] < {radix}) & (col[None, :] < {remaining})",
             "    wr = tl.load(roots_ptr + phase, live, 0.0)",
-            f"    wi = tl.load(roots_ptr + phase + {n}, live, 0.0)",
+            f"    wi = tl.load(roots_ptr + phase + {phase_pitch * radix}, live, 0.0)",
             "    re, im = _cmul(re, im, wr, wi)",
             f"    dst = 2 * batch * {pitch} + col[:, None] * {stride} + freq[None, :]",
-            "    tl.store(out_ptr + dst, tl.trans(re), tl.trans(live))",
-            f"    tl.store(out_ptr + dst + {pitch}, tl.trans(im), tl.trans(live))",
+            *([
+                f"    store = (col[:, None] < {remaining}) & (freq[None, :] < {stride})",
+                "    tl.store(out_ptr + dst, tl.trans(re), store)",
+                f"    tl.store(out_ptr + dst + {pitch}, tl.trans(im), store)",
+            ] if spec.batch_hint > 1 else [
+                "    tl.store(out_ptr + dst, tl.trans(re), tl.trans(live))",
+                f"    tl.store(out_ptr + dst + {pitch}, tl.trans(im), tl.trans(live))",
+            ]),
         ]
     elif tail:
         lines += [

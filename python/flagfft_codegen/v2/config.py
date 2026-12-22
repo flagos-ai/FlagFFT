@@ -1182,7 +1182,8 @@ def validate_config(
                     or not 2 <= tail <= 128 or first * middle * tail != spec.length
                     or (spec.stage_span, spec.stage_radix) not in
                        ((1, first), (first, middle), (first * middle, tail))
-                    or spec.vector_dif_plane_pitch != spec.length // first * vector_dif_align(first)
+                    or spec.vector_dif_plane_pitch != spec.length // first * (
+                        next_power_of_two(first) if spec.batch_hint > 1 else vector_dif_align(first))
                     or spec.input_axis or spec.output_axis or spec.stockham_real):
                 raise ValueError("invalid matrix DIF chain")
             return
@@ -2608,9 +2609,10 @@ def select_config(
         block = tile
         if spec.vector_wide_rotation:
             if (not vector or spec.kind != "transpose3d" or spec.perm != "201"
-                    or not spec.vector_split_rotation or rows < 64 or cols < 32
+                    or not spec.vector_split_rotation or rows < 64
+                    or cols * spec.complex_bytes < 32
                     or 8 * 64 * 32 * spec.complex_bytes > caps.max_shared_memory_bytes):
-                raise ValueError("rectangular rotation requires complete vector tiles")
+                raise ValueError("rectangular rotation requires vector IO and sufficient local memory")
             block, tile = 64, 32
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=block,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
@@ -2633,7 +2635,7 @@ def select_config(
             rows = spec.vector_dif_tile_hint
             reduction = next_power_of_two(spec.stage_radix)
             lanes = 64 if rows == 32 else 32
-            if (rows not in (16, 32) or
+            if (rows not in (16, 32, 64) or (rows == 64 and spec.stage_span != 1) or
                     4 * (2 * rows * reduction + 2 * reduction * lanes + 3 * rows * lanes)
                     > caps.max_shared_memory_bytes):
                 raise ValueError("matrix DIF chain tile exceeds local storage")

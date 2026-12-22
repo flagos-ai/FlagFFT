@@ -2841,10 +2841,12 @@ class V2StockhamNode final : public CompiledRawNode {
   };
 
   V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, ConstantTable roots,
-                 int64_t scratch_length = 0, bool padded_vector_axes = false)
+                 int64_t scratch_length = 0, bool padded_vector_axes = false,
+                 bool fit_matrix_workspace = false)
       : length_(length),
         scratch_length_(scratch_length ? scratch_length : length),
         padded_vector_axes_(padded_vector_axes),
+        fit_matrix_workspace_(fit_matrix_workspace),
         dtype_(std::move(dtype)),
         stages_(std::move(stages)),
         roots_(std::move(roots)), workspace_(true, !roots_.owns_uncached_buffer()) {}
@@ -2878,6 +2880,20 @@ class V2StockhamNode final : public CompiledRawNode {
       auto device_bytes = launch_workspace(chunk);
       if (device_bytes) {
         const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
+        if (fit_matrix_workspace_ && 2 * chunk * line_bytes + device_bytes + alignment > budget) {
+          int64_t low = 1, high = chunk;
+          // Workspace grows in steps when a program handles several batches.
+          // Recompute that component for each proposed chunk.
+          while (low < high) {
+            const auto trial = low + (high - low + 1) / 2;
+            if (2 * trial * line_bytes + launch_workspace(trial) + alignment <= budget)
+              low = trial;
+            else
+              high = trial - 1;
+          }
+          chunk = low;
+          device_bytes = launch_workspace(chunk);
+        }
         while (chunk > 1 && 2 * chunk * line_bytes + device_bytes + alignment > budget) {
           chunk = std::clamp((budget - device_bytes - alignment) / (2 * line_bytes), int64_t{1}, chunk - 1);
           device_bytes = launch_workspace(chunk);
@@ -3035,6 +3051,7 @@ class V2StockhamNode final : public CompiledRawNode {
   int64_t length_;
   int64_t scratch_length_;
   bool padded_vector_axes_;
+  bool fit_matrix_workspace_;
   std::string dtype_;
   std::vector<Stage> stages_;
   ConstantTable roots_;
@@ -4773,13 +4790,15 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 
 std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &arch, int64_t batch, const json &caps) {
+    const std::string &arch, int64_t batch, const json &caps, bool packed = false) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   constexpr int64_t sector = 32 / sizeof(float);
+  const auto resident_planes = batch == 1 ? 16 : packed ? 6 : 4;
   if (dtype != "complex64" || caps.value("warp_size", 32) != 1 ||
       !caps.value("supports_matrix_unit", false) || caps.value("supports_packed_u64_io", true) ||
-      batch != 1 || length <= 16 * local / complex_bytes_for(dtype) ||
+      (batch > 1 && batch < ceil_div(cores, 2)) ||
+      length <= resident_planes * local / complex_bytes_for(dtype) ||
       is_pow2(length) || length % (sector / 2) || factorize_v2(length).size() < 4) return {};
 
   int64_t first = 0, middle = 0;
@@ -4802,8 +4821,13 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
   }
   if (!first) return {};
   const auto last = length / (first * middle);
-  const auto pitch = length / first * ceil_div(first, sector) * sector;
-  if (pitch > workspace_budget(kFusedFourStepWorkspaceBytes) / (2 * complex_bytes_for(dtype))) return {};
+  // A producer tile can write a full vector strip even when the last
+  // frequency tile has fewer live values. Keep that strip within its row.
+  const auto first_pitch = batch > 1 ? ceil_power_of_two(first) : ceil_div(first, sector) * sector;
+  const auto pitch = length / first * first_pitch;
+  const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
+  const auto scratch_bytes = 2 * pitch * complex_bytes_for(dtype);
+  if (scratch_bytes > budget) return {};
 
   const auto sign = direction == "inverse" ? 1 : -1;
   int64_t prefix = 1;
@@ -4815,13 +4839,15 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
       const bool head = prefix == 1;
       const bool tail = remaining == 1;
       std::optional<V2CompiledKernel> axis;
-      for (const auto tile : {32, 16}) {
+      for (const auto tile : {64, 32, 16}) {
+        if (tile == 64 && (!head || batch == 1 || radix <= 32)) continue;
         try {
           axis.emplace(compile_v2_kernel(
               {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
                {"n1", first}, {"n2", middle}, {"stage_span", prefix}, {"stage_radix", radix},
                {"vector_dif_layout", "matrix_chain"}, {"vector_dif_plane_pitch", pitch},
-               {"vector_dif_tile_hint", tile}, {"preflight_launch", true}}, arch, V2Mode::Slice2));
+               {"vector_dif_tile_hint", tile}, {"batch_hint", batch},
+               {"preflight_launch", true}}, arch, V2Mode::Slice2));
           break;
         } catch (const std::exception &error) {
           if (trace_planning()) plan_event("padded matrix DIF tile unavailable: %s", error.what());
@@ -4833,10 +4859,18 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
       const auto groups = head ? 1 : tail ? middle : remaining;
       const auto grid = groups * tiles * ceil_div(head ? remaining : first, axis->block_size);
       if (grid > max_grid_blocks() || grid * batch < cores) return {};
+      if (batch > 1) {
+        constexpr int64_t workspace_alignment = 512;
+        const auto bytes_per_block = static_cast<int64_t>(axis->kernel->device_workspace_per_program());
+        if (bytes_per_block && bytes_per_block > (budget - scratch_bytes - workspace_alignment) / grid)
+          return {};
+      }
       const auto reduction = ceil_power_of_two(radix);
       const auto offset = roots.size();
       const auto matrix_words = (tail ? middle : 1) * tiles * 4 * rows * reduction;
-      roots.resize(offset + matrix_words + (head ? 2 * length : 0));
+      const auto phase_pitch = head && batch > 1 ? ceil_div(remaining, sector) * sector : remaining;
+      const auto phase_words = phase_pitch * radix;
+      roots.resize(offset + matrix_words + (head ? 2 * phase_words : 0));
       for (int64_t band = 0; band < (tail ? middle : 1); ++band) {
         for (int64_t k = 0; k < radix; ++k) {
           auto *basis = roots.data() + offset +
@@ -4856,8 +4890,8 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
         for (int64_t k = 0; k < radix; ++k) {
           for (int64_t j = 0; j < remaining; ++j) {
             const auto w = prime_phase(2 * k * j, length, sign);
-            phase[k * remaining + j] = static_cast<float>(w.real());
-            phase[k * remaining + j + length] = static_cast<float>(w.imag());
+            phase[k * phase_pitch + j] = static_cast<float>(w.real());
+            phase[k * phase_pitch + j + phase_words] = static_cast<float>(w.imag());
           }
         }
       }
@@ -4868,7 +4902,7 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
     }
     adaptor::Stream init;
     auto table = upload_table(roots, &init);
-    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch, true);
+    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch, true, true);
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("padded matrix DIF unavailable: %s", error.what());
     return {};
@@ -5076,6 +5110,8 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     auto dif = is_pow2(half)
         ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps)
         : nullptr;
+    if (!is_pow2(half) && desc.batch > 1)
+      dif = try_matrix_dif_chain(half, direction, dtype, desc.device_arch, desc.batch, caps, true);
     if (!dif && is_pow2(half) && half > local / (2 * elem_bytes))
       dif = try_vector_power_axes(half, direction, dtype, desc.device_arch);
     // Packed spectra on long mixed axes feed the same contiguous rows as
@@ -7077,13 +7113,17 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto elem_bytes = complex_bytes_for(dtype);
     const auto real_width = outer_first ? sides.output.row_pitch : sides.input.row_pitch;
     const auto &spectrum = outer_first ? sides.input : sides.output;
+    constexpr int64_t transfer_tile = 32;
     const auto plane_rotation = [&](int64_t rows, int64_t cols, int64_t out_pitch, bool split) {
       json spec{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
           {"n1", rows}, {"n2", cols}, {"dtype", dtype}, {"perm", "201"},
           {"tiled_transpose", true}, {"batch_hint", desc.batch}};
       if (split) spec["vector_split_rotation"] = true;
       auto kernel = [&] {
-        if (std::min(rows, cols) >= 4 * 64 && local_bytes >= 8 * 64 * 32 * elem_bytes) {
+        const bool tall_compact = real && rows > local_bytes / elem_bytes &&
+            cols < transfer_tile && cols * elem_bytes >= transfer_tile;
+        if ((std::min(rows, cols) >= 4 * 64 || tall_compact) &&
+            local_bytes >= 8 * 64 * 32 * elem_bytes) {
           auto wide = spec;
           wide["vector_split_rotation"] = true;
           wide["vector_wide_rotation"] = true;
@@ -7563,12 +7603,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       }
       if (auto dif = long_dif(n0, {columns, natural}, false, natural_bytes)) {
         try {
-          const auto spec = json{{"kind", "transpose3d"}, {"length", plane}, {"n0", 1},
-              {"n1", n0}, {"n2", width}, {"dtype", dtype}, {"perm", "201"},
-              {"tiled_transpose", true}, {"batch_hint", desc.batch}};
-          auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
-          const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
-          CyclicTranspose transpose{std::move(kernel), blocks, plane, plane};
+          auto transpose = plane_rotation(n0, width, plane, false);
+          const auto blocks = transpose.blocks;
           const AxisPitch packed_rows{n0, natural_pitch, natural_plane, false};
           const auto io = outer_first ? FourStepIO::RealInverse :
               real ? FourStepIO::RealForward : FourStepIO::Complex;
