@@ -107,6 +107,7 @@ class GeneratedKernelV2:
     vector_expanded_roots: bool = False
     vector_root_prefix: int = 0
     blocks_per_transform: int = 1
+    auto_schedule_grid: bool = False
 
     def metadata(self, module_path: str) -> dict[str, Any]:
         metadata = {
@@ -139,6 +140,8 @@ class GeneratedKernelV2:
             metadata["vector_expanded_roots"] = True
         if self.blocks_per_transform > 1:
             metadata["blocks_per_transform"] = self.blocks_per_transform
+        if self.auto_schedule_grid:
+            metadata["auto_schedule_grid"] = True
         return metadata
 
 
@@ -3070,8 +3073,6 @@ def _emit_vector_power_axis(spec, cfg):
             f"    raw = tl.load(in_ptr + src + tl.arange(0, {2 * lanes})[None, :])",
             f"    real, imag = tl.split(tl.reshape(raw, ({points}, 2)))",
         ]
-        if fused_phase:
-            lines += ["    phase_ptr = roots_ptr", f"    roots_ptr += {2 * n}"]
     else:
         lines += [
             f"    src = digit * {samples} + tile * {lanes} + lane",
@@ -3088,7 +3089,8 @@ def _emit_vector_power_axis(spec, cfg):
         if not fused_phase:
             lines.append(f"    roots_ptr += {2 * n}")
     fft = replace(spec, length=radix, vector_dif_layout="")
-    _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True)
+    _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True,
+                              root_offset=2 * n if fused_phase and prefix == 1 else 0)
     if prefix * radix == n:
         # Rank-two stores let each FFT digit write a contiguous frequency band.
         chunk = min(4 * lanes, points)
@@ -3107,8 +3109,8 @@ def _emit_vector_power_axis(spec, cfg):
             f"    dst = (tile * {lanes} + tl.arange(0, {lanes})[:, None]) * {radix} + tl.arange(0, {radix})[None, :]",
             f"    xr = tl.trans(tl.reshape(real, ({radix}, {lanes})))",
             f"    xi = tl.trans(tl.reshape(imag, ({radix}, {lanes})))",
-            "    wr = tl.load(phase_ptr + dst)",
-            f"    wi = tl.load(phase_ptr + {n} + dst)",
+            "    wr = tl.load(roots_ptr + dst)",
+            f"    wi = tl.load(roots_ptr + {n} + dst)",
             "    xr, xi = _cmul(xr, xi, wr, wi)",
             f"    tl.store(out_ptr + 2 * batch * {pitch} + dst, xr)",
             f"    tl.store(out_ptr + 2 * batch * {pitch} + {pitch} + dst, xi)",
@@ -3134,9 +3136,6 @@ def _emit_vector_power_axis(spec, cfg):
         # Each iteration owns an independent transform and can reuse the
         # same tile shape, including the partial final batch group.
         body = lines[5:]
-        if prefix == 1:
-            body = [line.replace("roots_ptr += ", "fft_roots = roots_ptr + ").replace(
-                "tl.load(roots_ptr + ", "tl.load(fft_roots + ") for line in body]
         lines[4:] = [
             f"    begin = tl.program_id(1) * {pack}",
             f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
@@ -5611,6 +5610,7 @@ def generate_kernel(
         num_stages=cfg.num_stages,
         warp_size=caps.warp_size,
         batch_per_block=batch_per_block,
+        auto_schedule_grid=bool(spec.vector_dif_plane_pitch),
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,

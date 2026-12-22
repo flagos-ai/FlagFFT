@@ -524,6 +524,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   kernel->batch_per_block = meta.at("batch_per_block").get<int64_t>();
   kernel->profile_id = meta.at("profile_id").get<std::string>();
   kernel->binary_dir = meta.value("binary_dir", std::string{});
+  kernel->npu_auto_blockify = meta.value("auto_schedule_grid", false);
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   if (const auto call = jit_witness::new_call()) {
     const int saved = errno;
@@ -2836,9 +2837,10 @@ class V2StockhamNode final : public CompiledRawNode {
   };
 
   V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, ConstantTable roots,
-                 int64_t scratch_length = 0)
+                 int64_t scratch_length = 0, bool padded_matrix_axes = false)
       : length_(length),
         scratch_length_(scratch_length ? scratch_length : length),
+        padded_matrix_axes_(padded_matrix_axes),
         dtype_(std::move(dtype)),
         stages_(std::move(stages)),
         roots_(std::move(roots)), workspace_(true, !roots_.owns_uncached_buffer()) {}
@@ -2860,7 +2862,11 @@ class V2StockhamNode final : public CompiledRawNode {
             stage.blocks(length_, 1));
       }
       const auto batch_limit = stages_.front().grid_x ? kV2MaxGridYZ : std::numeric_limits<int32_t>::max();
-      const auto chunk = fallback_chunk_limit(2 * scratch_length_ * elem_bytes, blocks_per_batch, batch_limit);
+      const auto chunk = padded_matrix_axes_
+          ? std::min({batch_limit, outer_limit(1),
+                      std::max(int64_t{1}, workspace_budget(kFusedFourStepWorkspaceBytes) /
+                                           (2 * scratch_length_ * elem_bytes))})
+          : fallback_chunk_limit(2 * scratch_length_ * elem_bytes, blocks_per_batch, batch_limit);
       const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, chunk) * scratch_length_ * elem_bytes);
       flagfftResult result = FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes : 0}, [&](const auto &buffers) {
@@ -2885,7 +2891,9 @@ class V2StockhamNode final : public CompiledRawNode {
       const auto stage_limit = stage.compact_plane_lines
           ? (max_grid_blocks() / stage.blocks(length_, stage.compact_plane_lines)) *
               stage.compact_plane_lines / lines
-          : max_grid_blocks() / blocks;
+          : padded_matrix_axes_ ? max_grid_blocks() / stage.blocks(length_, 1) *
+                                    stage.compiled.kernel->batch_per_block / lines
+                                : max_grid_blocks() / blocks;
       limit = std::min(limit, stage_limit);
     }
     return limit;
@@ -2993,6 +3001,7 @@ class V2StockhamNode final : public CompiledRawNode {
 
   int64_t length_;
   int64_t scratch_length_;
+  bool padded_matrix_axes_;
   std::string dtype_;
   std::vector<Stage> stages_;
   ConstantTable roots_;
@@ -4800,7 +4809,7 @@ std::shared_ptr<V2StockhamNode> try_vector_power_matrix_axes(
 
   const auto sign = direction == "inverse" ? 1 : -1;
   const auto group = [&](int64_t tiles) {
-    return std::clamp(batch / ceil_div(cores, std::max(int64_t{1}, tiles)), int64_t{1}, int64_t{8});
+    return std::clamp(batch / ceil_div(2 * cores, std::max(int64_t{1}, tiles)), int64_t{1}, int64_t{16});
   };
   std::vector<V2StockhamNode::Stage> stages;
   std::vector<float> roots;
@@ -4847,7 +4856,7 @@ std::shared_ptr<V2StockhamNode> try_vector_power_matrix_axes(
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
-    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch);
+    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch, true);
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("padded power vector DIF unavailable: %s", error.what());
     return {};
@@ -4909,7 +4918,7 @@ std::shared_ptr<V2StockhamNode> try_vector_mixed_matrix_axes(
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
-    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch);
+    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch, true);
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("mixed matrix DIF unavailable: %s", error.what());
     return {};
