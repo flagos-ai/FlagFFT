@@ -4729,7 +4729,7 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 
 std::shared_ptr<V2StockhamNode> try_vector_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int max_axis_bits = 5, bool wider_axis_last = false) {
+    const std::string &device_arch, int max_axis_bits = 5) {
   // Distribute the binary digits across local FFTs rather than leaving a
   // short final pass. A radix-4 butterfly pair plus one binary stage fits
   // each axis and leaves the other dimension available for adjacent lanes.
@@ -4742,9 +4742,7 @@ std::shared_ptr<V2StockhamNode> try_vector_power_axes(
   int64_t prefix = 1, previous_prefix = 1;
   try {
     for (int pass = 0; pass < passes; ++pass) {
-      const auto wide_axes = bits % passes;
-      const auto wide = wider_axis_last ? pass >= passes - wide_axes : pass < wide_axes;
-      const int64_t radix = int64_t{1} << (bits / passes + wide);
+      const int64_t radix = int64_t{1} << (bits / passes + (pass < bits % passes));
       auto axis = compile_v2_kernel(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
@@ -8963,10 +8961,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
             ? try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits) : nullptr;
         if (!forward) forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch);
         if (forward) {
-          auto inverse = axis_bits > 5
-              ? try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits, true) : nullptr;
-          if (!inverse) inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch);
-          if (inverse) {
+          if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch)) {
             out.forward = std::move(forward);
             out.inverse = std::move(inverse);
             return out;
