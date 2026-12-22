@@ -4502,6 +4502,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     roots.reserve(2 * length);
     int64_t prefix = 1;
     bool switched = false;
+    bool matrix_tail = false;
     const auto compile = [&](int64_t radix, const char *layout, bool padded_rows = false, bool wide = false,
                              int64_t tile_hint = 0) {
       json spec = {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction},
@@ -4588,6 +4589,41 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         switched = true;
       }
       const auto remaining = length / (prefix * radix);
+      const auto suffix = radix * remaining;
+      if (tune_large_1d && dense && switched && !exchange && !padded && !endpoints && !real_forward &&
+          caps.value("supports_matrix_unit", false) && length > 4 * local / bytes &&
+          prefix % sector_words == 0 && remaining > 1 && suffix >= 32 && suffix <= 128) {
+        try {
+          auto kernel = compile_v2_kernel(
+              {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+               {"stage_radix", suffix}, {"stage_span", prefix}, {"vector_dif_layout", "matrix_suffix"},
+               {"vector_dif_tile_hint", 32}, {"preflight_launch", true}}, device_arch, mode);
+          const auto rows = kernel.tile_size;
+          const auto reduction = ceil_power_of_two(suffix);
+          const auto tiles = ceil_div(suffix, rows);
+          const auto grid = ceil_div(prefix, kernel.block_size) * tiles;
+          if (grid <= max_grid_blocks()) {
+            roots.resize(ceil_div(roots.size(), static_cast<size_t>(sector_words)) * sector_words);
+            const auto offset = roots.size();
+            roots.resize(offset + tiles * 4 * rows * reduction, 0.0f);
+            for (int64_t k = 0; k < suffix; ++k) {
+              auto *basis = roots.data() + offset + (k / rows * 2 * rows + k % rows) * 2 * reduction;
+              for (int64_t j = 0; j < suffix; ++j) {
+                const auto w = prime_phase(2 * ((k * j) % suffix), suffix, sign > 0 ? 1 : -1);
+                basis[j] = static_cast<float>(w.real());
+                basis[reduction + j] = static_cast<float>(-w.imag());
+                basis[2 * rows * reduction + j] = static_cast<float>(w.imag());
+                basis[(2 * rows + 1) * reduction + j] = static_cast<float>(w.real());
+              }
+            }
+            stages.push_back({suffix, prefix, std::move(kernel), grid, 0, false, 0, 0, offset * sizeof(float)});
+            matrix_tail = true;
+            break;
+          }
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("mixed matrix DIF suffix unavailable: %s", error.what());
+        }
+      }
       if (tune_large_1d && switched && !exchange && !padded && !endpoints && !real_forward &&
           prefix % sector_words == 0 && radix <= 8 && remaining >= 2 && remaining <= 8 &&
           remaining == factors.back()) {
@@ -4687,7 +4723,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
-    auto node = std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), scratch_length);
+    auto node = std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), scratch_length, matrix_tail);
     if (padded && endpoints &&
         std::min(node->outer_limit(1), kV2MaxGridYZ) < endpoints->input.lines) return {};
     return node;
