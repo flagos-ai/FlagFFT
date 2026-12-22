@@ -1556,7 +1556,11 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
         lanes = max(pa, pb)
     else:
         raise ValueError("coalesced FourStep leaf has no bounded local factorization")
-    warps = max(w for w in caps.legal_num_warps() if w <= 4)
+    # An eight-wave block can cover a full sector on the dense axes. Leave
+    # at least eight such blocks per compute unit to keep the grid populated.
+    max_warps = (8 if not segment and not spec.segmented_fourstep_row
+                 and spec.batch_hint >= 64 * caps.multiprocessor_count else 4)
+    warps = max(w for w in caps.legal_num_warps() if w <= max_warps)
     line_limit = spec.batch_hint // (2 * caps.multiprocessor_count)
     edge_limit = (spec.n1 if spec.io_layout in FOURSTEP_COL_LAYOUTS else spec.n2)
     if segment:
