@@ -7232,26 +7232,6 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       const auto caps = json::parse(adaptor::device_capabilities_json());
       const bool packed_mixed = elem_bytes == sizeof(uint64_t) && caps.value("supports_packed_u64_io", false) &&
           wide_register_only_exchange(caps);
-      const auto mixed_packed_split = split.row == 0 && packed_mixed
-          ? wide_mixed_fourstep_split(n, elem_bytes, desc.batch) : FourStepSplit{};
-      // The packed mixed path moves FP32 complex values in one word. The
-      // segmented pair layout pays for a rotation at the row store and
-      // competes with that packed bandwidth even when it saves a launch.
-      if (split.row == 0 && !packed_mixed) {
-        const auto segmented = segmented_fourstep_split(n, elem_bytes, desc.batch, caps);
-        if (segmented.row) {
-          try {
-            out.forward = compile_fused_four_step(segmented, "forward", dtype, desc.device_arch,
-                                                 desc.batch, FourStepIO::Complex);
-            out.inverse = compile_fused_four_step(segmented, "inverse", dtype, desc.device_arch,
-                                                 desc.batch, FourStepIO::Complex);
-            return out;
-          } catch (const std::runtime_error &error) {
-            out.forward.reset();
-            if (trace_planning()) plan_event("segmented FourStep unavailable: %s", error.what());
-          }
-        }
-      }
       if (split.row == 0 && elem_bytes > int64_t{sizeof(uint64_t)} &&
           wide_register_only_exchange(caps) &&
           desc.batch >= ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2)) {
@@ -7275,7 +7255,26 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           }
         }
       }
-      if (split.row == 0 && packed_mixed) split = mixed_packed_split;
+      // Prefer a bounded resident row where available. The packed mixed
+      // path also moves FP32 complex values in one word. The
+      // segmented pair layout pays for a rotation at the row store and
+      // competes with that packed bandwidth even when it saves a launch.
+      if (split.row == 0 && !packed_mixed) {
+        const auto segmented = segmented_fourstep_split(n, elem_bytes, desc.batch, caps);
+        if (segmented.row) {
+          try {
+            out.forward = compile_fused_four_step(segmented, "forward", dtype, desc.device_arch,
+                                                 desc.batch, FourStepIO::Complex);
+            out.inverse = compile_fused_four_step(segmented, "inverse", dtype, desc.device_arch,
+                                                 desc.batch, FourStepIO::Complex);
+            return out;
+          } catch (const std::runtime_error &error) {
+            out.forward.reset();
+            if (trace_planning()) plan_event("segmented FourStep unavailable: %s", error.what());
+          }
+        }
+      }
+      if (split.row == 0 && packed_mixed) split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
       const auto shared = probe_fourstep_split(n, elem_bytes, desc.batch, split, caps);
       if (shared.row) {
         try {
