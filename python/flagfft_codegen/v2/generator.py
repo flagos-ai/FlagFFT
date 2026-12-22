@@ -3847,6 +3847,8 @@ def _emit_matrix_fourstep(spec, cfg):
         name += "_expanded"
     if stage == "mix":
         name += "_planar_phase"
+    if stage in ("mix", "finish"):
+        name += "_scheduled"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
@@ -5594,7 +5596,10 @@ def generate_kernel(
         num_stages=cfg.num_stages,
         warp_size=caps.warp_size,
         batch_per_block=batch_per_block,
-        auto_schedule_grid=bool(spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"),
+        auto_schedule_grid=bool(
+            spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"
+            or spec.matrix_fourstep_stage in ("mix", "finish")
+        ),
         single_buffer=spec.vector_dif_layout == "matrix_suffix",
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
