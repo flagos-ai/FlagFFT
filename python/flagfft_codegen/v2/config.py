@@ -554,7 +554,6 @@ class TransformSpec:
     matrix_dft_wide_rows: bool = field(default=False, repr=False)
     matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
     matrix_fourstep_wide_pack: bool = field(default=False, repr=False)
-    matrix_fourstep_finish_rotation: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     n0: int = 0
@@ -2470,11 +2469,6 @@ def select_config(
                              or spec.input_axis.lines % 4 or spec.input_axis.row_pitch % 4
                              or spec.input_axis.plane_pitch % 4):
             raise ValueError("rotated matrix input packs require aligned complex sectors")
-        if spec.matrix_fourstep_finish_rotation and (
-                stage != "finish" or not spec.output_axis or not spec.output_axis.transposed
-                or spec.real_boundary == "packed_c2r" or spec.output_axis.lines % 4
-                or spec.output_axis.row_pitch % 4 or spec.output_axis.plane_pitch % 4):
-            raise ValueError("matrix finish rotation requires aligned complex output sectors")
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
         tile = 32 if stage == "pack" else 64
         if rotated_pack:

@@ -5602,19 +5602,17 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
 
   try {
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
-    const auto compile = [&](const char *stage, bool wide_pack = false, bool finish_rotation = false) {
+    const auto compile = [&](const char *stage, bool wide_pack = false) {
       json spec{{"kind", "direct_dft"}, {"length", length}, {"n1", a}, {"n2", b},
                 {"direction", direction}, {"dtype", dtype}, {"real_boundary", boundary},
                 {"matrix_fourstep_stage", stage}, {"preflight_launch", true}};
       if (std::string_view(stage) == "pack") spec["input_axis"] = axis_spec(ends.input);
       if (std::string_view(stage) == "write" || std::string_view(stage) == "rotate" ||
           std::string_view(stage) == "short_axis" ||
-          (std::string_view(stage) == "finish" &&
-           ((!ends.output.transposed && !short_axis) || finish_rotation))) {
+          (std::string_view(stage) == "finish" && !ends.output.transposed && !short_axis)) {
         spec["output_axis"] = axis_spec(ends.output);
       }
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
-      if (finish_rotation) spec["matrix_fourstep_finish_rotation"] = true;
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
     auto pack = [&] {
@@ -5634,19 +5632,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     }();
     auto mix = compile("mix");
     auto finish = compile("finish");
-    std::optional<V2CompiledKernel> write, rotate, short_fft, rotated_finish;
-    constexpr int64_t finish_group = sector_words / 2;
+    std::optional<V2CompiledKernel> write, rotate, short_fft;
     if (short_axis) short_fft = compile("short_axis");
     if (ends.output.transposed) {
       write = compile("write");
-      if (!real_out && ends.output.lines % finish_group == 0 &&
-          ends.output.row_pitch % finish_group == 0) {
-        try {
-          rotated_finish = compile("finish", false, true);
-        } catch (const std::exception &error) {
-          if (trace_planning()) plan_event("matrix finish rotation unavailable: %s", error.what());
-        }
-      }
       if (ends.output.row_pitch % (sector_bytes / (2 * scalar_bytes)) == 0 ||
           (ends.output.row_pitch % 2 && ends.output.lines == ends.output.row_pitch &&
            ends.output.lines <= 32)) {
@@ -5663,9 +5652,6 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};
-    const std::array rotated_finish_grid{
-        rotated_finish ? ceil_div(out_words * last_frequency, rotated_finish->tile_size) : 1,
-        rotated_finish ? ceil_div(a, rotated_finish->block_size / finish_group) : 1};
     const auto short_grid = short_fft ? ceil_div(output_width, short_fft->tile_size) : 1;
     const auto output_plane_words = ends.output.plane_pitch * out_words;
     const auto write_grid = write
@@ -5680,8 +5666,6 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         ceil_div(device_bytes(pack, pack_grid[0] * pack_grid[1]), pack_group),
         device_bytes(mix, mix_grid[0] * mix_grid[1]),
         device_bytes(finish, finish_grid[0] * finish_grid[1]),
-        rotated_finish ? ceil_div(device_bytes(*rotated_finish,
-            rotated_finish_grid[0] * rotated_finish_grid[1]), finish_group) : 0,
         write ? ceil_div(device_bytes(*write, write_grid), ends.output.lines) : 0,
         rotate ? ceil_div(device_bytes(*rotate, rotate_grid[0] * rotate_grid[1]), ends.output.lines) : 0,
         short_fft ? ceil_div(device_bytes(*short_fft, short_grid), ends.output.lines) : 0});
@@ -5689,8 +5673,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         (device_per_line ? workspace_alignment : 0);
     const auto line_limit = std::min({kV2MaxGridYZ, budget / bytes,
         max_grid_blocks() / std::max({ceil_div(pack_grid[0] * pack_grid[1], pack_group),
-                                     mix_grid[0] * mix_grid[1], finish_grid[0] * finish_grid[1],
-                                     ceil_div(rotated_finish_grid[0] * rotated_finish_grid[1], finish_group)}),
+                                     mix_grid[0] * mix_grid[1], finish_grid[0] * finish_grid[1]}),
         (max_grid_blocks() / std::max({write_grid, rotate_grid[0] * rotate_grid[1], short_grid})) * ends.output.lines});
     if (line_limit < ends.input.lines) return {};
 
@@ -5738,17 +5721,14 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         ", pack=[" + pack.describe() + "], mix=[" + mix.describe() + "], finish=[" + finish.describe() +
         "]" + (write ? ", write=[" + write->describe() + "]" : "") +
         (rotate ? ", rotate=[" + rotate->describe() + "]" : "") +
-        (rotated_finish ? ", rotated_finish=[" + rotated_finish->describe() + "]" : "") +
         (short_fft ? ", short=[" + short_fft->describe() + "]" : "") + ")";
     auto fingerprints = json::array({pack.launch_fingerprint(), mix.launch_fingerprint(), finish.launch_fingerprint()});
     if (write) fingerprints.push_back(write->launch_fingerprint());
     if (rotate) fingerprints.push_back(rotate->launch_fingerprint());
-    if (rotated_finish) fingerprints.push_back(rotated_finish->launch_fingerprint());
     if (short_fft) fingerprints.push_back(short_fft->launch_fingerprint());
     return Slice4Axis{
         [pack = std::move(pack), mix = std::move(mix), finish = std::move(finish), write = std::move(write),
-         rotate = std::move(rotate), short_fft = std::move(short_fft),
-         rotated_finish = std::move(rotated_finish), rotated_finish_grid, mix_roots, finish_roots,
+         rotate = std::move(rotate), short_fft = std::move(short_fft), mix_roots, finish_roots,
          short_roots, short_grid, pack_grid, pack_group, mix_grid, finish_grid,
          rotate_grid, first_plane, compact_stride, out_words, plane_bytes, device_per_line,
          output = ends.output](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
@@ -5769,13 +5749,6 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           };
           run(pack, pack_grid, src, packed, nullptr, pack_group);
           run(mix, mix_grid, packed, rotated, mix_roots.get());
-          if (rotated_finish && dst % sector_bytes == 0) {
-            const std::array args{JitKernelArg::device(rotated), JitKernelArg::device(dst),
-                                  JitKernelArg::device(finish_roots->get()), nb, zero, zero};
-            rotated_finish->kernel->launch_args_with_workspace(stream, args, rotated_finish_grid[0],
-                rotated_finish_grid[1], count / finish_group, workspace);
-            return;
-          }
           run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get());
           const auto planes = count / output.lines;
           if (short_fft) {
