@@ -2234,10 +2234,13 @@ def _emit_ct2d_register_leaf(
     mapping = "pfa" if pfa else cfg.twiddle_mode
     name = f"v2_ct2d_{spec.direction}_n{n}_{a}x{b}_p{pack}_{cfg.io_mode}_{mapping}_{spec.dtype_suffix}"
     line_minor = spec.coalesced_fourstep
+    frequency_minor = spec.segmented_fourstep_row and not cfg.use_pfa
     if line_minor:
         name += "_line_minor"
     if factored_primes:
         name += "_halfconv"
+    if frequency_minor:
+        name += "_freq_minor"
     line_slice, axis_slice = ("[None, :]", "[:, None]") if line_minor else ("[:, None]", "[None, :]")
     lines = [
         "@triton.jit",
@@ -2289,8 +2292,10 @@ def _emit_ct2d_register_leaf(
         columns = [f"{axis_a}{component}_{ka}" for ka in range(a)] + ["_pad"] * (pa - a)
         if line_minor:
             joined = _join_register_columns(columns, pb, pack)
-            matrix = f"tl.permute({joined}, (2, 1, 0))"
-            _split_register_columns(lines, matrix, f"b{component}", pa, pack, pb)
+            order = (1, 2, 0) if frequency_minor else (2, 1, 0)
+            matrix = f"tl.permute({joined}, {order})"
+            outer, minor = (pack, pa) if frequency_minor else (pa, pack)
+            _split_register_columns(lines, matrix, f"b{component}", outer, minor, pb)
             continue
         joined = _join_register_columns(columns, pack, pb)
         if pack == 1:
@@ -2317,6 +2322,10 @@ def _emit_ct2d_register_leaf(
             peer = io.gather_pair("real", "imag", f"({n} - idx % {n}) % {n}", (pack, width))
         io.store("idx", "valid", "real", "imag", "_out", peer=peer)
         return name, "\n".join(lines) + "\n", params, (*fa, *fb)
+    if frequency_minor:
+        lines.append(f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]")
+        lines.extend(io.bases())
+        axis_slice = "[None, :]"
     lines.extend([
         f"    ka = tl.arange(0, {pa}){axis_slice}",
         f"    out_valid = (row < nbatch) & (ka < {a})",
