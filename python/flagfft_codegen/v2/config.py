@@ -504,6 +504,7 @@ class TransformSpec:
     preflight_launch: bool = False
     tiled_transpose: bool = False
     volume_rotation: bool = False
+    real_plane_edge: bool = False
     tensor_real_forward: bool = False
     tensor_real_inverse: bool = False
     tensor_plane_columns: int = 0
@@ -1570,7 +1571,8 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
     return OptimizationConfig(
         algorithm="thread_local" if direct else "ct2d_register",
         exchange="thread_local" if direct else "register_permute",
-        io_mode="interleaved_pair", twiddle_mode="compute" if direct else "table", io_layout=spec.io_layout,
+        io_mode="packed_u64" if caps.supports_packed_u64_io and spec.dtype == "complex64" else "interleaved_pair",
+        twiddle_mode="compute" if direct else "table", io_layout=spec.io_layout,
         fourstep_twiddle="table" if spec.io_layout in FOURSTEP_ROW_LAYOUTS else "compute",
         inner_pack=pack, num_warps=warps, block_size=pack * lanes,
     )
@@ -2238,6 +2240,19 @@ def _select_plane_axis_config(
     return cfg
 
 
+def short_pitched_real_axis(caps, spec, cfg):
+    src, dst = spec.input_axis, spec.output_axis
+    return (
+        spec.real_plane_edge and src is not None and dst is not None and src.transposed != dst.transposed
+        and not (src.inner_lines or dst.inner_lines) and src.lines == dst.lines
+        and src.lines >= caps.warp_size ** 2 and spec.length <= caps.warp_size
+        and caps.is_simt and caps.warp_size > 32 and not caps.supports_tle_smem
+        and not caps.supports_wave_gather and not spec.completion_signal
+        and cfg.algorithm == "ct2d_register" and spec.dtype == "complex128"
+        and spec.real_boundary == "packed_c2r"
+    )
+
+
 def _select_register_exchange_tile(caps, spec, cfg):
     """Budget short codelets and adjacent lines when explicit exchanges are unavailable."""
     if (not caps.is_simt or caps.warp_size <= 32 or caps.supports_tle_smem
@@ -2254,11 +2269,49 @@ def _select_register_exchange_tile(caps, spec, cfg):
     line_bytes = spec.length * spec.complex_bytes
     compact_spectrum = (src and dst and spec.length >= 8 * wave
                         and min(src.lines, dst.lines) == spec.length // 2 + 1)
+    standalone = src is None and dst is None and spec.io_layout == "contiguous"
+    if short_pitched_real_axis(caps, spec, cfg):
+        # Neighboring rows share each sector at the transposed spectrum edge.
+        # Budget the padded PFA tile and the live boundary operands together.
+        tile_bytes = cfg.block_size * spec.complex_bytes
+        warps = _clamp_warps(caps, 2)
+        limit = min(128 // spec.complex_bytes, warps * wave_bytes // (3 * tile_bytes))
+        if limit > cfg.leaf_pack:
+            pack = 1 << (limit.bit_length() - 1)
+            return replace(cfg, batch_pack=pack, num_warps=warps, io_mode="interleaved_pair")
     if not is_power_of_two(spec.length):
         return cfg
 
-    standalone = src is None and dst is None and spec.io_layout == "contiguous"
+    if (standalone and cfg.io_mode == "packed_u64" and cfg.leaf_pack == 1
+            and spec.real_boundary == "packed_c2r"
+            and 4 * line_bytes == wave_bytes and 2 * spec.batch_hint >= caps.multiprocessor_count):
+        # Give the Hermitian loads and local butterfly banks separate space.
+        order = cooperative_radices(spec.length, 8)
+        return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                       twiddle_mode="table_recurrence", stage_radices=order,
+                       num_warps=_clamp_warps(caps, 2), block_size=spec.length // min(order))
+    if (standalone and spec.dtype == "complex128" and spec.real_boundary == "packed_c2r"
+            and spec.length >= 8 * wave and wave_bytes < 2 * line_bytes <= 4 * wave_bytes):
+        # Leave room for the conjugate loads by narrowing the local codelet
+        # and spreading its exchanges across more waves.
+        order = cooperative_radices(spec.length, 8)
+        return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                       twiddle_mode="table_recurrence", stage_radices=order,
+                       num_warps=_clamp_warps(caps, 4), block_size=spec.length // min(order))
     if fourstep:
+        if (spec.single_outer_batch and not spec.packed_fourstep_axis and spec.dtype == "complex128"
+                and 8 * wave <= spec.length <= 16 * wave
+                and 8 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+            # Leave room for phase and address registers at the strided edge.
+            # Shorter later stages also spread the live values across more lanes.
+            pack = 2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else 1
+            order = (8, *cooperative_radices(spec.length // 8, 4))
+            work = spec.length * pack // min(order)
+            warps = _clamp_warps(caps, max(2, math.ceil(work / wave)))
+            return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                           twiddle_mode="table_recurrence", io_mode="interleaved_pair",
+                           stage_radices=order, num_warps=warps, block_size=work,
+                           batch_pack=1, inner_pack=pack, reuse_fourstep_table=False)
         if not dense:
             return cfg
         lines = spec.n2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
@@ -2306,6 +2359,11 @@ def _select_register_exchange_tile(caps, spec, cfg):
                        twiddle_mode="table", num_warps=warps, batch_pack=1,
                        block_size=spec.length, swizzle_smem=False, wave_radix=0,
                        reorder_output_in_wave=False)
+    if (compact_spectrum and not src.transposed and not dst.transposed
+            and src.row_pitch == dst.row_pitch == spec.length and line_bytes >= wave_bytes):
+        # A full contiguous column already uses the transfer sector. More
+        # columns per block increase the scratch used for cross-wave exchange.
+        pack_limit = 1
     if short_real:
         # Fill the lane groups with independent short rows. Grouped pitches
         # must remain divisible by the chosen pack.
@@ -2361,13 +2419,16 @@ def select_config(
         validate_config(caps, spec, cfg)
         return cfg
     if spec.tiled_transpose:
+        short, long = sorted((spec.n1, spec.n2))
+        spectrum_plane = (spec.kind == "transpose2d" and is_power_of_two(long)
+                          and long >= 16 * caps.warp_size and short == long // 2 + 1)
         tile = 32 if (spec.dtype == "complex64" and
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
                       else "interleaved_pair" if spec.dtype == "complex128" and (
                           spec.perm == "210" or spec.volume_rotation or (
-                              mode != "fallback" and spec.kind == "transpose3d"
+                              mode != "fallback" and (spec.kind == "transpose3d" or spectrum_plane)
                               and caps.is_simt and caps.warp_size > 32
                               and not caps.supports_tle_smem and not caps.supports_wave_gather
                           ))

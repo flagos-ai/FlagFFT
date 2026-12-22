@@ -58,6 +58,7 @@ from .config import (
     grouped_pitched_axis,
     is_power_of_two,
     next_power_of_two,
+    short_pitched_real_axis,
     tensor_axes,
     validate_config,
     vector_ct_factors,
@@ -2156,7 +2157,7 @@ def _split_register_columns(
 
 
 def _emit_ct2d_register_leaf(
-    spec: TransformSpec, cfg: OptimizationConfig,
+    spec: TransformSpec, cfg: OptimizationConfig, caps: HardwareCapabilities,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     split = choose_ct2d_split(spec.length)
     assert split is not None  # checked by validate_config
@@ -2174,7 +2175,8 @@ def _emit_ct2d_register_leaf(
 
     mapping = "pfa" if pfa else cfg.twiddle_mode
     name = f"v2_ct2d_{spec.direction}_n{n}_{a}x{b}_p{pack}_{cfg.io_mode}_{mapping}_{spec.dtype_suffix}"
-    line_minor = spec.coalesced_fourstep
+    line_minor = spec.coalesced_fourstep or (pack * spec.complex_bytes >= 128
+                                             and short_pitched_real_axis(caps, spec, cfg))
     if line_minor:
         name += "_line_minor"
     line_slice, axis_slice = ("[None, :]", "[:, None]") if line_minor else ("[:, None]", "[None, :]")
@@ -3721,7 +3723,7 @@ def generate_kernel(
             else:
                 kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
         elif cfg.algorithm == "ct2d_register":
-            kernel_name, body, params, radices = _emit_ct2d_register_leaf(spec, cfg)
+            kernel_name, body, params, radices = _emit_ct2d_register_leaf(spec, cfg, caps)
         elif cfg.algorithm == "direct":
             kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
         else:

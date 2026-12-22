@@ -3653,6 +3653,28 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool direct = io != FourStepIO::Complex && !packed;
   const bool inverse = io == FourStepIO::RealInverse;
   const auto row_count = n2 / 2 + 1;
+  const auto cores = caps.value("multiprocessor_count", int64_t{1});
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const auto tile_fits = [&](int64_t length) {
+    const auto [a, b] = register_ct_split(length);
+    const auto bytes = caps.value("register_file_bytes_per_thread", int64_t{128});
+    const auto wave = caps.value("warp_size", int64_t{32});
+    return a && b * elem_bytes <= 2 * bytes &&
+           ceil_power_of_two(a) * ceil_power_of_two(b) * 2 * elem_bytes <= wave * bytes;
+  };
+  const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&
+      !is_pow2(n1) && !is_pow2(n2) && elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
+      batch >= ceil_div(8 * cores, std::min(n1, n2)) && tile_fits(n1) && tile_fits(n2);
+  const auto half_wave_registers = caps.value("warp_size", int64_t{32}) *
+      caps.value("register_file_bytes_per_thread", int64_t{128}) / 2;
+  const bool coalesced_staged_row = split_column && !packed && !endpoints && !direct && !probe_fourstep_smem &&
+      elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
+      batch >= ceil_div(8 * cores, n2) && tile_fits(n1);
+  const bool wide_mixed_lines = !packed && !endpoints && !direct && !split_column && !probe_fourstep_smem &&
+      elem_bytes == int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
+      caps.value("supports_packed_u64_io", false) &&
+      std::min(n1, n2) * elem_bytes > half_wave_registers / 2 &&
+      batch >= ceil_div(8 * cores, std::min(n1, n2)) && tile_fits(n1) && tile_fits(n2);
   const bool fold_hermitian_rows = direct && inverse &&
       batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
   auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget, bool aligned = false) {
@@ -3676,10 +3698,11 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (column_prepare) {
       spec["segmented_fourstep_row"] = true;
       spec["coalesced_fourstep"] = true;
-    } else if ((!endpoints || coalesced_plane) && !probe_fourstep_smem && !packed &&
-               batch >= ceil_div(8 * caps.value("multiprocessor_count", int64_t{1}), std::min(n1, n2)) &&
-               coalesced_fourstep_axis(n1, complex_bytes_for(dtype), caps) &&
-               coalesced_fourstep_axis(n2, complex_bytes_for(dtype), caps)) {
+    } else if (packed_lines || wide_mixed_lines ||
+               (coalesced_staged_row && std::string_view(layout) == "fourstep_row") ||
+               ((!endpoints || coalesced_plane) && !probe_fourstep_smem && !packed &&
+                batch >= ceil_div(8 * cores, std::min(n1, n2)) &&
+                coalesced_fourstep_axis(n1, elem_bytes, caps) && coalesced_fourstep_axis(n2, elem_bytes, caps))) {
       spec["coalesced_fourstep"] = true;
       try {
         return compile_v2_kernel(spec, device_arch, mode);
@@ -4857,12 +4880,12 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
        leaf_length <= vector_limit / 4);
   if (budgeted && ((io == FourStepIO::Complex && (length == 1 || has_single_cta_leaf(length))) ||
       std::string_view(boundary) != "none")) {
-    auto kernel = compile_v2_kernel(
-        {{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction}, {"dtype", dtype},
-         {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines}, {"real_boundary", boundary},
-         {"input_axis", axis_spec(endpoints.input)}, {"output_axis", axis_spec(endpoints.output)},
-         {"completion_signal", signal}, {"volume_rotation", volume_rotation}},
-        desc.device_arch, V2Mode::Slice4);
+    json spec{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction}, {"dtype", dtype},
+              {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines}, {"real_boundary", boundary},
+              {"input_axis", axis_spec(endpoints.input)}, {"output_axis", axis_spec(endpoints.output)},
+              {"completion_signal", signal}, {"volume_rotation", volume_rotation}};
+    if (desc.n.size() == 2 && io == FourStepIO::RealInverse) spec["real_plane_edge"] = true;
+    auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
     auto roots = std::make_shared<ConstantTable>();
     if (kernel.requires_root_table) {
       *roots = build_leaf_roots(kernel, length, direction, dtype, &init);
@@ -5043,7 +5066,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         << first.description << ", first_lines=" << first_lines
         << ", second=" << second.description << ", second_lines=" << second_lines
         << ", batch_chunk=" << passes_.chunk << ", workspace_bytes=" << storage_->bytes
-        << ", workspace_slots=" << Slice4Storage::kSlots
+        << ", workspace_slots=" << storage_->max_slots
         << ", launches_per_chunk=" << launches << ", launches=" << launches * ceil_div(batch_, passes_.chunk)
         << ", input_row_pitch=" << passes_.layout.input.row_pitch
         << ", output_row_pitch=" << passes_.layout.output.row_pitch
@@ -5052,7 +5075,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         << ", replay_available=" << (storage_->submission != Slice4Submission::Direct)
         << ", graph_workspace_bytes="
         << (storage_->submission == Slice4Submission::CounterGraph
-            ? Slice4Storage::kSlots * (storage_->bytes + storage_->counter_blocks * sizeof(uint64_t)) : 0);
+            ? storage_->max_slots * (storage_->bytes + storage_->counter_blocks * sizeof(uint64_t)) : 0);
     if (inplace_) {
       out << ", inplace_input_row_pitch=" << inplace_->layout.input.row_pitch
           << ", inplace_output_row_pitch=" << inplace_->layout.output.row_pitch;
@@ -5364,7 +5387,15 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const auto width = real ? n1 / 2 + 1 : n1;
   const auto plane = PlaneSide::checked_product(n0, width);
   const auto intermediate = PlaneSide::checked_product(plane, complex_bytes_for(dtype));
-  const auto slot_budget = budget / Slice4Storage::kSlots;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto wave = caps.value("warp_size", int64_t{1});
+  // Two dense transposes share one temporary plane. Use the full plan
+  // budget when reserving half for another slot would split a batch.
+  const bool single_slot = desc.real_output && wide_register_only_exchange(caps) &&
+      is_pow2(n0) && is_pow2(n1) && n0 >= 16 * wave && n1 > wave &&
+      intermediate <= budget / 2 && needs_single_volume_slot(desc.batch, 2 * intermediate, budget);
+  const std::size_t slots = single_slot ? 1 : Slice4Storage::kSlots;
+  const auto slot_budget = budget / static_cast<int64_t>(slots);
   if (intermediate > slot_budget) {
     throw std::invalid_argument("2D intermediate plane exceeds the per-stream budget");
   }
@@ -5373,15 +5404,14 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     throw std::invalid_argument("FLAGFFT_V2_OPT_GRAPH_REPLAY must be 0 or 1");
   }
   adaptor::Stream init;
-  const auto caps = json::parse(adaptor::device_capabilities_json());
-  const auto dispatch_bound = 64 * caps.value("warp_size", int64_t{1}) *
+  const auto dispatch_bound = 64 * wave *
                               caps.value("multiprocessor_count", int64_t{1});
   const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
   const bool forced = force_graph && std::string_view(force_graph) == "1";
   const bool probe_graph = adaptor::supports_graph_replay() && adaptor::CudaGraph::can_probe_ordered_replay() &&
       (forced || (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / plane));
   const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
-  auto storage = std::make_shared<Slice4Storage>();
+  auto storage = std::make_shared<Slice4Storage>(slots);
   const auto build_passes = [&](const PlaneLayout &sides, bool inverse) {
     const std::string direction = inverse ? "inverse" : "forward";
     const bool outer_first = desc.real_output;
@@ -5408,6 +5438,10 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // Compact odd spectra expose only a fraction of a sector to a strided leaf
     // on each edge. Tiled rotations pay for an extra plane with coalesced IO.
     const bool short_real_edge = real && n1 <= wave;
+    const bool rotate_dense_spectrum = desc.real_input && packed_spectrum_columns && !signal &&
+        n0 * elem_bytes >= wave_registers && spectrum.row_pitch == width &&
+        spectrum.batch_pitch == plane && intermediate <= slot_budget / 2 &&
+        local_bytes >= 2 * 16 * 16 * elem_bytes;
     const bool tiled_register_real = (outer_first || short_real_edge) && !packed_spectrum_columns && !signal &&
         wide_register_only_exchange(caps) && n0 >= 16 * wave &&
         (has_single_cta_leaf(n0) || (short_real_edge &&
@@ -5415,7 +5449,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
         intermediate <= slot_budget / 2 && plane > dispatch_bound &&
         column_bytes <= sector / 4 && local_bytes >= 2 * 16 * 16 * elem_bytes;
-    if (dense_vector_real || tiled_register_real) {
+    const bool fuse_short_rotation = tiled_register_real && short_real_edge && outer_first &&
+        elem_bytes > int64_t{sizeof(uint64_t)};
+    if ((dense_vector_real || tiled_register_real || rotate_dense_spectrum) && !fuse_short_rotation) {
       try {
         const auto make_rotation = [&](int64_t rows, int64_t cols) {
           auto spec = json{{"kind", "transpose2d"}, {"length", plane},
@@ -5427,7 +5463,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           return CyclicTranspose{std::move(kernel), blocks, plane, plane};
         };
         std::optional<CyclicTranspose> to_columns;
-        if (dense_vector_real || outer_first) to_columns.emplace(make_rotation(n0, width));
+        if (dense_vector_real || outer_first || rotate_dense_spectrum) {
+          to_columns.emplace(make_rotation(n0, width));
+        }
         // Short inverse real leaves can read consecutive columns directly.
         // Keep the spectrum transposed in the temporary plane.
         const bool keep_columns = tiled_register_real && outer_first && short_real_edge;
@@ -5509,7 +5547,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool row_major_complex = !real && !caps.value("supports_wave_gather", false) &&
         wave >= 2 * std::numeric_limits<uint32_t>::digits && n0 <= 2 * wave && n1 <= 2 * wave &&
         !transposed_dense_complex;
-    const bool transposed = transpose_inverse || (!row_major_spectrum && !row_major_complex && !outer_first &&
+    const bool transposed = transpose_inverse || fuse_short_rotation || (!row_major_spectrum && !row_major_complex && !outer_first &&
         (n1 == 1 || has_single_cta_leaf(n1) ||
         (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2))));
     AxisPitch inner_temp {n0, transposed ? n0 : width, plane, transposed};
