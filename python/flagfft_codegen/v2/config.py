@@ -2599,10 +2599,10 @@ def select_config(
         elif spec.vector_dif_layout == "matrix_axis":
             radix = spec.stage_radix
             reduction = max(16, 1 << (radix - 1).bit_length())
-            rows = min(64, reduction)
-            # Leave local storage for planar operands, the FP32
-            # accumulator and the interleaved output slice.
-            columns = min(128, caps.max_shared_memory_bytes // (4 * (4 * reduction + 6 * rows)))
+            rows = min(128 if spec.vector_dif_previous_radix else 64, reduction)
+            # The two operands and the FP32 accumulator fit alongside a
+            # bounded interleaved output slice. The basis goes to the matrix engine.
+            columns = min(128, caps.max_shared_memory_bytes // (4 * (2 * reduction + 2 * rows + 64)))
             if spec.stage_span == 1:
                 columns = min(64, columns)
             else:

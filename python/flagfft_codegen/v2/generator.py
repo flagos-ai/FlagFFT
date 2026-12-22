@@ -3138,9 +3138,11 @@ def _emit_vector_power_axis(spec, cfg):
         body = lines[5:]
         lines[4:] = [
             f"    begin = tl.program_id(1) * {pack}",
-            f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+            "    step = 0",
+            f"    while step < tl.minimum({pack}, nbatch - begin):",
             "        batch = (begin + step).to(tl.int64)",
             *("    " + line for line in body),
+            "        step += 1",
         ]
     return name, "\n".join(lines) + "\n", params, ()
 
@@ -3214,7 +3216,7 @@ def _emit_vector_dif_matrix_axis(spec, cfg):
         '    value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
     ]
     # Store row groups to keep the extra packing and transpose tiles small.
-    store_rows = min(16, rows)
+    store_rows = min(32 if last else 16, rows)
     for start in range(0, rows, store_rows):
         body += [
             f"    re = dsa.extract_slice(value, [{start}, 0], [{store_rows}, {columns}], [1, 1])",
@@ -3250,9 +3252,11 @@ def _emit_vector_dif_matrix_axis(spec, cfg):
     else:
         lines += [
             f"    begin = tl.program_id(1) * {pack}",
-            f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+            "    step = 0",
+            f"    while step < tl.minimum({pack}, nbatch - begin):",
             "        batch = (begin + step).to(tl.int64)",
             *("    " + line for line in body),
+            "        step += 1",
         ]
     return name, "\n".join(lines) + "\n", params, ()
 
@@ -5610,7 +5614,7 @@ def generate_kernel(
         num_stages=cfg.num_stages,
         warp_size=caps.warp_size,
         batch_per_block=batch_per_block,
-        auto_schedule_grid=bool(spec.vector_dif_plane_pitch),
+        auto_schedule_grid=bool(spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"),
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,
