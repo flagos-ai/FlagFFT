@@ -537,13 +537,16 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis"] = ""
+    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix"] = ""
     vector_wide_rotation: bool = field(default=False, repr=False)
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
     vector_dif_tile_hint: int = field(default=0, repr=False)
     vector_dif_hermitian_input: bool = field(default=False, repr=False)
     vector_dif_padded_prefix: int = 0
+    vector_dif_plane_pitch: int = field(default=0, repr=False)
+    vector_dif_batch_group: int = field(default=1, repr=False)
+    vector_dif_previous_radix: int = field(default=0, repr=False)
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
@@ -603,7 +606,7 @@ class TransformSpec:
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis")
+                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -1155,6 +1158,16 @@ def validate_config(
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
+            return
+        if spec.vector_dif_layout == "matrix_suffix":
+            previous = spec.vector_dif_previous_radix
+            if (not caps.supports_matrix_unit or spec.length != spec.stage_span * spec.stage_radix
+                    or not 1 < previous <= spec.stage_span or spec.stage_span % previous
+                    or spec.stage_span // previous % cfg.block_size
+                    or spec.vector_dif_plane_pitch < spec.length
+                    or not 16 <= spec.stage_radix <= 128
+                    or spec.input_axis or spec.output_axis or spec.stockham_real):
+                raise ValueError("invalid matrix DIF suffix")
             return
         if spec.vector_dif_layout == "power_axis":
             if (not is_power_of_two(spec.length) or not is_power_of_two(spec.stage_span)
@@ -2561,6 +2574,18 @@ def select_config(
             local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
+                          io_mode="vector_interleaved", twiddle_mode="table")
+            if spec.vector_dif_plane_pitch and spec.stage_span == 1 and spec.vector_dif_batch_group > 1:
+                cfg = replace(cfg, num_stages=2)
+        elif spec.vector_dif_layout == "matrix_suffix":
+            reduction = 1 << (spec.stage_radix - 1).bit_length()
+            previous = spec.stage_span // spec.vector_dif_previous_radix
+            # Coefficients and accumulation are FP32. Leave room to stage
+            # the two input planes and the interleaved output.
+            columns = min(previous, 64, caps.max_shared_memory_bytes // (8 * 4 * reduction))
+            if columns < 16:
+                raise ValueError("matrix DIF suffix exceeds the local tile budget")
+            cfg = replace(cfg, block_size=1 << (columns.bit_length() - 1), tile_size=32,
                           io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "exchange":
             tile = 2 * VECTOR_DIF_SECTOR_WORDS
