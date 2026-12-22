@@ -557,6 +557,7 @@ class TransformSpec:
     matrix_dft_wide_rows: bool = field(default=False, repr=False)
     matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
     matrix_fourstep_wide_pack: bool = field(default=False, repr=False)
+    matrix_fourstep_tiled_mix: bool = field(default=False, repr=False)
     matrix_fourstep_wide_mix: bool = field(default=False, repr=False)
     matrix_fourstep_half_rows: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
@@ -2498,11 +2499,11 @@ def select_config(
             raise ValueError("rotated matrix input packs require aligned complex sectors")
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
         tile = 32 if stage == "pack" else 64
-        if stage == "mix" and rows == 64 and min(spec.n1, spec.n2) >= 128:
+        if stage == "mix" and spec.matrix_fourstep_tiled_mix and rows == 64 and min(spec.n1, spec.n2) >= 128:
             # Reserve vector storage for the transposed output and compensated sum.
             tile = 128
         if spec.matrix_fourstep_wide_mix:
-            if (stage != "mix" or not spec.matrix_fourstep_half_rows
+            if (stage != "mix" or not spec.matrix_fourstep_tiled_mix or not spec.matrix_fourstep_half_rows
                     or 3 * 128 ** 2 * spec.complex_bytes // 2 > caps.max_shared_memory_bytes):
                 raise ValueError("wide Hermitian matrix tile exceeds its layout or local memory budget")
             block = tile = 128

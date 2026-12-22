@@ -3845,9 +3845,9 @@ def _emit_matrix_fourstep(spec, cfg):
         name += "_hermitian"
     if stage == "short_axis":
         name += "_expanded"
-    if stage == "mix":
+    if stage == "mix" and spec.matrix_fourstep_tiled_mix:
         name += "_planar_phase"
-    if stage in ("mix", "finish"):
+    if spec.matrix_fourstep_tiled_mix:
         name += "_scheduled"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
@@ -4054,10 +4054,21 @@ def _emit_matrix_fourstep(spec, cfg):
         lines += [
             f"    real, imag = tl.split(tl.reshape(result, ({m}, {t // 2}, 2)))",
             f"    k = tl.program_id(0) * {t // 2} + tl.arange(0, {t // 2})",
-            f"    phase = {reduction * stride} + row[:, None] * {a} + k[None, :]",
-            f"    live = (row[:, None] < {mix_rows}) & (k[None, :] < {a})",
-            "    wr = tl.load(roots_ptr + phase, live, 0.0)",
-            f"    wi = tl.load(roots_ptr + phase + {a * mix_rows}, live, 0.0)",
+        ]
+        if spec.matrix_fourstep_tiled_mix:
+            lines += [
+                f"    phase = {reduction * stride} + row[:, None] * {a} + k[None, :]",
+                f"    live = (row[:, None] < {mix_rows}) & (k[None, :] < {a})",
+                "    wr = tl.load(roots_ptr + phase, live, 0.0)",
+                f"    wi = tl.load(roots_ptr + phase + {a * mix_rows}, live, 0.0)",
+            ]
+        else:
+            lines += [
+                f"    phase = {reduction * stride} + (row[:, None] * {a} + k[None, :]) * 2",
+                f"    live = (row[:, None] < {mix_rows}) & (k[None, :] < {a})",
+                "    wr, wi = tl.split(tl.load(roots_ptr + phase[:, :, None] + tl.arange(0, 2), live[:, :, None], 0.0))",
+            ]
+        lines += [
             "    real, imag = _cmul(real, imag, wr, wi)",
             f"    dst = (batch * {a} + k[:, None]) * {2 * padded_mix_rows} + row[None, :]",
             f"    valid = (k[:, None] < {a}) & (row[None, :] < {padded_mix_rows})",
@@ -5598,7 +5609,7 @@ def generate_kernel(
         batch_per_block=batch_per_block,
         auto_schedule_grid=bool(
             spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"
-            or spec.matrix_fourstep_stage in ("mix", "finish")
+            or spec.matrix_fourstep_tiled_mix
         ),
         single_buffer=spec.vector_dif_layout == "matrix_suffix",
         block_size=cfg.block_size,

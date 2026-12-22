@@ -5707,6 +5707,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   // pairs after the first transform and its twiddle. Only one is needed
   // by the real-valued inverse.
   const bool half_rows = real_out && a % 2 && b % 2;
+  const bool tiled_mix = half_rows || real_in || short_axis ||
+                         ends.input.transposed || ends.output.transposed;
   const auto mix_rows = half_rows ? b / 2 + 1 : b;
   const auto padded_mix_rows = ceil_power_of_two(mix_rows);
   const auto out_words = real_out ? 1 : 2;
@@ -5740,6 +5742,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
       if (wide_mix) spec["matrix_fourstep_wide_mix"] = true;
+      if (tiled_mix && (std::string_view(stage) == "mix" || std::string_view(stage) == "finish"))
+        spec["matrix_fourstep_tiled_mix"] = true;
       if (half_rows) spec["matrix_fourstep_half_rows"] = true;
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
@@ -5870,12 +5874,14 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const auto phase_start = first.size();
     const auto phase_words = a * mix_rows;
     first.resize(phase_start + 2 * phase_words);
+    const auto phase_stride = tiled_mix ? 1 : 2;
+    const auto imag_offset = tiled_mix ? phase_words : 1;
     for (int64_t j = 0; j < mix_rows; ++j) {
       for (int64_t k = 0; k < a; ++k) {
         const auto phase = sign * 2.0 * kPi * (j * k) / length;
-        const auto index = phase_start + j * a + k;
+        const auto index = phase_start + (j * a + k) * phase_stride;
         first[index] = static_cast<float>(std::cos(phase));
-        first[index + phase_words] = static_cast<float>(std::sin(phase));
+        first[index + imag_offset] = static_cast<float>(std::sin(phase));
       }
     }
     auto mix_roots = std::make_shared<ConstantTable>(upload_table(first, &init));
