@@ -525,7 +525,6 @@ V2CompiledKernel load_v2_kernel(const json &meta
   kernel->profile_id = meta.at("profile_id").get<std::string>();
   kernel->binary_dir = meta.value("binary_dir", std::string{});
   kernel->npu_auto_blockify = meta.value("auto_schedule_grid", false);
-  kernel->npu_single_buffer = meta.value("single_buffer", false);
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   if (const auto call = jit_witness::new_call()) {
     const int saved = errno;
@@ -2838,10 +2837,10 @@ class V2StockhamNode final : public CompiledRawNode {
   };
 
   V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, ConstantTable roots,
-                 int64_t scratch_length = 0, bool padded_matrix_axes = false)
+                 int64_t scratch_length = 0, bool padded_vector_axes = false)
       : length_(length),
         scratch_length_(scratch_length ? scratch_length : length),
-        padded_matrix_axes_(padded_matrix_axes),
+        padded_vector_axes_(padded_vector_axes),
         dtype_(std::move(dtype)),
         stages_(std::move(stages)),
         roots_(std::move(roots)), workspace_(true, !roots_.owns_uncached_buffer()) {}
@@ -2864,32 +2863,17 @@ class V2StockhamNode final : public CompiledRawNode {
             stage.blocks(length_, 1));
       }
       const auto batch_limit = stages_.front().grid_x ? kV2MaxGridYZ : std::numeric_limits<int32_t>::max();
-      auto chunk = padded_matrix_axes_
+      const auto chunk = padded_vector_axes_
           ? std::min({batch_limit, outer_limit(1),
                       std::max(int64_t{1}, workspace_budget(kFusedFourStepWorkspaceBytes) /
                                            (2 * scratch_length_ * elem_bytes))})
           : fallback_chunk_limit(2 * scratch_length_ * elem_bytes, blocks_per_batch, batch_limit);
-      constexpr int64_t alignment = 512;
-      const auto line_bytes = scratch_length_ * elem_bytes;
-      chunk = std::min(chunk, ctx.batch);
-      auto device_bytes = launch_workspace(chunk);
-      if (device_bytes) {
-        const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
-        while (chunk > 1 && 2 * chunk * line_bytes + device_bytes + alignment > budget) {
-          chunk = std::clamp((budget - device_bytes - alignment) / (2 * line_bytes), int64_t{1}, chunk - 1);
-          device_bytes = launch_workspace(chunk);
-        }
-      }
-      const auto bytes = static_cast<std::size_t>(chunk * line_bytes);
-      const auto extra = device_bytes ? device_bytes + alignment : 0;
+      const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, chunk) * scratch_length_ * elem_bytes);
       flagfftResult result = FLAGFFT_SUCCESS;
-      workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes + extra : 0}, [&](const auto &buffers) {
-        const auto workspace = device_bytes
-            ? (buffers[1] + bytes + alignment - 1) & ~adaptor::DevicePtr{alignment - 1}
-            : adaptor::DevicePtr{0};
+      workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes : 0}, [&](const auto &buffers) {
         result = execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
                                 [&](auto in, auto out, const auto &sub) {
-          return execute_chunk(in, out, sub.stream, sub.batch, in_dist, out_dist, buffers, workspace);
+          return execute_chunk(in, out, sub.stream, sub.batch, in_dist, out_dist, buffers);
         });
       });
       return result;
@@ -2908,7 +2892,7 @@ class V2StockhamNode final : public CompiledRawNode {
       const auto stage_limit = stage.compact_plane_lines
           ? (max_grid_blocks() / stage.blocks(length_, stage.compact_plane_lines)) *
               stage.compact_plane_lines / lines
-          : padded_matrix_axes_ ? max_grid_blocks() / stage.blocks(length_, 1) *
+          : padded_vector_axes_ ? max_grid_blocks() / stage.blocks(length_, 1) *
                                     stage.compiled.kernel->batch_per_block / lines
                                 : max_grid_blocks() / blocks;
       limit = std::min(limit, stage_limit);
@@ -2963,21 +2947,9 @@ class V2StockhamNode final : public CompiledRawNode {
   }
 
  private:
-  int64_t launch_workspace(int64_t batch) const {
-    if (!padded_matrix_axes_) return 0;
-    int64_t bytes = 0;
-    for (const auto &stage : stages_) {
-      bytes = std::max(bytes, PlaneSide::checked_product(
-          static_cast<int64_t>(stage.compiled.kernel->device_workspace_per_program()),
-          stage.blocks(length_, batch)));
-    }
-    return bytes;
-  }
-
   flagfftResult execute_chunk(adaptor::DevicePtr input, adaptor::DevicePtr output,
                               adaptor::StreamHandle stream, int64_t batch, int64_t in_dist, int64_t out_dist,
-                              const std::array<adaptor::DevicePtr, 2> &scratch,
-                              adaptor::DevicePtr launch_workspace = 0) const {
+                              const std::array<adaptor::DevicePtr, 2> &scratch) const {
     const int64_t elem_bytes = complex_bytes_for(dtype_);
     const std::size_t bytes = static_cast<std::size_t>(batch * length_ * elem_bytes);
     adaptor::DevicePtr cur_in = input;
@@ -3008,7 +2980,7 @@ class V2StockhamNode final : public CompiledRawNode {
       args.push_back(JitKernelArg::i32(static_cast<int32_t>(batch)));
       args.push_back(JitKernelArg::i64(cur_in_dist));
       args.push_back(JitKernelArg::i64(cur_out_dist));
-      st.compiled.kernel->launch_args_with_workspace(stream, args, grid_x, grid_y, grid_z, launch_workspace);
+      st.compiled.kernel->launch(stream, args, grid_x, grid_y, grid_z);
 
       if (last && cur_out != output) {
         if (out_dist == length_) {
@@ -3030,7 +3002,7 @@ class V2StockhamNode final : public CompiledRawNode {
 
   int64_t length_;
   int64_t scratch_length_;
-  bool padded_matrix_axes_;
+  bool padded_vector_axes_;
   std::string dtype_;
   std::vector<Stage> stages_;
   ConstantTable roots_;
@@ -4774,62 +4746,9 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   NodeWorkspace<1> workspace_;
 };
 
-// In all three passes, the lowest frequency digit occupies adjacent
-// workspace lanes. The leading matrix transposes into that layout and applies
-// the next phase; the terminal matrix incorporates the last phase in its basis.
-void append_vector_dif_matrix_axis(
-    std::vector<V2StockhamNode::Stage> &stages, std::vector<float> &roots,
-    int64_t length, int64_t radix, int64_t prefix, int64_t previous_radix,
-    int64_t row_pitch, int64_t plane_pitch, int64_t batch_group,
-    const std::string &direction, const std::string &dtype, const std::string &device_arch) {
-  auto axis = compile_v2_kernel(
-      {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
-       {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "matrix_axis"},
-       {"vector_dif_plane_pitch", plane_pitch}, {"vector_dif_row_pitch", row_pitch},
-       {"vector_dif_batch_group", batch_group}, {"vector_dif_previous_radix", previous_radix},
-       {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
-  const bool first = prefix == 1;
-  const auto reduction = std::max(int64_t{16}, ceil_power_of_two(radix));
-  const auto rows = axis.tile_size;
-  const auto tiles = ceil_div(radix, rows);
-  const auto remaining = length / (prefix * radix);
-  const auto groups = first ? ceil_div(remaining, axis.block_size) :
-      ceil_div(row_pitch, axis.block_size) * remaining * std::max(int64_t{1}, previous_radix);
-  const auto grid = groups * tiles;
-  if (grid > max_grid_blocks()) throw std::runtime_error("matrix DIF axis exceeds the launch grid");
-  const auto offset = roots.size();
-  const auto phase = offset + std::max(int64_t{1}, previous_radix) * tiles * 4 * rows * reduction;
-  roots.resize(phase + (first ? 2 * plane_pitch : 0), 0.0f);
-  const auto sign = direction == "inverse" ? 1 : -1;
-  const auto order = std::max(int64_t{1}, previous_radix);
-  for (int64_t digit = 0; digit < order; ++digit) {
-    for (int64_t k = 0; k < radix; ++k) {
-      auto *basis = roots.data() + offset + ((digit * tiles + k / rows) * 2 * rows + k % rows) * 2 * reduction;
-      for (int64_t j = 0; j < radix; ++j) {
-        const auto w = prime_phase(2 * (k * order + digit) * j, order * radix, sign);
-        basis[j] = static_cast<float>(w.real());
-        basis[reduction + j] = static_cast<float>(-w.imag());
-        basis[2 * rows * reduction + j] = static_cast<float>(w.imag());
-        basis[(2 * rows + 1) * reduction + j] = static_cast<float>(w.real());
-      }
-    }
-  }
-  if (first) {
-    for (int64_t q = 0; q < remaining; ++q) {
-      for (int64_t k = 0; k < radix; ++k) {
-        const auto w = prime_phase(2 * k * q, length, sign);
-        const auto index = phase + q * row_pitch + k;
-        roots[index] = static_cast<float>(w.real());
-        roots[index + plane_pitch] = static_cast<float>(w.imag());
-      }
-    }
-  }
-  stages.push_back({radix, prefix, std::move(axis), grid, 0, false, 0, 0, offset * sizeof(float)});
-}
-
 std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, const json &caps, bool matrix_finish) {
+    const std::string &device_arch, int64_t batch, const json &caps) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto bytes = complex_bytes_for(dtype);
@@ -4839,7 +4758,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   const int64_t middle = int64_t{1} << ((bits + 1) / 3);
   const auto last = length / (first * middle);
   const auto pitch = length + first * sector_words;
-  if ((matrix_finish && !caps.value("supports_matrix_unit", false)) || length <= local / bytes ||
+  if (length <= local / bytes ||
       first < 2 * sector_words || last > 128 || middle > local / (6 * bytes * sector_words) ||
       pitch > workspace_budget() / (2 * bytes)) return {};
 
@@ -4852,11 +4771,11 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   int64_t prefix = 1;
   try {
     const std::array radices{first, middle, last};
-    for (std::size_t pass = 0; pass < radices.size() - matrix_finish; ++pass) {
+    for (std::size_t pass = 0; pass < radices.size(); ++pass) {
       const auto radix = radices[pass];
       const auto offset = roots.size();
       const bool head = pass == 0;
-      const bool prephase = !matrix_finish && pass == 1;
+      const bool prephase = pass == 1;
       const auto pack = head ? group(ceil_div(length, local / (6 * bytes))) : 1;
       auto axis = compile_v2_kernel(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
@@ -4891,9 +4810,6 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
       roots.resize(ceil_div(roots.size(), static_cast<std::size_t>(sector_words)) * sector_words);
       prefix *= radix;
     }
-    if (matrix_finish)
-      append_vector_dif_matrix_axis(stages, roots, length, last, prefix, middle,
-                                    first, pitch, group(prefix / first), direction, dtype, device_arch);
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
@@ -5003,7 +4919,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   if (inverse && is_pow2(half) && !fft && half <= local / (2 * elem_bytes)) return {};
   if (!fft) {
     auto dif = is_pow2(half)
-        ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps, false)
+        ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps)
         : nullptr;
     if (!dif && is_pow2(half) && half > local / (2 * elem_bytes))
       dif = try_vector_power_axes(half, direction, dtype, desc.device_arch);
@@ -9132,9 +9048,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           n > local / (2 * elem_bytes)) {
         if (desc.idist == n && desc.odist == n) {
           if (auto forward = try_padded_power_axes(n, "forward", dtype, desc.device_arch,
-                                                   desc.batch, caps, false)) {
+                                                   desc.batch, caps)) {
             if (auto inverse = try_padded_power_axes(n, "inverse", dtype, desc.device_arch,
-                                                     desc.batch, caps, false)) {
+                                                     desc.batch, caps)) {
               out.forward = std::move(forward);
               out.inverse = std::move(inverse);
               return out;

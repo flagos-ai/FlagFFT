@@ -108,7 +108,6 @@ class GeneratedKernelV2:
     vector_root_prefix: int = 0
     blocks_per_transform: int = 1
     auto_schedule_grid: bool = False
-    single_buffer: bool = False
 
     def metadata(self, module_path: str) -> dict[str, Any]:
         metadata = {
@@ -143,8 +142,6 @@ class GeneratedKernelV2:
             metadata["blocks_per_transform"] = self.blocks_per_transform
         if self.auto_schedule_grid:
             metadata["auto_schedule_grid"] = True
-        if self.single_buffer:
-            metadata["single_buffer"] = True
         return metadata
 
 
@@ -3165,117 +3162,6 @@ def _emit_vector_power_axis(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_vector_dif_matrix_axis(spec, cfg):
-    n, radix, prefix = spec.length, spec.stage_radix, spec.stage_span
-    remaining = n // (radix * prefix)
-    width = spec.vector_dif_row_pitch
-    pitch, columns = spec.vector_dif_plane_pitch, cfg.block_size
-    reduction = max(16, 1 << (radix - 1).bit_length())
-    rows = cfg.tile_size
-    tiles = (radix + rows - 1) // rows
-    pack = spec.vector_dif_batch_group
-    first, last = prefix == 1, remaining == 1
-    previous = spec.vector_dif_previous_radix
-    bands = ((remaining if first else width) + columns - 1) // columns
-    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
-    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_matrix_{pitch}_g{pack}"
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    if nbatch == 0:", "        return",
-        f"    band = tl.program_id(0) // {tiles}",
-        f"    freq_tile = tl.program_id(0) % {tiles}",
-        f"    col = band % {bands} * {columns} + tl.arange(0, {columns})[None, :]",
-        f"    freq = freq_tile * {rows} + tl.arange(0, {rows})[:, None]",
-        f"    k = tl.arange(0, {reduction})[:, None]",
-    ]
-    if last:
-        lines += [
-            f"    digit = band // {bands}",
-            f"    matrix = (digit * {tiles} + freq_tile) * {4 * rows * reduction}",
-            f"    offset = (k * {previous} + digit) * {width} + col",
-        ]
-    elif first:
-        lines += [f"    matrix = freq_tile * {4 * rows * reduction}"]
-    else:
-        lines += [
-            f"    q = band // {bands}",
-            f"    matrix = freq_tile * {4 * rows * reduction}",
-            f"    offset = (k * {remaining} + q) * {width} + col",
-        ]
-    lines += [
-        f"    coefficient = matrix + tl.arange(0, {2 * rows})[:, None] * {2 * reduction} + tl.arange(0, {2 * reduction})[None, :]",
-        "    basis = tl.load(roots_ptr + coefficient)",
-    ]
-    if first:
-        # The first pass writes sample-major rows with contiguous
-        # frequencies. Apply the phase required by the following axis.
-        lines += [
-            f"    offset = tl.trans(col) * {width} + tl.trans(freq)",
-            f"    phase_valid = (tl.trans(col) < {remaining}) & (tl.trans(freq) < {radix})",
-            f"    phase = roots_ptr + {tiles * 4 * rows * reduction} + offset",
-            "    wr = tl.load(phase, phase_valid, 0)",
-            f"    wi = tl.load(phase + {pitch}, phase_valid, 0)",
-        ]
-        body = [
-            f"    sample = band * {columns} + tl.arange(0, {2 * columns})[None, :] // 2",
-            f"    word = 2 * (batch * {n} + k * {remaining} + band * {columns}) + tl.arange(0, {2 * columns})[None, :]",
-            f"    raw = tl.load(in_ptr + word, (k < {radix}) & (sample < {remaining}), 0)",
-            f"    rhs = tl.reshape(tl.permute(tl.reshape(raw, ({reduction}, {columns}, 2)), (2, 0, 1)), ({2 * reduction}, {columns}))",
-        ]
-    else:
-        body = [
-            f"    src = in_ptr + 2 * batch * {pitch} + offset",
-            f"    xr = tl.load(src, (k < {radix}) & (col < {prefix // previous if last else prefix}), 0)",
-            f"    xi = tl.load(src + {pitch}, (k < {radix}) & (col < {prefix // previous if last else prefix}), 0)",
-            f"    rhs = tl.reshape(tl.permute(tl.join(xr, xi), (2, 0, 1)), ({2 * reduction}, {columns}))",
-        ]
-    body.append('    value = tl.dot(basis, rhs, input_precision="ieee")')
-    # Store row groups to keep the extra packing and transpose tiles small.
-    store_rows = min(32 if last else 16, rows)
-    for start in range(0, rows, store_rows):
-        body += [
-            f"    re = dsa.extract_slice(value, [{start}, 0], [{store_rows}, {columns}], [1, 1])",
-            f"    im = dsa.extract_slice(value, [{rows + start}, 0], [{store_rows}, {columns}], [1, 1])",
-            f"    f = freq_tile * {rows} + {start} + tl.arange(0, {store_rows})[:, None]",
-        ]
-        if first:
-            body += [
-                f"    cr = dsa.extract_slice(wr, [0, {start}], [{columns}, {store_rows}], [1, 1])",
-                f"    ci = dsa.extract_slice(wi, [0, {start}], [{columns}, {store_rows}], [1, 1])",
-                "    re, im = _cmul(tl.trans(re), tl.trans(im), cr, ci)",
-                f"    dst = out_ptr + 2 * batch * {pitch} + tl.trans(col) * {width} + tl.trans(f)",
-                f"    valid = (tl.trans(col) < {remaining}) & (tl.trans(f) < {radix})",
-                "    tl.store(dst, re, valid)",
-                f"    tl.store(dst + {pitch}, im, valid)",
-            ]
-        elif last:
-            first_width = prefix // previous
-            body += [
-                f"    value_out = tl.reshape(tl.join(re, im), ({store_rows}, {2 * columns}))",
-                f"    word = band % {bands} * {2 * columns} + tl.arange(0, {2 * columns})[None, :]",
-                f"    dst = 2 * (batch * {n} + (f * {previous} + digit) * {first_width}) + word",
-                f"    tl.store(out_ptr + dst, value_out, (f < {radix}) & (word < {2 * first_width}))",
-            ]
-        else:
-            body += [
-                f"    dst = out_ptr + 2 * batch * {pitch} + (q * {radix} + f) * {width} + col",
-                f"    tl.store(dst, re, (f < {radix}) & (col < {width}))",
-                f"    tl.store(dst + {pitch}, im, (f < {radix}) & (col < {width}))",
-            ]
-    if pack == 1:
-        lines += ["    batch = tl.program_id(1).to(tl.int64)", *body]
-    else:
-        lines += [
-            f"    begin = tl.program_id(1) * {pack}",
-            "    step = 0",
-            f"    while step < tl.minimum({pack}, nbatch - begin):",
-            "        batch = (begin + step).to(tl.int64)",
-            *("    " + line for line in body),
-            "        step += 1",
-        ]
-    return name, "\n".join(lines) + "\n", params, ()
-
-
 def _emit_vector_dif_trim(spec: TransformSpec, cfg: OptimizationConfig):
     n, rows, pitch, block = spec.length, spec.n1, spec.n2, cfg.block_size
     name = f"v2_vector_dif_trim_n{n}_r{rows}_p{pitch}_b{block}"
@@ -3434,8 +3320,6 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     layout = spec.vector_dif_layout
     if layout == "power_axis":
         return _emit_vector_power_axis(spec, cfg)
-    if layout == "matrix_axis":
-        return _emit_vector_dif_matrix_axis(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
     if layout == "tail":
@@ -5630,7 +5514,6 @@ def generate_kernel(
         warp_size=caps.warp_size,
         batch_per_block=batch_per_block,
         auto_schedule_grid=bool(spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"),
-        single_buffer=spec.vector_dif_layout == "matrix_axis",
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,
