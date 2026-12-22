@@ -6857,7 +6857,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto padded_width = ceil_div(width, sector_bins) * sector_bins;
     const bool packed_vector_rows = is_pow2(n1) && n1 >= 4 &&
         n1 / 2 <= local_bytes / (32 * elem_bytes) &&
-        PlaneSide::checked_product(n0, n1) > local_bytes / (6 * elem_bytes);
+        PlaneSide::checked_product(n0, n1) > local_bytes / (6 * elem_bytes) &&
+        desc.batch <= cores / ceil_div(width, sector_bins);
     if (outer_first && !signal && supports_vector_matrix_fourstep(dtype, caps) &&
         padded_width > width && is_pow2(n0) && n0 >= 2 && n0 <= local_bytes / (12 * transfer_bytes) &&
         spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
