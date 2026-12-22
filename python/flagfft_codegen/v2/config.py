@@ -185,6 +185,12 @@ def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
                 twiddle_mode="table", block_size=spec.length, tile_size=1, num_warps=1,
             )
         return
+    if spec.n0 == 1 and spec.vector_structured_axis and spec.length <= vector_local_elements(caps, spec):
+        yield OptimizationConfig(
+            algorithm="fused_tensor", exchange="register_permute", io_mode="vector_interleaved",
+            twiddle_mode="table", block_size=spec.length, tile_size=1, num_warps=1,
+        )
+        return
     leading = min(32, tensor_axes(spec)[0])
     preferred = min(leading, tensor_partitions(caps, spec))
     counts = sorted((1 << bit for bit in range(leading.bit_length())),
@@ -537,7 +543,7 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix"] = ""
+    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain"] = ""
     vector_wide_rotation: bool = field(default=False, repr=False)
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
@@ -557,6 +563,7 @@ class TransformSpec:
     matrix_dft_wide_rows: bool = field(default=False, repr=False)
     matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
     matrix_fourstep_wide_pack: bool = field(default=False, repr=False)
+    matrix_fourstep_pack_group: int = field(default=4, repr=False)
     matrix_fourstep_tiled_mix: bool = field(default=False, repr=False)
     matrix_fourstep_wide_mix: bool = field(default=False, repr=False)
     matrix_fourstep_half_rows: bool = field(default=False, repr=False)
@@ -609,14 +616,14 @@ class TransformSpec:
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix")
+                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
         ):
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         if (self.vector_dif_plane_pitch < 0 or not 1 <= self.vector_dif_batch_group <= 16
-                or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_suffix"))
+                or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_suffix", "matrix_chain"))
                 or (self.vector_dif_previous_radix and self.vector_dif_layout != "matrix_suffix")
                 or (self.vector_dif_batch_group != 1 and not self.vector_dif_plane_pitch)):
             raise ValueError("invalid padded DIF workspace")
@@ -1166,6 +1173,18 @@ def validate_config(
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
+            return
+        if spec.vector_dif_layout == "matrix_chain":
+            first, middle = spec.n1, spec.n2
+            tail = spec.length // max(1, first * middle)
+            if (not caps.supports_matrix_unit or not 16 <= first <= 256
+                    or first % (VECTOR_DIF_SECTOR_WORDS // 2) or not 2 <= middle <= 128
+                    or not 2 <= tail <= 128 or first * middle * tail != spec.length
+                    or (spec.stage_span, spec.stage_radix) not in
+                       ((1, first), (first, middle), (first * middle, tail))
+                    or spec.vector_dif_plane_pitch != spec.length // first * vector_dif_align(first)
+                    or spec.input_axis or spec.output_axis or spec.stockham_real):
+                raise ValueError("invalid matrix DIF chain")
             return
         if spec.vector_dif_layout == "matrix_suffix":
             previous = spec.vector_dif_previous_radix
@@ -2514,6 +2533,12 @@ def select_config(
                     or 4 * 64 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
                 raise ValueError("wide matrix pack exceeds its layout or local memory budget")
             block = tile = 64
+        if spec.matrix_fourstep_pack_group != 4:
+            group = spec.matrix_fourstep_pack_group
+            if (not rotated_pack or group not in (8, 16)
+                    or 4 * 16 * 16 * group * spec.complex_bytes > caps.max_shared_memory_bytes):
+                raise ValueError("grouped matrix pack exceeds its layout or local memory budget")
+            block = tile = 16
         if stage == "short_axis":
             block = spec.output_axis.lines
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))
@@ -2604,6 +2629,16 @@ def select_config(
                           io_mode="vector_interleaved", twiddle_mode="table")
             if spec.vector_dif_plane_pitch and spec.stage_span == 1 and spec.vector_dif_batch_group > 1:
                 cfg = replace(cfg, num_stages=2)
+        elif spec.vector_dif_layout == "matrix_chain":
+            rows = spec.vector_dif_tile_hint
+            reduction = next_power_of_two(spec.stage_radix)
+            lanes = 64 if rows == 32 else 32
+            if (rows not in (16, 32) or
+                    4 * (2 * rows * reduction + 2 * reduction * lanes + 3 * rows * lanes)
+                    > caps.max_shared_memory_bytes):
+                raise ValueError("matrix DIF chain tile exceeds local storage")
+            cfg = replace(cfg, block_size=lanes, tile_size=rows,
+                          io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "matrix_suffix":
             radix = spec.stage_radix
             rows = spec.vector_dif_tile_hint

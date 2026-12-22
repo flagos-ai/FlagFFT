@@ -3352,6 +3352,86 @@ def _emit_vector_dif_tail(spec, cfg):
     return name, "\n".join(lines) + "\n", params, (a, b)
 
 
+def _emit_vector_dif_matrix_chain(spec, cfg):
+    """Use the padded first digit as the contiguous axis after the producer."""
+    n, first, middle = spec.length, spec.n1, spec.n2
+    radix, prefix = spec.stage_radix, spec.stage_span
+    pitch = spec.vector_dif_plane_pitch
+    stride = vector_dif_align(first)
+    rows, lanes = cfg.tile_size, cfg.block_size
+    reduction = next_power_of_two(radix)
+    tiles = (radix + rows - 1) // rows
+    remaining = n // (prefix * radix)
+    head, tail = prefix == 1, remaining == 1
+    column_tiles = ((remaining if head else first) + lanes - 1) // lanes
+    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_matrix_chain_{first}x{middle}_r{rows}_c{lanes}"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    band = tl.program_id(0) // {tiles}",
+        f"    freq_tile = tl.program_id(0) % {tiles}",
+        f"    group = band // {column_tiles}",
+        f"    start = (band % {column_tiles}) * {lanes}",
+        f"    col = start + tl.arange(0, {lanes})",
+        f"    digit = tl.arange(0, {reduction})[:, None]",
+        f"    freq = freq_tile * {rows} + tl.arange(0, {rows})",
+    ]
+    if head:
+        lines += [
+            f"    word = 2 * start + tl.arange(0, {2 * lanes})",
+            f"    index = 2 * (batch * in_dist + digit * {remaining}) + word[None, :]",
+            f"    raw = tl.load(in_ptr + index, (digit < {radix}) & (word[None, :] < {2 * remaining}), 0.0)",
+            f"    xr, xi = tl.split(tl.reshape(raw, ({reduction}, {lanes}, 2)))",
+        ]
+    else:
+        offset = (f"(digit * {middle} + group)" if tail else f"(digit * {remaining} + group)")
+        lines += [
+            f"    index = 2 * batch * {pitch} + {offset} * {stride} + col[None, :]",
+            f"    live = (digit < {radix}) & (col[None, :] < {first})",
+            "    xr = tl.load(in_ptr + index, live, 0.0)",
+            f"    xi = tl.load(in_ptr + index + {pitch}, live, 0.0)",
+        ]
+    matrix = f"(group * {tiles} + freq_tile)" if tail else "freq_tile"
+    lines += [
+        f"    matrix = {matrix} * {4 * rows * reduction}",
+        f"    coeff = matrix + tl.arange(0, {2 * rows})[:, None] * {2 * reduction} + tl.arange(0, {reduction})[None, :]",
+        "    lhs_r = tl.load(roots_ptr + coeff)",
+        f"    lhs_i = tl.load(roots_ptr + coeff + {reduction})",
+        '    value = tl.dot(lhs_r, xr, input_precision="ieee")',
+        '    value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
+        f"    re = dsa.extract_slice(value, [0, 0], [{rows}, {lanes}], [1, 1])",
+        f"    im = dsa.extract_slice(value, [{rows}, 0], [{rows}, {lanes}], [1, 1])",
+    ]
+    if head:
+        lines += [
+            f"    phase = {tiles * 4 * rows * reduction} + freq[:, None] * {remaining} + col[None, :]",
+            f"    live = (freq[:, None] < {radix}) & (col[None, :] < {remaining})",
+            "    wr = tl.load(roots_ptr + phase, live, 0.0)",
+            f"    wi = tl.load(roots_ptr + phase + {n}, live, 0.0)",
+            "    re, im = _cmul(re, im, wr, wi)",
+            f"    dst = 2 * batch * {pitch} + col[:, None] * {stride} + freq[None, :]",
+            "    tl.store(out_ptr + dst, tl.trans(re), tl.trans(live))",
+            f"    tl.store(out_ptr + dst + {pitch}, tl.trans(im), tl.trans(live))",
+        ]
+    elif tail:
+        lines += [
+            f"    packed = tl.reshape(tl.join(re, im), ({rows}, {2 * lanes}))",
+            f"    dst = 2 * (batch * out_dist + (freq[:, None] * {middle} + group) * {first} + start)",
+            f"    word = tl.arange(0, {2 * lanes})[None, :]",
+            f"    tl.store(out_ptr + dst + word, packed, (freq[:, None] < {radix}) & (2 * start + word < {2 * first}))",
+        ]
+    else:
+        lines += [
+            f"    dst = 2 * batch * {pitch} + (group * {radix} + freq[:, None]) * {stride} + col[None, :]",
+            f"    live = (freq[:, None] < {radix}) & (col[None, :] < {first})",
+            "    tl.store(out_ptr + dst, re, live)",
+            f"    tl.store(out_ptr + dst + {pitch}, im, live)",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -3360,6 +3440,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_power_axis(spec, cfg)
     if layout == "matrix_suffix":
         return _emit_vector_dif_matrix_suffix(spec, cfg)
+    if layout == "matrix_chain":
+        return _emit_vector_dif_matrix_chain(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
     if layout == "tail":
@@ -3840,6 +3922,8 @@ def _emit_matrix_fourstep(spec, cfg):
     compact_pitch = vector_dif_align(width * components)
     name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
             f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
+    if stage == "pack" and spec.matrix_fourstep_pack_group != VECTOR_DIF_SECTOR_WORDS // 2:
+        name += f"_g{spec.matrix_fourstep_pack_group}"
     if spec.matrix_fourstep_half_rows:
         name += "_hermitian"
     if stage == "short_axis":
@@ -3880,7 +3964,7 @@ def _emit_matrix_fourstep(spec, cfg):
         axis = spec.input_axis
         if axis and axis.transposed:
             rows = cfg.block_size
-            group = VECTOR_DIF_SECTOR_WORDS // 2
+            group = spec.matrix_fourstep_pack_group
             lines += [
                 "    tile = tl.program_id(2).to(tl.int64)",
                 f"    outer = tile // {axis.lines // group}",
@@ -5600,8 +5684,9 @@ def generate_kernel(
         auto_schedule_grid=bool(
             spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"
             or spec.matrix_fourstep_tiled_mix
+            or spec.vector_dif_layout == "matrix_chain"
         ),
-        single_buffer=spec.vector_dif_layout == "matrix_suffix",
+        single_buffer=spec.vector_dif_layout in ("matrix_suffix", "matrix_chain"),
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,
