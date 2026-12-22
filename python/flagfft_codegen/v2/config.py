@@ -2457,7 +2457,7 @@ def select_config(
                 or spec.real_boundary not in ("none", "packed_r2c_direct", "packed_c2r")
                 or spec.real_boundary == "packed_r2c_direct" and spec.direction != "forward"
                 or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"
-                or (spec.input_axis and (stage != "pack" or spec.input_axis.transposed or spec.input_axis.inner_lines))
+                or (spec.input_axis and (stage != "pack" or spec.input_axis.inner_lines))
                 or (stage == "rotate" and (not spec.output_axis or not spec.output_axis.transposed))
                 or (stage == "short_axis" and (not spec.output_axis or spec.output_axis.transposed
                     or not is_power_of_two(spec.output_axis.lines) or spec.real_boundary == "packed_c2r"))
@@ -2465,6 +2465,11 @@ def select_config(
                     stage not in ("finish", "write", "rotate", "short_axis") or spec.output_axis.inner_lines))):
             raise ValueError("matrix FourStep requires bounded FP32 matrix axes and dense input lines")
         rows = 64 if caps.max_shared_memory_bytes >= 160 * 1024 else 32
+        rotated_pack = stage == "pack" and spec.input_axis and spec.input_axis.transposed
+        if rotated_pack and (spec.real_boundary != "none" or spec.matrix_fourstep_wide_pack
+                             or spec.input_axis.lines % 4 or spec.input_axis.row_pitch % 4
+                             or spec.input_axis.plane_pitch % 4):
+            raise ValueError("rotated matrix input packs require aligned complex sectors")
         if spec.matrix_fourstep_finish_rotation and (
                 stage != "finish" or not spec.output_axis or not spec.output_axis.transposed
                 or spec.real_boundary == "packed_c2r" or spec.output_axis.lines % 4
@@ -2472,6 +2477,8 @@ def select_config(
             raise ValueError("matrix finish rotation requires aligned complex output sectors")
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
         tile = 32 if stage == "pack" else 64
+        if rotated_pack:
+            tile = 16
         if stage == "pack" and spec.matrix_fourstep_wide_pack:
             if (spec.real_boundary == "packed_c2r"
                     or 4 * 64 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):

@@ -3759,6 +3759,30 @@ def _emit_matrix_fourstep(spec, cfg):
     if stage == "pack":
         t = cfg.tile_size
         axis = spec.input_axis
+        if axis and axis.transposed:
+            rows = cfg.block_size
+            group = VECTOR_DIF_SECTOR_WORDS // 2
+            lines += [
+                "    tile = tl.program_id(2).to(tl.int64)",
+                f"    outer = tile // {axis.lines // group}",
+                f"    input_row = tile % {axis.lines // group} * {group}",
+                f"    r = tl.program_id(0) * {rows} + tl.arange(0, {rows})",
+                f"    c0 = tl.program_id(1) * {t}",
+                f"    word = tl.arange(0, {t * group * 2})",
+                f"    c = c0 + word // {2 * group}",
+                f"    src = 2 * (outer * {axis.plane_pitch} + (r[:, None] * {b} + c[None, :])"
+                f" * {axis.row_pitch} + input_row) + word[None, :] % {2 * group}",
+                f"    live = (r[:, None] < {a}) & (c[None, :] < {b})",
+                "    raw = tl.load(in_ptr + src, live, 0.0)",
+                f"    real, imag = tl.split(tl.reshape(raw, ({rows}, {t}, {group}, 2)))",
+                f"    line = tile * {group} + tl.arange(0, {group})",
+                f"    j = c0 + tl.arange(0, {t})",
+                f"    dst = (line[:, None, None] * {b} + j[None, :, None]) * {first_k} + r[None, None, :]",
+                f"    valid = (j[None, :, None] < {b}) & (r[None, None, :] < {pa})",
+                "    tl.store(out_ptr + dst, tl.permute(real, (2, 1, 0)), valid)",
+                f"    tl.store(out_ptr + dst + {pa}, tl.permute(imag, (2, 1, 0)), valid)",
+            ]
+            return name, "\n".join(lines) + "\n", params, ()
         base = axis.base("batch") if axis else "batch * in_dist"
         lines += [
             "    batch = tl.program_id(2).to(tl.int64)",
