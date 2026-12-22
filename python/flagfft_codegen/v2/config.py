@@ -537,7 +537,7 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis"] = ""
+    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix"] = ""
     vector_wide_rotation: bool = field(default=False, repr=False)
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
@@ -547,6 +547,7 @@ class TransformSpec:
     vector_dif_plane_pitch: int = field(default=0, repr=False)
     vector_dif_batch_group: int = field(default=1, repr=False)
     vector_dif_phase_after: bool = field(default=False, repr=False)
+    vector_dif_previous_radix: int = field(default=0, repr=False)
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
@@ -606,14 +607,15 @@ class TransformSpec:
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis")
+                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
         ):
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         if (self.vector_dif_plane_pitch < 0 or not 1 <= self.vector_dif_batch_group <= 16
-                or (self.vector_dif_plane_pitch and self.vector_dif_layout != "power_axis")
+                or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_suffix"))
+                or (self.vector_dif_previous_radix and self.vector_dif_layout != "matrix_suffix")
                 or (self.vector_dif_batch_group != 1 and not self.vector_dif_plane_pitch)
                 or (self.vector_dif_phase_after and (
                     self.vector_dif_layout != "power_axis" or not self.vector_dif_plane_pitch
@@ -1165,6 +1167,17 @@ def validate_config(
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
+            return
+        if spec.vector_dif_layout == "matrix_suffix":
+            previous = spec.vector_dif_previous_radix
+            if (not caps.supports_matrix_unit or spec.length != spec.stage_span * spec.stage_radix
+                    or not is_power_of_two(spec.stage_radix) or not 16 <= spec.stage_radix <= 128
+                    or previous < 2 or spec.stage_span % previous
+                    or spec.stage_span // previous % cfg.block_size
+                    or not 16 <= cfg.tile_size <= spec.stage_radix
+                    or spec.vector_dif_plane_pitch < spec.length
+                    or spec.input_axis or spec.output_axis or spec.stockham_real):
+                raise ValueError("invalid matrix DIF suffix")
             return
         if spec.vector_dif_layout == "power_axis":
             if (not is_power_of_two(spec.length) or not is_power_of_two(spec.stage_span)
@@ -2577,6 +2590,19 @@ def select_config(
                           io_mode="vector_interleaved", twiddle_mode="table")
             if spec.vector_dif_plane_pitch and spec.stage_span == 1 and spec.vector_dif_batch_group > 1:
                 cfg = replace(cfg, num_stages=2)
+        elif spec.vector_dif_layout == "matrix_suffix":
+            radix = spec.stage_radix
+            rows = spec.vector_dif_tile_hint
+            if not spec.vector_dif_previous_radix:
+                raise ValueError("matrix DIF suffix requires a previous frequency digit")
+            previous = spec.stage_span // spec.vector_dif_previous_radix
+            # The coefficient matrices reside in matrix-engine storage.
+            # Reserve vector storage for input planes and output slices.
+            columns = min(previous, 64, caps.max_shared_memory_bytes // (4 * (4 * radix + 2 * rows)))
+            if columns < 16:
+                raise ValueError("matrix DIF suffix exceeds the local tile budget")
+            cfg = replace(cfg, block_size=1 << (columns.bit_length() - 1), tile_size=rows,
+                          io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "exchange":
             tile = 2 * VECTOR_DIF_SECTOR_WORDS
             lanes = caps.max_shared_memory_bytes // (8 * tile * spec.stage_radix * spec.complex_bytes)

@@ -108,6 +108,7 @@ class GeneratedKernelV2:
     vector_root_prefix: int = 0
     blocks_per_transform: int = 1
     auto_schedule_grid: bool = False
+    single_buffer: bool = False
 
     def metadata(self, module_path: str) -> dict[str, Any]:
         metadata = {
@@ -142,6 +143,8 @@ class GeneratedKernelV2:
             metadata["blocks_per_transform"] = self.blocks_per_transform
         if self.auto_schedule_grid:
             metadata["auto_schedule_grid"] = True
+        if self.single_buffer:
+            metadata["single_buffer"] = True
         return metadata
 
 
@@ -3162,6 +3165,53 @@ def _emit_vector_power_axis(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_vector_dif_matrix_suffix(spec, cfg):
+    n, radix, prefix = spec.length, spec.stage_radix, spec.stage_span
+    pitch, columns = spec.vector_dif_plane_pitch, cfg.block_size
+    previous = prefix // spec.vector_dif_previous_radix
+    reduction = 1 << (radix - 1).bit_length()
+    rows = cfg.tile_size
+    tiles = (radix + rows - 1) // rows
+    pack = spec.vector_dif_batch_group
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_matrix_{pitch}_g{pack}"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        f"    band = tl.program_id(0) // {tiles}",
+        f"    freq_tile = tl.program_id(0) % {tiles}",
+        f"    digit = band // {previous // columns}",
+        f"    col = band * {columns} + tl.arange(0, {columns})[None, :]",
+        f"    k = tl.arange(0, {reduction})[:, None]",
+        f"    index = k * {prefix} + col",
+        f"    matrix = (digit * {tiles} + freq_tile) * {4 * rows * reduction}",
+        f"    coefficient = matrix + tl.arange(0, {2 * rows})[:, None] * {2 * reduction} + tl.arange(0, {reduction})[None, :]",
+        "    lhs_r = tl.load(roots_ptr + coefficient)",
+        f"    lhs_i = tl.load(roots_ptr + coefficient + {reduction})",
+        f"    begin = tl.program_id(1) * {pack}",
+        "    step = 0",
+        f"    while step < tl.minimum({pack}, nbatch - begin):",
+        "        batch = (begin + step).to(tl.int64)",
+        f"        src = in_ptr + 2 * batch * {pitch} + index",
+        f"        xr = tl.load(src, k < {radix}, 0)",
+        f"        xi = tl.load(src + {pitch}, k < {radix}, 0)",
+        '        value = tl.dot(lhs_r, xr, input_precision="ieee")',
+        '        value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
+    ]
+    strip = min(rows, 32)
+    for start in range(0, rows, strip):
+        lines += [
+            f"        re = dsa.extract_slice(value, [{start}, 0], [{strip}, {columns}], [1, 1])",
+            f"        im = dsa.extract_slice(value, [{rows + start}, 0], [{strip}, {columns}], [1, 1])",
+            f"        packed = tl.reshape(tl.join(re, im), ({strip}, {2 * columns}))",
+            f"        freq = freq_tile * {rows} + {start} + tl.arange(0, {strip})[:, None]",
+            f"        dst = 2 * (batch * {n} + freq * {prefix} + band * {columns})",
+            f"        tl.store(out_ptr + dst + tl.arange(0, {2 * columns})[None, :], packed, freq < {radix})",
+        ]
+    lines.append("        step += 1")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_trim(spec: TransformSpec, cfg: OptimizationConfig):
     n, rows, pitch, block = spec.length, spec.n1, spec.n2, cfg.block_size
     name = f"v2_vector_dif_trim_n{n}_r{rows}_p{pitch}_b{block}"
@@ -3320,6 +3370,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     layout = spec.vector_dif_layout
     if layout == "power_axis":
         return _emit_vector_power_axis(spec, cfg)
+    if layout == "matrix_suffix":
+        return _emit_vector_dif_matrix_suffix(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
     if layout == "tail":
@@ -5514,6 +5566,7 @@ def generate_kernel(
         warp_size=caps.warp_size,
         batch_per_block=batch_per_block,
         auto_schedule_grid=bool(spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"),
+        single_buffer=spec.vector_dif_layout == "matrix_suffix",
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,

@@ -525,6 +525,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   kernel->profile_id = meta.at("profile_id").get<std::string>();
   kernel->binary_dir = meta.value("binary_dir", std::string{});
   kernel->npu_auto_blockify = meta.value("auto_schedule_grid", false);
+  kernel->npu_single_buffer = meta.value("single_buffer", false);
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   if (const auto call = jit_witness::new_call()) {
     const int saved = errno;
@@ -2863,17 +2864,32 @@ class V2StockhamNode final : public CompiledRawNode {
             stage.blocks(length_, 1));
       }
       const auto batch_limit = stages_.front().grid_x ? kV2MaxGridYZ : std::numeric_limits<int32_t>::max();
-      const auto chunk = padded_vector_axes_
+      auto chunk = padded_vector_axes_
           ? std::min({batch_limit, outer_limit(1),
                       std::max(int64_t{1}, workspace_budget(kFusedFourStepWorkspaceBytes) /
                                            (2 * scratch_length_ * elem_bytes))})
           : fallback_chunk_limit(2 * scratch_length_ * elem_bytes, blocks_per_batch, batch_limit);
-      const auto bytes = static_cast<std::size_t>(std::min(ctx.batch, chunk) * scratch_length_ * elem_bytes);
+      constexpr int64_t alignment = 512;
+      const auto line_bytes = scratch_length_ * elem_bytes;
+      chunk = std::min(chunk, ctx.batch);
+      auto device_bytes = launch_workspace(chunk);
+      if (device_bytes) {
+        const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
+        while (chunk > 1 && 2 * chunk * line_bytes + device_bytes + alignment > budget) {
+          chunk = std::clamp((budget - device_bytes - alignment) / (2 * line_bytes), int64_t{1}, chunk - 1);
+          device_bytes = launch_workspace(chunk);
+        }
+      }
+      const auto bytes = static_cast<std::size_t>(chunk * line_bytes);
+      const auto extra = device_bytes ? device_bytes + alignment : 0;
       flagfftResult result = FLAGFFT_SUCCESS;
-      workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes : 0}, [&](const auto &buffers) {
+      workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes + extra : 0}, [&](const auto &buffers) {
+        const auto workspace = device_bytes
+            ? (buffers[1] + bytes + alignment - 1) & ~adaptor::DevicePtr{alignment - 1}
+            : adaptor::DevicePtr{0};
         result = execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
                                 [&](auto in, auto out, const auto &sub) {
-          return execute_chunk(in, out, sub.stream, sub.batch, in_dist, out_dist, buffers);
+          return execute_chunk(in, out, sub.stream, sub.batch, in_dist, out_dist, buffers, workspace);
         });
       });
       return result;
@@ -2947,9 +2963,21 @@ class V2StockhamNode final : public CompiledRawNode {
   }
 
  private:
+  int64_t launch_workspace(int64_t batch) const {
+    if (!padded_vector_axes_) return 0;
+    int64_t bytes = 0;
+    for (const auto &stage : stages_) {
+      bytes = std::max(bytes, PlaneSide::checked_product(
+          static_cast<int64_t>(stage.compiled.kernel->device_workspace_per_program()),
+          stage.blocks(length_, batch)));
+    }
+    return bytes;
+  }
+
   flagfftResult execute_chunk(adaptor::DevicePtr input, adaptor::DevicePtr output,
                               adaptor::StreamHandle stream, int64_t batch, int64_t in_dist, int64_t out_dist,
-                              const std::array<adaptor::DevicePtr, 2> &scratch) const {
+                              const std::array<adaptor::DevicePtr, 2> &scratch,
+                              adaptor::DevicePtr launch_workspace = 0) const {
     const int64_t elem_bytes = complex_bytes_for(dtype_);
     const std::size_t bytes = static_cast<std::size_t>(batch * length_ * elem_bytes);
     adaptor::DevicePtr cur_in = input;
@@ -2980,7 +3008,7 @@ class V2StockhamNode final : public CompiledRawNode {
       args.push_back(JitKernelArg::i32(static_cast<int32_t>(batch)));
       args.push_back(JitKernelArg::i64(cur_in_dist));
       args.push_back(JitKernelArg::i64(cur_out_dist));
-      st.compiled.kernel->launch(stream, args, grid_x, grid_y, grid_z);
+      st.compiled.kernel->launch_args_with_workspace(stream, args, grid_x, grid_y, grid_z, launch_workspace);
 
       if (last && cur_out != output) {
         if (out_dist == length_) {
@@ -4751,7 +4779,8 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   const int64_t middle = int64_t{1} << ((bits + 1) / 3);
   const auto last = length / (first * middle);
   const auto pitch = length + first * sector_words;
-  if (length <= local / bytes ||
+  if (!caps.value("supports_matrix_unit", false) ||
+      batch < ceil_div(cores, 2) || length <= 4 * local / bytes ||
       first < 2 * sector_words || last > 128 || middle > local / (6 * bytes * sector_words) ||
       pitch > workspace_budget() / (2 * bytes)) return {};
 
@@ -4763,21 +4792,18 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   std::vector<float> roots;
   int64_t prefix = 1;
   try {
-    const std::array radices{first, middle, last};
-    for (std::size_t pass = 0; pass < radices.size(); ++pass) {
-      const auto radix = radices[pass];
+    for (const auto radix : {first, middle}) {
       const auto offset = roots.size();
-      const bool head = pass == 0;
-      const bool prephase = pass == 1;
+      const bool head = prefix == 1;
       const auto pack = head ? group(ceil_div(length, local / (6 * bytes))) : 1;
       auto axis = compile_v2_kernel(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
            {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
-           {"vector_dif_phase_after", prephase}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
+           {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       const auto grid = length / (radix * axis.block_size);
       if (grid > max_grid_blocks() || axis.block_size < sector_words) return {};
-      if (head || prephase) {
+      if (head) {
         const auto order = length / prefix;
         roots.resize(offset + 2 * order);
         for (int64_t q = 0; q < order / radix; ++q) {
@@ -4803,6 +4829,43 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
       roots.resize(ceil_div(roots.size(), static_cast<std::size_t>(sector_words)) * sector_words);
       prefix *= radix;
     }
+    std::optional<V2CompiledKernel> terminal;
+    const auto pack = group(middle);
+    for (auto tile = last; tile >= 32; tile /= 2) {
+      try {
+        terminal.emplace(compile_v2_kernel(
+            {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+             {"stage_radix", last}, {"stage_span", prefix}, {"vector_dif_layout", "matrix_suffix"},
+             {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
+             {"vector_dif_previous_radix", middle}, {"vector_dif_tile_hint", tile},
+             {"preflight_launch", true}}, device_arch, V2Mode::Slice2));
+        break;
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &error) {
+        if (trace_planning()) plan_event("matrix DIF tile %ld unavailable: %s", long(tile), error.what());
+      }
+    }
+    if (!terminal) return {};
+    const auto rows = terminal->tile_size;
+    const auto tiles = ceil_div(last, rows);
+    const auto grid = prefix / terminal->block_size * tiles;
+    if (grid > max_grid_blocks()) return {};
+    const auto offset = roots.size();
+    roots.resize(offset + middle * tiles * 4 * rows * last);
+    for (int64_t digit = 0; digit < middle; ++digit) {
+      for (int64_t k = 0; k < last; ++k) {
+        auto *basis = roots.data() + offset + ((digit * tiles + k / rows) * 2 * rows + k % rows) * 2 * last;
+        for (int64_t j = 0; j < last; ++j) {
+          const auto w = prime_phase(2 * (k * middle + digit) * j, middle * last, sign);
+          basis[j] = static_cast<float>(w.real());
+          basis[last + j] = static_cast<float>(-w.imag());
+          basis[2 * rows * last + j] = static_cast<float>(w.imag());
+          basis[(2 * rows + 1) * last + j] = static_cast<float>(w.real());
+        }
+      }
+    }
+    stages.push_back({last, prefix, std::move(*terminal), grid, 0, false, 0, 0, offset * sizeof(float)});
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
