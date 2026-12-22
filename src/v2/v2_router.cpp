@@ -525,6 +525,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   kernel->profile_id = meta.at("profile_id").get<std::string>();
   kernel->binary_dir = meta.value("binary_dir", std::string{});
   kernel->npu_auto_blockify = meta.value("auto_schedule_grid", false);
+  kernel->npu_single_buffer = meta.value("single_buffer", false);
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   if (const auto call = jit_witness::new_call()) {
     const int saved = errno;
@@ -9179,13 +9180,15 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       if (is_pow2(n) && dtype == "complex64" && caps.value("warp_size", 32) == 1 &&
           !caps.value("supports_packed_u64_io", true) &&
           n > local / (2 * elem_bytes)) {
-        if (auto forward = try_vector_power_matrix_axes(n, "forward", dtype, desc.device_arch,
-                                                        desc.batch, caps)) {
-          if (auto inverse = try_vector_power_matrix_axes(n, "inverse", dtype, desc.device_arch,
+        if (desc.idist == n && desc.odist == n) {
+          if (auto forward = try_vector_power_matrix_axes(n, "forward", dtype, desc.device_arch,
                                                           desc.batch, caps)) {
-            out.forward = std::move(forward);
-            out.inverse = std::move(inverse);
-            return out;
+            if (auto inverse = try_vector_power_matrix_axes(n, "inverse", dtype, desc.device_arch,
+                                                            desc.batch, caps)) {
+              out.forward = std::move(forward);
+              out.inverse = std::move(inverse);
+              return out;
+            }
           }
         }
         // Once the transform spans several local tiles, widen the radix

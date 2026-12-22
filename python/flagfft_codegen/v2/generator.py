@@ -108,6 +108,7 @@ class GeneratedKernelV2:
     vector_root_prefix: int = 0
     blocks_per_transform: int = 1
     auto_schedule_grid: bool = False
+    single_buffer: bool = False
 
     def metadata(self, module_path: str) -> dict[str, Any]:
         metadata = {
@@ -142,6 +143,8 @@ class GeneratedKernelV2:
             metadata["blocks_per_transform"] = self.blocks_per_transform
         if self.auto_schedule_grid:
             metadata["auto_schedule_grid"] = True
+        if self.single_buffer:
+            metadata["single_buffer"] = True
         return metadata
 
 
@@ -3185,9 +3188,8 @@ def _emit_vector_dif_matrix_axis(spec, cfg):
             f"    offset = (k * {remaining} + q) * {width} + col",
         ]
     lines += [
-        f"    coefficient = matrix + tl.arange(0, {2 * rows})[:, None] * {2 * reduction} + tl.arange(0, {reduction})[None, :]",
-        "    lhs_r = tl.load(roots_ptr + coefficient)",
-        f"    lhs_i = tl.load(roots_ptr + coefficient + {reduction})",
+        f"    coefficient = matrix + tl.arange(0, {2 * rows})[:, None] * {2 * reduction} + tl.arange(0, {2 * reduction})[None, :]",
+        "    basis = tl.load(roots_ptr + coefficient)",
     ]
     if first:
         # The first pass writes sample-major rows with contiguous
@@ -3201,20 +3203,18 @@ def _emit_vector_dif_matrix_axis(spec, cfg):
         ]
         body = [
             f"    sample = band * {columns} + tl.arange(0, {2 * columns})[None, :] // 2",
-            f"    word = 2 * (batch * in_dist + k * {remaining} + band * {columns}) + tl.arange(0, {2 * columns})[None, :]",
+            f"    word = 2 * (batch * {n} + k * {remaining} + band * {columns}) + tl.arange(0, {2 * columns})[None, :]",
             f"    raw = tl.load(in_ptr + word, (k < {radix}) & (sample < {remaining}), 0)",
-            f"    xr, xi = tl.split(tl.reshape(raw, ({reduction}, {columns}, 2)))",
+            f"    rhs = tl.reshape(tl.permute(tl.reshape(raw, ({reduction}, {columns}, 2)), (2, 0, 1)), ({2 * reduction}, {columns}))",
         ]
     else:
         body = [
             f"    src = in_ptr + 2 * batch * {pitch} + offset",
             f"    xr = tl.load(src, (k < {radix}) & (col < {prefix // previous if last else prefix}), 0)",
             f"    xi = tl.load(src + {pitch}, (k < {radix}) & (col < {prefix // previous if last else prefix}), 0)",
+            f"    rhs = tl.reshape(tl.permute(tl.join(xr, xi), (2, 0, 1)), ({2 * reduction}, {columns}))",
         ]
-    body += [
-        '    value = tl.dot(lhs_r, xr, input_precision="ieee")',
-        '    value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
-    ]
+    body.append('    value = tl.dot(basis, rhs, input_precision="ieee")')
     # Store row groups to keep the extra packing and transpose tiles small.
     store_rows = min(32 if last else 16, rows)
     for start in range(0, rows, store_rows):
@@ -3238,7 +3238,7 @@ def _emit_vector_dif_matrix_axis(spec, cfg):
             body += [
                 f"    value_out = tl.reshape(tl.join(re, im), ({store_rows}, {2 * columns}))",
                 f"    word = band % {bands} * {2 * columns} + tl.arange(0, {2 * columns})[None, :]",
-                f"    dst = 2 * (batch * out_dist + (f * {previous} + digit) * {first_width}) + word",
+                f"    dst = 2 * (batch * {n} + (f * {previous} + digit) * {first_width}) + word",
                 f"    tl.store(out_ptr + dst, value_out, (f < {radix}) & (word < {2 * first_width}))",
             ]
         else:
@@ -5615,6 +5615,7 @@ def generate_kernel(
         warp_size=caps.warp_size,
         batch_per_block=batch_per_block,
         auto_schedule_grid=bool(spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"),
+        single_buffer=spec.vector_dif_layout == "matrix_axis",
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,
