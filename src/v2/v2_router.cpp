@@ -4417,8 +4417,6 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   const bool wide_sparse = tune_large_1d && !dense && !endpoints && !real_forward && !packed_real &&
       length / (8 * sector_words) >= cores;
   const bool padded = transpose_output || real_inverse;
-  const bool public_resident = tune_large_1d && !padded && !endpoints && !real_forward &&
-                               length > local / bytes;
   const bool flat_output = real_inverse ||
                            (transpose_output && endpoints->output.row_pitch % (sector_words / 2) != 0);
   // Larger radices keep each early contiguous sample wing busy while
@@ -4426,13 +4424,10 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   std::sort(factors.begin(), factors.end(), std::greater<>());
   const int64_t prefix_tile = std::bit_floor(static_cast<uint64_t>(
       std::max(int64_t{1}, local / (8 * bytes * factors.front()))));
-  if ((dense || public_resident) && !padded && factors.size() >= 4) {
-    // Pull an aligned digit before the exchange so the remaining FFTs
-    // write whole interleaved sectors. Planar exchange still requires a
-    // whole sector of scalar lanes.
-    const auto alignment = public_resident ? sector_words / 2 : sector_words;
+  if (dense && !padded && factors.size() >= 4) {
+    // Keep the planar frequency stride aligned through the remaining passes.
     const auto aligned = std::find_if(factors.begin() + 1, factors.end(),
-                                     [&](auto radix) { return radix % alignment == 0; });
+                                     [&](auto radix) { return radix % sector_words == 0; });
     if (aligned != factors.end()) std::rotate(factors.begin() + 1, aligned, aligned + 1);
   }
   // The transposed endpoint needs the compact pass to write the natural
@@ -4536,7 +4531,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     for (const auto radix : factors) {
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
-        if ((dense || public_resident) && !padded && prefix % sector_words == 0 && prefix * radix < length) {
+        if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
           constexpr int64_t rows = 4 * sector_words;
           constexpr int64_t columns = 2 * sector_words;
           if (tune_large_1d && prefix >= rows && local >= 6 * rows * columns * radix * bytes) {
@@ -4563,11 +4558,9 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         switched = true;
       }
       const auto remaining = length / (prefix * radix);
-      const bool small_tail = prefix % sector_words == 0 && radix <= 8 && remaining <= 8;
-      const bool resident_tail = public_resident && prefix % (sector_words / 2) == 0 &&
-          radix * remaining <= local / (6 * bytes * sector_words) && radix * remaining <= 256;
       if (tune_large_1d && switched && !exchange && !padded && !endpoints && !real_forward &&
-          remaining >= 2 && remaining == factors.back() && (small_tail || resident_tail)) {
+          prefix % sector_words == 0 && radix <= 8 && remaining >= 2 && remaining <= 8 &&
+          remaining == factors.back()) {
         try {
           auto tail = compile(radix, "tail");
           const auto grids = ceil_div(prefix, tail.block_size);
