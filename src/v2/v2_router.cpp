@@ -3808,8 +3808,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
-    bool probe_fourstep_smem = false, bool preflight_vector = false,
-    bool tiled_vector_axes = false) {
+    bool probe_fourstep_smem = false, bool preflight_vector = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
@@ -3823,8 +3822,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool structured = preflight_vector && !packed && !direct && !endpoints &&
       dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
       !caps.value("supports_packed_u64_io", true) && is_pow2(n1) && is_pow2(n2) &&
-      (tiled_vector_axes ||
-       n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / int64_t{sizeof(float)});
+      n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / int64_t{sizeof(float)};
   const auto row_count = n2 / 2 + 1;
   const bool fold_hermitian_rows = direct && inverse &&
       batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
@@ -3853,11 +3851,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
         spec["output_axis"] = axis_spec(endpoints->output);
       }
     }
-    auto kernel = compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2,
-                                    {}, probe_fourstep_smem);
-    if (tiled_vector_axes && !kernel.vector_expanded_roots)
-      throw std::runtime_error("resident FourStep requires expanded vector roots");
-    return kernel;
+    return compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2,
+                             {}, probe_fourstep_smem);
   };
   const char *row_layout = direct ? (inverse ? "fourstep_hermitian_row" : "fourstep_real_row") : "fourstep_row";
   const char *col_layout = direct ? (inverse ? "fourstep_c2r_col" : "fourstep_r2c_col") : "fourstep_col";
@@ -3923,17 +3918,13 @@ FourStepSplit vector_resident_fourstep_split(int64_t length, const std::string &
                                              const json &caps) {
   if (!is_pow2(length) || length <= kMaxPower2LeafLength || dtype != "complex64" ||
       caps.value("warp_size", int64_t{32}) != 1 || caps.value("supports_packed_u64_io", true)) return {};
-  constexpr int64_t sector_bytes = 32;
-  constexpr int64_t live_tiles = 12;
+  // The segmented axes have much wider memory transfers once the
+  // balanced split needs narrow strided strips.
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  if (length > local / int64_t{sizeof(float)}) return {};
   const auto digits = std::bit_width(static_cast<uint64_t>(length)) - 1;
   const auto rows = int64_t{1} << ((digits + 1) / 2);
-  const auto cols = length / rows;
-  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
-  // The first axis may read half a sector because it stores contiguous
-  // rows to scratch. The final axis writes at least one full sector.
-  if (rows > local / (live_tiles * (sector_bytes / 2)) ||
-      cols > local / (live_tiles * sector_bytes)) return {};
-  return {rows, cols, 0, 0};
+  return {rows, length / rows, 0, 0};
 }
 
 bool can_probe_fourstep_smem(const json &caps) {
@@ -4833,22 +4824,6 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     }
   }
   if (inverse && is_pow2(half) && !fft && half <= local / (2 * elem_bytes)) return {};
-  if (!fft && half > local / (2 * elem_bytes)) {
-    const auto split = vector_resident_fourstep_split(half, dtype, caps);
-    if (split.row) {
-      try {
-        auto axes = compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch,
-                                            FourStepIO::Complex, false, nullptr, nullptr, false, true, true);
-        scratch = axes->scratch_per_line();
-        fft_limit = axes->line_limit();
-        fft = std::move(axes);
-      } catch (const std::bad_alloc &) {
-        throw;
-      } catch (const std::exception &error) {
-        if (trace_planning()) plan_event("large resident packed FFT unavailable: %s", error.what());
-      }
-    }
-  }
   if (!fft) {
     auto dif = is_pow2(half) && half > local / (2 * elem_bytes) && desc.batch >= cores
         ? try_vector_power_axes(half, direction, dtype, desc.device_arch, 6) : nullptr;
@@ -8970,9 +8945,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           desc.idist == n && desc.odist == n) {
         try {
           auto forward = compile_fused_four_step(resident, "forward", dtype, desc.device_arch,
-              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true, true);
+              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true);
           auto inverse = compile_fused_four_step(resident, "inverse", dtype, desc.device_arch,
-              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true, true);
+              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true);
           out.forward = std::move(forward);
           out.inverse = std::move(inverse);
           return out;
