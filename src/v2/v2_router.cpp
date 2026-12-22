@@ -5065,7 +5065,8 @@ std::shared_ptr<V2FourStepNode<V2StockhamNode>> try_staged_four_step(
 std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
     int64_t n, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t batch, FourStepIO io,
-    adaptor::Stream *init = nullptr, bool wide_rows = false) {
+    adaptor::Stream *init = nullptr, bool wide_rows = false,
+    const AxisPitch *transposed_input = nullptr) {
   if (dtype != "complex64" || n > 256 || is_pow2(n) ||
       (io == FourStepIO::Complex && batch < 16)) return {};
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -5085,6 +5086,7 @@ std::optional<std::pair<V2CompiledKernel, ConstantTable>> compile_matrix_dft(
     json spec{{"kind", "direct_dft"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
               {"real_boundary", boundary}, {"batch_hint", batch}, {"matrix_dft", true},
               {"preflight_launch", true}};
+    if (transposed_input) spec["input_axis"] = axis_spec(*transposed_input);
     auto kernel = [&] {
       if (wide_rows) {
         try {
@@ -5761,8 +5763,23 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     auto mix = compile("mix");
     auto finish = compile("finish");
     std::optional<V2CompiledKernel> write, rotate, short_fft;
-    if (short_axis) short_fft = compile("short_axis");
-    if (ends.output.transposed) {
+    std::shared_ptr<ConstantTable> short_roots;
+    const bool short_matrix = short_axis && ends.output.transposed;
+    if (short_matrix) {
+      const auto short_length = ends.output.lines;
+      const auto scratch_pitch = compact_stride / 2;
+      const AxisPitch transposed{output_width, scratch_pitch, scratch_pitch * short_length, true};
+      auto plan = compile_matrix_dft(short_length, direction, dtype, arch, output_width,
+                                     FourStepIO::Complex, &init, true, &transposed);
+      if (!plan) return {};
+      short_fft.emplace(std::move(plan->first));
+      short_roots = std::make_shared<ConstantTable>(std::move(plan->second));
+    } else if (short_axis) {
+      short_fft = compile("short_axis");
+      short_roots = std::make_shared<ConstantTable>(
+          build_leaf_roots(*short_fft, ends.output.lines, direction, dtype, &init));
+    }
+    if (ends.output.transposed && !short_matrix) {
       write = compile("write");
       if (ends.output.row_pitch % (sector_bytes / (2 * scalar_bytes)) == 0 ||
           (ends.output.row_pitch % 2 && ends.output.lines == ends.output.row_pitch &&
@@ -5780,7 +5797,13 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};
-    const auto short_grid = short_fft ? ceil_div(output_width, short_fft->tile_size) : 1;
+    int64_t short_grid = 1;
+    if (short_fft) {
+      short_grid = short_matrix
+          ? ceil_div(output_width, short_fft->kernel->batch_per_block) *
+                ceil_div(2 * ends.output.lines, short_fft->tile_size)
+          : ceil_div(output_width, short_fft->tile_size);
+    }
     const auto output_plane_words = ends.output.plane_pitch * out_words;
     const auto write_grid = write
         ? ceil_div(output_plane_words + sector_bytes / scalar_bytes - 1, write->block_size) : 1;
@@ -5840,8 +5863,6 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     }
     auto mix_roots = std::make_shared<ConstantTable>(upload_table(first, &init));
     auto finish_roots = std::make_shared<ConstantTable>(upload_table(basis(b, mix_rows, padded_mix_rows, pb, false, real_out), &init));
-    auto short_roots = short_fft ? std::make_shared<ConstantTable>(
-        build_leaf_roots(*short_fft, ends.output.lines, direction, dtype, &init)) : nullptr;
     for (const auto &table : {mix_roots, finish_roots, short_roots}) {
       if (table && table->owns_uncached_buffer()) {
         storage.tables.emplace_back([table](auto stream) { table->release_ordered(stream); });
@@ -7470,6 +7491,31 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   }
   result.forward = std::move(forward);
   result.inverse = std::move(inverse);
+  // The short matrix can consume the compact long-axis output directly.
+  // Each store owns complete sectors in a dense short row.
+  constexpr int64_t sector_bytes = 32;
+  const auto complex_bytes = complex_bytes_for(dtype);
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  if (!probe_graph && !desc.real_input && !desc.real_output &&
+      supports_vector_matrix_fourstep(dtype, caps) && n0 > local / complex_bytes &&
+      n1 >= 16 && n1 <= local / (384 * complex_bytes) && !is_pow2(n1) &&
+      n1 % (sector_bytes / complex_bytes) == 0 &&
+      layout.input.row_pitch == n1 && layout.output.row_pitch == n1 &&
+      layout.input.batch_pitch == plane && layout.output.batch_pitch == plane) {
+    const AxisEndpoints axes{plane_axis(layout.input, n1, true), plane_axis(layout.output, n1, true)};
+    for (auto *node : {&result.forward, &result.inverse}) {
+      if (!*node) continue;
+      const char *dir = node == &result.forward ? "forward" : "inverse";
+      auto table_storage = std::make_shared<Slice4Storage>();
+      auto pass = compile_matrix_fourstep_axis(n0, axes, FourStepIO::Complex, dir, dtype, desc.device_arch,
+          n1 * desc.batch, slot_budget, caps, *table_storage, init, true);
+      if (pass) {
+        *node = std::make_shared<V2MatrixFourStepNode>(
+            layout.input.batch_bytes(), layout.output.batch_bytes(), std::move(*pass),
+            std::move(table_storage), n1);
+      }
+    }
+  }
   if (!probe_graph && !desc.real_output && is_pow2(n0) && n0 >= 4 &&
       n0 <= caps.value("max_dynamic_shared_memory", int64_t{0}) /
             (12 * complex_bytes_for(dtype) * 8) &&

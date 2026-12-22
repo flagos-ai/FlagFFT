@@ -3782,16 +3782,33 @@ def _emit_matrix_dft(spec, cfg):
         f"    row = (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {rows})",
         f"    col = (block % {tiles}) * {columns} + tl.arange(0, {columns})",
     ]
+    axis = spec.input_axis
+    if axis:
+        name += "_transposed"
+        lines[1] = f"def {name}({', '.join(params)}):"
+        lines.append("    plane = tl.program_id(1).to(tl.int64)")
     # Narrow complex output tiles fit the full real embedding in one dot.
     step = reduction if spec.real_boundary == "none" else min(256, reduction)
     for offset in range(0, reduction, step):
-        lines.extend([
-            f"    j = {offset} + tl.arange(0, {step})",
-            f"    lhs = tl.load(in_ptr + row[:, None] * in_dist * {input_scale} + j[None, :],"
-            f" (row[:, None] < nbatch) & (j[None, :] < {inputs}), 0.0)",
+        lines.append(f"    j = {offset} + tl.arange(0, {step})")
+        if axis:
+            lines += [
+                f"    sample = (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {rows})",
+                f"    word = 2 * (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {2 * rows})",
+                f"    k = tl.arange(0, {step // 2})",
+                f"    src = 2 * (plane * {axis.plane_pitch} + k[:, None] * {axis.row_pitch}) + word[None, :]",
+                f"    raw = tl.load(in_ptr + src, (k[:, None] < {spec.length}) & (word[None, :] < {2 * axis.lines}), 0.0)",
+                f"    lhs = tl.reshape(tl.permute(tl.reshape(raw, ({step // 2}, {rows}, 2)), (1, 0, 2)), ({rows}, {step}))",
+            ]
+        else:
+            lines.append(
+                f"    lhs = tl.load(in_ptr + row[:, None] * in_dist * {input_scale} + j[None, :],"
+                f" (row[:, None] < nbatch) & (j[None, :] < {inputs}), 0.0)"
+            )
+        lines += [
             f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :], col[None, :] < {stride}, 0.0)",
             '    partial = tl.dot(lhs, rhs, input_precision="ieee")',
-        ])
+        ]
         if offset == 0:
             lines.append("    result = partial")
         else:
@@ -3801,8 +3818,12 @@ def _emit_matrix_dft(spec, cfg):
                 "    residual = (result - (rounded - virtual)) + (partial - virtual)",
                 "    result = rounded + residual",
             ])
-    lines.append(f"    tl.store(out_ptr + row[:, None] * out_dist * {output_scale} + col[None, :], result,"
-                 f" (row[:, None] < nbatch) & (col[None, :] < {outputs}))")
+    if axis:
+        lines.append(f"    tl.store(out_ptr + (plane * {axis.lines} + sample[:, None]) * {outputs} + col[None, :],"
+                     f" result, (sample[:, None] < {axis.lines}) & (col[None, :] < {outputs}))")
+    else:
+        lines.append(f"    tl.store(out_ptr + row[:, None] * out_dist * {output_scale} + col[None, :], result,"
+                     f" (row[:, None] < nbatch) & (col[None, :] < {outputs}))")
     return name, "\n".join(lines) + "\n", params, ()
 
 
