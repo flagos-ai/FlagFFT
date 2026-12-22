@@ -2543,10 +2543,17 @@ def select_config(
                           else (spec.n0, spec.n1 * spec.n2))
             # Full tiles avoid a masked vector transfer on either side.
             if (rows % 64 == 0 and cols % 64 == 0 and
-                    (6 if spec.vector_wide_rotation else 8) * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
+                    8 * 64 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes and
                     rows * cols * spec.batch_hint >= 4 * caps.multiprocessor_count * 64 ** 2):
                 tile = 64
-        cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
+        block = tile
+        if spec.vector_wide_rotation:
+            if (not vector or spec.kind != "transpose3d" or spec.perm != "201"
+                    or not spec.vector_split_rotation or rows % 64 or cols % 32
+                    or 8 * 64 * 32 * spec.complex_bytes > caps.max_shared_memory_bytes):
+                raise ValueError("rectangular rotation requires complete vector tiles")
+            block, tile = 64, 32
+        cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=block,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
                       else "interleaved_pair" if spec.dtype == "complex128" and spec.perm == "210"
                       else "vector_interleaved" if vector and spec.kind == "transpose3d"

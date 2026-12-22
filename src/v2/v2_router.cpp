@@ -7081,8 +7081,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         }
         try {
           auto kernel = [&] {
-            if (spec.value("vector_split_rotation", false) && length % 64 == 0 && lines % 64 == 0 &&
-                vector_smem >= 6 * 64 * 64 * elem_bytes) {
+            if (spec.value("vector_split_rotation", false) && length % 32 == 0 && lines % 64 == 0 &&
+                vector_smem >= 8 * 64 * 32 * elem_bytes) {
               auto wide = spec;
               wide["vector_wide_rotation"] = true;
               wide["preflight_launch"] = true;
@@ -7096,7 +7096,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
             }
             return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
           }();
-          const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
+          const auto blocks = ceil_div(lines, kernel.block_size) * ceil_div(length, kernel.tile_size);
           auto leaf = compile_slice4_vector_axis(length, FourStepIO::Complex,
               PlaneSide::checked_product(lines, desc.batch), direction, dtype,
               desc.device_arch, vector_smem, *storage, init);
