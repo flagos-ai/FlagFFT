@@ -1536,26 +1536,21 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
     if not caps.is_simt or caps.warp_size <= 32 or caps.supports_wave_gather or caps.supports_tle_smem:
         raise ValueError("coalesced FourStep requires wide register exchange")
     segment = spec.io_layout in FOURSTEP_COLUMN_SEGMENTS
-    wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
     split = choose_ct2d_split(spec.length)
     direct = segment and spec.length in SUPPORTED_CODELET_RADICES
-    use_pfa = True
     if direct:
         lanes, live_per_line = 1, 4 * spec.length
     elif split:
         a, b = split
         pa, pb = map(next_power_of_two, split)
-        # Large rotated rows write frequency-major output. CT can write
-        # the entire low digit in order, with a local root-table phase.
-        use_pfa = not (spec.segmented_fourstep_row and math.gcd(a, b) == 1
-                       and pa * pb * spec.complex_bytes > wave_bytes // 4)
         nested = any(len(factorize_radices(axis)) > 1 for axis in split)
         live_per_line = max(2 * pa * pb, (3 if nested else 2) * max(a * pb, b * pa))
-        if not use_pfa or math.gcd(a, b) != 1:
+        if math.gcd(a, b) != 1:
             live_per_line += max(pa, pb)
         lanes = max(pa, pb)
     else:
         raise ValueError("coalesced FourStep leaf has no bounded local factorization")
+    wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
     # An eight-wave block can cover a full sector on the dense axes. Leave
     # at least eight such blocks per compute unit to keep the grid populated.
     max_warps = (8 if not segment and not spec.segmented_fourstep_row
@@ -1581,7 +1576,7 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
         exchange="thread_local" if direct else "register_permute",
         io_mode="interleaved_pair", twiddle_mode="compute" if direct else "table", io_layout=spec.io_layout,
         fourstep_twiddle="table" if spec.io_layout in FOURSTEP_ROW_LAYOUTS else "compute",
-        inner_pack=pack, num_warps=warps, block_size=pack * lanes, use_pfa=use_pfa,
+        inner_pack=pack, num_warps=warps, block_size=pack * lanes,
     )
 
 
