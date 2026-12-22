@@ -1213,8 +1213,10 @@ def validate_config(
             raise ValueError("fused DIF exchange requires an intermediate planar axis")
         if spec.vector_dif_layout == "tail":
             remaining = spec.length // (spec.stage_radix * spec.stage_span)
-            if (spec.stage_span % VECTOR_DIF_SECTOR_WORDS or spec.stage_radix > 8
-                    or not 2 <= remaining <= 8 or remaining not in SUPPORTED_CODELET_RADICES
+            points = spec.stage_radix * remaining
+            if (spec.stage_span % (VECTOR_DIF_SECTOR_WORDS // 2)
+                    or remaining not in SUPPORTED_CODELET_RADICES
+                    or points > 256 or 6 * points * cfg.block_size * spec.complex_bytes > caps.max_shared_memory_bytes
                     or spec.input_axis or spec.output_axis or spec.vector_dif_padded_prefix
                     or spec.stockham_real or cfg.block_size < VECTOR_DIF_SECTOR_WORDS):
                 raise ValueError("fused DIF tail requires two short codelets and aligned planar input")

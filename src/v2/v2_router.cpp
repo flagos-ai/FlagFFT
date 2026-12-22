@@ -4445,6 +4445,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   const bool wide_sparse = tune_large_1d && !dense && !endpoints && !real_forward && !packed_real &&
       length / (8 * sector_words) >= cores;
   const bool padded = transpose_output || real_inverse;
+  const bool public_resident = tune_large_1d && !padded && !endpoints && !real_forward &&
+                               length > local / bytes;
   const bool flat_output = real_inverse ||
                            (transpose_output && endpoints->output.row_pitch % (sector_words / 2) != 0);
   // Larger radices keep each early contiguous sample wing busy while
@@ -4452,10 +4454,13 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   std::sort(factors.begin(), factors.end(), std::greater<>());
   const int64_t prefix_tile = std::bit_floor(static_cast<uint64_t>(
       std::max(int64_t{1}, local / (8 * bytes * factors.front()))));
-  if (dense && !padded && factors.size() >= 4) {
-    // Keep the planar frequency stride aligned through the remaining passes.
+  if ((dense || public_resident) && !padded && factors.size() >= 4) {
+    // Pull an aligned digit before the exchange so the remaining FFTs
+    // write whole interleaved sectors. Planar exchange still requires a
+    // whole sector of scalar lanes.
+    const auto alignment = public_resident ? sector_words / 2 : sector_words;
     const auto aligned = std::find_if(factors.begin() + 1, factors.end(),
-                                     [&](auto radix) { return radix % sector_words == 0; });
+                                     [&](auto radix) { return radix % alignment == 0; });
     if (aligned != factors.end()) std::rotate(factors.begin() + 1, aligned, aligned + 1);
   }
   // The transposed endpoint needs the compact pass to write the natural
@@ -4559,7 +4564,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     for (const auto radix : factors) {
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
-        if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
+        if ((dense || public_resident) && !padded && prefix % sector_words == 0 && prefix * radix < length) {
           constexpr int64_t rows = 4 * sector_words;
           constexpr int64_t columns = 2 * sector_words;
           if (tune_large_1d && prefix >= rows && local >= 6 * rows * columns * radix * bytes) {
@@ -4586,9 +4591,11 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         switched = true;
       }
       const auto remaining = length / (prefix * radix);
+      const bool small_tail = prefix % sector_words == 0 && radix <= 8 && remaining <= 8;
+      const bool resident_tail = public_resident && prefix % (sector_words / 2) == 0 &&
+          radix * remaining <= local / (6 * bytes * sector_words) && radix * remaining <= 256;
       if (tune_large_1d && switched && !exchange && !padded && !endpoints && !real_forward &&
-          prefix % sector_words == 0 && radix <= 8 && remaining >= 2 && remaining <= 8 &&
-          remaining == factors.back()) {
+          remaining >= 2 && remaining == factors.back() && (small_tail || resident_tail)) {
         try {
           auto tail = compile(radix, "tail");
           const auto grids = ceil_div(prefix, tail.block_size);
@@ -4897,68 +4904,6 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   }
 }
 
-std::shared_ptr<V2StockhamNode> try_vector_mixed_matrix_axes(
-    int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, const json &caps) {
-  const auto bytes = complex_bytes_for(dtype);
-  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
-  const auto cores = caps.value("multiprocessor_count", int64_t{1});
-  constexpr int64_t sector = 32;
-  if (dtype != "complex64" || caps.value("warp_size", 32) != 1 ||
-      caps.value("supports_packed_u64_io", true) || !caps.value("supports_matrix_unit", false) ||
-      length <= local / bytes || is_pow2(length) ||
-      length > workspace_budget() / (2 * bytes)) return {};
-
-  // Try bounded factorizations. Penalize padding in both matrix dimensions
-  // and prefer keeping the final axis short when two schedules cost the same.
-  const auto cost = [](int64_t radix) {
-    const auto width = std::max(int64_t{16}, ceil_power_of_two(radix));
-    const auto rows = std::min(int64_t{64}, width);
-    return static_cast<double>(ceil_div(radix, rows) * rows * width) / radix;
-  };
-  std::array<int64_t, 3> best{};
-  double best_cost = std::numeric_limits<double>::infinity();
-  for (int64_t a = sector; a <= 4 * sector; a += sector / bytes) {
-    if (length % a || 5 * a < 4 * ceil_power_of_two(a)) continue;
-    const auto rest = length / a;
-    for (int64_t b = 8; b <= 128; ++b) {
-      const auto c = rest / b;
-      if (rest % b || c < 8 || c > 128) continue;
-      const double estimate = cost(a) + cost(b) + cost(c) + 0.25 * cost(c);
-      if (estimate < best_cost) {
-        best = {a, b, c};
-        best_cost = estimate;
-      }
-    }
-  }
-  const auto [first, middle, last] = best;
-  if (!first) return {};
-  const auto row_pitch = ceil_power_of_two(first);
-  const auto pitch = row_pitch * (length / first) + row_pitch;
-  if (pitch > workspace_budget() / (2 * bytes)) return {};
-  const auto group = [&](int64_t tiles) {
-    return std::clamp(batch / ceil_div(cores, std::max(int64_t{1}, tiles)), int64_t{1}, int64_t{8});
-  };
-  try {
-    std::vector<V2StockhamNode::Stage> stages;
-    std::vector<float> roots;
-    append_vector_dif_matrix_axis(stages, roots, length, first, 1, 0,
-                                  row_pitch, pitch, group(ceil_div(length / first, 64)),
-                                  direction, dtype, device_arch);
-    append_vector_dif_matrix_axis(stages, roots, length, middle, first, 0,
-                                  row_pitch, pitch, group(last), direction, dtype, device_arch);
-    append_vector_dif_matrix_axis(stages, roots, length, last, first * middle, middle,
-                                  row_pitch, pitch, group(middle), direction, dtype, device_arch);
-    std::optional<adaptor::Stream> init;
-    if (adaptor::supports_ordered_memory()) init.emplace();
-    auto table = upload_table(roots, init ? &*init : nullptr);
-    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch, true);
-  } catch (const std::exception &error) {
-    if (trace_planning()) plan_event("mixed matrix DIF unavailable: %s", error.what());
-    return {};
-  }
-}
-
 std::shared_ptr<V2StockhamNode> try_vector_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int max_axis_bits = 5) {
@@ -5059,7 +5004,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   if (!fft) {
     auto dif = is_pow2(half)
         ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps, false)
-        : try_vector_mixed_matrix_axes(half, direction, dtype, desc.device_arch, desc.batch, caps);
+        : nullptr;
     if (!dif && is_pow2(half) && half > local / (2 * elem_bytes))
       dif = try_vector_power_axes(half, direction, dtype, desc.device_arch);
     // Packed spectra on long mixed axes feed the same contiguous rows as
@@ -9208,15 +9153,6 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         if (!forward) forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch);
         if (forward) {
           if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch)) {
-            out.forward = std::move(forward);
-            out.inverse = std::move(inverse);
-            return out;
-          }
-        }
-      }
-      if (desc.idist == n && desc.odist == n) {
-        if (auto forward = try_vector_mixed_matrix_axes(n, "forward", dtype, desc.device_arch, desc.batch, caps)) {
-          if (auto inverse = try_vector_mixed_matrix_axes(n, "inverse", dtype, desc.device_arch, desc.batch, caps)) {
             out.forward = std::move(forward);
             out.inverse = std::move(inverse);
             return out;
