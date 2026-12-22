@@ -5620,7 +5620,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       // full row. Preserve the measured pack for larger rotated rows.
       const bool single_row_tile = ends.output.transposed && ends.output.row_pitch == ends.output.lines &&
           ends.output.lines <= 32;
-      if (!ends.input.transposed && (short_axis || single_row_tile) && !real_out && pa >= 128 && b >= 128 &&
+      const bool dense_standalone_rows = ends.input.lines == 1 && ends.output.lines == 1 &&
+          ends.input.row_pitch == input_width && ends.output.row_pitch == output_width;
+      if (!ends.input.transposed && (short_axis || single_row_tile || dense_standalone_rows) &&
+          !real_out && pa >= 128 && b >= 128 &&
           local / (4 * complex_bytes_for(dtype)) >= 64 * 64) {
         try {
           return compile("pack", true);
