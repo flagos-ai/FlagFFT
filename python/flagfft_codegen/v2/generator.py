@@ -3217,67 +3217,6 @@ def _emit_resident_dif_butterfly(lines, spec):
     return size
 
 
-def _emit_vector_dif_head(spec, cfg):
-    """Run two leading DIF digits and write prefix-major scratch directly."""
-    n, a, b, block = spec.length, spec.stage_radix, spec.n2, cfg.block_size
-    prefix = a * b
-    remaining = n // prefix
-    sample_width = n // a
-    padded = next_power_of_two(prefix)
-    name = f"v2_vector_dif_{spec.direction}_n{n}_r{a}x{b}_b{block}_head"
-    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    if nbatch == 0:", "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
-        f"    tile = tl.program_id(0) * {block}",
-        f"    j = tile + tl.arange(0, {block})",
-        f"    word = 2 * tile + tl.arange(0, {2 * block})",
-        f"    live = j < {remaining}",
-    ]
-    for q in range(b):
-        for d in range(a):
-            start = 2 * (d * sample_width + q * remaining)
-            lines.extend([
-                f"    raw = tl.load(in_ptr + 2 * batch * in_dist + {start} + word,"
-                f" word < {2 * remaining}, 0.0)",
-                f"    r{d}, i{d} = tl.split(tl.reshape(raw, ({block}, 2)))",
-            ])
-        first_codelet = _emit_resident_dif_butterfly(lines, replace(spec, vector_dif_resident=True))
-        lines.append(f"    r0_{q}, i0_{q} = r0, i0")
-        for d in range(1, a):
-            root = 2 * (d - 1) * sample_width + q * remaining
-            lines.extend([
-                f"    wr = tl.load(roots_ptr + {root} + j, live, 0.0)",
-                f"    wi = tl.load(roots_ptr + {root + sample_width} + j, live, 0.0)",
-                f"    r{d}_{q}, i{d}_{q} = _cmul(r{d}, i{d}, wr, wi)",
-            ])
-    for d in range(a):
-        real = [f"r{d}_{q}" for q in range(b)]
-        imag = [f"i{d}_{q}" for q in range(b)]
-        lines.extend(emit_codelet_call("    ", b, spec.direction, real, imag))
-        for q in range(1, b):
-            root = 2 * (n - sample_width + (q - 1) * remaining)
-            lines.extend([
-                f"    wr = tl.load(roots_ptr + {root} + j, live, 0.0)",
-                f"    wi = tl.load(roots_ptr + {root + remaining} + j, live, 0.0)",
-                f"    {real[q]}, {imag[q]} = _cmul({real[q]}, {imag[q]}, wr, wi)",
-            ])
-    lines.extend([
-        f"    p = tl.arange(0, {padded})",
-        f"    dst = 2 * batch * out_dist + j[:, None] * {prefix} + p[None, :]",
-        f"    valid = live[:, None] & (p[None, :] < {prefix})",
-        f"    zero = tl.zeros(({block},), tl.float32)",
-    ])
-    for part, offset in (("r", 0), ("i", n)):
-        values = [f"{part}{d}_{q}" for q in range(b) for d in range(a)] + ["zero"] * (padded - prefix)
-        lines.extend([
-            f"    tile = tl.reshape({_join_register_bank(values)}, ({block}, {padded}))",
-            f"    tl.store(out_ptr + dst + {offset}, tile, valid)",
-        ])
-    return name, "\n".join(lines) + "\n", params, (first_codelet, b)
-
-
 def _emit_vector_dif_tail(spec, cfg):
     """Keep the final two DIF codelets in one planar tile."""
     n, prefix, a, block = spec.length, spec.stage_span, spec.stage_radix, cfg.block_size
@@ -3334,8 +3273,6 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_dif_exchange(spec, cfg)
     if layout == "tail":
         return _emit_vector_dif_tail(spec, cfg)
-    if layout == "head":
-        return _emit_vector_dif_head(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]

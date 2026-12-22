@@ -4469,7 +4469,6 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         spec["vector_dif_resident"] = true;
       if (wide) spec["vector_dif_wide"] = true;
       if (tile_hint) spec["vector_dif_tile_hint"] = tile_hint;
-      if (std::string_view(layout) == "head") spec["n2"] = factors[1];
       if (padded) spec["vector_dif_padded_prefix"] = exchange_prefix;
       if (radix > 0) {
         const bool first = prefix == 1;
@@ -4517,29 +4516,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         }
       }
     };
-    auto first = factors.begin();
-    if (tune_large_1d && dense && !padded && !endpoints && !real_forward &&
-        factors.size() >= 3 && factors[1] <= 8 && exchange_prefix % sector_words == 0 &&
-        exchange_prefix == factors[0] * factors[1]) {
-      try {
-        auto head = compile(factors[0], "head");
-        const auto grid = ceil_div(length / exchange_prefix, head.block_size);
-        if (grid <= max_grid_blocks()) {
-          append_roots(factors[0], length / factors[0]);
-          append_roots(factors[1], length / exchange_prefix);
-          stages.push_back({exchange_prefix, 1, std::move(head), grid});
-          prefix = exchange_prefix;
-          switched = true;
-          first += 2;
-        }
-      } catch (const std::bad_alloc &) {
-        throw;
-      } catch (const std::exception &error) {
-        if (trace_planning()) plan_event("resident vector DIF head unavailable: %s", error.what());
-      }
-    }
-    for (auto factor = first; factor != factors.end(); ++factor) {
-      const auto radix = *factor;
+    for (const auto radix : factors) {
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
         if (dense && !padded && prefix % sector_words == 0 && prefix * radix < length) {
