@@ -4831,6 +4831,8 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
 
   const auto sign = direction == "inverse" ? 1 : -1;
   int64_t prefix = 1;
+  const auto pack = batch >= cores ? std::bit_floor(static_cast<uint64_t>(
+      std::clamp<int64_t>(batch / 4, 4, 16))) : 1;
   std::vector<V2StockhamNode::Stage> stages;
   std::vector<float> roots;
   try {
@@ -4839,14 +4841,17 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
       const bool head = prefix == 1;
       const bool tail = remaining == 1;
       std::optional<V2CompiledKernel> axis;
-      for (const auto tile : {64, 32, 16}) {
+      for (const auto &[tile, wide] : {std::pair{64, true}, {64, false}, {32, false}, {16, false}}) {
         if (tile == 64 && (!head || batch == 1 || radix <= 32)) continue;
+        if (wide && radix <= tile) continue;
         try {
           axis.emplace(compile_v2_kernel(
               {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
                {"n1", first}, {"n2", middle}, {"stage_span", prefix}, {"stage_radix", radix},
                {"vector_dif_layout", "matrix_chain"}, {"vector_dif_plane_pitch", pitch},
                {"vector_dif_tile_hint", tile}, {"batch_hint", batch},
+               {"vector_dif_wide", wide},
+               {"vector_dif_batch_group", pack},
                {"preflight_launch", true}}, arch, V2Mode::Slice2));
           break;
         } catch (const std::exception &error) {
@@ -5812,7 +5817,8 @@ bool supports_vector_matrix_fourstep(const std::string &dtype, const json &caps)
 std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     int64_t length, const AxisEndpoints &ends, FourStepIO io, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t lines, int64_t budget,
-    const json &caps, Slice4Storage &storage, adaptor::Stream &init, bool short_axis = false) {
+    const json &caps, Slice4Storage &storage, adaptor::Stream &init, bool short_axis = false,
+    bool allow_plane_accumulator = false) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   if (!supports_vector_matrix_fourstep(dtype, caps) ||
       length <= local / complex_bytes_for(dtype) || is_pow2(length) ||
@@ -5859,6 +5865,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   constexpr int64_t sector_bytes = 32;
   constexpr int64_t sector_words = sector_bytes / scalar_bytes;
   constexpr int64_t complex_sector = sector_words / 2;
+  const bool plane_accumulator =
+      allow_plane_accumulator && tiled_mix && ends.output.transposed && std::min(a, b) >= 128;
   auto pack_group = ends.input.transposed ? complex_sector : 1;
   if (ends.input.transposed &&
       (io != FourStepIO::Complex || ends.input.lines % pack_group || ends.input.row_pitch % pack_group))
@@ -5886,8 +5894,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
       if (group) spec["matrix_fourstep_pack_group"] = group;
       if (wide_mix) spec["matrix_fourstep_wide_mix"] = true;
-      if (tiled_mix && (std::string_view(stage) == "mix" || std::string_view(stage) == "finish"))
+      if (tiled_mix && (std::string_view(stage) == "mix" || std::string_view(stage) == "finish")) {
         spec["matrix_fourstep_tiled_mix"] = true;
+        if (plane_accumulator) spec["matrix_fourstep_plane_accumulator"] = true;
+      }
       if (half_rows) spec["matrix_fourstep_half_rows"] = true;
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
@@ -6028,14 +6038,15 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     };
     auto first = basis(a, a, pa, pa, real_in, false);
     const auto phase_start = first.size();
-    const auto phase_words = a * mix_rows;
+    const auto phase_pitch = plane_accumulator ? ceil_div(a, sector_words) * sector_words : a;
+    const auto phase_words = phase_pitch * mix_rows;
     first.resize(phase_start + 2 * phase_words);
     const auto phase_stride = tiled_mix ? 1 : 2;
     const auto imag_offset = tiled_mix ? phase_words : 1;
     for (int64_t j = 0; j < mix_rows; ++j) {
       for (int64_t k = 0; k < a; ++k) {
         const auto phase = sign * 2.0 * kPi * (j * k) / length;
-        const auto index = phase_start + (j * a + k) * phase_stride;
+        const auto index = phase_start + (j * phase_pitch + k) * phase_stride;
         first[index] = static_cast<float>(std::cos(phase));
         first[index + imag_offset] = static_cast<float>(std::sin(phase));
       }
@@ -7557,7 +7568,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         const auto column_ends = AxisEndpoints{plane_axis(in, width, true), plane_axis(out, width, true)};
         if (auto columns = compile_matrix_fourstep_axis(n0, column_ends, FourStepIO::Complex,
                 direction, dtype, desc.device_arch, width * desc.batch,
-                slot_budget - intermediate, caps, *storage, init)) {
+                slot_budget - intermediate, caps, *storage, init, false, desc.batch == 1)) {
           const auto row_ends = AxisEndpoints{plane_axis(in, n0, false), plane_axis(out, n0, false)};
           auto rows = compile_axis(n1, row_ends, FourStepIO::Complex, false);
           auto passes = Slice4Passes(sides, {n0, std::move(rows)}, {width, std::move(*columns)},

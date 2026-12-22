@@ -3360,6 +3360,7 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
     stride = pitch // (n // first)
     rows, lanes = cfg.tile_size, cfg.block_size
     reduction = next_power_of_two(radix)
+    pack = spec.vector_dif_batch_group
     tiles = (radix + rows - 1) // rows
     remaining = n // (prefix * radix)
     head, tail = prefix == 1, remaining == 1
@@ -3368,11 +3369,14 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
     phase_pitch = vector_dif_align(remaining) if head and spec.batch_hint > 1 else remaining
     if spec.batch_hint > 1:
         name += f"_pitch{stride}"
+    if pack > 1:
+        name += f"_g{pack}"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
+    ]
+    tile_setup = [
         f"    band = tl.program_id(0) // {tiles}",
         f"    freq_tile = tl.program_id(0) % {tiles}",
         f"    group = band // {column_tiles}",
@@ -3382,7 +3386,7 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
         f"    freq = freq_tile * {rows} + tl.arange(0, {rows})",
     ]
     if head:
-        lines += [
+        input_load = [
             f"    word = 2 * start + tl.arange(0, {2 * lanes})",
             f"    index = 2 * (batch * in_dist + digit * {remaining}) + word[None, :]",
             f"    raw = tl.load(in_ptr + index, (digit < {radix}) & (word[None, :] < {2 * remaining}), 0.0)",
@@ -3390,29 +3394,34 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
         ]
     else:
         offset = (f"(digit * {middle} + group)" if tail else f"(digit * {remaining} + group)")
-        lines += [
+        input_load = [
             f"    index = 2 * batch * {pitch} + {offset} * {stride} + col[None, :]",
             f"    live = (digit < {radix}) & (col[None, :] < {first})",
             "    xr = tl.load(in_ptr + index, live, 0.0)",
             f"    xi = tl.load(in_ptr + index + {pitch}, live, 0.0)",
         ]
     matrix = f"(group * {tiles} + freq_tile)" if tail else "freq_tile"
-    lines += [
+    basis_load = [
         f"    matrix = {matrix} * {4 * rows * reduction}",
         f"    coeff = matrix + tl.arange(0, {2 * rows})[:, None] * {2 * reduction} + tl.arange(0, {reduction})[None, :]",
         "    lhs_r = tl.load(roots_ptr + coeff)",
         f"    lhs_i = tl.load(roots_ptr + coeff + {reduction})",
+    ]
+    multiply = [
         '    value = tl.dot(lhs_r, xr, input_precision="ieee")',
         '    value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
         f"    re = dsa.extract_slice(value, [0, 0], [{rows}, {lanes}], [1, 1])",
         f"    im = dsa.extract_slice(value, [{rows}, 0], [{rows}, {lanes}], [1, 1])",
     ]
+    phase_load = []
     if head:
-        lines += [
+        phase_load = [
             f"    phase = {tiles * 4 * rows * reduction} + freq[:, None] * {phase_pitch} + col[None, :]",
             f"    live = (freq[:, None] < {radix}) & (col[None, :] < {remaining})",
             "    wr = tl.load(roots_ptr + phase, live, 0.0)",
             f"    wi = tl.load(roots_ptr + phase + {phase_pitch * radix}, live, 0.0)",
+        ]
+        store = [
             "    re, im = _cmul(re, im, wr, wi)",
             f"    dst = 2 * batch * {pitch} + col[:, None] * {stride} + freq[None, :]",
             *([
@@ -3425,19 +3434,31 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
             ]),
         ]
     elif tail:
-        lines += [
+        store = [
             f"    packed = tl.reshape(tl.join(re, im), ({rows}, {2 * lanes}))",
             f"    dst = 2 * (batch * out_dist + (freq[:, None] * {middle} + group) * {first} + start)",
             f"    word = tl.arange(0, {2 * lanes})[None, :]",
             f"    tl.store(out_ptr + dst + word, packed, (freq[:, None] < {radix}) & (2 * start + word < {2 * first}))",
         ]
     else:
-        lines += [
+        store = [
             f"    dst = 2 * batch * {pitch} + (group * {radix} + freq[:, None]) * {stride} + col[None, :]",
             f"    live = (freq[:, None] < {radix}) & (col[None, :] < {first})",
             "    tl.store(out_ptr + dst, re, live)",
             f"    tl.store(out_ptr + dst + {pitch}, im, live)",
         ]
+    if pack > 1:
+        # The basis and the producer's phase depend on the tile, so keep
+        # them live while the same program streams through several batches.
+        lines += tile_setup + basis_load + phase_load + [
+            f"    begin = tl.program_id(1) * {pack}",
+            f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+            "        batch = (begin + step).to(tl.int64)",
+            *("    " + line for line in input_load + multiply + store),
+        ]
+    else:
+        lines += ["    batch = tl.program_id(1).to(tl.int64)"]
+        lines += tile_setup + input_load + basis_load + multiply + phase_load + store
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -3941,6 +3962,8 @@ def _emit_matrix_fourstep(spec, cfg):
         name += "_planar_phase"
     if spec.matrix_fourstep_tiled_mix:
         name += "_scheduled"
+    if spec.matrix_fourstep_plane_accumulator:
+        name += "_accum"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
@@ -4118,8 +4141,12 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    lhs = tl.load(in_ptr + (batch * {source_rows} + row[:, None]) * {reduction} + j[None, :],"
             f" row[:, None] < {source_rows}, 0.0)",
             f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :], col[None, :] < {stride}, 0.0)",
-            '    partial = tl.dot(lhs, rhs, input_precision="ieee")',
         ]
+        if spec.matrix_fourstep_plane_accumulator:
+            acc = ", acc=result" if start else ""
+            lines.append(f'    result = tl.dot(lhs, rhs{acc}, input_precision="ieee")')
+            continue
+        lines.append('    partial = tl.dot(lhs, rhs, input_precision="ieee")')
         if start == 0:
             lines.append("    result = partial")
             if step < reduction:
@@ -4131,7 +4158,7 @@ def _emit_matrix_fourstep(spec, cfg):
                 "    error += (result - (rounded - rounded_part)) + (partial - rounded_part)",
                 "    result = rounded",
             ]
-    if step < reduction:
+    if step < reduction and not spec.matrix_fourstep_plane_accumulator:
         lines.append("    result += error")
     if mixing:
         lines += [
@@ -4139,11 +4166,12 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    k = tl.program_id(0) * {t // 2} + tl.arange(0, {t // 2})",
         ]
         if spec.matrix_fourstep_tiled_mix:
+            phase_pitch = vector_dif_align(a) if spec.matrix_fourstep_plane_accumulator else a
             lines += [
-                f"    phase = {reduction * stride} + row[:, None] * {a} + k[None, :]",
+                f"    phase = {reduction * stride} + row[:, None] * {phase_pitch} + k[None, :]",
                 f"    live = (row[:, None] < {mix_rows}) & (k[None, :] < {a})",
                 "    wr = tl.load(roots_ptr + phase, live, 0.0)",
-                f"    wi = tl.load(roots_ptr + phase + {a * mix_rows}, live, 0.0)",
+                f"    wi = tl.load(roots_ptr + phase + {phase_pitch * mix_rows}, live, 0.0)",
             ]
         else:
             lines += [

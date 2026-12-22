@@ -18,6 +18,7 @@
 #include <acl/acl.h>
 #include <acl/acl_rt.h>
 
+#include <algorithm>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -91,6 +92,7 @@ namespace {
 
   constexpr std::size_t kBudget = kSoftwareOrderedPoolBudget;
   constexpr std::size_t kReclaimThreshold = 3 * kBudget / 4;
+  constexpr std::size_t kPressureAlignment = 2 * 1024 * 1024;
   constexpr std::size_t kMaxBlocks = 4096;
   constexpr unsigned kMaxAttempts = 3;
   using Clock = std::chrono::steady_clock;
@@ -119,10 +121,13 @@ namespace {
       return true;
     }
 
-    void log_pressure(aclrtContext context, std::size_t requested, std::size_t reclaimed) const noexcept {
+    void log_block(aclrtContext context, const char *action, const void *ptr,
+                   std::size_t requested, std::size_t bucket) const noexcept {
       if (logging()) {
-        std::fprintf(stderr, "[flagfft] NPU ordered pool pressure context=%p bucket=%zu reclaimed=%zu\n",
-                     context, requested, reclaimed);
+        std::fprintf(stderr,
+                     "[flagfft] NPU ordered pool %s context=%p ptr=%p requested=%zu bucket=%zu "
+                     "global_reserved=%zu peak=%zu limit=%zu\n",
+                     action, context, ptr, requested, bucket, reserved_.load(), peak_.load(), kBudget);
       }
     }
 
@@ -170,28 +175,27 @@ namespace {
 
     Block &allocate(std::size_t bytes, aclrtStream stream) {
       if (bytes > kBudget) throw std::bad_alloc();
-      const auto size = std::bit_ceil(bytes);
+      auto size = std::bit_ceil(bytes);
+      const auto compact = std::min(size, (bytes + kPressureAlignment - 1) /
+                                         kPressureAlignment * kPressureAlignment);
       std::unique_lock lock(mutex_);
       if (closing_) throw std::logic_error("NPU ordered pool is closing");
 
-      auto fit = blocks_.lower_bound(size);
-      while (fit != blocks_.end() && fit->second.state != State::retired &&
-             (fit->second.state != State::ready || !fit->second.ptr)) ++fit;
-      const auto count = blocks_.size() + freeing_;
-      const bool prefer_reuse = fit != blocks_.end() &&
-          (fit->first <= size * 2 || count >= kMaxBlocks);
-      bool reserved = !prefer_reuse && count < kMaxBlocks && budget_.reserve(size);
-      if (!reserved && fit == blocks_.end()) reserved = reserve_after_reclaim(size);
-      if (!reserved) {
-        if (fit == blocks_.end()) throw std::bad_alloc();
-        auto &block = fit->second;
-        if (block.state == State::retired) {
-          check(aclrtStreamWaitEvent(stream, block.event), "aclrtStreamWaitEvent(ordered reuse)");
+      // Keep reuse within the rounded size class. Lending a larger bucket can
+      // make the rest of a multi-buffer request exceed the budget even when
+      // the requested size classes would fit together.
+      if (auto *block = reuse(size, bytes, stream)) return *block;
+      if (compact != size) {
+        if (auto *block = reuse(compact, bytes, stream)) return *block;
+      }
+      if (blocks_.size() + freeing_ >= kMaxBlocks || !budget_.reserve(size)) {
+        // Avoid losing the remainder of the budget to rounding when several
+        // simultaneously live allocations already occupy large buckets.
+        size = compact;
+        if (!reserve_after_reclaim(size, lock)) {
+          budget_.log_block(context_, "denied", nullptr, bytes, size);
+          throw std::bad_alloc();
         }
-        block.state = State::active;
-        block.failures = 0;
-        block.retry_at = {};
-        return block;
       }
 
       decltype(blocks_)::iterator entry;
@@ -225,6 +229,7 @@ namespace {
         }
         check(result, operation);
       }
+      budget_.log_block(context_, "allocate", block.ptr, bytes, size);
       return block;
     }
 
@@ -245,6 +250,7 @@ namespace {
         pool_error(context_, "retirement quarantined until context drain", result, block.bytes);
       } else {
         block.state = recorded == ACL_SUCCESS ? State::retired : State::ready;
+        budget_.log_block(context_, "retire", block.ptr, 0, block.bytes);
       }
       if (reclaim_ || reserved_ >= kReclaimThreshold || blocks_.size() >= 3 * kMaxBlocks / 4) {
         start_reclamation_locked();
@@ -316,6 +322,24 @@ namespace {
     }
 
    private:
+    Block *reuse(std::size_t size, std::size_t bytes, aclrtStream stream) {
+      const auto [first, last] = blocks_.equal_range(size);
+      for (auto fit = first; fit != last; ++fit) {
+        auto &block = fit->second;
+        if (block.state == State::retired) {
+          check(aclrtStreamWaitEvent(stream, block.event), "aclrtStreamWaitEvent(ordered reuse)");
+        } else if (block.state != State::ready || !block.ptr) {
+          continue;
+        }
+        block.state = State::active;
+        block.failures = 0;
+        block.retry_at = {};
+        budget_.log_block(context_, "reuse", block.ptr, bytes, size);
+        return &block;
+      }
+      return nullptr;
+    }
+
     void uncharge(std::size_t bytes) noexcept {
       reserved_ -= bytes;
       budget_.release(bytes);
@@ -342,22 +366,39 @@ namespace {
       }
     }
 
-    // The caller holds the pool lock. Only evict completed blocks from this
-    // context, and stop as soon as the request fits the global budget.
-    bool reserve_after_reclaim(std::size_t size) {
+    bool reserve_after_reclaim(std::size_t size, std::unique_lock<std::mutex> &lock) {
       const auto reserve = [&] {
         return blocks_.size() + freeing_ < kMaxBlocks && budget_.reserve(size);
       };
       if (reserve()) return true;
-      std::size_t reclaimed = 0;
+      // The worker frees outside the mutex and uncharges on return. Let it
+      // publish that credit before deciding which buckets are still needed.
+      if (freeing_) {
+        freed_.wait(lock, [this] { return !freeing_; });
+        if (closing_) throw std::logic_error("NPU ordered pool is closing");
+        if (reserve()) return true;
+      }
+      // Prefer completed retirements. Only wait on a device event under
+      // pressure, and only for a block that a plan has already released.
+      return reclaim_and_reserve(reserve, false) || reclaim_and_reserve(reserve, true);
+    }
+
+    template <typename Reserve>
+    bool reclaim_and_reserve(Reserve reserve, bool wait) {
       for (auto next = blocks_.end(); next != blocks_.begin();) {
         auto entry = std::prev(next);
         auto &block = entry->second;
         bool completed = block.state == State::ready;
         if (block.state == State::retired) {
-          aclrtEventRecordedStatus status;
-          completed = aclrtQueryEventStatus(block.event, &status) == ACL_SUCCESS &&
-                      status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
+          if (wait) {
+            const auto status = aclrtSynchronizeEvent(block.event);
+            completed = status == ACL_SUCCESS;
+            if (!completed) pool_error(context_, "pressure retirement wait failed", status, block.bytes);
+          } else {
+            aclrtEventRecordedStatus status;
+            completed = aclrtQueryEventStatus(block.event, &status) == ACL_SUCCESS &&
+                        status == ACL_EVENT_RECORDED_STATUS_COMPLETE;
+          }
         }
         if (!completed) {
           next = entry;
@@ -367,7 +408,7 @@ namespace {
         const auto bytes = block.bytes;
         const auto result = free_block(block);
         account_free(block);
-        reclaimed += bytes - block.bytes;
+        if (bytes != block.bytes) budget_.log_block(context_, "evict", nullptr, 0, bytes);
         if (result == ACL_SUCCESS) {
           blocks_.erase(entry);
         } else {
@@ -376,10 +417,7 @@ namespace {
           retry(block, result, "pressure cleanup failed");
           start_reclamation_locked();
         }
-        if (reserve()) {
-          budget_.log_pressure(context_, size, reclaimed);
-          return true;
-        }
+        if (reserve()) return true;
       }
       return false;
     }
@@ -460,8 +498,11 @@ namespace {
           lock.unlock();
           const auto result = free_block(entry.mapped());
           lock.lock();
-          freeing_ = 0;
+          const auto bytes = entry.mapped().bytes;
           account_free(entry.mapped());
+          if (bytes != entry.mapped().bytes) budget_.log_block(context_, "reclaim", nullptr, 0, bytes);
+          freeing_ = 0;
+          freed_.notify_all();
           if (result != ACL_SUCCESS) {
             // A failed free has ambiguous pointer state. Never hand it out.
             entry.mapped().state = State::reclaim_only;
@@ -484,6 +525,7 @@ namespace {
     std::mutex mutex_;
     std::mutex drain_mutex_;
     std::condition_variable_any wake_;
+    std::condition_variable freed_;
     std::multimap<std::size_t, Block> blocks_;
     std::size_t reserved_ = 0;
     std::size_t freeing_ = 0;

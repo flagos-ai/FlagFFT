@@ -566,6 +566,7 @@ class TransformSpec:
     matrix_fourstep_pack_group: int = field(default=4, repr=False)
     matrix_fourstep_tiled_mix: bool = field(default=False, repr=False)
     matrix_fourstep_wide_mix: bool = field(default=False, repr=False)
+    matrix_fourstep_plane_accumulator: bool = field(default=False, repr=False)
     matrix_fourstep_half_rows: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
@@ -2634,8 +2635,9 @@ def select_config(
         elif spec.vector_dif_layout == "matrix_chain":
             rows = spec.vector_dif_tile_hint
             reduction = next_power_of_two(spec.stage_radix)
-            lanes = 64 if rows == 32 else 32
+            lanes = 64 if rows == 32 or spec.vector_dif_wide else 32
             if (rows not in (16, 32, 64) or (rows == 64 and spec.stage_span != 1) or
+                    (spec.vector_dif_wide and rows != 64) or
                     4 * (2 * rows * reduction + 2 * reduction * lanes + 3 * rows * lanes)
                     > caps.max_shared_memory_bytes):
                 raise ValueError("matrix DIF chain tile exceeds local storage")
