@@ -3727,6 +3727,8 @@ def _emit_matrix_fourstep(spec, cfg):
     compact_pitch = vector_dif_align(width * components)
     name = (f"v2_matrix_fourstep_{stage}_{spec.direction}_{a}x{b}_"
             f"{spec.real_boundary}_b{cfg.block_size}_t{cfg.tile_size}")
+    if spec.matrix_fourstep_finish_rotation:
+        name += "_rotate"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
@@ -3866,16 +3868,32 @@ def _emit_matrix_fourstep(spec, cfg):
     m, t = cfg.block_size, cfg.tile_size
     reduction, stride = (first_k, 2 * pa) if mixing else (2 * pb, components * pb)
     source_rows = b if mixing else a
-    lines += [
-        "    batch = tl.program_id(2).to(tl.int64)",
-        f"    row = tl.program_id(1) * {m} + tl.arange(0, {m})",
-        f"    col = tl.program_id(0) * {t} + tl.arange(0, {t})",
-    ]
+    fused_rotation = spec.matrix_fourstep_finish_rotation
+    if fused_rotation:
+        axis = spec.output_axis
+        group = VECTOR_DIF_SECTOR_WORDS // components
+        rows = m // group
+        lines += [
+            "    tile = tl.program_id(2).to(tl.int64)",
+            f"    outer = tile // {axis.lines // group}",
+            f"    first_row = tile % {axis.lines // group} * {group}",
+            f"    lane = tl.arange(0, {m})",
+            f"    batch = tile * {group} + lane % {group}",
+            f"    row = tl.program_id(1) * {rows} + lane // {group}",
+        ]
+    else:
+        lines += [
+            "    batch = tl.program_id(2).to(tl.int64)",
+            f"    row = tl.program_id(1) * {m} + tl.arange(0, {m})",
+        ]
+    lines.append(f"    col = tl.program_id(0) * {t} + tl.arange(0, {t})")
+    source = (f"(batch[:, None] * {source_rows} + row[:, None])" if fused_rotation
+              else f"(batch * {source_rows} + row[:, None])")
     step = min(reduction, 256)
     for start in range(0, reduction, step):
         lines += [
             f"    j = {start} + tl.arange(0, {step})",
-            f"    lhs = tl.load(in_ptr + (batch * {source_rows} + row[:, None]) * {reduction} + j[None, :],"
+            f"    lhs = tl.load(in_ptr + {source} * {reduction} + j[None, :],"
             f" row[:, None] < {source_rows}, 0.0)",
             f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :], col[None, :] < {stride}, 0.0)",
             '    partial = tl.dot(lhs, rhs, input_precision="ieee")',
@@ -3905,6 +3923,18 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    valid = (k[:, None] < {a}) & (row[None, :] < {pb})",
             "    tl.store(out_ptr + dst, tl.trans(real), valid)",
             f"    tl.store(out_ptr + dst + {pb}, tl.trans(imag), valid)",
+        ]
+    elif fused_rotation:
+        f = t // components
+        lines += [
+            f"    values = tl.reshape(tl.permute(tl.reshape(result, ({rows}, {group}, {f}, {components})),"
+            f" (2, 0, 1, 3)), ({f}, {rows}, {group * components}))",
+            f"    q = tl.program_id(0) * {f} + tl.arange(0, {f})",
+            f"    k = tl.program_id(1) * {rows} + tl.arange(0, {rows})",
+            f"    bin_index = q[:, None] * {a} + k[None, :]",
+            f"    dst = {components} * (outer * {axis.plane_pitch} + bin_index * {axis.row_pitch} + first_row)",
+            f"    valid = (k[None, :] < {a}) & (bin_index < {width})",
+            f"    tl.store(out_ptr + dst[:, :, None] + tl.arange(0, {group * components}), values, valid[:, :, None])",
         ]
     else:
         f = t // components
