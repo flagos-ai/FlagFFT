@@ -5840,7 +5840,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     if (short_fft) {
       short_grid = short_matrix
           ? ceil_div(output_width, short_fft->kernel->batch_per_block) *
-                ceil_div(2 * ends.output.lines, short_fft->tile_size)
+                ceil_div(ceil_power_of_two(2 * ends.output.lines), short_fft->tile_size)
           : ceil_div(output_width, short_fft->tile_size);
     }
     const auto output_plane_words = ends.output.plane_pitch * out_words;
