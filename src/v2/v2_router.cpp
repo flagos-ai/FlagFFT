@@ -3841,7 +3841,6 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (structured) {
       spec["vector_structured_axis"] = true;
       spec["vector_expanded_roots"] = true;
-      if (tiled_vector_axes) spec["vector_resident_fourstep"] = true;
     }
     if (packed && !inverse && std::string_view(layout) == "fourstep_row" &&
         is_pow2(n1) && is_pow2(n2) && direction == "forward" &&
@@ -3925,11 +3924,16 @@ FourStepSplit vector_resident_fourstep_split(int64_t length, const std::string &
   if (!is_pow2(length) || length <= kMaxPower2LeafLength || dtype != "complex64" ||
       caps.value("warp_size", int64_t{32}) != 1 || caps.value("supports_packed_u64_io", true)) return {};
   constexpr int64_t sector_bytes = 32;
-  constexpr int64_t live_tiles = 6;
+  constexpr int64_t live_tiles = 12;
   const auto digits = std::bit_width(static_cast<uint64_t>(length)) - 1;
   const auto rows = int64_t{1} << ((digits + 1) / 2);
-  if (rows > caps.value("max_dynamic_shared_memory", int64_t{0}) / (live_tiles * sector_bytes)) return {};
-  return {rows, length / rows, 0, 0};
+  const auto cols = length / rows;
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  // The first axis may read half a sector because it stores contiguous
+  // rows to scratch. The final axis writes at least one full sector.
+  if (rows > local / (live_tiles * (sector_bytes / 2)) ||
+      cols > local / (live_tiles * sector_bytes)) return {};
+  return {rows, cols, 0, 0};
 }
 
 bool can_probe_fourstep_smem(const json &caps) {
@@ -4374,7 +4378,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, V2Mode mode, const AxisEndpoints *endpoints = nullptr,
     bool real_forward = false, int64_t plane_scratch_budget = 0, bool real_inverse = false,
-    bool packed_real = false, int64_t batch_hint = 1, bool fused_hermitian = false) {
+    bool packed_real = false, int64_t batch_hint = 1, bool fused_hermitian = false,
+    bool tune_large_1d = false) {
   const bool transpose_output = endpoints && endpoints->output.transposed;
   const bool transpose_input = endpoints && endpoints->input.transposed;
   constexpr int64_t sector_words = 8;
@@ -4406,7 +4411,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   if (factors.size() < 2) return {};
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const bool dense = (endpoints ? endpoints->input.lines : batch_hint) >= ceil_div(cores, 2);
-  const bool wide_sparse = !dense && !endpoints && !real_forward && !packed_real &&
+  const bool wide_sparse = tune_large_1d && !dense && !endpoints && !real_forward && !packed_real &&
       length / (8 * sector_words) >= cores;
   const bool padded = transpose_output || real_inverse;
   const bool flat_output = real_inverse ||
@@ -4539,7 +4544,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         switched = true;
       }
       const auto remaining = length / (prefix * radix);
-      if (switched && !exchange && !padded && !endpoints && !real_forward &&
+      if (tune_large_1d && switched && !exchange && !padded && !endpoints && !real_forward &&
           prefix % sector_words == 0 && radix <= 8 && remaining >= 2 && remaining <= 8 &&
           remaining == factors.back()) {
         try {
@@ -4826,7 +4831,9 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
         scratch = axes->scratch_per_line();
         fft_limit = axes->line_limit();
         fft = std::move(axes);
-      } catch (const std::runtime_error &error) {
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &error) {
         if (trace_planning()) plan_event("large resident packed FFT unavailable: %s", error.what());
       }
     }
@@ -4840,7 +4847,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     // complex batches. Use their occupancy when choosing resident stages.
     const auto axis_batch = !is_pow2(half) && half > local / elem_bytes ? desc.batch : int64_t{1};
     if (!dif) dif = try_vector_dif(half, direction, dtype, desc.device_arch, V2Mode::Slice2,
-                                   nullptr, false, 0, false, true, axis_batch);
+                                   nullptr, false, 0, false, true, axis_batch, false, true);
     if (!dif) return {};
     scratch = 2 * dif->scratch_length() * elem_bytes;
     fft_limit = dif->outer_limit(1);
@@ -7076,7 +7083,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
               wide["preflight_launch"] = true;
               try {
                 return compile_v2_kernel(wide, desc.device_arch, V2Mode::Slice4);
-              } catch (const std::runtime_error &error) {
+              } catch (const std::bad_alloc &) {
+                throw;
+              } catch (const std::exception &error) {
                 if (trace_planning()) plan_event("wide 2D rotation unavailable: %s", error.what());
               }
             }
@@ -8951,7 +8960,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           out.forward = std::move(forward);
           out.inverse = std::move(inverse);
           return out;
-        } catch (const std::runtime_error &error) {
+        } catch (const std::bad_alloc &) {
+          throw;
+        } catch (const std::exception &error) {
           if (trace_planning()) plan_event("resident binary FourStep unavailable: %s", error.what());
         }
       }
@@ -8983,9 +8994,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         }
       }
       if (auto forward = try_vector_dif(n, "forward", dtype, desc.device_arch, mode,
-                                        nullptr, false, 0, false, false, desc.batch)) {
+                                        nullptr, false, 0, false, false, desc.batch, false, true)) {
         if (auto inverse = try_vector_dif(n, "inverse", dtype, desc.device_arch, mode,
-                                          nullptr, false, 0, false, false, desc.batch)) {
+                                          nullptr, false, 0, false, false, desc.batch, false, true)) {
           out.forward = std::move(forward);
           out.inverse = std::move(inverse);
           return out;

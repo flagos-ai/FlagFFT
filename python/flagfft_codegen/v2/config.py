@@ -105,7 +105,7 @@ VECTOR_REAL_EDGES = ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r
 def vector_local_elements(caps: HardwareCapabilities, spec: TransformSpec) -> int:
     # Reserve space for the live complex tile, butterfly and layout
     # temporaries, interleaved I/O, and the phase operands.
-    live_tiles = 6 if spec.kind == "fused_tensor" or spec.vector_resident_fourstep else 12
+    live_tiles = 6 if spec.kind == "fused_tensor" else 12
     return caps.max_shared_memory_bytes // (live_tiles * spec.complex_bytes)
 
 
@@ -538,7 +538,6 @@ class TransformSpec:
     stage_span: int = 0
     stockham_real: bool = False
     vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis"] = ""
-    vector_resident_fourstep: bool = field(default=False, repr=False)
     vector_wide_rotation: bool = field(default=False, repr=False)
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
@@ -2103,8 +2102,6 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     pack = next_power_of_two((max(1, spec.batch_hint) + active_blocks - 1) // active_blocks)
     if fourstep:
         pack = min(pack, spec.n2 if spec.io_layout == "fourstep_row" else spec.n1)
-        if spec.vector_resident_fourstep:
-            pack = max(4 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes, pack)
     pack = min(pack, 1 << (available.bit_length() - 1))
     short_axis, long_axis = vector_ct_factors(spec.length)
     # Keep a single DIF tile when both factors fit in one radix-4 stage
