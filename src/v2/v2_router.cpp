@@ -863,6 +863,23 @@ ConstantTable build_tensor_roots(const V2CompiledKernel &kernel, const std::stri
   return upload_table(host, init);
 }
 
+void append_expanded_axis_roots(std::vector<float> &host, int64_t axis, int64_t trailing,
+                                double phase_scale) {
+  for (auto span = axis; span >= 8; span /= 4) {
+    const auto quarter = span / 4;
+    for (int64_t harmonic = 1; harmonic < 4; ++harmonic) {
+      for (const bool imag : {false, true}) {
+        for (int64_t lane = 0; lane < axis * trailing / 4; ++lane) {
+          const auto sample = lane / trailing % quarter;
+          const double phase = phase_scale * static_cast<double>(harmonic * sample) /
+                               static_cast<double>(span);
+          host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
+        }
+      }
+    }
+  }
+}
+
 ConstantTable build_expanded_vector_roots(const V2CompiledKernel &kernel,
                                       const std::string &direction, adaptor::Stream *init) {
   const auto a = kernel.vector_root_axes.at(0), b = kernel.vector_ct2d ? kernel.vector_root_axes.at(1) : 1;
@@ -874,33 +891,18 @@ ConstantTable build_expanded_vector_roots(const V2CompiledKernel &kernel,
     host.push_back(static_cast<float>(std::cos(phase)));
     host.push_back(static_cast<float>(std::sin(phase)));
   }
-  const auto append_axis = [&](int64_t axis, int64_t trailing) {
-    for (auto span = axis; span >= 8; span /= 4) {
-      const auto quarter = span / 4;
-      for (int64_t harmonic = 1; harmonic < 4; ++harmonic) {
-        for (const bool imag : {false, true}) {
-          for (int64_t lane = 0; lane < axis * trailing / 4; ++lane) {
-            const auto sample = lane / trailing % quarter;
-            const double phase = phase_scale * static_cast<double>(harmonic * sample) /
-                                 static_cast<double>(span);
-            host.push_back(static_cast<float>(imag ? std::sin(phase) : std::cos(phase)));
-          }
-        }
-      }
-    }
-  };
   if (!kernel.vector_ct2d) {
     if (kernel.vector_root_axes.size() == 2) {
       const auto columns = kernel.vector_root_axes[1];
-      append_axis(a, columns);
-      append_axis(columns, a);
+      append_expanded_axis_roots(host, a, columns, phase_scale);
+      append_expanded_axis_roots(host, columns, a, phase_scale);
     } else {
-      append_axis(a, kernel.kernel->batch_per_block);
+      append_expanded_axis_roots(host, a, kernel.kernel->batch_per_block, phase_scale);
     }
     return upload_table(host, init);
   }
-  append_axis(a, b);
-  append_axis(b, a);
+  append_expanded_axis_roots(host, a, b, phase_scale);
+  append_expanded_axis_roots(host, b, a, phase_scale);
   for (const bool imag : {false, true}) {
     for (int64_t j = 0; j < a; ++j) {
       for (int64_t k = 0; k < b; ++k) {
@@ -4785,8 +4787,8 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
       pitch > workspace_budget() / (2 * bytes)) return {};
 
   const auto sign = direction == "inverse" ? 1 : -1;
-  const auto group = [&](int64_t tiles) {
-    return std::clamp(batch / ceil_div(2 * cores, std::max(int64_t{1}, tiles)), int64_t{1}, int64_t{8});
+  const auto group = [&](int64_t tiles, int64_t maximum = 8) {
+    return std::clamp(batch / ceil_div(2 * cores, std::max(int64_t{1}, tiles)), int64_t{1}, maximum);
   };
   std::vector<V2StockhamNode::Stage> stages;
   std::vector<float> roots;
@@ -4795,7 +4797,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     for (const auto radix : {first, middle}) {
       const auto offset = roots.size();
       const bool head = prefix == 1;
-      const auto pack = head ? group(ceil_div(length, local / (6 * bytes))) : 1;
+      const auto pack = head ? group(ceil_div(length, local / (6 * bytes)), 16) : 1;
       auto axis = compile_v2_kernel(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
@@ -4814,16 +4816,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
           }
         }
       }
-      for (auto span = radix; span >= 8; span /= 4) {
-        for (int64_t digit = 1; digit < 4; ++digit) {
-          for (bool imag : {false, true}) {
-            for (int64_t q = 0; q < span / 4; ++q) {
-              const auto w = prime_phase(2 * q * digit, span, sign);
-              roots.push_back(static_cast<float>(imag ? w.imag() : w.real()));
-            }
-          }
-        }
-      }
+      append_expanded_axis_roots(roots, radix, axis.block_size, sign * 2.0 * kPi);
       stages.push_back({radix, prefix, std::move(axis), grid, 0, false, 0, 0,
                         offset * sizeof(float)});
       roots.resize(ceil_div(roots.size(), static_cast<std::size_t>(sector_words)) * sector_words);

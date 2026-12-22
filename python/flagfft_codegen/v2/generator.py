@@ -3061,7 +3061,7 @@ def _emit_vector_power_axis(spec, cfg):
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{lanes}_power_axis"
     if fused_phase:
-        name += f"_padded{pitch}_g{pack}"
+        name += f"_padded{pitch}_g{pack}_expanded"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
@@ -3094,7 +3094,8 @@ def _emit_vector_power_axis(spec, cfg):
     fft = replace(spec, length=radix, vector_dif_layout="",
                   vector_dif_plane_pitch=0, vector_dif_batch_group=1)
     _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True,
-                              root_offset=2 * n if fused_phase and prefix == 1 else 0)
+                              root_offset=2 * n if fused_phase and prefix == 1 else 0,
+                              expanded_roots=fused_phase)
     if prefix * radix == n:
         # Rank-two stores let each FFT digit write a contiguous frequency band.
         chunk = min(4 * lanes, points)
@@ -3179,20 +3180,21 @@ def _emit_vector_dif_matrix_suffix(spec, cfg):
         f"    while step < tl.minimum({pack}, nbatch - begin):",
         "        batch = (begin + step).to(tl.int64)",
         f"        src = in_ptr + 2 * batch * {pitch} + index",
-        f"        xr = tl.load(src, k < {radix}, 0)",
-        f"        xi = tl.load(src + {pitch}, k < {radix}, 0)",
+        "        xr = tl.load(src)",
+        f"        xi = tl.load(src + {pitch})",
         '        value = tl.dot(lhs_r, xr, input_precision="ieee")',
         '        value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
     ]
     strip = min(rows, 32)
+    mask = f", freq < {radix}" if radix % rows else ""
     for start in range(0, rows, strip):
         lines += [
             f"        re = dsa.extract_slice(value, [{start}, 0], [{strip}, {columns}], [1, 1])",
             f"        im = dsa.extract_slice(value, [{rows + start}, 0], [{strip}, {columns}], [1, 1])",
             f"        packed = tl.reshape(tl.join(re, im), ({strip}, {2 * columns}))",
             f"        freq = freq_tile * {rows} + {start} + tl.arange(0, {strip})[:, None]",
-            f"        dst = 2 * (batch * {n} + freq * {prefix} + band * {columns})",
-            f"        tl.store(out_ptr + dst + tl.arange(0, {2 * columns})[None, :], packed, freq < {radix})",
+            f"        dst = 2 * (batch * out_dist + freq * {prefix} + band * {columns})",
+            f"        tl.store(out_ptr + dst + tl.arange(0, {2 * columns})[None, :], packed{mask})",
         ]
     lines.append("        step += 1")
     return name, "\n".join(lines) + "\n", params, ()
