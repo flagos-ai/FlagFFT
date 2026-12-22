@@ -110,7 +110,8 @@ def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
     merged = _parse_env_overrides() if mode != "fallback" else {}
     if mode != "fallback" and overrides:
         merged.update(overrides)
-    eligible = spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS) or spec.tiled_transpose
+    eligible = (not spec.coalesced_fourstep and
+                (spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS) or spec.tiled_transpose))
     reason = ("fallback" if mode == "fallback" else "overrides" if merged else
               "supported" if eligible else "unsupported_kind")
     _trace_plan("tuning", kind=spec.kind, length=spec.length, mode=autotune, eligibility=reason)
@@ -265,7 +266,7 @@ def main(argv: list[str] | None = None) -> None:
             compile_script=compile_script,
             prepare_autotune=args.prepare_autotune,
         )
-        if (args.emit_unaligned and compile_script and caps.warp_size > 32
+        if (args.emit_unaligned and compile_script and not spec.coalesced_fourstep and caps.warp_size > 32
                 and not caps.supports_wave_gather and not caps.supports_tle_smem
                 and metadata.get("config", {}).get("io_mode") == "interleaved_pair"):
             # Both variants use the same compiler target and launch layout.

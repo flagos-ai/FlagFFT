@@ -83,6 +83,9 @@ def compiler_version() -> str:
 
 def autotune_identity(caps: HardwareCapabilities, spec: TransformSpec, mode: str) -> dict[str, Any]:
     canonical_spec = json.loads(json.dumps(asdict(spec)))
+    for key in ("coalesced_fourstep", "segmented_fourstep_row"):
+        if not canonical_spec[key]:
+            del canonical_spec[key]
     return {
         "caps_fingerprint": caps.fingerprint,
         "compiler_version": compiler_version(),

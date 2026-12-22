@@ -39,6 +39,7 @@ from typing import Any
 from .capabilities import HardwareCapabilities
 from .config import (
     FOURSTEP_COL_LAYOUTS,
+    FOURSTEP_COLUMN_SEGMENTS,
     FOURSTEP_ROW_LAYOUTS,
     FOURSTEP_TWIDDLE_GROUP_SIZE,
     PACKED_FOURSTEP_BOUNDARIES,
@@ -202,7 +203,7 @@ def _radix_join_expr(in_vars: list[str], radix: int) -> str:
 
 def _leaf_parameters(spec: TransformSpec, cfg: OptimizationConfig, use_table: bool = False) -> list[str]:
     params = ["in_ptr", "out_ptr"]
-    if use_table or cfg.uses_real_roots(spec):
+    if use_table or cfg.uses_real_roots(spec) or cfg.io_layout == "fourstep_col_prepare":
         params.append("roots_ptr")
     if cfg.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.fourstep_twiddle in ("table", "recurrence"):
         params.append("twiddle_ptr")
@@ -210,6 +211,8 @@ def _leaf_parameters(spec: TransformSpec, cfg: OptimizationConfig, use_table: bo
 
 
 def _root_index(spec: TransformSpec, cfg: OptimizationConfig, index: str) -> str:
+    if cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS:
+        return f"({index}) * {spec.n2 // spec.length}"
     return f"({index}) * 2" if cfg.uses_real_roots(spec) else index
 
 
@@ -278,13 +281,21 @@ class _LeafIO:
                 ]
             return [*order, f"    in_base = {in_base}", f"    out_base = {out_base}"]
         input_pitch = spec.n2 // 2 + 1 if spec.fold_hermitian_rows else spec.n2
+        if cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS:
+            return [
+                "    outer = tl.program_id(1).to(tl.int64)",
+                f"    _column = ({row} % {spec.n1}).to(tl.int32)",
+                f"    _subline = ({row} // {spec.n1}).to(tl.int32)",
+                "    in_base = outer * in_dist + _column",
+                "    out_base = outer * out_dist + _column",
+            ]
         if spec.single_outer_batch:
             # The caller offsets the pointers before launching this tile.
             in_scale = f" * {input_pitch}" if cfg.io_layout in FOURSTEP_COL_LAYOUTS else ""
             return [
                 f"    {row} = {row}.to(tl.int32)",
                 f"    in_base = {row}{in_scale}",
-                f"    out_base = {row}",
+                f"    out_base = {row}" + (f" * {spec.n1}" if spec.segmented_fourstep_row else ""),
             ]
         in_base = f"outer * in_dist + {row}"
         if cfg.io_layout in FOURSTEP_COL_LAYOUTS:
@@ -292,6 +303,8 @@ class _LeafIO:
         if spec.input_axis:
             in_base = spec.input_axis.base("outer")
         out_base = spec.output_axis.base("outer") if spec.output_axis else f"outer * out_dist + {row}"
+        if spec.segmented_fourstep_row:
+            out_base += f" * {spec.n1}"
         return [
             *(["    outer = tl.program_id(1).to(tl.int64)"]
               if _fourstep_outer_pack(spec, cfg) == 1 else []),
@@ -302,6 +315,8 @@ class _LeafIO:
         ]
 
     def input_index(self, index: str) -> str:
+        if self.cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS:
+            return self._column_index("in_base", index)
         if self.spec.input_axis:
             if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
                 index = f"{self.row} + ({index}) * {self.spec.n2}"
@@ -310,6 +325,12 @@ class _LeafIO:
         return f"in_base + ({index}){scale}"
 
     def output_index(self, index: str) -> str:
+        if self.spec.segmented_fourstep_row:
+            return f"out_base + ({index})"
+        if self.cfg.io_layout == "fourstep_col_prepare":
+            return f"out_base + (_subline * {self.spec.length} + ({index})) * {self.spec.n1}"
+        if self.cfg.io_layout == "fourstep_col_finish":
+            return self._column_index("out_base", index)
         if self.spec.output_axis:
             if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS:
                 index = f"{self.row} + ({index}) * {self.spec.n1}"
@@ -320,6 +341,10 @@ class _LeafIO:
         if self.spec.fold_hermitian_rows and self.cfg.io_layout == "fourstep_hermitian_row":
             scale = self.spec.n2 // 2 + 1
         return f"out_base + ({index})" + (f" * {scale}" if scale != 1 else "")
+
+    def _column_index(self, base: str, index: str) -> str:
+        # CT column index j + Q*j_p in prepare and p + P*j_q in finish.
+        return f"{base} + (_subline + ({index}) * {self.spec.n2 // self.spec.length}) * {self.spec.n1}"
 
     def load_contiguous_pairs(self, real: str, imag: str, *, scalar_base: bool = False) -> None:
         pack, n = self.cfg.leaf_pack, self.spec.length
@@ -568,6 +593,10 @@ class _LeafIO:
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             if not phase_prepared:
                 self._fourstep_phase(index, row, mask)
+            lines.append(f"    _fr, _fi = _cmul({r}, {i}, _wr, _wi)")
+            r, i = "_fr", "_fi"
+        if cfg.io_layout == "fourstep_col_prepare":
+            self._load_phase("roots_ptr", f"_subline * ({index})", mask, "_wr", "_wi")
             lines.append(f"    _fr, _fi = _cmul({r}, {i}, _wr, _wi)")
             r, i = "_fr", "_fi"
         if cfg.real_boundary == "packed_r2c":
@@ -2145,11 +2174,15 @@ def _emit_ct2d_register_leaf(
 
     mapping = "pfa" if pfa else cfg.twiddle_mode
     name = f"v2_ct2d_{spec.direction}_n{n}_{a}x{b}_p{pack}_{cfg.io_mode}_{mapping}_{spec.dtype_suffix}"
+    line_minor = spec.coalesced_fourstep
+    if line_minor:
+        name += "_line_minor"
+    line_slice, axis_slice = ("[None, :]", "[:, None]") if line_minor else ("[:, None]", "[None, :]")
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
-        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
-        f"    jb = tl.arange(0, {pb})[None, :]",
+        f"    row = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack}){line_slice}",
+        f"    jb = tl.arange(0, {pb}){axis_slice}",
         f"    in_valid = (row < nbatch) & (jb < {b})",
     ]
     io = _LeafIO(spec, cfg, lines)
@@ -2189,9 +2222,15 @@ def _emit_ct2d_register_leaf(
             lines.append(f"    {real}, {imag} = _cmul({real}, {imag}, _wr, _wi)")
 
     if pa > a:
-        lines.append(f"    _pad = tl.zeros(({pack}, {pb}), dtype={spec.real_dtype_str})")
+        shape = (pb, pack) if line_minor else (pack, pb)
+        lines.append(f"    _pad = tl.zeros({shape}, dtype={spec.real_dtype_str})")
     for component in ("r", "i"):
         columns = [f"{axis_a}{component}_{ka}" for ka in range(a)] + ["_pad"] * (pa - a)
+        if line_minor:
+            joined = _join_register_columns(columns, pb, pack)
+            matrix = f"tl.permute({joined}, (2, 1, 0))"
+            _split_register_columns(lines, matrix, f"b{component}", pa, pack, pb)
+            continue
         joined = _join_register_columns(columns, pack, pb)
         if pack == 1:
             transpose = f"tl.trans(tl.reshape({joined}, ({pb}, {pa})))"
@@ -2218,7 +2257,7 @@ def _emit_ct2d_register_leaf(
         io.store("idx", "valid", "real", "imag", "_out", peer=peer)
         return name, "\n".join(lines) + "\n", params, (*fa, *fb)
     lines.extend([
-        f"    ka = tl.arange(0, {pa})[None, :]",
+        f"    ka = tl.arange(0, {pa}){axis_slice}",
         f"    out_valid = (row < nbatch) & (ka < {a})",
     ])
     if pfa:
@@ -3788,8 +3827,8 @@ def generate_kernel(
     )
     signature = ",".join(
         ("*fp64" if spec.dtype == "complex128" else "*fp32")
-        if unaligned_chunk and cfg.io_mode != "interleaved_pair" and p in ("in_ptr", "out_ptr")
-        and not (spec.aligned_complex_edge and (
+        if (spec.coalesced_fourstep or (unaligned_chunk and cfg.io_mode != "interleaved_pair"))
+        and p in ("in_ptr", "out_ptr") and not (spec.aligned_complex_edge and (
             (p == "in_ptr" and cfg.io_layout == "fourstep_hermitian_row")
             or (p == "out_ptr" and cfg.io_layout == "fourstep_r2c_col")
         )) else arg_signature(p, spec)

@@ -419,9 +419,11 @@ def choose_ct2d_split(length: int) -> tuple[int, int] | None:
 IoLayout = Literal[
     "contiguous", "fourstep_row", "fourstep_col", "fourstep_real_row",
     "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",
+    "fourstep_col_prepare", "fourstep_col_finish",
 ]
 FOURSTEP_ROW_LAYOUTS = ("fourstep_row", "fourstep_real_row", "fourstep_hermitian_row")
 FOURSTEP_COL_LAYOUTS = ("fourstep_col", "fourstep_r2c_col", "fourstep_c2r_col")
+FOURSTEP_COLUMN_SEGMENTS = ("fourstep_col_prepare", "fourstep_col_finish")
 PACKED_FOURSTEP_BOUNDARIES = ("packed_r2c_postprocess", "packed_c2r_preprocess")
 RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct"]
 
@@ -492,6 +494,8 @@ class TransformSpec:
     aligned_complex_edge: bool = False
     fold_hermitian_rows: bool = False
     cooperative_register_budget: int = 0
+    coalesced_fourstep: bool = False
+    segmented_fourstep_row: bool = False
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
     input_axis: AxisLayout | None = None
@@ -505,6 +509,23 @@ class TransformSpec:
     tensor_plane_columns: int = 0
 
     def __post_init__(self) -> None:
+        if self.coalesced_fourstep and (
+            self.kind != "leaf_c2c" or self.real_boundary != "none"
+            or self.io_layout not in (*FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS,
+                                      *FOURSTEP_COLUMN_SEGMENTS)
+        ):
+            raise ValueError("coalesced FourStep requires a FourStep leaf")
+        if self.segmented_fourstep_row and (
+            not self.coalesced_fourstep or self.io_layout != "fourstep_row"
+            or self.length != self.n1 or self.output_axis or self.input_axis
+        ):
+            raise ValueError("segmented FourStep requires a compact complex row")
+        if self.io_layout in FOURSTEP_COLUMN_SEGMENTS and (
+            not self.coalesced_fourstep or self.input_axis or self.output_axis
+            or self.single_outer_batch or self.n1 < 2 or not 1 < self.length < self.n2
+            or self.n2 % self.length
+        ):
+            raise ValueError("segmented column requires a proper divisor and compact complex endpoints")
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
         if self.kind == "stockham_stage" and self.n1 and (
@@ -747,7 +768,8 @@ def validate_config(
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
-    if cfg.io_layout not in ("contiguous", *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS):
+    if cfg.io_layout not in ("contiguous", *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS,
+                             *FOURSTEP_COLUMN_SEGMENTS):
         raise ValueError(f"invalid IO layout: {cfg.io_layout}")
     if cfg.real_boundary not in ("none", "packed_r2c", "packed_c2r", "packed_r2c_direct"):
         raise ValueError(f"invalid real boundary: {cfg.real_boundary}")
@@ -760,7 +782,8 @@ def validate_config(
     if not is_power_of_two(cfg.inner_pack):
         raise ValueError(f"inner_pack must be a positive power of two, got {cfg.inner_pack}")
     if cfg.io_layout != "contiguous":
-        axis = spec.n1 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n2
+        axis = (spec.length if cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS else
+                spec.n1 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n2)
         if spec.kind != "leaf_c2c" or axis != spec.length or min(spec.n1, spec.n2) < 2:
             raise ValueError("a FourStep layout requires both dimensions and a matching leaf axis")
         if cfg.real_boundary != "none" or cfg.batch_pack != 1:
@@ -817,7 +840,9 @@ def validate_config(
     if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved", "interleaved_pair"):
         raise ValueError(f"invalid IO mode: {cfg.io_mode}")
     if cfg.io_mode == "interleaved_pair" and not _interleaved_pair_supported(caps, spec, cfg):
-        raise ValueError("interleaved_pair requires a supported SIMT FP64 kernel")
+        raise ValueError("interleaved_pair requires a supported SIMT kernel")
+    if spec.coalesced_fourstep and cfg != _coalesced_fourstep_config(caps, spec):
+        raise ValueError("coalesced FourStep requires the register-budgeted configuration")
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
@@ -939,8 +964,9 @@ def validate_config(
             strided = (spec.input_axis and spec.output_axis and
                        spec.input_axis.transposed and spec.output_axis.transposed)
             if (spec.length > 16 or spec.length >= caps.warp_size) and not (
-                strided and spec.length <= caps.warp_size and
+                spec.coalesced_fourstep or (strided and spec.length <= caps.warp_size and
                 2 * spec.length * spec.complex_bytes <= 8 * caps.register_file_bytes_per_thread
+                )
             ):
                 raise ValueError("thread_local requires length <= 16 and shorter than a wave")
             if spec.length > 1 and not factorize_radices(spec.length):
@@ -1501,6 +1527,53 @@ def _fit_fourstep_register_tile(caps, spec, cfg):
     pack = min(cfg.inner_pack, 1 << (max_pack.bit_length() - 1))
     warps = _clamp_warps(caps, math.ceil(pack * tile / wave_bytes))
     return replace(cfg, inner_pack=pack, num_warps=max(cfg.num_warps, warps))
+
+
+def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    # Put neighboring lines in the minor dimension of every codelet bank.
+    # Count two padded exchange banks or the live butterfly banks, whichever
+    # is larger. Nested codelets and CT phase loads need additional space.
+    if not caps.is_simt or caps.warp_size <= 32 or caps.supports_wave_gather or caps.supports_tle_smem:
+        raise ValueError("coalesced FourStep requires wide register exchange")
+    segment = spec.io_layout in FOURSTEP_COLUMN_SEGMENTS
+    split = choose_ct2d_split(spec.length)
+    direct = segment and spec.length in SUPPORTED_CODELET_RADICES
+    if direct:
+        lanes, live_per_line = 1, 4 * spec.length
+    elif split:
+        a, b = split
+        pa, pb = map(next_power_of_two, split)
+        nested = any(len(factorize_radices(axis)) > 1 for axis in split)
+        live_per_line = max(2 * pa * pb, (3 if nested else 2) * max(a * pb, b * pa))
+        if math.gcd(a, b) != 1:
+            live_per_line += max(pa, pb)
+        lanes = max(pa, pb)
+    else:
+        raise ValueError("coalesced FourStep leaf has no bounded local factorization")
+    wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+    warps = max(w for w in caps.legal_num_warps() if w <= 4)
+    line_limit = spec.batch_hint // (2 * caps.multiprocessor_count)
+    edge_limit = (spec.n1 if spec.io_layout in FOURSTEP_COL_LAYOUTS else spec.n2)
+    if segment:
+        edge_limit = max(1, 128 // lanes)
+    else:
+        edge_limit = min(edge_limit, 128 // spec.complex_bytes)
+    max_pack = min(edge_limit, max(1, line_limit), warps * wave_bytes // (live_per_line * spec.complex_bytes))
+    if max_pack < 1:
+        raise ValueError("coalesced FourStep exceeds the register budget")
+    pack = 1 << (max_pack.bit_length() - 1)
+    # Round up to legal wave groups, leaving the small line-only segments
+    # enough lanes for their independent butterflies.
+    needed = max(pack * lanes * 2 // caps.warp_size,
+                 math.ceil(pack * live_per_line * spec.complex_bytes / wave_bytes))
+    warps = min(w for w in caps.legal_num_warps() if w >= min(warps, needed))
+    return OptimizationConfig(
+        algorithm="thread_local" if direct else "ct2d_register",
+        exchange="thread_local" if direct else "register_permute",
+        io_mode="interleaved_pair", twiddle_mode="compute" if direct else "table", io_layout=spec.io_layout,
+        fourstep_twiddle="table" if spec.io_layout in FOURSTEP_ROW_LAYOUTS else "compute",
+        inner_pack=pack, num_warps=warps, block_size=pack * lanes,
+    )
 
 
 def _select_fourstep_config(
@@ -2283,6 +2356,10 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
+    if spec.coalesced_fourstep:
+        cfg = _coalesced_fourstep_config(caps, spec)
+        validate_config(caps, spec, cfg)
+        return cfg
     if spec.tiled_transpose:
         tile = 32 if (spec.dtype == "complex64" and
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
@@ -2696,6 +2773,8 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
 
 
 def _interleaved_pair_supported(caps, spec, cfg):
+    if spec.coalesced_fourstep:
+        return caps.is_simt and (spec.dtype == "complex64" or caps.supports_fp64)
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
     if spec.tiled_transpose or spec.kind == "fused_tensor":
@@ -2827,7 +2906,7 @@ def enumerate_configs(
     # Time the actual analytic launch before testing alternatives.
     base = select_config(caps, spec, mode=mode)
     candidates = [base]
-    if mode == "fallback" or max_candidates == 1:
+    if mode == "fallback" or max_candidates == 1 or spec.coalesced_fourstep:
         return candidates
     if spec.tiled_transpose:
         # Cover each traversal and tile before filling in the warp sweep.
