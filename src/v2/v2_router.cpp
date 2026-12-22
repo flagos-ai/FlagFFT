@@ -4752,7 +4752,8 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 
 std::shared_ptr<V2StockhamNode> try_vector_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int max_axis_bits = 5, bool compact_phase = false) {
+    const std::string &device_arch, int max_axis_bits = 5, bool compact_phase = false,
+    bool wider_axis_last = false) {
   // Distribute the binary digits across local FFTs rather than leaving a
   // short final pass. A radix-4 butterfly pair plus one binary stage fits
   // each axis and leaves the other dimension available for adjacent lanes.
@@ -4765,7 +4766,9 @@ std::shared_ptr<V2StockhamNode> try_vector_power_axes(
   int64_t prefix = 1, previous_prefix = 1;
   try {
     for (int pass = 0; pass < passes; ++pass) {
-      const int64_t radix = int64_t{1} << (bits / passes + (pass < bits % passes));
+      const auto wide_axes = bits % passes;
+      const auto wide = wider_axis_last ? pass >= passes - wide_axes : pass < wide_axes;
+      const int64_t radix = int64_t{1} << (bits / passes + wide);
       auto spec = json{{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
            {"preflight_launch", true}};
@@ -9010,15 +9013,11 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         const auto axis_bits = dense && n > 4 * local / elem_bytes
             ? std::clamp(int(std::bit_width(static_cast<uint64_t>(resident_radix))) - 1, 5, 7) : 5;
         auto forward = axis_bits > 5
-            ? try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits, true) : nullptr;
-        if (!forward && axis_bits > 5)
-          forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits);
+            ? try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits) : nullptr;
         if (!forward) forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch);
         if (forward) {
           auto inverse = axis_bits > 5
-              ? try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits, true) : nullptr;
-          if (!inverse && axis_bits > 5)
-            inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits);
+              ? try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits, false, true) : nullptr;
           if (!inverse) inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch);
           if (inverse) {
             out.forward = std::move(forward);
