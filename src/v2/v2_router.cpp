@@ -5562,8 +5562,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   constexpr int64_t sector_bytes = 32;
   constexpr int64_t sector_words = sector_bytes / scalar_bytes;
   constexpr int64_t complex_sector = sector_words / 2;
-  const auto pack_groups = ends.input.transposed ? ceil_div(ends.input.lines, complex_sector) : ends.input.lines;
-  if (ends.input.transposed && io != FourStepIO::Complex) return {};
+  const auto pack_group = ends.input.transposed ? complex_sector : 1;
+  if (ends.input.transposed &&
+      (io != FourStepIO::Complex || ends.input.lines % pack_group || ends.input.row_pitch % pack_group))
+    return {};
   const auto compact_stride = ceil_div(output_width * out_words, sector_words) * sector_words;
   const auto first_plane = std::max(pack_stride * b, compact_stride);
   const auto second_plane = 2 * pb * a;
@@ -5636,9 +5638,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const auto device_bytes = [](const V2CompiledKernel &compiled, int64_t blocks) {
       return PlaneSide::checked_product(static_cast<int64_t>(compiled.kernel->device_workspace_per_program()), blocks);
     };
-    const auto pack_programs = pack_grid[0] * pack_grid[1] * pack_groups;
     const auto device_per_line = std::max({
-        ceil_div(device_bytes(pack, pack_programs), ends.input.lines),
+        ceil_div(device_bytes(pack, pack_grid[0] * pack_grid[1]), pack_group),
         device_bytes(mix, mix_grid[0] * mix_grid[1]),
         device_bytes(finish, finish_grid[0] * finish_grid[1]),
         write ? ceil_div(device_bytes(*write, write_grid), ends.output.lines) : 0,
@@ -5647,7 +5648,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const auto bytes = plane_bytes + device_per_line + sector_bytes +
         (device_per_line ? workspace_alignment : 0);
     const auto line_limit = std::min({kV2MaxGridYZ, budget / bytes,
-        max_grid_blocks() / std::max({ceil_div(pack_programs, ends.input.lines),
+        max_grid_blocks() / std::max({ceil_div(pack_grid[0] * pack_grid[1], pack_group),
                                      mix_grid[0] * mix_grid[1], finish_grid[0] * finish_grid[1]}),
         (max_grid_blocks() / std::max({write_grid, rotate_grid[0] * rotate_grid[1], short_grid})) * ends.output.lines});
     if (line_limit < ends.input.lines) return {};
@@ -5704,7 +5705,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     return Slice4Axis{
         [pack = std::move(pack), mix = std::move(mix), finish = std::move(finish), write = std::move(write),
          rotate = std::move(rotate), short_fft = std::move(short_fft), mix_roots, finish_roots,
-         short_roots, short_grid, pack_grid, pack_groups, mix_grid, finish_grid,
+         short_roots, short_grid, pack_grid, pack_group, mix_grid, finish_grid,
          rotate_grid, first_plane, compact_stride, out_words, plane_bytes, device_per_line,
          output = ends.output](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
           const auto packed = (tmp + sector_bytes - 1) & ~adaptor::DevicePtr{sector_bytes - 1};
@@ -5716,14 +5717,13 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           const auto nb = JitKernelArg::i32(static_cast<int32_t>(count));
           const auto zero = JitKernelArg::i64(0);
           const auto run = [&](const auto &kernel, const auto &grid, auto in, auto out,
-                               const ConstantTable *roots = nullptr, int64_t transforms = 0) {
+                               const ConstantTable *roots = nullptr, int64_t group = 1) {
             std::vector<JitKernelArg> args{JitKernelArg::device(in), JitKernelArg::device(out)};
             if (roots) args.push_back(JitKernelArg::device(roots->get()));
             args.insert(args.end(), {nb, zero, zero});
-            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1],
-                                                       transforms ? transforms : count, workspace);
+            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], count / group, workspace);
           };
-          run(pack, pack_grid, src, packed, nullptr, count / output.lines * pack_groups);
+          run(pack, pack_grid, src, packed, nullptr, pack_group);
           run(mix, mix_grid, packed, rotated, mix_roots.get());
           run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get());
           const auto planes = count / output.lines;

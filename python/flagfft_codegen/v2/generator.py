@@ -3760,28 +3760,23 @@ def _emit_matrix_fourstep(spec, cfg):
         if axis and axis.transposed:
             rows = cfg.block_size
             group = VECTOR_DIF_SECTOR_WORDS // 2
-            groups = (axis.lines + group - 1) // group
-            tail = bool(axis.lines % group)
-            load_tail = f" & (input_row + word[None, :] % {2 * group} // 2 < {axis.lines})" if tail else ""
-            store_tail = f" & (line[:, None, None] < (outer + 1) * {axis.lines})" if tail else ""
-            first_line = f"outer * {axis.lines} + input_row" if tail else f"tile * {group}"
             lines += [
                 "    tile = tl.program_id(2).to(tl.int64)",
-                f"    outer = tile // {groups}",
-                f"    input_row = tile % {groups} * {group}",
+                f"    outer = tile // {axis.lines // group}",
+                f"    input_row = tile % {axis.lines // group} * {group}",
                 f"    r = tl.program_id(0) * {rows} + tl.arange(0, {rows})",
                 f"    c0 = tl.program_id(1) * {t}",
                 f"    word = tl.arange(0, {t * group * 2})",
                 f"    c = c0 + word // {2 * group}",
                 f"    src = 2 * (outer * {axis.plane_pitch} + (r[:, None] * {b} + c[None, :])"
                 f" * {axis.row_pitch} + input_row) + word[None, :] % {2 * group}",
-                f"    live = (r[:, None] < {a}) & (c[None, :] < {b}){load_tail}",
+                f"    live = (r[:, None] < {a}) & (c[None, :] < {b})",
                 "    raw = tl.load(in_ptr + src, live, 0.0)",
                 f"    real, imag = tl.split(tl.reshape(raw, ({rows}, {t}, {group}, 2)))",
-                f"    line = {first_line} + tl.arange(0, {group})",
+                f"    line = tile * {group} + tl.arange(0, {group})",
                 f"    j = c0 + tl.arange(0, {t})",
                 f"    dst = (line[:, None, None] * {b} + j[None, :, None]) * {first_k} + r[None, None, :]",
-                f"    valid = (j[None, :, None] < {b}) & (r[None, None, :] < {pa}){store_tail}",
+                f"    valid = (j[None, :, None] < {b}) & (r[None, None, :] < {pa})",
                 "    tl.store(out_ptr + dst, tl.permute(real, (2, 1, 0)), valid)",
                 f"    tl.store(out_ptr + dst + {pa}, tl.permute(imag, (2, 1, 0)), valid)",
             ]
