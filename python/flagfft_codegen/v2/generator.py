@@ -3192,10 +3192,10 @@ def _emit_vector_dif_matrix_axis(spec, cfg):
         # frequencies. Apply the phase required by the following axis.
         lines += [
             f"    offset = tl.trans(col) * {width} + tl.trans(freq)",
-            f"    valid = (tl.trans(col) < {remaining}) & (tl.trans(freq) < {radix})",
+            f"    phase_valid = (tl.trans(col) < {remaining}) & (tl.trans(freq) < {radix})",
             f"    phase = roots_ptr + {tiles * 4 * rows * reduction} + offset",
-            "    wr = tl.load(phase, valid, 0)",
-            f"    wi = tl.load(phase + {pitch}, valid, 0)",
+            "    wr = tl.load(phase, phase_valid, 0)",
+            f"    wi = tl.load(phase + {pitch}, phase_valid, 0)",
         ]
         body = [
             f"    sample = band * {columns} + tl.arange(0, {2 * columns})[None, :] // 2",

@@ -613,6 +613,12 @@ class TransformSpec:
             or (self.stockham_real and self.direction != "forward")
         ):
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
+        if (self.vector_dif_plane_pitch < 0 or not 1 <= self.vector_dif_batch_group <= 16
+                or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_axis"))
+                or (self.vector_dif_batch_group != 1 and not self.vector_dif_plane_pitch)
+                or ((self.vector_dif_previous_radix or self.vector_dif_row_pitch)
+                    and self.vector_dif_layout != "matrix_axis")):
+            raise ValueError("invalid padded DIF workspace")
         axis = self.vector_dif_padded_prefix
         compact = self.vector_dif_layout == "compact"
         if self.vector_dif_hermitian_input and (
@@ -1182,7 +1188,12 @@ def validate_config(
                     or not is_power_of_two(spec.stage_radix) or spec.stage_radix < 4
                     or spec.length % (spec.stage_span * spec.stage_radix)
                     or spec.input_axis or spec.output_axis or spec.vector_dif_padded_prefix
-                    or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length):
+                    or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length
+                    or (spec.vector_dif_plane_pitch and (
+                        spec.vector_dif_plane_pitch < spec.length
+                        or spec.vector_dif_plane_pitch % VECTOR_DIF_SECTOR_WORDS
+                        or spec.stage_span * spec.stage_radix == spec.length
+                        or (spec.stage_span != 1 and spec.vector_dif_batch_group != 1)))):
                 raise ValueError("invalid vector power DIF axis")
             return
         if spec.stage_radix not in SUPPORTED_CODELET_RADICES:
