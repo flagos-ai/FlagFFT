@@ -5728,7 +5728,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
 
   try {
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
-    const auto compile = [&](const char *stage, bool wide_pack = false) {
+    const auto compile = [&](const char *stage, bool wide_pack = false, bool wide_mix = false) {
       json spec{{"kind", "direct_dft"}, {"length", length}, {"n1", a}, {"n2", b},
                 {"direction", direction}, {"dtype", dtype}, {"real_boundary", boundary},
                 {"matrix_fourstep_stage", stage}, {"preflight_launch", true}};
@@ -5739,6 +5739,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         spec["output_axis"] = axis_spec(ends.output);
       }
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
+      if (wide_mix) spec["matrix_fourstep_wide_mix"] = true;
       if (half_rows) spec["matrix_fourstep_half_rows"] = true;
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
@@ -5761,7 +5762,17 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
       return compile("pack");
     }();
-    auto mix = compile("mix");
+    auto mix = [&] {
+      if (half_rows && local >= 3 * 128 * 128 * scalar_bytes &&
+          mix_rows > 64 && mix_rows <= 128) {
+        try {
+          return compile("mix", false, true);
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("wide Hermitian matrix tile unavailable: %s", error.what());
+        }
+      }
+      return compile("mix");
+    }();
     auto finish = compile("finish");
     std::optional<V2CompiledKernel> write, rotate, short_fft;
     std::shared_ptr<ConstantTable> short_roots;
@@ -5856,12 +5867,15 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       return table;
     };
     auto first = basis(a, a, pa, pa, real_in, false);
-    first.reserve(first.size() + 2 * a * mix_rows);
+    const auto phase_start = first.size();
+    const auto phase_words = a * mix_rows;
+    first.resize(phase_start + 2 * phase_words);
     for (int64_t j = 0; j < mix_rows; ++j) {
       for (int64_t k = 0; k < a; ++k) {
         const auto phase = sign * 2.0 * kPi * (j * k) / length;
-        first.push_back(static_cast<float>(std::cos(phase)));
-        first.push_back(static_cast<float>(std::sin(phase)));
+        const auto index = phase_start + j * a + k;
+        first[index] = static_cast<float>(std::cos(phase));
+        first[index + phase_words] = static_cast<float>(std::sin(phase));
       }
     }
     auto mix_roots = std::make_shared<ConstantTable>(upload_table(first, &init));

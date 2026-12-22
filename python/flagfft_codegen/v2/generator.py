@@ -3845,6 +3845,8 @@ def _emit_matrix_fourstep(spec, cfg):
         name += "_hermitian"
     if stage == "short_axis":
         name += "_expanded"
+    if stage == "mix":
+        name += "_planar_phase"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
@@ -4024,7 +4026,7 @@ def _emit_matrix_fourstep(spec, cfg):
         f"    row = tl.program_id(1) * {m} + tl.arange(0, {m})",
         f"    col = tl.program_id(0) * {t} + tl.arange(0, {t})",
     ]
-    step = min(reduction, 256)
+    step = reduction if spec.matrix_fourstep_wide_mix else min(reduction, 256)
     for start in range(0, reduction, step):
         lines += [
             f"    j = {start} + tl.arange(0, {step})",
@@ -4050,9 +4052,10 @@ def _emit_matrix_fourstep(spec, cfg):
         lines += [
             f"    real, imag = tl.split(tl.reshape(result, ({m}, {t // 2}, 2)))",
             f"    k = tl.program_id(0) * {t // 2} + tl.arange(0, {t // 2})",
-            f"    phase = {reduction * stride} + (row[:, None] * {a} + k[None, :]) * 2",
+            f"    phase = {reduction * stride} + row[:, None] * {a} + k[None, :]",
             f"    live = (row[:, None] < {mix_rows}) & (k[None, :] < {a})",
-            "    wr, wi = tl.split(tl.load(roots_ptr + phase[:, :, None] + tl.arange(0, 2), live[:, :, None], 0.0))",
+            "    wr = tl.load(roots_ptr + phase, live, 0.0)",
+            f"    wi = tl.load(roots_ptr + phase + {a * mix_rows}, live, 0.0)",
             "    real, imag = _cmul(real, imag, wr, wi)",
             f"    dst = (batch * {a} + k[:, None]) * {2 * padded_mix_rows} + row[None, :]",
             f"    valid = (k[:, None] < {a}) & (row[None, :] < {padded_mix_rows})",
