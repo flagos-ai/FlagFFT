@@ -3062,8 +3062,6 @@ def _emit_vector_power_axis(spec, cfg):
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_b{lanes}_power_axis"
     if fused_phase:
         name += f"_padded{pitch}_g{pack}"
-        if spec.vector_dif_phase_after:
-            name += "_phase"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
@@ -3094,24 +3092,12 @@ def _emit_vector_power_axis(spec, cfg):
         if not fused_phase:
             lines.append(f"    roots_ptr += {2 * n}")
     fft = replace(spec, length=radix, vector_dif_layout="",
-                  vector_dif_plane_pitch=0, vector_dif_batch_group=1, vector_dif_phase_after=False)
-    cross_roots = n if fused_phase and prefix == 1 else n // prefix if spec.vector_dif_phase_after else 0
+                  vector_dif_plane_pitch=0, vector_dif_batch_group=1)
     _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True,
-                              root_offset=2 * cross_roots)
-    if spec.vector_dif_phase_after:
-        # The phase is constant across the previous frequency prefix.
-        # Load a single root per wing when the tile is narrower than that prefix.
-        index = f"tile // {prefix // lanes}" if prefix >= lanes else f"(tile * {lanes} + lane) // {prefix}"
-        lines += [
-            f"    phase = ({index}) * {radix} + digit",
-            "    wr = tl.load(roots_ptr + phase)",
-            f"    wi = tl.load(roots_ptr + {cross_roots} + phase)",
-            f"    real, imag = _cmul(tl.reshape(real, ({radix}, {lanes})), tl.reshape(imag, ({radix}, {lanes})), wr, wi)",
-            f"    real, imag = tl.reshape(real, ({points},)), tl.reshape(imag, ({points},))",
-        ]
+                              root_offset=2 * n if fused_phase and prefix == 1 else 0)
     if prefix * radix == n:
         # Rank-two stores let each FFT digit write a contiguous frequency band.
-        chunk = min(1024 if fused_phase else 4 * lanes, points)
+        chunk = min(4 * lanes, points)
         rows = chunk // lanes
         for start in range(0, points, chunk):
             lines += [
