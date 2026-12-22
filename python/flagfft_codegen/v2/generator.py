@@ -3775,6 +3775,9 @@ def _emit_matrix_dft(spec, cfg):
         outputs + columns - 1) // columns
     name = (f"v2_matrix_dft_{spec.direction}_n{spec.length}_{spec.real_boundary}"
             f"_r{rows}_c{columns}")
+    axis = spec.input_axis
+    if axis:
+        name += "_transposed"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -3782,10 +3785,7 @@ def _emit_matrix_dft(spec, cfg):
         f"    row = (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {rows})",
         f"    col = (block % {tiles}) * {columns} + tl.arange(0, {columns})",
     ]
-    axis = spec.input_axis
     if axis:
-        name += "_transposed"
-        lines[1] = f"def {name}({', '.join(params)}):"
         lines.append("    plane = tl.program_id(1).to(tl.int64)")
     # Narrow complex output tiles fit the full real embedding in one dot.
     step = reduction if spec.real_boundary == "none" else min(256, reduction)
@@ -3793,7 +3793,6 @@ def _emit_matrix_dft(spec, cfg):
         lines.append(f"    j = {offset} + tl.arange(0, {step})")
         if axis:
             lines += [
-                f"    sample = (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {rows})",
                 f"    word = 2 * (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {2 * rows})",
                 f"    k = tl.arange(0, {step // 2})",
                 f"    src = 2 * (plane * {axis.plane_pitch} + k[:, None] * {axis.row_pitch}) + word[None, :]",
@@ -3819,8 +3818,8 @@ def _emit_matrix_dft(spec, cfg):
                 "    result = rounded + residual",
             ])
     if axis:
-        lines.append(f"    tl.store(out_ptr + (plane * {axis.lines} + sample[:, None]) * {outputs} + col[None, :],"
-                     f" result, (sample[:, None] < {axis.lines}) & (col[None, :] < {outputs}))")
+        lines.append(f"    tl.store(out_ptr + (plane * {axis.lines} + row[:, None]) * {outputs} + col[None, :],"
+                     f" result, (row[:, None] < {axis.lines}) & (col[None, :] < {outputs}))")
     else:
         lines.append(f"    tl.store(out_ptr + row[:, None] * out_dist * {output_scale} + col[None, :], result,"
                      f" (row[:, None] < nbatch) & (col[None, :] < {outputs}))")
