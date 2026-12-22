@@ -31,6 +31,7 @@ ZERO vendor or backend name branches exist anywhere in this module.
 
 from __future__ import annotations
 
+import cmath
 import hashlib
 import math
 from dataclasses import dataclass, replace
@@ -2042,6 +2043,7 @@ def _emit_dit_register_power2_leaf(
 
 def _emit_register_axis(
     lines: list[str], prefix: str, factors: tuple[int, ...], sign: float, direction: str,
+    factored_primes: tuple[int, ...] = (),
 ) -> str:
     """Apply compile-time Stockham codelets to a list of register vectors."""
     n = math.prod(factors)
@@ -2073,21 +2075,77 @@ def _emit_register_axis(
             dst_base = radix * k - (radix - 1) * j
             out_r = [f"{dst_prefix}r_{dst_base + d * span}" for d in range(radix)]
             out_i = [f"{dst_prefix}i_{dst_base + d * span}" for d in range(radix)]
-            lines.extend(
-                emit_codelet_call(
-                    "    ",
-                    radix,
-                    direction,
-                    in_r,
-                    in_i,
-                    out_r_vars=out_r,
-                    out_i_vars=out_i,
-                )
+            call = emit_codelet_call(
+                "    ", radix, direction, in_r, in_i, out_r_vars=out_r, out_i_vars=out_i,
             )
+            if radix in factored_primes:
+                call = [line.replace(f"_fwd_rad{radix}_b1", f"_fwd_rad{radix}_halfconv") for line in call]
+            lines.extend(call)
         src_prefix, dst_prefix = dst_prefix, src_prefix
         span *= radix
 
     return src_prefix
+
+
+def _fourstep_factored_codelets(spec: TransformSpec, cfg: OptimizationConfig) -> tuple[int, ...]:
+    if (not spec.coalesced_fourstep or spec.segmented_fourstep_row or
+            cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS or spec.dtype != "complex128"):
+        return ()
+    split = choose_ct2d_split(spec.length)
+    if not split or math.gcd(*split) != 1:
+        return ()
+    return tuple(
+        p for p in split if p // 2 >= 8 and p // 2 in SUPPORTED_CODELET_RADICES
+        and all(p % k for k in range(2, math.isqrt(p) + 1))
+    )
+
+
+def _emit_half_convolution_codelet(radix: int) -> str:
+    """Split an odd-prime DFT into cyclic cosine and negacyclic sine convolutions."""
+    half = radix // 2
+    order = 2 * half
+    step = next(g for g in range(2, radix) if len({pow(g, k, radix) for k in range(order)}) == order)
+    powers = [pow(step, k, radix) for k in range(order)]
+    roots = [cmath.exp(-2j * math.pi * k / radix) for k in powers[:half]]
+    twist = [cmath.exp(-1j * math.pi * k / half) for k in range(half)]
+    reals, imags = ([f"{c}{k}" for k in range(radix)] for c in "ri")
+    lines = ["@triton.jit", f"def _fwd_rad{radix}_halfconv({', '.join(reals + imags)}):"]
+
+    def multiply(r, i, coefficient):
+        lines.append(f"    {r}, {i} = _cmul({r}, {i}, {coefficient.real!r}, {coefficient.imag!r})")
+
+    def convolve(odd: bool):
+        coeffs = [z.imag * t if odd else z.real for z, t in zip(roots, twist, strict=True)]
+        prefix, op = ("o", "-") if odd else ("e", "+")
+        rr, ii = ([f"{prefix}_{c}{k}" for k in range(half)] for c in "ri")
+        for k, (r, i) in enumerate(zip(rr, ii, strict=True)):
+            j = powers[-k % order]
+            lines.extend([f"    {r} = r{j} {op} r{radix - j}", f"    {i} = i{j} {op} i{radix - j}"])
+            if odd and k:
+                multiply(r, i, twist[k])
+        if not odd:
+            for c, vals in (("r", rr), ("i", ii)):
+                lines.append(f"    y{c}0 = {c}0 + " + " + ".join(vals))
+        lines.extend(emit_codelet_call("    ", half, "forward", rr, ii))
+        for k, (r, i) in enumerate(zip(rr, ii, strict=True)):
+            coeff = sum(z * cmath.exp(-2j * math.pi * k * j / half) for j, z in enumerate(coeffs)) / half
+            multiply(r, i, coeff)
+        lines.extend(emit_codelet_call("    ", half, "inverse", rr, ii))
+        if odd:
+            for k in range(1, half):
+                multiply(rr[k], ii[k], twist[k].conjugate())
+        return rr, ii
+
+    er, ei = convolve(False)
+    odd_r, odd_i = convolve(True)
+    for m, k in enumerate(powers[:half]):
+        lines.extend([
+            f"    _real, _imag = r0 + {er[m]}, i0 + {ei[m]}",
+            f"    yr{k}, yi{k} = _real - {odd_i[m]}, _imag + {odd_r[m]}",
+            f"    yr{radix - k}, yi{radix - k} = _real + {odd_i[m]}, _imag - {odd_r[m]}",
+        ])
+    lines.append("    return " + ", ".join(f"y{v}" for v in reals + imags))
+    return "\n".join(lines) + "\n\n"
 
 
 def _emit_thread_local_leaf(
@@ -2163,6 +2221,7 @@ def _emit_ct2d_register_leaf(
     a, b = split
     pa, pb = next_power_of_two(a), next_power_of_two(b)
     fa, fb = factorize_radices(a), factorize_radices(b)
+    factored_primes = _fourstep_factored_codelets(spec, cfg)
     n, pack, sign = spec.length, cfg.leaf_pack, _sign(spec.direction)
     vector = cfg.io_mode == "vector_interleaved"
     width = next_power_of_two(n)
@@ -2177,6 +2236,8 @@ def _emit_ct2d_register_leaf(
     line_minor = spec.coalesced_fourstep
     if line_minor:
         name += "_line_minor"
+    if factored_primes:
+        name += "_halfconv"
     line_slice, axis_slice = ("[None, :]", "[:, None]") if line_minor else ("[:, None]", "[None, :]")
     lines = [
         "@triton.jit",
@@ -2203,7 +2264,7 @@ def _emit_ct2d_register_leaf(
             lines.extend([f"    ar_{ia} = {r}", f"    ai_{ia} = {i}"])
         else:
             io.load(index, "in_valid", f"ar_{ia}", f"ai_{ia}", f"_in_{ia}")
-    axis_a = _emit_register_axis(lines, "a", fa, sign, spec.direction)
+    axis_a = _emit_register_axis(lines, "a", fa, sign, spec.direction, factored_primes)
     if not pfa:
         for ka in range(1, a):
             if use_table:
@@ -2238,7 +2299,7 @@ def _emit_ct2d_register_leaf(
             transpose = f"tl.permute({joined}, (0, 2, 1))"
         _split_register_columns(lines, transpose, f"b{component}", pack, pa, pb)
 
-    axis_b = _emit_register_axis(lines, "b", fb, sign, spec.direction)
+    axis_b = _emit_register_axis(lines, "b", fb, sign, spec.direction, factored_primes)
     if vector:
         for component in ("r", "i"):
             bins = [f"{axis_b}{component}_{kb}" for kb in range(b)]
@@ -3801,7 +3862,10 @@ def generate_kernel(
             "        tl.debug_barrier()\n"
             "        tl.atomic_add(completion_ptr + tl.program_id(0), 1, sem='release', scope='gpu')\n"
         )
-    header = emit_module_header(cfg, radices)
+    factored_primes = _fourstep_factored_codelets(spec, cfg)
+    header = emit_module_header(cfg, (*radices, *(p // 2 for p in factored_primes)))
+    for prime in factored_primes:
+        header += _emit_half_convolution_codelet(prime)
     source = header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
