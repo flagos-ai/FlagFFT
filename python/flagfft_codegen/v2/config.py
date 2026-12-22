@@ -537,7 +537,7 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis"] = ""
+    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis"] = ""
     vector_resident_fourstep: bool = field(default=False, repr=False)
     vector_wide_rotation: bool = field(default=False, repr=False)
     vector_dif_resident: bool = field(default=False, repr=False)
@@ -604,7 +604,7 @@ class TransformSpec:
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "transpose", "compact", "trim", "power_axis")
+                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
@@ -1178,6 +1178,13 @@ def validate_config(
             or spec.input_axis or spec.output_axis or spec.stockham_real
         ):
             raise ValueError("fused DIF exchange requires an intermediate planar axis")
+        if spec.vector_dif_layout == "tail":
+            remaining = spec.length // (spec.stage_radix * spec.stage_span)
+            if (spec.stage_span % VECTOR_DIF_SECTOR_WORDS or spec.stage_radix > 8
+                    or not 2 <= remaining <= 8 or remaining not in SUPPORTED_CODELET_RADICES
+                    or spec.input_axis or spec.output_axis or spec.vector_dif_padded_prefix
+                    or spec.stockham_real or cfg.block_size < VECTOR_DIF_SECTOR_WORDS):
+                raise ValueError("fused DIF tail requires two short codelets and aligned planar input")
 
 
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
@@ -2550,6 +2557,11 @@ def select_config(
             if lanes < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("fused DIF exchange exceeds the local tile budget")
             cfg = replace(cfg, tile_size=tile, block_size=min(tile, 1 << (lanes.bit_length() - 1)),
+                          io_mode="vector_interleaved", twiddle_mode="table")
+        elif spec.vector_dif_layout == "tail":
+            points = spec.length // spec.stage_span
+            lanes = min(spec.stage_span, max(1, caps.max_shared_memory_bytes // (6 * points * spec.complex_bytes)))
+            cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
         elif spec.vector_dif_layout == "trim":
             lanes = max(1, vector_local_elements(caps, spec))

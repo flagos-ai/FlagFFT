@@ -4509,6 +4509,17 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
       return compile_v2_kernel(spec, device_arch, mode);
     };
     const double sign = direction == "inverse" ? 1.0 : -1.0;
+    const auto append_roots = [&](int64_t radix, int64_t remaining) {
+      const double phase = sign * 2.0 * kPi / (radix * remaining);
+      for (int64_t d = 1; d < radix; ++d) {
+        for (bool imag : {false, true}) {
+          for (int64_t j = 0; j < remaining; ++j) {
+            const double angle = phase * d * j;
+            roots.push_back(static_cast<float>(imag ? std::sin(angle) : std::cos(angle)));
+          }
+        }
+      }
+    };
     for (const auto radix : factors) {
       std::optional<V2CompiledKernel> exchange;
       if (!switched && prefix == exchange_prefix) {
@@ -4528,6 +4539,21 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
         switched = true;
       }
       const auto remaining = length / (prefix * radix);
+      if (switched && !exchange && !padded && !endpoints && !real_forward &&
+          prefix % sector_words == 0 && radix <= 8 && remaining >= 2 && remaining <= 8 &&
+          remaining == factors.back()) {
+        try {
+          auto tail = compile(radix, "tail");
+          const auto grids = ceil_div(prefix, tail.block_size);
+          if (grids <= max_grid_blocks() && grids * batch_hint >= cores) {
+            stages.push_back({radix * remaining, prefix, std::move(tail), grids});
+            append_roots(radix, remaining);
+            break;
+          }
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("resident DIF tail unavailable: %s", error.what());
+        }
+      }
       const auto layout = switched ? "prefix" : "sample";
       std::optional<V2CompiledKernel> wider;
       const auto contiguous = switched ? prefix : remaining;
@@ -4582,17 +4608,7 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           : switched ? remaining * ceil_div(prefix / exchange_prefix * prefix_pitch, stage.block_size)
                      : prefix * ceil_div(padded ? align(remaining) : remaining, stage.block_size);
       stages.push_back({radix, prefix, std::move(stage), gx});
-      const double phase = sign * 2.0 * kPi / (radix * remaining);
-      if (remaining > 1) {
-        for (int64_t d = 1; d < radix; ++d) {
-          for (bool imag : {false, true}) {
-            for (int64_t j = 0; j < remaining; ++j) {
-              const double angle = phase * d * j;
-              roots.push_back(static_cast<float>(imag ? std::sin(angle) : std::cos(angle)));
-            }
-          }
-        }
-      }
+      if (remaining > 1) append_roots(radix, remaining);
       prefix *= radix;
     }
     if (padded) {

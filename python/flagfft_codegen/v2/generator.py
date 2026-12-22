@@ -3217,6 +3217,52 @@ def _emit_resident_dif_butterfly(lines, spec):
     return size
 
 
+def _emit_vector_dif_tail(spec, cfg):
+    """Keep the final two DIF codelets in one planar tile."""
+    n, prefix, a, block = spec.length, spec.stage_span, spec.stage_radix, cfg.block_size
+    b = n // (prefix * a)
+    name = f"v2_vector_dif_{spec.direction}_n{n}_r{a}x{b}_p{prefix}_b{block}_tail"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    col = tl.program_id(0) * {block} + tl.arange(0, {block})",
+        f"    words = tl.program_id(0) * {2 * block} + tl.arange(0, {2 * block})",
+        f"    live = col < {prefix}",
+        "    src = 2 * batch * in_dist + col",
+        "    dst = 2 * batch * out_dist + words",
+    ]
+    for q in range(b):
+        real = [f"r{d}_{q}" for d in range(a)]
+        imag = [f"i{d}_{q}" for d in range(a)]
+        for d in range(a):
+            offset = (d * b + q) * prefix
+            lines.extend([
+                f"    {real[d]} = tl.load(in_ptr + src + {offset}, live, 0.0)",
+                f"    {imag[d]} = tl.load(in_ptr + src + {offset + n}, live, 0.0)",
+            ])
+        lines.extend(emit_codelet_call("    ", a, spec.direction, real, imag))
+        for d in range(1, a):
+            root = 2 * (n - n // prefix + (d - 1) * b) + q
+            lines.extend([
+                f"    wr = tl.load(roots_ptr + {root})",
+                f"    wi = tl.load(roots_ptr + {root + b})",
+                f"    {real[d]}, {imag[d]} = _cmul({real[d]}, {imag[d]}, wr, wi)",
+            ])
+    for d in range(a):
+        real = [f"r{d}_{q}" for q in range(b)]
+        imag = [f"i{d}_{q}" for q in range(b)]
+        lines.extend(emit_codelet_call("    ", b, spec.direction, real, imag))
+        for q in range(b):
+            offset = 2 * (q * a + d) * prefix
+            lines.extend([
+                f"    pair = tl.reshape(tl.join({real[q]}, {imag[q]}), ({2 * block},))",
+                f"    tl.store(out_ptr + dst + {offset}, pair, words < {2 * prefix})",
+            ])
+    return name, "\n".join(lines) + "\n", params, (a, b)
+
+
 def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
     """Switch the unit-stride lane axis once frequency prefixes fill a tile."""
     n, prefix = spec.length, spec.stage_span
@@ -3225,6 +3271,8 @@ def _emit_vector_dif_stage(spec: TransformSpec, cfg: OptimizationConfig):
         return _emit_vector_power_axis(spec, cfg)
     if layout == "exchange":
         return _emit_vector_dif_exchange(spec, cfg)
+    if layout == "tail":
+        return _emit_vector_dif_tail(spec, cfg)
     axis = spec.vector_dif_padded_prefix
     axis_pitch = vector_dif_align(axis) if axis else 0
     params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
