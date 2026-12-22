@@ -548,6 +548,7 @@ class TransformSpec:
     vector_dif_batch_group: int = field(default=1, repr=False)
     vector_dif_previous_radix: int = field(default=0, repr=False)
     vector_dif_row_pitch: int = field(default=0, repr=False)
+    vector_dif_phase_after: bool = field(default=False, repr=False)
     vector_dif_inverse_real: bool = field(default=False, repr=False)
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
@@ -617,7 +618,10 @@ class TransformSpec:
                 or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_axis"))
                 or (self.vector_dif_batch_group != 1 and not self.vector_dif_plane_pitch)
                 or ((self.vector_dif_previous_radix or self.vector_dif_row_pitch)
-                    and self.vector_dif_layout != "matrix_axis")):
+                    and self.vector_dif_layout != "matrix_axis")
+                or (self.vector_dif_phase_after and (
+                    self.vector_dif_layout != "power_axis" or not self.vector_dif_plane_pitch
+                    or self.stage_span == 1 or self.length == self.stage_span * self.stage_radix))):
             raise ValueError("invalid padded DIF workspace")
         axis = self.vector_dif_padded_prefix
         compact = self.vector_dif_layout == "compact"
@@ -1191,9 +1195,7 @@ def validate_config(
                     or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length
                     or (spec.vector_dif_plane_pitch and (
                         spec.vector_dif_plane_pitch < spec.length
-                        or spec.vector_dif_plane_pitch % VECTOR_DIF_SECTOR_WORDS
-                        or spec.stage_span * spec.stage_radix == spec.length
-                        or (spec.stage_span != 1 and spec.vector_dif_batch_group != 1)))):
+                        or spec.vector_dif_plane_pitch % VECTOR_DIF_SECTOR_WORDS))):
                 raise ValueError("invalid vector power DIF axis")
             return
         if spec.stage_radix not in SUPPORTED_CODELET_RADICES:

@@ -4820,9 +4820,9 @@ void append_vector_dif_matrix_axis(
   stages.push_back({radix, prefix, std::move(axis), grid, 0, false, 0, 0, offset * sizeof(float)});
 }
 
-std::shared_ptr<V2StockhamNode> try_vector_power_matrix_axes(
+std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, const json &caps) {
+    const std::string &device_arch, int64_t batch, const json &caps, bool matrix_finish) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto bytes = complex_bytes_for(dtype);
@@ -4832,7 +4832,7 @@ std::shared_ptr<V2StockhamNode> try_vector_power_matrix_axes(
   const int64_t middle = int64_t{1} << ((bits + 1) / 3);
   const auto last = length / (first * middle);
   const auto pitch = length + first * sector_words;
-  if (!caps.value("supports_matrix_unit", false) || length <= local / bytes ||
+  if ((matrix_finish && !caps.value("supports_matrix_unit", false)) || length <= local / bytes ||
       first < 2 * sector_words || last > 128 || middle > local / (6 * bytes * sector_words) ||
       pitch > workspace_budget() / (2 * bytes)) return {};
 
@@ -4844,24 +4844,28 @@ std::shared_ptr<V2StockhamNode> try_vector_power_matrix_axes(
   std::vector<float> roots;
   int64_t prefix = 1;
   try {
-    for (const auto radix : {first, middle}) {
+    const std::array radices{first, middle, last};
+    for (std::size_t pass = 0; pass < radices.size() - matrix_finish; ++pass) {
+      const auto radix = radices[pass];
       const auto offset = roots.size();
-      const bool head = prefix == 1;
+      const bool head = pass == 0;
+      const bool prephase = !matrix_finish && pass == 1;
       const auto pack = head ? group(ceil_div(length, local / (6 * bytes))) : 1;
       auto axis = compile_v2_kernel(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
            {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
-           {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
+           {"vector_dif_phase_after", prephase}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       const auto grid = length / (radix * axis.block_size);
       if (grid > max_grid_blocks() || axis.block_size < sector_words) return {};
-      if (head) {
-        roots.resize(2 * length);
-        for (int64_t q = 0; q < length / radix; ++q) {
+      if (head || prephase) {
+        const auto order = length / prefix;
+        roots.resize(offset + 2 * order);
+        for (int64_t q = 0; q < order / radix; ++q) {
           for (int64_t k = 0; k < radix; ++k) {
-            const auto w = prime_phase(2 * k * q, length, sign);
-            roots[q * radix + k] = static_cast<float>(w.real());
-            roots[length + q * radix + k] = static_cast<float>(w.imag());
+            const auto w = prime_phase(2 * k * q, order, sign);
+            roots[offset + q * radix + k] = static_cast<float>(w.real());
+            roots[offset + order + q * radix + k] = static_cast<float>(w.imag());
           }
         }
       }
@@ -4880,8 +4884,9 @@ std::shared_ptr<V2StockhamNode> try_vector_power_matrix_axes(
       roots.resize(ceil_div(roots.size(), static_cast<std::size_t>(sector_words)) * sector_words);
       prefix *= radix;
     }
-    append_vector_dif_matrix_axis(stages, roots, length, last, prefix, middle,
-                                  first, pitch, group(prefix / first), direction, dtype, device_arch);
+    if (matrix_finish)
+      append_vector_dif_matrix_axis(stages, roots, length, last, prefix, middle,
+                                    first, pitch, group(prefix / first), direction, dtype, device_arch);
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     auto table = upload_table(roots, init ? &*init : nullptr);
@@ -5053,7 +5058,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   if (inverse && is_pow2(half) && !fft && half <= local / (2 * elem_bytes)) return {};
   if (!fft) {
     auto dif = is_pow2(half)
-        ? try_vector_power_matrix_axes(half, direction, dtype, desc.device_arch, desc.batch, caps)
+        ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps, false)
         : try_vector_mixed_matrix_axes(half, direction, dtype, desc.device_arch, desc.batch, caps);
     if (!dif && is_pow2(half) && half > local / (2 * elem_bytes))
       dif = try_vector_power_axes(half, direction, dtype, desc.device_arch);
@@ -9181,10 +9186,10 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           !caps.value("supports_packed_u64_io", true) &&
           n > local / (2 * elem_bytes)) {
         if (desc.idist == n && desc.odist == n) {
-          if (auto forward = try_vector_power_matrix_axes(n, "forward", dtype, desc.device_arch,
-                                                          desc.batch, caps)) {
-            if (auto inverse = try_vector_power_matrix_axes(n, "inverse", dtype, desc.device_arch,
-                                                            desc.batch, caps)) {
+          if (auto forward = try_padded_power_axes(n, "forward", dtype, desc.device_arch,
+                                                   desc.batch, caps, false)) {
+            if (auto inverse = try_padded_power_axes(n, "inverse", dtype, desc.device_arch,
+                                                     desc.batch, caps, false)) {
               out.forward = std::move(forward);
               out.inverse = std::move(inverse);
               return out;
