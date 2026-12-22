@@ -3808,7 +3808,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
-    bool probe_fourstep_smem = false, bool preflight_vector = false) {
+    bool probe_fourstep_smem = false, bool preflight_vector = false,
+    bool tiled_vector_axes = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
@@ -3822,7 +3823,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool structured = preflight_vector && !packed && !direct && !endpoints &&
       dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
       !caps.value("supports_packed_u64_io", true) && is_pow2(n1) && is_pow2(n2) &&
-      n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / int64_t{sizeof(float)};
+      (tiled_vector_axes ||
+       n1 * n2 <= caps.value("max_dynamic_shared_memory", int64_t{0}) / int64_t{sizeof(float)});
   const auto row_count = n2 / 2 + 1;
   const bool fold_hermitian_rows = direct && inverse &&
       batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
@@ -3839,6 +3841,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (structured) {
       spec["vector_structured_axis"] = true;
       spec["vector_expanded_roots"] = true;
+      if (tiled_vector_axes) spec["vector_resident_fourstep"] = true;
     }
     if (packed && !inverse && std::string_view(layout) == "fourstep_row" &&
         is_pow2(n1) && is_pow2(n2) && direction == "forward" &&
@@ -3851,8 +3854,11 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
         spec["output_axis"] = axis_spec(endpoints->output);
       }
     }
-    return compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2,
-                             {}, probe_fourstep_smem);
+    auto kernel = compile_v2_kernel(spec, device_arch, endpoints ? V2Mode::Slice4 : V2Mode::Slice2,
+                                    {}, probe_fourstep_smem);
+    if (tiled_vector_axes && !kernel.vector_expanded_roots)
+      throw std::runtime_error("resident FourStep requires expanded vector roots");
+    return kernel;
   };
   const char *row_layout = direct ? (inverse ? "fourstep_hermitian_row" : "fourstep_real_row") : "fourstep_row";
   const char *col_layout = direct ? (inverse ? "fourstep_c2r_col" : "fourstep_r2c_col") : "fourstep_col";
@@ -3910,6 +3916,20 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
       std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary),
       std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr);
+}
+
+// Each program holds a strip of adjacent transforms. The full matrix
+// resides in global memory.
+FourStepSplit vector_resident_fourstep_split(int64_t length, const std::string &dtype,
+                                             const json &caps) {
+  if (!is_pow2(length) || length <= kMaxPower2LeafLength || dtype != "complex64" ||
+      caps.value("warp_size", int64_t{32}) != 1 || caps.value("supports_packed_u64_io", true)) return {};
+  constexpr int64_t sector_bytes = 32;
+  constexpr int64_t live_tiles = 6;
+  const auto digits = std::bit_width(static_cast<uint64_t>(length)) - 1;
+  const auto rows = int64_t{1} << ((digits + 1) / 2);
+  if (rows > caps.value("max_dynamic_shared_memory", int64_t{0}) / (live_tiles * sector_bytes)) return {};
+  return {rows, length / rows, 0, 0};
 }
 
 bool can_probe_fourstep_smem(const json &caps) {
@@ -4386,6 +4406,8 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
   if (factors.size() < 2) return {};
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const bool dense = (endpoints ? endpoints->input.lines : batch_hint) >= ceil_div(cores, 2);
+  const bool wide_sparse = !dense && !endpoints && !real_forward && !packed_real &&
+      length / (8 * sector_words) >= cores;
   const bool padded = transpose_output || real_inverse;
   const bool flat_output = real_inverse ||
                            (transpose_output && endpoints->output.row_pitch % (sector_words / 2) != 0);
@@ -4519,11 +4541,12 @@ std::shared_ptr<V2StockhamNode> try_vector_dif(
           prefix % sector_words == 0 && prefix / 4 >= short_tail_tile;
       const auto wide = short_tail ? short_tail_tile : static_cast<int64_t>(std::bit_floor(
           static_cast<uint64_t>(std::max(int64_t{1}, local / (5 * bytes * radix)))));
-      const bool prefer_wide = !exchange && dense && !padded && !endpoints && !real_forward &&
+      const bool prefer_wide = !exchange && (dense || wide_sparse) && !padded && !endpoints && !real_forward &&
           (!packed_real || length > local / bytes) &&
           radix * bytes >= 3 * sector_words * int64_t{sizeof(float)} &&
           wide > narrow && contiguous >= wide &&
-          ceil_div(contiguous, wide) < ceil_div(contiguous, narrow);
+          ceil_div(contiguous, wide) < ceil_div(contiguous, narrow) &&
+          (!wide_sparse || (switched ? remaining : prefix) * ceil_div(contiguous, wide) >= cores);
       // Charge three resident complex tiles and, on sample-major passes,
       // two additional vectors for phase and edge temporaries.
       if (!exchange && dense && !padded && !endpoints && !real_forward && length > local / bytes) {
@@ -4778,9 +4801,25 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     }
   }
   if (inverse && is_pow2(half) && !fft && half <= local / (2 * elem_bytes)) return {};
+  if (!fft && half > local / (2 * elem_bytes)) {
+    const auto split = vector_resident_fourstep_split(half, dtype, caps);
+    if (split.row) {
+      try {
+        auto axes = compile_fused_four_step(split, direction, dtype, desc.device_arch, desc.batch,
+                                            FourStepIO::Complex, false, nullptr, nullptr, false, true, true);
+        scratch = axes->scratch_per_line();
+        fft_limit = axes->line_limit();
+        fft = std::move(axes);
+      } catch (const std::runtime_error &error) {
+        if (trace_planning()) plan_event("large resident packed FFT unavailable: %s", error.what());
+      }
+    }
+  }
   if (!fft) {
-    auto dif = is_pow2(half) && half > local / (2 * elem_bytes)
-        ? try_vector_power_axes(half, direction, dtype, desc.device_arch) : nullptr;
+    auto dif = is_pow2(half) && half > local / (2 * elem_bytes) && desc.batch >= cores
+        ? try_vector_power_axes(half, direction, dtype, desc.device_arch, 6) : nullptr;
+    if (!dif && is_pow2(half) && half > local / (2 * elem_bytes))
+      dif = try_vector_power_axes(half, direction, dtype, desc.device_arch);
     // Packed spectra on long mixed axes feed the same contiguous rows as
     // complex batches. Use their occupancy when choosing resident stages.
     const auto axis_batch = !is_pow2(half) && half > local / elem_bytes ? desc.batch : int64_t{1};
@@ -6977,7 +7016,20 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           spec["vector_split_rotation"] = true;
         }
         try {
-          auto kernel = compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+          auto kernel = [&] {
+            if (spec.value("vector_split_rotation", false) && length % 64 == 0 && lines % 64 == 0 &&
+                vector_smem >= 6 * 64 * 64 * elem_bytes) {
+              auto wide = spec;
+              wide["vector_wide_rotation"] = true;
+              wide["preflight_launch"] = true;
+              try {
+                return compile_v2_kernel(wide, desc.device_arch, V2Mode::Slice4);
+              } catch (const std::runtime_error &error) {
+                if (trace_planning()) plan_event("wide 2D rotation unavailable: %s", error.what());
+              }
+            }
+            return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
+          }();
           const auto blocks = cyclic_transpose_blocks(spec, kernel.tile_size);
           auto leaf = compile_slice4_vector_axis(length, FourStepIO::Complex,
               PlaneSide::checked_product(lines, desc.batch), direction, dtype,
@@ -8837,6 +8889,20 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           return out;
         }
       }
+      if (const auto resident = vector_resident_fourstep_split(n, dtype, caps); resident.row &&
+          desc.idist == n && desc.odist == n) {
+        try {
+          auto forward = compile_fused_four_step(resident, "forward", dtype, desc.device_arch,
+              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true, true);
+          auto inverse = compile_fused_four_step(resident, "inverse", dtype, desc.device_arch,
+              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true, true);
+          out.forward = std::move(forward);
+          out.inverse = std::move(inverse);
+          return out;
+        } catch (const std::runtime_error &error) {
+          if (trace_planning()) plan_event("resident binary FourStep unavailable: %s", error.what());
+        }
+      }
       // Wide binary rows use contiguous radix passes once the complete
       // two-axis tile exceeds the vector local memory.
       const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
@@ -8854,7 +8920,10 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
             ? try_vector_power_axes(n, "forward", dtype, desc.device_arch, axis_bits) : nullptr;
         if (!forward) forward = try_vector_power_axes(n, "forward", dtype, desc.device_arch);
         if (forward) {
-          if (auto inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch)) {
+          auto inverse = axis_bits > 5
+              ? try_vector_power_axes(n, "inverse", dtype, desc.device_arch, axis_bits) : nullptr;
+          if (!inverse) inverse = try_vector_power_axes(n, "inverse", dtype, desc.device_arch);
+          if (inverse) {
             out.forward = std::move(forward);
             out.inverse = std::move(inverse);
             return out;
