@@ -2473,10 +2473,8 @@ def select_config(
             raise ValueError("matrix FourStep requires bounded FP32 matrix axes and dense input lines")
         rows = 64 if caps.max_shared_memory_bytes >= 160 * 1024 else 32
         rotated_pack = stage == "pack" and spec.input_axis and spec.input_axis.transposed
-        if rotated_pack and (spec.real_boundary != "none" or spec.matrix_fourstep_wide_pack
-                             or spec.input_axis.lines % 4 or spec.input_axis.row_pitch % 4
-                             or spec.input_axis.plane_pitch % 4):
-            raise ValueError("rotated matrix input packs require aligned complex sectors")
+        if rotated_pack and (spec.real_boundary != "none" or spec.matrix_fourstep_wide_pack):
+            raise ValueError("rotated matrix input packs require complex input and output")
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
         tile = 32 if stage == "pack" else 64
         if rotated_pack:
