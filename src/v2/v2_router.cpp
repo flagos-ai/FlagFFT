@@ -5785,9 +5785,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           ends.output.lines <= 32;
       const bool dense_standalone_real_input = real_in && ends.input.lines == 1 && ends.output.lines == 1 &&
           ends.input.row_pitch == input_width && ends.output.row_pitch == output_width;
-      if (!ends.input.transposed && (short_axis || single_row_tile || dense_standalone_real_input) &&
-          !real_out && pa >= 128 && b >= 128 &&
-          local / (4 * complex_bytes_for(dtype)) >= 64 * 64) {
+      const auto pack_live_tiles = half_rows ? 6 : 4;
+      if (!ends.input.transposed && pa >= 128 && b >= 128 &&
+          (half_rows || (!real_out && (short_axis || single_row_tile || dense_standalone_real_input))) &&
+          local / (pack_live_tiles * complex_bytes_for(dtype)) >= 64 * 64) {
         try {
           return compile("pack", true);
         } catch (const std::exception &error) {
@@ -5812,8 +5813,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       short_roots = std::make_shared<ConstantTable>(std::move(plan->second));
     } else if (short_axis) {
       short_fft = compile("short_axis");
-      short_roots = std::make_shared<ConstantTable>(
-          build_leaf_roots(*short_fft, ends.output.lines, direction, dtype, &init));
+      std::vector<float> roots;
+      const double sign = direction == "inverse" ? 1.0 : -1.0;
+      append_expanded_axis_roots(roots, ends.output.lines, short_fft->tile_size, sign * 2.0 * kPi);
+      short_roots = std::make_shared<ConstantTable>(upload_table(roots, &init));
     }
     if (ends.output.transposed && !short_matrix) {
       write = compile("write");
