@@ -3108,7 +3108,7 @@ def _emit_vector_power_axis(spec, cfg):
         ]
     if prefix * radix == n:
         # Rank-two stores let each FFT digit write a contiguous frequency band.
-        chunk = min(4 * lanes, points)
+        chunk = min(1024 if fused_phase else 4 * lanes, points)
         rows = chunk // lanes
         for start in range(0, points, chunk):
             lines += [
