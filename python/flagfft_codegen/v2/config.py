@@ -562,6 +562,7 @@ class TransformSpec:
     matrix_dft: bool = field(default=False, repr=False)
     matrix_dft_wide_rows: bool = field(default=False, repr=False)
     matrix_fourstep_stage: Literal["", "pack", "mix", "finish", "write", "rotate", "short_axis"] = field(default="", repr=False)
+    matrix_fourstep_persistent_edge: bool = field(default=False, repr=False)
     matrix_fourstep_wide_pack: bool = field(default=False, repr=False)
     matrix_fourstep_pack_group: int = field(default=4, repr=False)
     matrix_fourstep_tiled_mix: bool = field(default=False, repr=False)
@@ -598,6 +599,7 @@ class TransformSpec:
     preflight_launch: bool = False
     tiled_transpose: bool = False
     vector_split_rotation: bool = field(default=False, repr=False)
+    vector_table_rotation: bool = field(default=False, repr=False)
     tight_real_plane: bool = field(default=False, repr=False)
     tensor_real_forward: bool = False
     tensor_real_inverse: bool = field(default=False, repr=False)
@@ -2512,6 +2514,11 @@ def select_config(
                 or (spec.output_axis and (
                     stage not in ("finish", "write", "rotate", "short_axis") or spec.output_axis.inner_lines))):
             raise ValueError("matrix FourStep requires bounded FP32 matrix axes and dense input lines")
+        if spec.matrix_fourstep_persistent_edge and (
+            stage not in ("pack", "rotate", "write") or
+            (stage == "rotate" and spec.output_axis.row_pitch % (VECTOR_DIF_SECTOR_WORDS // 2))
+        ):
+            raise ValueError("persistent FourStep edge requires sector ownership")
         rows = 64 if caps.max_shared_memory_bytes >= 160 * 1024 else 32
         rotated_pack = stage == "pack" and spec.input_axis and spec.input_axis.transposed
         if rotated_pack and (spec.real_boundary != "none" or spec.matrix_fourstep_wide_pack
@@ -2608,6 +2615,11 @@ def select_config(
                     rows * cols * spec.batch_hint >= 4 * caps.multiprocessor_count * 64 ** 2):
                 tile = 64
         block = tile
+        if spec.vector_table_rotation:
+            if (not vector or spec.kind != "transpose3d" or spec.perm != "201" or spec.n0 != 1
+                    or 4 * 32 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
+                raise ValueError("table rotation requires vector IO and a 2D tile")
+            block = tile = 32
         if spec.vector_wide_rotation:
             if (not vector or spec.kind != "transpose3d" or spec.perm != "201"
                     or not spec.vector_split_rotation or rows < 64

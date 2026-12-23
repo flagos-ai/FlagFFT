@@ -3956,6 +3956,31 @@ def _emit_matrix_fourstep(spec, cfg):
         name += f"_g{spec.matrix_fourstep_pack_group}"
     if spec.matrix_fourstep_half_rows:
         name += "_hermitian"
+    def edge_source(x_tiles, y_tiles, planes):
+        if not spec.matrix_fourstep_persistent_edge:
+            return "\n".join(lines) + "\n"
+        # Enumerate complete tiles, retaining the pack/rotate layout and
+        # the flat writer's alignment relative to the original buffer.
+        if stage == "write":
+            setup = [f"    tiles = ({x_tiles} + {cfg.block_size - 1}) // {cfg.block_size}"]
+        else:
+            setup = [f"    tiles = {x_tiles * y_tiles} * ({planes})"]
+        body = []
+        for line in lines[4:]:
+            for axis in range(3):
+                line = line.replace(f"tl.program_id({axis})", f"tile_{axis}")
+            body.append("    " + line)
+        loop = ["    for work in range(tl.program_id(0).to(tl.int64), tiles, tl.num_programs(0)):"]
+        if stage == "write":
+            loop.append("        tile_0 = work")
+        else:
+            loop.extend([
+                f"        tile_0 = work % {x_tiles}",
+                f"        tile_1 = work // {x_tiles} % {y_tiles}",
+                f"        tile_2 = work // {x_tiles * y_tiles}",
+            ])
+        return "\n".join(lines[:4] + setup + loop + body) + "\n"
+
     if stage == "short_axis":
         name += "_expanded"
     if stage == "mix" and spec.matrix_fourstep_tiled_mix:
@@ -3964,6 +3989,8 @@ def _emit_matrix_fourstep(spec, cfg):
         name += "_scheduled"
     if spec.matrix_fourstep_plane_accumulator:
         name += "_accum"
+    if spec.matrix_fourstep_persistent_edge:
+        name += "_persistent"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
@@ -4017,7 +4044,9 @@ def _emit_matrix_fourstep(spec, cfg):
                 "    tl.store(out_ptr + dst, tl.permute(real, (2, 1, 0)), valid)",
                 f"    tl.store(out_ptr + dst + {pa}, tl.permute(imag, (2, 1, 0)), valid)",
             ]
-            return name, "\n".join(lines) + "\n", params, ()
+            x = (pa + rows - 1) // rows
+            y = (mix_rows + t - 1) // t
+            return name, edge_source(x, y, f"nbatch // {group}"), params, ()
         base = axis.base("batch") if axis else "batch * in_dist"
         lines += [
             "    batch = tl.program_id(2).to(tl.int64)",
@@ -4066,7 +4095,7 @@ def _emit_matrix_fourstep(spec, cfg):
                 "    tl.store(out_ptr + dst, tl.trans(real), valid)",
                 f"    tl.store(out_ptr + dst + {pa}, tl.trans(imag), valid)",
             ]
-        return name, "\n".join(lines) + "\n", params, ()
+        return name, edge_source((pa + t - 1) // t, (mix_rows + t - 1) // t, "nbatch"), params, ()
 
     if stage == "rotate":
         axis = spec.output_axis
@@ -4094,7 +4123,9 @@ def _emit_matrix_fourstep(spec, cfg):
             f"    valid = (freq[:, None] >= 0) & (freq[:, None] < {width}) & (outword[None, :] < {axis.lines * components})",
             "    tl.store(out_ptr + dst, value, valid)",
         ]
-        return name, "\n".join(lines) + "\n", params, ()
+        x = (axis.lines + rows - 1) // rows
+        y = (width + (VECTOR_DIF_SECTOR_WORDS // 2) - 1 + tile - 1) // tile
+        return name, edge_source(x, y, f"nbatch // {axis.lines}"), params, ()
 
     if stage == "write":
         axis = spec.output_axis
@@ -4123,7 +4154,10 @@ def _emit_matrix_fourstep(spec, cfg):
             "    val = tl.load(in_ptr + addr, valid, 0.0)",
             "    tl.store(out_ptr + word, val, valid)",
         ]
-        return name, "\n".join(lines) + "\n", params, ()
+        extent = (f"(nbatch.to(tl.int64) // {axis.lines}) * {axis.plane_pitch * components}"
+                  if axis and axis.transposed else f"nbatch.to(tl.int64) * {pitch * components}")
+        lead = "(out_ptr.to(tl.uint64) % 32).to(tl.int32) // 4"
+        return name, edge_source(f"{extent} + {lead}", 1, None), params, ()
 
     mixing = stage == "mix"
     m, t = cfg.block_size, cfg.tile_size
@@ -4417,6 +4451,39 @@ def _emit_four_step_twiddle_transpose(
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_table_rotation(rows, cols, tile):
+    row_tiles = (rows + tile - 1) // tile
+    col_tiles = (cols + tile - 1) // tile
+    words = 2 * tile * tile
+    index_type = "int32" if 2 * (rows + tile) * (cols + tile) < 2**31 else "int64"
+    name = f"v2_table_rotation_{rows}x{cols}_t{tile}"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    body = f"""@triton.jit
+def {name}({', '.join(params)}):
+    if nbatch == 0:
+        return
+    batch = tl.program_id(1).to(tl.int64)
+    tile_id = tl.program_id(0).to(tl.{index_type})
+    index = tl.load(roots_ptr + tl.arange(0, {words})).to(tl.int32, bitcast=True)
+    row = tl.arange(0, {tile})[:, None]
+    word = tl.arange(0, {2 * tile})[None, :]
+    while tile_id < {row_tiles * col_tiles}:
+        tile_row = tile_id // {col_tiles}
+        tile_col = tile_id % {col_tiles}
+        src_row = tile_row * {tile} + row
+        src_word = tile_col * {2 * tile} + word
+        values = tl.load(in_ptr + 2 * batch * in_dist + src_row * {2 * cols} + src_word,
+                         (batch < nbatch) & (src_row < {rows}) & (src_word < {2 * cols}), 0.)
+        rotated = tl.reshape(tl.gather(tl.reshape(values, ({words},)), index, 0), ({tile}, {2 * tile}))
+        dst_row = tile_col * {tile} + row
+        dst_word = tile_row * {2 * tile} + word
+        tl.store(out_ptr + 2 * batch * out_dist + dst_row * {2 * rows} + dst_word, rotated,
+                 (batch < nbatch) & (dst_row < {cols}) & (dst_word < {2 * rows}))
+        tile_id += tl.num_programs(0)
+"""
+    return name, body, params, ()
+
+
 def _emit_transpose3d(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -4429,6 +4496,8 @@ def _emit_transpose3d(
         if perm == "210":
             return _emit_cyclic_transpose(spec, cfg, n0, n2, slices=n1)
         rows, cols = (n0 * n1, n2) if perm == "201" else (n0, n1 * n2)
+        if spec.vector_table_rotation:
+            return _emit_table_rotation(rows, cols, cfg.tile_size)
         return _emit_cyclic_transpose(spec, cfg, rows, cols, vector=cfg.io_mode == "vector_interleaved")
     p0, p1, p2 = int(perm[0]), int(perm[1]), int(perm[2])
     dims = (n0, n1, n2)
