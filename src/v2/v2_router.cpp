@@ -3641,7 +3641,7 @@ class V2ThreeDimNode final : public CompiledRawNode {
 // ---------------------------------------------------------------------------
 
 // Keep this set in sync with the indexed shared-memory emitter's codelets.
-constexpr int64_t kResidentStockhamRadices[] = {17, 13, 10, 9, 8, 7, 6, 5, 4, 3, 2};
+constexpr int64_t kResidentStockhamRadices[] = {17, 15, 13, 12, 10, 9, 8, 7, 6, 5, 4, 3, 2};
 
 struct ResidentStockhamAxis {
   std::vector<int64_t> factors;
@@ -3650,7 +3650,8 @@ struct ResidentStockhamAxis {
 };
 
 ResidentStockhamAxis resident_stockham_axis(int64_t length, int64_t lines, int64_t batch,
-                                            int64_t bytes, const json &caps, bool fourstep) {
+                                            int64_t bytes, const json &caps, bool fourstep,
+                                            bool compact_codelets = false) {
   if (!wide_register_only_exchange(caps)) return {};
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto cores = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
@@ -3692,6 +3693,7 @@ ResidentStockhamAxis resident_stockham_axis(int64_t length, int64_t lines, int64
     }
     if (factors.size() == 5) return;
     for (const auto radix : kResidentStockhamRadices) {
+      if (!compact_codelets && (radix == 12 || radix == 15)) continue;
       if (radix > max_radix || remaining % radix != 0) continue;
       factors.push_back(radix);
       visit(visit, remaining / radix, radix);
@@ -3710,15 +3712,25 @@ struct FourStepSplit {
   bool split_column = false;
   int64_t column_prepare = 0;
   bool resident_stockham = false;
+  bool compact_codelets = false;
 };
 
+enum class ResidentFourStepPolicy { Default, Balanced, ColumnStores, BatchedComplex };
+
 FourStepSplit resident_fourstep_split(int64_t n, int64_t bytes, int64_t batch, const json &caps,
-                                      int64_t min_pack = 1) {
+                                      int64_t min_pack = 1,
+                                      ResidentFourStepPolicy policy = ResidentFourStepPolicy::Default) {
   if (!wide_register_only_exchange(caps) || n <= kMaxPower2LeafLength ||
       n > workspace_budget(kFusedFourStepWorkspaceBytes) / (2 * bytes)) return {};
   const auto limit = caps.value("max_dynamic_shared_memory", int64_t{0}) / (2 * bytes);
   const auto cores = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
   const bool mixed = !is_pow2(n);
+  const bool balance_edges = policy != ResidentFourStepPolicy::Default;
+  const bool prioritize_column = policy == ResidentFourStepPolicy::ColumnStores;
+  // Compound codelets can reduce the padded row tile when a wide value
+  // leaves too few lines per column CTA.
+  const bool compact_codelets = bytes > int64_t{sizeof(uint64_t)} &&
+      (prioritize_column || policy == ResidentFourStepPolicy::BatchedComplex);
   FourStepSplit best{};
   double lowest = std::numeric_limits<double>::infinity();
   for (int64_t d = std::max(int64_t{2}, ceil_div(n, std::max(int64_t{1}, limit)));
@@ -3727,9 +3739,9 @@ FourStepSplit resident_fourstep_split(int64_t n, int64_t bytes, int64_t batch, c
     const auto q = n / d;
     // Mixed-radix packing pays off when multiple tiles per processor
     // can cover the exchange and its strided memory traffic.
-    if (mixed && batch < ceil_div(8 * cores, d)) continue;
-    const auto short_axis = resident_stockham_axis(d, q, batch, bytes, caps, true);
-    const auto long_axis = resident_stockham_axis(q, d, batch, bytes, caps, true);
+    if (mixed && batch < ceil_div((balance_edges ? 1 : 8) * cores, d)) continue;
+    const auto short_axis = resident_stockham_axis(d, q, batch, bytes, caps, true, compact_codelets);
+    const auto long_axis = resident_stockham_axis(q, d, batch, bytes, caps, true, compact_codelets);
     if (std::min(short_axis.pack, long_axis.pack) < min_pack ||
         std::max(short_axis.pack, long_axis.pack) < 2) continue;
     const auto check = [&](int64_t row, int64_t col, const ResidentStockhamAxis &first,
@@ -3739,11 +3751,18 @@ FourStepSplit resident_fourstep_split(int64_t n, int64_t bytes, int64_t batch, c
       // instead of tying the most register-heavy codelets to strided I/O.
       const auto radix = *std::max_element(first.factors.begin(), first.factors.end());
       const auto misalignment = first.pack - std::gcd(col, first.pack);
-      const auto cost = first.cost + second.cost + 0.25 * std::abs(std::log2(double(col) / row)) +
-                        0.3 * std::max(int64_t{0}, radix - 10) + 0.5 * double(misalignment) / first.pack;
+      auto cost = first.cost + second.cost + 0.25 * std::abs(std::log2(double(col) / row)) +
+                  0.3 * std::max(int64_t{0}, radix - 10) + 0.5 * double(misalignment) / first.pack;
+      if (balance_edges && batch > 1) {
+        // The column's final exchange writes adjacent frequencies using
+        // the line pack. Give narrow stores and uneven sectors more weight.
+        const auto sector = 64 / bytes;
+        cost += (prioritize_column ? 4.0 : 1.0) * double(sector) / second.pack +
+                double(sector - std::gcd(row, sector)) / sector;
+      }
       if (cost < lowest) {
         lowest = cost;
-        best = {row, col, 0, 0, false, 0, true};
+        best = {row, col, 0, 0, false, 0, true, compact_codelets};
       }
     };
     check(d, q, short_axis, long_axis);
@@ -3771,7 +3790,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
     bool probe_fourstep_smem = false, bool preflight_vector = false, bool coalesced_plane = false) {
-  const auto [n1, n2, row_budget, col_budget, split_column, column_prepare, resident_stockham] = split;
+  const auto [n1, n2, row_budget, col_budget, split_column, column_prepare, resident_stockham,
+              compact_codelets] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -3811,6 +3831,10 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       tile_fits(n1, 2) && (split_column || tile_fits(n2, 2));
   const bool fold_hermitian_rows = direct && inverse &&
       batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
+  const bool compact_fourstep = !endpoints && !packed && !column_prepare && !split_column &&
+      !probe_fourstep_smem && wide_register_only_exchange(caps) &&
+      batch >= ceil_div(16 * cores, std::min(n1, n2)) &&
+      has_prime_pair_axis(n1) && has_prime_pair_axis(n2);
   auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget, bool aligned = false) {
     json spec {{"kind", "leaf_c2c"}, {"length", length},
                               {"direction", direction}, {"dtype", dtype},
@@ -3822,7 +3846,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                               {"cooperative_register_budget", budget}};
     const auto mode = endpoints ? V2Mode::Slice4 : V2Mode::Slice2;
     if (resident_stockham) {
-      const auto axis = resident_stockham_axis(length, inner, batch, elem_bytes, caps, true);
+      const auto axis = resident_stockham_axis(length, inner, batch, elem_bytes, caps, true, compact_codelets);
       return compile_resident_stockham(std::move(spec), axis, device_arch, mode);
     }
     if (preflight) spec["preflight_launch"] = true;
@@ -3836,18 +3860,21 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (column_prepare) {
       spec["segmented_fourstep_row"] = true;
       spec["coalesced_fourstep"] = true;
-    } else if (packed_lines || (wide_mixed_lines && (!split_column || std::string_view(layout) == "fourstep_row")) ||
+    } else if (compact_fourstep || packed_lines ||
+               (wide_mixed_lines && (!split_column || std::string_view(layout) == "fourstep_row")) ||
                (coalesced_staged_row && std::string_view(layout) == "fourstep_row") ||
                ((!endpoints || coalesced_plane) && !probe_fourstep_smem && !packed &&
                 batch >= ceil_div(8 * cores, std::min(n1, n2)) &&
                 elem_bytes == 2 * int64_t{sizeof(double)} && wide_register_only_exchange(caps) &&
                 has_prime_pair_axis(n1) && has_prime_pair_axis(n2))) {
       spec["coalesced_fourstep"] = true;
+      if (compact_fourstep) spec["compact_fourstep"] = true;
       try {
         return compile_v2_kernel(spec, device_arch, mode);
       } catch (const std::runtime_error &error) {
         if (trace_planning()) plan_event("coalesced FourStep axis unavailable: %s", error.what());
         spec.erase("coalesced_fourstep");
+        spec.erase("compact_fourstep");
       }
     }
     return compile_v2_kernel(spec, device_arch, mode, {}, probe_fourstep_smem);
@@ -4314,9 +4341,28 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     const bool compact_single_precision = elem_bytes == int64_t{sizeof(uint64_t)} &&
         packed.row && !packed.split_column && largest_codelet &&
         largest_codelet * elem_bytes <= registers;
-    if (!is_pow2(n / 2) && !resident_prime_pair && !compact_single_precision) {
-      const auto resident = resident_fourstep_split(n / 2, elem_bytes, desc.batch, device);
-      if (auto node = compile(resident, true)) return node;
+    const bool coprime_axes = std::gcd(packed.row, packed.col) == 1;
+    if (!is_pow2(n / 2)) {
+      if (!launch_bound && desc.batch == 1 && !(compact_single_precision && coprime_axes)) {
+        const auto resident = resident_fourstep_split(
+            n / 2, elem_bytes, desc.batch, device, 1, ResidentFourStepPolicy::Balanced);
+        if (auto node = compile(resident, true)) return node;
+      }
+      if (!resident_prime_pair && !compact_single_precision) {
+        const auto resident = resident_fourstep_split(n / 2, elem_bytes, desc.batch, device);
+        if (resident.row && resident_stockham_axis(resident.col, resident.row, desc.batch,
+                                                 elem_bytes, device, true).pack < 64 / elem_bytes) {
+          const auto balanced = resident_fourstep_split(
+              n / 2, elem_bytes, desc.batch, device, 1, ResidentFourStepPolicy::ColumnStores);
+          if (auto node = compile(balanced, true)) return node;
+        }
+        if (auto node = compile(resident, true)) return node;
+      } else if (compact_single_precision && desc.batch > 1 && coprime_axes &&
+                 largest_codelet * elem_bytes > registers / 2) {
+        const auto resident = resident_fourstep_split(
+            n / 2, elem_bytes, desc.batch, device, 1, ResidentFourStepPolicy::Balanced);
+        if (auto node = compile(resident, true)) return node;
+      }
     }
     const auto shared = probe_fourstep_split(n / 2, elem_bytes, desc.batch, packed, device);
     if (auto node = compile(shared, true, true)) return node;
@@ -7475,6 +7521,18 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
             ? 64 / elem_bytes : 1;
         const auto resident = resident_fourstep_split(n, elem_bytes, desc.batch, caps, sector_pack);
         if (resident.row && try_mixed(resident, "resident Stockham")) return out;
+      }
+      const auto widest = std::max(register_ct_split(split.row).second, register_ct_split(split.col).second);
+      const bool large_packed_codelet = packed_mixed && widest * elem_bytes > registers;
+      // A short segmented row already supplies enough independent work in
+      // a sparse grid. A denser two-pass tile can remove that parallelism.
+      const bool short_segmented_row = desc.batch == 1 && segmented.row &&
+          segmented.row <= 4 * wave;
+      if (!is_pow2(n) && !short_segmented_row && (mixed_candidate || large_packed_codelet)) {
+        const auto policy = desc.batch > 1 && elem_bytes > int64_t{sizeof(uint64_t)}
+            ? ResidentFourStepPolicy::BatchedComplex : ResidentFourStepPolicy::Balanced;
+        const auto resident = resident_fourstep_split(n, elem_bytes, desc.batch, caps, 1, policy);
+        if (resident.row && try_mixed(resident, "coalesced resident Stockham")) return out;
       }
 
       if (split.row == 0 && elem_bytes > int64_t{sizeof(uint64_t)} &&

@@ -47,7 +47,7 @@ COMPOSITE_CODELET_AXES = {
     radix: axes for radix in range(2, 33)
     if radix not in SUPPORTED_CODELET_RADICES and (axes := _composite_codelet_axes(radix))
 }
-RESIDENT_STOCKHAM_RADICES = (2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 17)
+RESIDENT_STOCKHAM_RADICES = (2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17)
 COOPERATIVE_CODELET_RADICES = tuple(sorted((*SUPPORTED_CODELET_RADICES, *COMPOSITE_CODELET_AXES)))
 WAVE_LOCAL_RADICES: tuple[int, ...] = (1, 2, 4, 8, 16)
 MAX_AUTO_WAVE_RADIX = 4
@@ -499,6 +499,7 @@ class TransformSpec:
     fold_hermitian_rows: bool = False
     cooperative_register_budget: int = 0
     coalesced_fourstep: bool = False
+    compact_fourstep: bool = False
     resident_stockham_pack: int = 0
     segmented_fourstep_row: bool = False
     io_layout: IoLayout = "contiguous"
@@ -521,6 +522,11 @@ class TransformSpec:
                                       *FOURSTEP_COLUMN_SEGMENTS)
         ):
             raise ValueError("coalesced FourStep requires a FourStep leaf")
+        if self.compact_fourstep and (
+            not self.coalesced_fourstep or self.input_axis or self.output_axis
+            or self.io_layout not in (*FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS)
+        ):
+            raise ValueError("compact FourStep requires an unpitched coalesced leaf")
         if self.segmented_fourstep_row and (
             not self.coalesced_fourstep or self.io_layout != "fourstep_row"
             or self.length != self.n1 or self.output_axis or self.input_axis
@@ -1560,6 +1566,10 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
         pa, pb = map(next_power_of_two, split)
         nested = any(len(factorize_radices(axis)) > 1 for axis in split)
         live_per_line = max(2 * pa * pb, (3 if nested else 2) * max(a * pb, b * pa))
+        if spec.compact_fourstep and a != b and all(_is_odd_prime(axis) for axis in split):
+            # Two single-codelet coprime axes do not carry phase values
+            # across the exchange. Count their populated complex values.
+            live_per_line = 2 * spec.length
         if math.gcd(a, b) != 1:
             live_per_line += max(pa, pb)
         lanes = max(pa, pb)
@@ -1573,6 +1583,8 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
         edge_limit = max(1, 128 // lanes)
     else:
         edge_limit = min(edge_limit, 128 // spec.complex_bytes)
+        if spec.compact_fourstep:
+            edge_limit = min(edge_limit, 8)
     max_pack = min(edge_limit, max(1, line_limit), warps * wave_bytes // (live_per_line * spec.complex_bytes))
     if max_pack < 1:
         raise ValueError("coalesced FourStep exceeds the register budget")
