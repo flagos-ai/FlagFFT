@@ -571,6 +571,8 @@ class TransformSpec:
     matrix_fourstep_half_rows: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
+    vector_persistent_axis: bool = field(default=False, repr=False)
+    vector_fourstep_full_sectors: bool = field(default=False, repr=False)
     n0: int = 0
     n1: int = 0
     n2: int = 0
@@ -1192,7 +1194,6 @@ def validate_config(
                                                             or prefix * radix != spec.length)))
                     or prefix > 1 and (prefix % first or radix > 128 or previous and prefix % previous)
                     or prefix > 1 and radix > 16 and prefix * radix < spec.length and (previous or prefix != first)
-                    or radix <= 16 and prefix * radix < spec.length and spec.vector_dif_batch_group < 2
                     or radix > 16 and prefix * radix == spec.length and previous < 2
                     or spec.input_axis or spec.output_axis or spec.stockham_real):
                 raise ValueError("invalid mixed DIF chain")
@@ -2169,7 +2170,10 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     active_blocks = max(1, caps.multiprocessor_count // 2)
     pack = next_power_of_two((max(1, spec.batch_hint) + active_blocks - 1) // active_blocks)
     if fourstep:
-        pack = min(pack, spec.n2 if spec.io_layout == "fourstep_row" else spec.n1)
+        inner = spec.n2 if spec.io_layout == "fourstep_row" else spec.n1
+        if spec.vector_fourstep_full_sectors:
+            pack = max(pack, 16 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes)
+        pack = min(pack, inner)
     pack = min(pack, 1 << (available.bit_length() - 1))
     short_axis, long_axis = vector_ct_factors(spec.length)
     # Keep a single DIF tile when both factors fit in one radix-4 stage
@@ -2674,14 +2678,20 @@ def select_config(
                 rows = 1
                 lanes = min(stride, 128) if not tail else stride
                 if tail:
-                    rows = min(8, 2 ** max(0, (4096 // (radix * stride)).bit_length() - 1))
+                    rows = min(8, 2 ** max(0, (4096 // (radix * stride * spec.vector_dif_batch_group)).bit_length() - 1))
             elif prefix > 1 and lanes == 64:
                 lanes = min(stride, 256 if radix <= 32 or tail else 64)
+            dense_head = prefix == 1 and spec.n2 and spec.batch_hint > 1
+            if prefix == 1 and spec.n2 and spec.batch_hint == 1 and rows * 2 == stride:
+                lanes = 32
+            if dense_head and 4 in caps.legal_num_warps():
+                cfg = replace(cfg, num_warps=4)
             if radix > 16 and (rows not in (16, 32, 64)
                     or 4 * (2 * rows * lanes + 2 * next_power_of_two(radix) * lanes)
                     > 2 * caps.max_shared_memory_bytes):
                 raise ValueError("mixed DIF chain tile exceeds local storage")
-            cfg = replace(cfg, block_size=lanes, tile_size=rows, num_stages=1 if tail else 2,
+            cfg = replace(cfg, block_size=lanes, tile_size=rows,
+                          num_stages=1 if tail or dense_head else 2,
                           io_mode="vector_interleaved", twiddle_mode="table")
             if tail and 16 < radix <= 32:
                 cfg = replace(cfg, num_stages=2)

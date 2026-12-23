@@ -3888,7 +3888,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     FourStepSplit split, const std::string &direction, const std::string &dtype,
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
-    bool probe_fourstep_smem = false, bool preflight_vector = false) {
+    bool probe_fourstep_smem = false, bool preflight_vector = false, bool full_sector_pack = false) {
   const auto [n1, n2, row_budget, col_budget] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
@@ -3919,6 +3919,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (structured) {
       spec["vector_structured_axis"] = true;
       spec["vector_expanded_roots"] = true;
+      if (full_sector_pack) spec["vector_fourstep_full_sectors"] = true;
     }
     if (packed && !inverse && std::string_view(layout) == "fourstep_row" &&
         is_pow2(n1) && is_pow2(n2) && direction == "forward" &&
@@ -4878,9 +4879,9 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
   if (axes.empty()) return {};
   const auto first = axes.front();
   const bool vector_middle = axes[1] <= 16;
-  // The vector middle uses a packed batch schedule. Preserve the
-  // established single-row path when a full group cannot occupy the cores.
-  if (vector_middle && batch < cores) return {};
+  // A single dense row has enough sample tiles for an unpacked vector
+  // middle pass. Other sparse batches retain their existing schedules.
+  if (vector_middle && batch < cores && batch != 1) return {};
   const auto stride = ceil_power_of_two(first);
   const auto pitch = length / first * stride;
   const auto standard_budget = workspace_budget(kFusedFourStepWorkspaceBytes);
@@ -4918,7 +4919,8 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       const auto reduction = ceil_power_of_two(radix);
       const auto row_hint = vector ? 1 : std::max<int64_t>(16, std::min<int64_t>(64,
           ceil_power_of_two(tail ? radix : half)));
-      const auto pack = head || batch < cores ? 1 : vector ? (tail ? 1 : 4) : 8;
+      const bool compact_finish = tail && vector && is_pow2(radix) && first * 100 >= stride * 99;
+      const auto pack = head || batch < cores ? 1 : vector ? (!tail || compact_finish ? 4 : 1) : 8;
       std::optional<V2CompiledKernel> axis;
       for (const auto &[rows, wide] : {std::pair{row_hint, true}, {row_hint, false}, {row_hint / 2, false}}) {
         if (rows < 16 && !vector) continue;
@@ -5165,7 +5167,7 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
 
 std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, const json &caps) {
+    const std::string &device_arch, int64_t batch, const json &caps, bool allow_single = false) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto bytes = complex_bytes_for(dtype);
@@ -5176,7 +5178,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   const auto last = length / (first * middle);
   const auto pitch = length + first * sector_words;
   if (!caps.value("supports_matrix_unit", false) ||
-      batch < ceil_div(cores, 2) || length <= 4 * local / bytes ||
+      (batch < ceil_div(cores, 2) && !(allow_single && batch == 1)) || length <= 4 * local / bytes ||
       first < 2 * sector_words || last > 128 || middle > local / (6 * bytes * sector_words) ||
       pitch > workspace_budget() / (2 * bytes)) return {};
 
@@ -5341,8 +5343,6 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const bool resident_axes = is_pow2(half) && half > local / (12 * elem_bytes) &&
                              half <= local / (2 * elem_bytes);
-  const auto cores = caps.value("multiprocessor_count", int64_t{1});
-  if (inverse && is_pow2(half) && half <= local / (2 * elem_bytes) && desc.batch < cores) return {};
   std::shared_ptr<CompiledRawNode> fft;
   int64_t fft_limit = 0;
   int64_t scratch = 0;
@@ -5351,7 +5351,8 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     const auto rows = int64_t{1} << ((bits + 1) / 2);
     try {
       auto axes = compile_fused_four_step({rows, half / rows, 0, 0}, direction, dtype, desc.device_arch,
-                                          desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true);
+                                          desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true,
+                                          desc.batch == 1);
       scratch = axes->scratch_per_line();
       fft_limit = axes->line_limit();
       fft = std::move(axes);
@@ -5362,7 +5363,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   if (inverse && is_pow2(half) && !fft && half <= local / (2 * elem_bytes)) return {};
   if (!fft) {
     auto dif = is_pow2(half)
-        ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps)
+        ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps, true)
         : nullptr;
     if (!is_pow2(half))
       dif = try_mixed_dif_chain(half, direction, dtype, desc.device_arch, desc.batch, caps, true);
@@ -6069,11 +6070,13 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     int64_t length, const AxisEndpoints &ends, FourStepIO io, const std::string &direction,
     const std::string &dtype, const std::string &arch, int64_t lines, int64_t budget,
     const json &caps, Slice4Storage &storage, adaptor::Stream &init, bool short_axis = false,
-    bool allow_plane_accumulator = false, bool plane_edges = false) {
+    bool allow_plane_accumulator = false, bool plane_edges = false, bool standalone = false) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto cores = caps.value("multiprocessor_count", int64_t{1});
+  // A standalone row can fill the grid through its matrix tiles.
   if (!supports_vector_matrix_fourstep(dtype, caps) ||
       length <= local / complex_bytes_for(dtype) || is_pow2(length) ||
-      lines < ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2) ||
+      (lines < ceil_div(cores, 2) && !(standalone && lines == 1)) ||
       ends.input.inner_lines || ends.output.inner_lines ||
       ends.input.lines != ends.output.lines) return {};
   const bool real_in = io == FourStepIO::RealForward;
@@ -6129,7 +6132,6 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   constexpr int64_t workspace_alignment = 512;
   if (budget / plane_bytes < ends.input.lines) return {};
 
-  const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto persistent_grid = plane_edges && std::min(a, b) >= 4 * sector_words &&
       lines >= 2 * cores && ends.input.lines > complex_sector ? cores : int64_t{0};
   const bool persistent_rotate = persistent_grid && ends.output.row_pitch % complex_sector == 0;
@@ -6180,7 +6182,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           ends.output.lines <= 32;
       const bool dense_standalone_real_input = real_in && ends.input.lines == 1 && ends.output.lines == 1 &&
           ends.input.row_pitch == input_width && ends.output.row_pitch == output_width;
-      if (!ends.input.transposed && (short_axis || single_row_tile || dense_standalone_real_input) &&
+      const bool dense_complex_batch = standalone && io == FourStepIO::Complex && lines >= cores;
+      if (!ends.input.transposed &&
+          (short_axis || single_row_tile || dense_standalone_real_input || dense_complex_batch) &&
           !real_out && pa >= 128 && b >= 128 &&
           local / (4 * complex_bytes_for(dtype)) >= 64 * 64) {
         try {
@@ -6465,7 +6469,7 @@ std::shared_ptr<CompiledRawNode> try_dense_matrix_fourstep(
   auto storage = std::make_shared<Slice4Storage>();
   adaptor::Stream init;
   auto axis = compile_matrix_fourstep_axis(length, {input, output}, io, direction, dtype,
-      desc.device_arch, desc.batch, budget, caps, *storage, init);
+      desc.device_arch, desc.batch, budget, caps, *storage, init, false, false, false, true);
   if (!axis) return {};
   const auto elem_bytes = complex_bytes_for(dtype);
   return std::make_shared<V2MatrixFourStepNode>(input_width * (real_forward ? elem_bytes / 2 : elem_bytes),
@@ -7285,7 +7289,8 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
                                      const std::string &direction, const std::string &dtype,
                                      const std::string &arch, int64_t local_bytes, Slice4Storage &storage,
                                      adaptor::Stream &init, bool linear_rows = false,
-                                     bool direct_real_forward = false) {
+                                     bool direct_real_forward = false,
+                                     bool persistent_plane = false) {
   const auto leaf_length = io == FourStepIO::Complex || direct_real_forward ? length : length / 2;
   const auto boundary = io == FourStepIO::RealForward
       ? (direct_real_forward ? "packed_r2c_direct" : "packed_r2c") :
@@ -7304,12 +7309,29 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
   }
   if (io != FourStepIO::Complex && leaf_length <= local_bytes / (32 * complex_bytes_for(dtype)))
     spec["vector_real_boundary"] = true;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  const auto cores = caps.value("multiprocessor_count", int64_t{1});
+  int64_t axis_workers = 0;
   auto leaf = [&] {
     if (!spec.contains("input_axis")) {
       auto expanded = spec;
-      select_expanded_ct_roots(expanded, leaf_length, dtype, json::parse(adaptor::device_capabilities_json()));
+      select_expanded_ct_roots(expanded, leaf_length, dtype, caps);
       if (expanded.value("vector_expanded_roots", false)) {
         expanded["preflight_launch"] = true;
+        if (persistent_plane && io == FourStepIO::Complex &&
+            length * complex_bytes_for(dtype) >= local_bytes / 16 && lines >= 8 * cores) {
+          auto persistent = expanded;
+          persistent["vector_persistent_axis"] = true;
+          try {
+            auto kernel = compile_v2_kernel(persistent, arch, V2Mode::Slice4);
+            if (kernel.vector_ct2d && kernel.vector_expanded_roots && kernel.kernel->batch_per_block == 1) {
+              axis_workers = cores;
+              return kernel;
+            }
+          } catch (const std::runtime_error &error) {
+            if (trace_planning()) plan_event("persistent vector plane axis unavailable: %s", error.what());
+          }
+        }
         try {
           return compile_v2_kernel(expanded, arch, V2Mode::Slice4);
         } catch (const std::runtime_error &error) {
@@ -7330,8 +7352,15 @@ Slice4Axis compile_slice4_vector_axis(int64_t length, FourStepIO io, int64_t lin
                                        max_grid_blocks() * leaf.kernel->batch_per_block);
   auto name = "Leaf(n=" + std::to_string(length) + ", " + leaf.describe() + ")";
   auto digest = leaf.launch_fingerprint().dump();
-  return {[leaf = std::move(leaf), roots, in_width, out_width](
+  return {[leaf = std::move(leaf), roots, in_width, out_width, axis_workers](
               auto stream, auto src, auto, auto dst, auto count, auto) {
+            if (axis_workers) {
+              const std::array args{JitKernelArg::device(src), JitKernelArg::device(dst),
+                  JitKernelArg::device(roots->get()), JitKernelArg::i32(static_cast<int32_t>(count)),
+                  JitKernelArg::i64(in_width), JitKernelArg::i64(out_width)};
+              leaf.kernel->launch_args(stream, args, std::min(axis_workers, count), 1, 1);
+              return;
+            }
             launch_leaf(leaf, *roots, stream, src, dst, count, in_width, out_width);
           }, limit, 0, 1, std::move(name), 0, std::move(digest)};
 }
@@ -7599,7 +7628,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                 direction, dtype, desc, *storage, init, false, false, 0, true);
             auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
                 PlaneSide::checked_product(width, desc.batch), direction, dtype,
-                desc.device_arch, local_bytes, *storage, init, true);
+                desc.device_arch, local_bytes, *storage, init, true, false, true);
             const auto limit = std::min(columns.line_limit, width *
                 std::min(to_columns.batch_limit(), max_grid_blocks() / to_columns.blocks));
             auto digest = json::array({to_columns.compiled.launch_fingerprint(), columns.source_digest}).dump();
@@ -7619,7 +7648,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         auto to_rows = plane_rotation(width, n0, plane, false);
         auto columns = compile_slice4_vector_axis(n0, FourStepIO::Complex,
             PlaneSide::checked_product(width, desc.batch), direction, dtype,
-            desc.device_arch, local_bytes, *storage, init, short_real_rows);
+            desc.device_arch, local_bytes, *storage, init, short_real_rows, false, true);
         const auto grid_batch = std::min({to_columns.batch_limit(), to_rows.batch_limit(),
             max_grid_blocks() / std::max(to_columns.blocks, to_rows.blocks),
             columns.line_limit / width});
@@ -7725,7 +7754,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
           auto rotation = plane_rotation(lines, length, ends.output.plane_pitch, split);
           auto leaf = compile_slice4_vector_axis(length, FourStepIO::Complex,
               PlaneSide::checked_product(lines, desc.batch), direction, dtype,
-              desc.device_arch, vector_smem, *storage, init);
+              desc.device_arch, vector_smem, *storage, init, false, false, true);
           const auto grid_batch = max_grid_blocks() / rotation.blocks;
           if (grid_batch && leaf.line_limit >= lines) {
             const auto limit = std::min(leaf.line_limit, PlaneSide::checked_product(lines, grid_batch));
@@ -9668,7 +9697,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           desc.idist == n && desc.odist == n) {
         try {
           auto forward = compile_fused_four_step(resident, "forward", dtype, desc.device_arch,
-              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true);
+              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true, desc.batch == 1);
           auto inverse = compile_fused_four_step(resident, "inverse", dtype, desc.device_arch,
               desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true);
           out.forward = std::move(forward);
@@ -9688,9 +9717,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           n > local / (2 * elem_bytes)) {
         if (desc.idist == n && desc.odist == n) {
           if (auto forward = try_padded_power_axes(n, "forward", dtype, desc.device_arch,
-                                                   desc.batch, caps)) {
+                                                   desc.batch, caps, true)) {
             if (auto inverse = try_padded_power_axes(n, "inverse", dtype, desc.device_arch,
-                                                     desc.batch, caps)) {
+                                                     desc.batch, caps, true)) {
               out.forward = std::move(forward);
               out.inverse = std::move(inverse);
               return out;
