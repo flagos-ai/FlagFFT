@@ -1052,6 +1052,25 @@ class TestV2Slice1Numerical(unittest.TestCase):
                     in_dist=n + 2, out_dist=n + (2 if in_place else 4),
                 )
 
+    def test_indexed_stockham_mixed_radices_and_tail_pack(self) -> None:
+        caps = HardwareCapabilities(
+            warp_size=64, supports_wave_gather=False, supports_tle_smem=False,
+            max_shared_memory_bytes=65536,
+        )
+        for factors, direction, inplace in itertools.product(
+            ((7, 5, 3, 2), (13, 7, 4)), ("forward", "inverse"), (False, True),
+        ):
+            with self.subTest(factors=factors, direction=direction, inplace=inplace):
+                n = math.prod(factors)
+                spec = TransformSpec("leaf_c2c", n, direction, "complex128",
+                                     factors=factors, resident_stockham_pack=2,
+                                     preflight_launch=True)
+                cfg = select_config(caps, spec)
+                self.assertEqual(cfg.exchange, "indexed_smem")
+                self.assertIn("tl.gather(", generate_kernel(spec, cfg, caps).source)
+                self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=3, in_place=inplace,
+                                  in_dist=n + 2, out_dist=n + (2 if inplace else 3))
+
     def test_ct2d_register_transforms_and_tail_pack(self) -> None:
         caps = HardwareCapabilities()
         for n in (60, 100, 120, 210, 360):
@@ -1783,6 +1802,32 @@ class TestV2Slice2Numerical(unittest.TestCase):
                         self._launch(kernel, axis, a, b, (blocks, batch, 1), count, n, n)
                     self.assertLess(_max_rel_error(_unpack_complex_flat(dst, batch, n, n), expected),
                                     2e-6 if dtype == "complex64" else 2e-12)
+
+    def test_indexed_fourstep_preserves_natural_order_at_packed_edges(self):
+        caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, supports_tle_smem=False)
+        factors = ((5, 3), (7, 3, 2))
+        n1, n2 = map(math.prod, factors)
+        n = n1 * n2
+        batch = 2
+        for direction in ("forward", "inverse"):
+            values = _random_complex_batch(batch, n)
+            expected = [_naive_dft_1d(row, direction) for row in values]
+            src = _pack_complex_flat(values, n)
+            scratch = [0.0] * len(src)
+            dst = [0.0] * len(src)
+            for i, (length, count, layout, inp, out) in enumerate((
+                (n1, n2, "fourstep_row", src, scratch),
+                (n2, n1, "fourstep_col", scratch, dst),
+            )):
+                spec = TransformSpec("leaf_c2c", length, direction, "complex128",
+                                     factors=factors[i], n1=n1, n2=n2, io_layout=layout,
+                                     batch_hint=batch * count, resident_stockham_pack=4)
+                cfg = select_config(caps, spec)
+                kernel = generate_kernel(spec, cfg, caps)
+                self.assertEqual(cfg.exchange, "indexed_smem")
+                blocks = (count + cfg.inner_pack - 1) // cfg.inner_pack
+                self._launch(kernel, spec, inp, out, (blocks, batch, 1), count, n, n)
+            self.assertLess(_max_rel_error(_unpack_complex_flat(dst, batch, n, n), expected), 2e-12)
 
     def test_fourstep_uses_the_plan_register_budget(self):
         caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)

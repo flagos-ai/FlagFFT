@@ -47,6 +47,7 @@ COMPOSITE_CODELET_AXES = {
     radix: axes for radix in range(2, 33)
     if radix not in SUPPORTED_CODELET_RADICES and (axes := _composite_codelet_axes(radix))
 }
+RESIDENT_STOCKHAM_RADICES = (2, 3, 4, 5, 6, 7, 8, 9, 10, 13, 17)
 COOPERATIVE_CODELET_RADICES = tuple(sorted((*SUPPORTED_CODELET_RADICES, *COMPOSITE_CODELET_AXES)))
 WAVE_LOCAL_RADICES: tuple[int, ...] = (1, 2, 4, 8, 16)
 MAX_AUTO_WAVE_RADIX = 4
@@ -92,7 +93,7 @@ AlgorithmMode = Literal[
     "thread_local", "coop_smem", "stockham_reg", "direct", "dense_direct",
     "vector_radix4", "vector_ct2d", "fused_tensor", "prefetched_direct",
 ]
-ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
+ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem", "indexed_smem"]
 IoMode = Literal["scalar", "packed_u64", "vector_interleaved", "interleaved_pair"]
 TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table", "table_recurrence"]
 FourStepTwiddle = Literal["compute", "fast_trig", "recurrence", "table"]
@@ -392,6 +393,9 @@ def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: in
     )
 
 def cooperative_pfa_active(factors: tuple[int, ...], cfg: OptimizationConfig) -> bool:
+    if cfg.exchange == "indexed_smem":
+        return (cfg.use_pfa and cfg.io_layout == "contiguous" and len(factors) > 1
+                and all(math.gcd(a, b) == 1 for i, a in enumerate(factors) for b in factors[i + 1:]))
     # The input residues would make lanes stride across an otherwise
     # contiguous column load.
     fused = cfg.io_layout in FOURSTEP_ROW_LAYOUTS or cfg.real_boundary != "none"
@@ -495,6 +499,7 @@ class TransformSpec:
     fold_hermitian_rows: bool = False
     cooperative_register_budget: int = 0
     coalesced_fourstep: bool = False
+    resident_stockham_pack: int = 0
     segmented_fourstep_row: bool = False
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
@@ -862,9 +867,16 @@ def validate_config(
         raise ValueError("vector_interleaved requires a supported FP32 vector FFT")
     if cfg.stage_radices and (
         (cfg.algorithm == "coop_smem" and (
-            spec.kind != "leaf_c2c" or not is_power_of_two(spec.length)
-            or any(radix not in (2, 4, 8, 16) or radix > cooperative_radix_limit(caps, spec)
-                   for radix in cfg.stage_radices)
+            spec.kind != "leaf_c2c"
+            or (cfg.exchange == "indexed_smem" and (
+                not 2 <= len(cfg.stage_radices) <= 5
+                or any(radix not in RESIDENT_STOCKHAM_RADICES for radix in cfg.stage_radices)
+            ))
+            or (cfg.exchange != "indexed_smem" and (
+                not is_power_of_two(spec.length)
+                or any(radix not in (2, 4, 8, 16) or radix > cooperative_radix_limit(caps, spec)
+                       for radix in cfg.stage_radices)
+            ))
             or math.prod(cfg.stage_radices) != spec.length
         ))
         or cfg.algorithm not in ("stockham_reg", "coop_smem")
@@ -973,8 +985,10 @@ def validate_config(
             if spec.length > 1 and not factorize_radices(spec.length):
                 raise ValueError(f"thread_local cannot factorize length={spec.length}")
         elif cfg.algorithm == "coop_smem":
-            if cfg.exchange != "tle_smem" or not caps.supports_tle_smem or not caps.is_simt:
-                raise ValueError("coop_smem requires SIMT hardware with tle_smem exchange")
+            explicit = cfg.exchange == "tle_smem" and caps.supports_tle_smem
+            indexed = cfg.exchange == "indexed_smem" and spec.resident_stockham_pack > 0
+            if not caps.is_simt or not (explicit or indexed):
+                raise ValueError("cooperative Stockham requires a supported shared-memory exchange")
             factors = cfg.stage_radices or cooperative_radices(
                 spec.length, cooperative_radix_limit(caps, spec),
                 fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
@@ -2419,6 +2433,44 @@ def _select_register_exchange_tile(caps, spec, cfg):
     )
 
 
+def resident_stockham_digit_major(spec: TransformSpec) -> bool:
+    return (spec.io_layout != "contiguous" and not spec.packed_fourstep_axis
+            and (spec.dtype == "complex64" or max(spec.factors, default=1) <= 10))
+
+
+def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    pack = spec.resident_stockham_pack
+    fourstep = spec.io_layout != "contiguous"
+    factors = spec.factors
+    if (spec.kind != "leaf_c2c" or spec.input_axis or spec.output_axis
+            or not 2 <= len(factors) <= 5
+            or any(radix not in RESIDENT_STOCKHAM_RADICES for radix in factors)
+            or math.prod(factors) != spec.length):
+        raise ValueError("resident Stockham requires a compact factorized axis")
+    work = pack * max(next_power_of_two(spec.length // radix) for radix in factors)
+    # Wider codelets also increase the number of co-resident values per lane.
+    # The largest gather determines the temporary shared allocation.
+    elements = pack * max(next_power_of_two(spec.length // radix) * next_power_of_two(radix)
+                          for radix in factors)
+    if elements * spec.complex_bytes > caps.max_shared_memory_bytes:
+        raise ValueError("resident Stockham exchange exceeds shared-memory capacity")
+    threads = min(512, max(256, work)) if fourstep else 2 * caps.warp_size
+    fourstep_twiddle: FourStepTwiddle = "compute"
+    if spec.io_layout == "fourstep_row":
+        fourstep_twiddle = ("recurrence" if resident_stockham_digit_major(spec)
+                            and spec.batch_hint >= 8 * caps.multiprocessor_count else "table")
+    io = ("packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
+          else "interleaved_pair" if fourstep else "scalar")
+    return OptimizationConfig(
+        algorithm="coop_smem", exchange="indexed_smem", io_mode=io,
+        twiddle_mode="table_recurrence", fourstep_twiddle=fourstep_twiddle,
+        batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
+        block_size=work, stage_radices=factors, num_warps=_clamp_warps(caps, threads // caps.warp_size),
+        real_boundary=spec.real_boundary, io_layout=spec.io_layout, smem_buffers=1,
+        use_pfa=not fourstep and spec.real_boundary in ("none", "packed_c2r"),
+    )
+
+
 def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
@@ -2433,6 +2485,12 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
+    if spec.resident_stockham_pack:
+        cfg = _resident_stockham_config(caps, spec)
+        if overrides and overrides.get("io_mode") == "scalar":
+            cfg = replace(cfg, io_mode="scalar")
+        validate_config(caps, spec, cfg)
+        return cfg
     if spec.coalesced_fourstep:
         cfg = _coalesced_fourstep_config(caps, spec)
         validate_config(caps, spec, cfg)
@@ -2860,6 +2918,8 @@ def _interleaved_pair_supported(caps, spec, cfg):
         return caps.is_simt and (spec.dtype == "complex64" or caps.supports_fp64)
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
+    if spec.resident_stockham_pack:
+        return True
     if spec.tiled_transpose or spec.kind == "fused_tensor":
         return True
     if spec.kind == "stockham_stage" and spec.n1:

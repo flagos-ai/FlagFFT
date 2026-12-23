@@ -54,6 +54,7 @@ from .config import (
     cooperative_radix_limit,
     cooperative_radices,
     cooperative_smem_pitch,
+    resident_stockham_digit_major,
     factorize_radices,
     grouped_pitched_axis,
     is_power_of_two,
@@ -2526,6 +2527,29 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     return name, "\n".join(lines) + "\n", params, factors
 
 
+def _emit_indexed_stockham_exchange(lines, length, pack, radix, span, previous_interleaved,
+                                     frequencies, slots, valid, padded_bank=0, digit_major=False):
+    """Gather the next butterfly's inputs from the preceding codelet bank.
+
+    Invert the Stockham store index to identify the producer lane and the
+    digit within that lane. The compiler materializes the indexed exchange
+    in shared memory when the permutation crosses physical waves.
+    """
+    lanes = next_power_of_two(length // radix)
+    digits = next_power_of_two(radix)
+    producer = f"(({frequencies}) // {radix * span}) * {span} + ({frequencies}) % {span}"
+    lane = f"({producer}) * {pack} + ({slots})" if previous_interleaved else (
+        f"({slots}) * {lanes} + ({producer})"
+    )
+    digit = f"(({frequencies}) // {span}) % {radix}"
+    index = f"({digit}) * {pack * lanes} + ({lane})" if digit_major else f"({lane}) * {digits} + ({digit})"
+    lines.append(f"    _exchange_idx = tl.where({valid}, {index}, 0).to(tl.int32)")
+    if padded_bank:
+        lines.append(f"    _exchange_idx = tl.reshape(_exchange_idx, ({padded_bank},))")
+    for component in "ri":
+        lines.append(f"    _gather_{component} = tl.gather(_stockham_{component}, _exchange_idx, 0)")
+
+
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -2540,12 +2564,19 @@ def _emit_coop_smem_leaf(
     if ((cfg.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.reverse_fourstep_axis in ("row", "both"))
             or (cfg.io_layout in FOURSTEP_COL_LAYOUTS and cfg.reverse_fourstep_axis in ("column", "both"))):
         factors = factors[::-1]
-    pfa = cooperative_pfa_active(factors, cfg)
+    indexed_crt = cfg.exchange == "indexed_smem" and cooperative_pfa_active(factors, cfg)
+    pfa = cfg.exchange != "indexed_smem" and cooperative_pfa_active(factors, cfg)
     phase_stride = _fourstep_recurrence_stride(spec, cfg, factors)
     reuse_table = (cfg.reuse_fourstep_table and cfg.io_layout in FOURSTEP_ROW_LAYOUTS
                    and cfg.fourstep_twiddle == "table")
     ftag = "x".join(str(r) for r in factors)
-    layout = "_b1" if cfg.smem_buffers == 1 else ""
+    indexed = cfg.exchange == "indexed_smem"
+    digit_major = indexed and resident_stockham_digit_major(spec)
+    layout = "_indexed" if indexed else "_b1" if cfg.smem_buffers == 1 else ""
+    if digit_major:
+        layout += "_digit_major"
+    if indexed_crt:
+        layout += "_crt"
     if cfg.swizzle_smem:
         layout += "_swizzle"
     if reuse_table:
@@ -2555,14 +2586,14 @@ def _emit_coop_smem_leaf(
         f"{cfg.io_mode}_{cfg.twiddle_mode}{layout}_{spec.dtype_suffix}"
     )
     recurrence = cfg.twiddle_mode == "table_recurrence"
-    use_table = not pfa and cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
+    use_table = not (pfa or indexed_crt) and cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
     params = _leaf_parameters(spec, cfg, use_table)
 
     pitch = cooperative_smem_pitch(spec, pack)
     allocation_size = pack * next_power_of_two(n)
     pair_in_wave = cfg.real_pair_exchange == "wave"
     unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
-    buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
+    buffer_count = 0 if indexed else min(cfg.smem_buffers, len(factors) - 1 + unpack)
     transpose_row = cfg.swizzle_smem and not is_power_of_two(n)
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     io = _LeafIO(spec, cfg, lines)
@@ -2603,6 +2634,7 @@ def _emit_coop_smem_leaf(
         batch_bound = "nbatch"
     group_outer = _fourstep_outer_pack(spec, cfg) > 1
     span = 1
+    previous_interleaved = False
     # CRT coefficients reconstruct natural frequency order after the
     # two independent, coprime DFTs.
     if pfa:
@@ -2642,25 +2674,68 @@ def _emit_coop_smem_leaf(
             lines.extend(io.bases("batch"))
         if pfa and last:
             lines.append(f"    frequency = (k * {stride_a}) % {n}")
+        if indexed_crt and first:
+            # In the producer's order, successive digits divide the
+            # remaining span. Map those digits to CRT input residues.
+            remaining = m
+            residue_terms = []
+            for factor in factors[1:]:
+                remaining //= factor
+                residue_terms.append(f"(k // {remaining} % {factor}) * {n // factor}")
+            lines.append(f"    _input_residue = ({' + '.join(residue_terms)}) % {n}")
+        if indexed_crt and last:
+            # The output digits now grow from least significant to most
+            # significant. Reconstruct their natural frequency.
+            output_span = 1
+            residue_terms = []
+            for factor in factors[:-1]:
+                multiplier = (n // factor) * pow(n // factor, -1, factor)
+                residue_terms.append(f"(k // {output_span} % {factor}) * {multiplier}")
+                output_span *= factor
+            lines.append(f"    _output_residue = ({' + '.join(residue_terms)}) % {n}")
+            crt_step = (n // radix) * pow(n // radix, -1, radix)
+        if indexed and not first:
+            # Gather a complete padded bank in one operation per component.
+            # A single gather lets the compiler share its materialization
+            # across all digits of the consuming butterfly.
+            digits = next_power_of_two(radix)
+            lines.extend([
+                f"    _digit = tl.arange(0, {digits})[None, :]",
+                f"    _frequency = k[:, None] + _digit * {m}",
+                f"    _gather_valid = (k[:, None] < {m}) & (_digit < {radix})",
+                f"    _gather_slot = slot[:, None]",
+            ])
+            prev_radix = factors[stage - 1]
+            _emit_indexed_stockham_exchange(lines, n, pack, prev_radix, span // prev_radix,
+                                             previous_interleaved, "_frequency", "_gather_slot",
+                                             "_gather_valid", pack * lanes * digits, digit_major)
+            dims = (pack * lanes, *((2,) * (digits.bit_length() - 1)))
+            for component in "ri":
+                source = f"_gather_{component}"
+                lines.append(f"    {source} = tl.reshape({source}, {dims})")
+                _split_register_bank(lines, source, [f"{component}{d}" for d in range(digits)])
         # Keep only the base root and the current power in large FP64
         # butterflies. Exact table entries bound the short dependency chains.
         short_recurrence = (spec.dtype == "complex128" and caps.warp_size >= 64
                             and cfg.io_layout != "contiguous" and radix >= 16)
         for d in range(radix):
             src = f"k + {d * m}"
+            if indexed_crt and first:
+                residue = f"_input_residue + {d * m}"
+                src = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if pfa and first:
                 residue = f"k * {radix} + {d * m}"
                 src = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if first:
                 io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
-            else:
+            elif not indexed:
                 prev_radix = factors[stage - 1]
                 src_index = (transposed_index("k", str(d)) if transpose_row else
                              shared_index(src, span // prev_radix, prev_radix))
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
-            if not pfa and d > 0 and span > 1:
+            if not (pfa or indexed_crt) and d > 0 and span > 1:
                 if recurrence:
                     if d == 1 or (short_recurrence and (d - 1) % 8 == 0):
                         lines.extend(emit_complex_load(
@@ -2699,6 +2774,9 @@ def _emit_coop_smem_leaf(
                     lines.append("    _wrap_i = -_wrap_i")
         for d in range(radix):
             index = f"dst + {d * span}"
+            if indexed_crt and last:
+                residue = f"_output_residue + {d * crt_step % n}"
+                index = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if pfa and last:
                 residue = f"frequency + {d * stride_b % n}"
                 index = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
@@ -2739,13 +2817,26 @@ def _emit_coop_smem_leaf(
                 else:
                     io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch",
                              peer=peer, may_store_dc=(d == 0), phase_prepared=phase_prepared)
-            else:
+            elif not indexed:
                 dst_index = transposed_index(str(d), "k") if transpose_row else shared_index(index, span, radix)
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                     lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
         if not last or unpack:
-            lines.append(emit_smem_barrier())
+            if indexed:
+                digits = next_power_of_two(radix)
+                for component in "ri":
+                    values = [f"{component}{d}" for d in range(radix)]
+                    values.extend([f"tl.zeros_like({component}0)"] * (digits - radix))
+                    joined = _join_register_bank(values)
+                    if digit_major:
+                        # Consecutive producer lanes store the same output
+                        # digit into consecutive shared-memory addresses.
+                        joined = f"tl.trans(tl.reshape({joined}, ({pack * lanes}, {digits})))"
+                    lines.append(f"    _stockham_{component} = tl.reshape({joined}, ({digits * pack * lanes},))")
+            else:
+                lines.append(emit_smem_barrier())
+        previous_interleaved = inner_first
         span *= radix
     if unpack:
         strided_output = spec.output_axis and spec.output_axis.transposed
@@ -2760,6 +2851,11 @@ def _emit_coop_smem_leaf(
         ])
         lines.extend(io.bases("batch"))
         for k, index in (("z", "idx"), ("p", f"({n} - idx) % {n}")):
+            if indexed:
+                _emit_indexed_stockham_exchange(lines, n, pack, factors[-1], span // factors[-1],
+                                                 previous_interleaved, index, "slot", f"idx < {n}")
+                lines.extend(f"    {k}{component} = _gather_{component}" for component in "ri")
+                continue
             src = shared_index(index, span // factors[-1], factors[-1])
             for component in ("r", "i"):
                 ptr = smem_ptr(f"smem_{(len(factors) - 1) % buffer_count}_{component}", src)
@@ -3826,6 +3922,7 @@ def generate_kernel(
             (spec.dtype == "complex128" or spec.tensor_real_forward or spec.tensor_real_inverse))
         or (spec.tiled_transpose and spec.dtype == "complex128")
         or spec.packed_fourstep_axis
+        or (spec.resident_stockham_pack and cfg.io_layout != "contiguous")
         or spec.kind in PACKED_FOURSTEP_BOUNDARIES
         or cfg.io_layout in (
             "fourstep_real_row", "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",

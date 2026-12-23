@@ -638,7 +638,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    V2Mode mode, const TuneLaunch &prime_launch = {},
                                    bool probe_fourstep_smem = false) {
   const bool coalesced_fourstep = spec_json.value("coalesced_fourstep", false);
-  const auto autotune = coalesced_fourstep ? std::string_view{"off"} : autotune_mode_v2();
+  const bool resident_stockham = spec_json.value("resident_stockham_pack", int64_t{0}) > 0;
+  const auto autotune = coalesced_fourstep || resident_stockham ? std::string_view{"off"} : autotune_mode_v2();
   const bool analytic = autotune == "off" || spec_json.at("kind") == "stockham_stage" ||
                         probe_fourstep_smem;
   const std::string mode_str =
@@ -2474,14 +2475,15 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                       ConstantTable row_twiddles, FourStepIO io,
                       std::optional<PackedBoundary> boundary, std::optional<V2CompiledKernel> aligned_edge,
                       bool fold_hermitian_rows, bool external_scratch = false,
-                      SplitColumn split_column = {}, bool segmented_column = false)
+                      SplitColumn split_column = {}, bool segmented_column = false,
+                      bool use_output_for_boundary = false)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
         row_twiddles_(std::move(row_twiddles)), io_(io),
         boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)),
         row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_), split_column_(std::move(split_column)),
-        segmented_column_(segmented_column),
+        segmented_column_(segmented_column), use_output_for_boundary_(use_output_for_boundary),
         workspace_(!external_scratch, !external_scratch && !owns_uncached_tables()) {
     if (external_scratch) return;
     chunk_ = std::min({batch_, line_limit(),
@@ -2617,7 +2619,20 @@ class V2FusedFourStepNode final : public CompiledRawNode {
           const int64_t count = std::min(chunk_, ctx.batch - offset);
           const auto src = input + offset * in_dist * in_bytes;
           const auto dst = output + offset * out_dist * out_bytes;
-          if (boundary_ && real_output) {
+          if (use_output_for_boundary_) {
+            // Each boundary thread owns both members of a mirrored pair.
+            // The row pass finishes reading the packed output before the
+            // column pass overwrites it.
+            if (real_output) {
+              launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, src, dst,
+                          pair_count(), in_dist, out_dist / 2, count);
+              launch_axes(ctx.stream, dst, scratch, dst, out_dist / 2, out_dist / 2, count);
+            } else {
+              launch_axes(ctx.stream, src, scratch, dst, in_dist / 2, out_dist, count);
+              launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, dst, dst,
+                          pair_count(), out_dist, out_dist, count);
+            }
+          } else if (boundary_ && real_output) {
             launch_leaf(boundary_->kernel, boundary_->roots, ctx.stream, src, auxiliary,
                         pair_count(), in_dist, n, count);
             // The fused row has consumed the packed input before the
@@ -2678,7 +2693,9 @@ class V2FusedFourStepNode final : public CompiledRawNode {
 
   int64_t scratch_length() const { return n1_ * row_count_; }
 
-  bool needs_auxiliary_buffer() const { return boundary_.has_value() || split_column_.size() > 1; }
+  bool needs_auxiliary_buffer() const {
+    return (boundary_ && !use_output_for_boundary_) || split_column_.size() > 1;
+  }
 
   int64_t bytes_per_batch() const {
     return (1 + needs_auxiliary_buffer()) * scratch_length() * elem_bytes_;
@@ -2699,6 +2716,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   int64_t row_count_;
   SplitColumn split_column_;
   bool segmented_column_;
+  bool use_output_for_boundary_;
   int64_t chunk_ = 0;
   NodeWorkspace<2> workspace_;
 };
@@ -3622,6 +3640,68 @@ class V2ThreeDimNode final : public CompiledRawNode {
 // Recursive V2 1D Complex / Real Plan Builders
 // ---------------------------------------------------------------------------
 
+// Keep this set in sync with the indexed shared-memory emitter's codelets.
+constexpr int64_t kResidentStockhamRadices[] = {17, 13, 10, 9, 8, 7, 6, 5, 4, 3, 2};
+
+struct ResidentStockhamAxis {
+  std::vector<int64_t> factors;
+  int64_t pack = 0;
+  double cost = std::numeric_limits<double>::infinity();
+};
+
+ResidentStockhamAxis resident_stockham_axis(int64_t length, int64_t lines, int64_t batch,
+                                            int64_t bytes, const json &caps, bool fourstep) {
+  if (!wide_register_only_exchange(caps)) return {};
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto cores = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
+  const auto shared = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto threads = std::min(fourstep ? 8 * wave : 2 * wave,
+                                caps.value("max_threads_per_block", int64_t{1024}));
+  if (ceil_power_of_two(length) * bytes > shared / 2) return {};
+  if (!fourstep && (bytes != 16 || length <= wave || length > 4 * wave || is_pow2(length))) return {};
+  ResidentStockhamAxis best;
+  std::vector<int64_t> factors;
+  const auto search = [&](const auto &visit, int64_t remaining, int64_t max_radix) -> void {
+    if (remaining == 1) {
+      if (factors.size() < (fourstep ? 2u : 3u)) return;
+      // Prefer populated 64-byte exchanges. In a sparse grid, narrower
+      // CTAs preserve independent work for the remaining processors.
+      const auto max_pack = fourstep ? std::max(int64_t{1}, std::min({int64_t{8}, 64 / bytes,
+                                                 (lines * batch) / cores})) : 1;
+      for (int64_t pack = 1; pack <= max_pack; pack *= 2) {
+        if (pack > lines) continue;
+        int64_t padded = 0;
+        int64_t work = 0;
+        double codelet_work = 0;
+        for (const auto radix : factors) {
+          const auto lanes = ceil_power_of_two(length / radix);
+          padded = std::max(padded, lanes * ceil_power_of_two(radix));
+          work = std::max(work, lanes);
+          codelet_work += double(lanes * radix) * (1.0 + 0.035 * radix);
+        }
+        const auto block_threads = fourstep ? std::min(threads, std::max(4 * wave, work * pack)) : threads;
+        if (padded * pack * bytes > shared || 2 * padded * pack * bytes > block_threads * registers) continue;
+        // Charge each stage for butterfly work, each CTA for its scheduling
+        // and each tile for edge traffic. Odd row widths can be masked.
+        const double cost = codelet_work / double(length) + 8.0 / double(pack) +
+                            double(lines % pack) / double(lines);
+        if (cost < best.cost) best = {factors, pack, cost};
+      }
+      return;
+    }
+    if (factors.size() == 5) return;
+    for (const auto radix : kResidentStockhamRadices) {
+      if (radix > max_radix || remaining % radix != 0) continue;
+      factors.push_back(radix);
+      visit(visit, remaining / radix, radix);
+      factors.pop_back();
+    }
+  };
+  search(search, length, fourstep ? 17 : 7);
+  return best;
+}
+
 struct FourStepSplit {
   int64_t row;
   int64_t col;
@@ -3629,7 +3709,57 @@ struct FourStepSplit {
   int64_t col_register_budget;
   bool split_column = false;
   int64_t column_prepare = 0;
+  bool resident_stockham = false;
 };
+
+FourStepSplit resident_fourstep_split(int64_t n, int64_t bytes, int64_t batch, const json &caps,
+                                      int64_t min_pack = 1) {
+  if (!wide_register_only_exchange(caps) || n <= kMaxPower2LeafLength ||
+      n > workspace_budget(kFusedFourStepWorkspaceBytes) / (2 * bytes)) return {};
+  const auto limit = caps.value("max_dynamic_shared_memory", int64_t{0}) / (2 * bytes);
+  const auto cores = std::max(int64_t{1}, caps.value("multiprocessor_count", int64_t{1}));
+  const bool mixed = !is_pow2(n);
+  FourStepSplit best{};
+  double lowest = std::numeric_limits<double>::infinity();
+  for (int64_t d = std::max(int64_t{2}, ceil_div(n, std::max(int64_t{1}, limit)));
+       d <= std::min(n / d, limit); ++d) {
+    if (n % d != 0) continue;
+    const auto q = n / d;
+    // Mixed-radix packing pays off when multiple tiles per processor
+    // can cover the exchange and its strided memory traffic.
+    if (mixed && batch < ceil_div(8 * cores, d)) continue;
+    const auto short_axis = resident_stockham_axis(d, q, batch, bytes, caps, true);
+    const auto long_axis = resident_stockham_axis(q, d, batch, bytes, caps, true);
+    if (std::min(short_axis.pack, long_axis.pack) < min_pack ||
+        std::max(short_axis.pack, long_axis.pack) < 2) continue;
+    const auto check = [&](int64_t row, int64_t col, const ResidentStockhamAxis &first,
+                           const ResidentStockhamAxis &second) {
+      // The row pass has both a strided load and strided store plus a
+      // cross-axis phase. Charge large individual butterflies at this edge
+      // instead of tying the most register-heavy codelets to strided I/O.
+      const auto radix = *std::max_element(first.factors.begin(), first.factors.end());
+      const auto misalignment = first.pack - std::gcd(col, first.pack);
+      const auto cost = first.cost + second.cost + 0.25 * std::abs(std::log2(double(col) / row)) +
+                        0.3 * std::max(int64_t{0}, radix - 10) + 0.5 * double(misalignment) / first.pack;
+      if (cost < lowest) {
+        lowest = cost;
+        best = {row, col, 0, 0, false, 0, true};
+      }
+    };
+    check(d, q, short_axis, long_axis);
+    check(q, d, long_axis, short_axis);
+  }
+  return best;
+}
+
+V2CompiledKernel compile_resident_stockham(json spec, const ResidentStockhamAxis &axis,
+                                          const std::string &arch, V2Mode mode) {
+  if (!axis.pack) throw std::runtime_error("resident Stockham axis exceeds the launch budget");
+  spec["resident_stockham_pack"] = axis.pack;
+  spec["factors"] = axis.factors;
+  spec["preflight_launch"] = true;
+  return compile_v2_kernel(spec, arch, mode);
+}
 
 bool has_prime_pair_axis(int64_t length) {
   const auto [a, b] = register_ct_split(length);
@@ -3641,7 +3771,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
     bool probe_fourstep_smem = false, bool preflight_vector = false, bool coalesced_plane = false) {
-  const auto [n1, n2, row_budget, col_budget, split_column, column_prepare] = split;
+  const auto [n1, n2, row_budget, col_budget, split_column, column_prepare, resident_stockham] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -3690,6 +3820,11 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                               {"packed_fourstep_axis", packed}, {"aligned_complex_edge", aligned},
                               {"fold_hermitian_rows", fold_hermitian_rows},
                               {"cooperative_register_budget", budget}};
+    const auto mode = endpoints ? V2Mode::Slice4 : V2Mode::Slice2;
+    if (resident_stockham) {
+      const auto axis = resident_stockham_axis(length, inner, batch, elem_bytes, caps, true);
+      return compile_resident_stockham(std::move(spec), axis, device_arch, mode);
+    }
     if (preflight) spec["preflight_launch"] = true;
     if (endpoints) {
       if (length == n1 && std::string_view(layout).ends_with("_row")) {
@@ -3698,7 +3833,6 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
         spec["output_axis"] = axis_spec(endpoints->output);
       }
     }
-    const auto mode = endpoints ? V2Mode::Slice4 : V2Mode::Slice2;
     if (column_prepare) {
       spec["segmented_fourstep_row"] = true;
       spec["coalesced_fourstep"] = true;
@@ -3788,7 +3922,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
       std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary),
       std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr, std::move(column_stages),
-      column_prepare != 0);
+      column_prepare != 0, packed && resident_stockham);
 }
 
 bool can_probe_fourstep_smem(const json &caps) {
@@ -4171,6 +4305,19 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   }
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
+    // A coprime pair in a resident column already avoids both an
+    // interstage phase and a global exchange.
+    const bool resident_prime_pair = packed.row && !packed.split_column && has_prime_pair_axis(packed.col);
+    const auto registers = device.value("register_file_bytes_per_thread", int64_t{128});
+    const auto largest_codelet = std::max(register_ct_split(packed.row).second,
+                                          register_ct_split(packed.col).second);
+    const bool compact_single_precision = elem_bytes == int64_t{sizeof(uint64_t)} &&
+        packed.row && !packed.split_column && largest_codelet &&
+        largest_codelet * elem_bytes <= registers;
+    if (!is_pow2(n / 2) && !resident_prime_pair && !compact_single_precision) {
+      const auto resident = resident_fourstep_split(n / 2, elem_bytes, desc.batch, device);
+      if (auto node = compile(resident, true)) return node;
+    }
     const auto shared = probe_fourstep_split(n / 2, elem_bytes, desc.batch, packed, device);
     if (auto node = compile(shared, true, true)) return node;
     if (auto node = compile(packed, true)) return node;
@@ -4242,6 +4389,25 @@ bool use_full_real_forward(int64_t length, const std::string &dtype, bool contig
   return wave_width >= 64 && full.lanes <= wave_width / 4;
 }
 
+V2CompiledKernel compile_ct_leaf(const json &spec, const std::string &arch, V2Mode mode) {
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  auto axis = resident_stockham_axis(spec.at("length").get<int64_t>(), 1,
+      spec.at("batch_hint").get<int64_t>(), complex_bytes_for(spec.at("dtype").get<std::string>()), caps, false);
+  if (axis.pack) {
+    if (spec.value("real_boundary", std::string{}) == "packed_c2r") {
+      // Split the Hermitian reconstruction among more lanes before the
+      // register-only codelets consume the remaining radix digits.
+      std::reverse(axis.factors.begin(), axis.factors.end());
+    }
+    try {
+      return compile_resident_stockham(spec, axis, arch, mode);
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("resident CT unavailable: %s", error.what());
+    }
+  }
+  return compile_v2_kernel(spec, arch, mode);
+}
+
 std::shared_ptr<CompiledRawNode> compile_packed_real(
     int64_t n, bool inverse, const std::string &dtype, const std::string &device_arch,
     int64_t batch) {
@@ -4252,7 +4418,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
   const char *boundary = inverse ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
-  auto compiled = compile_v2_kernel(
+  auto compiled = compile_ct_leaf(
       {{"kind", "leaf_c2c"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
        {"factors", factorize_v2(length)}, {"batch_hint", batch},
        {"real_boundary", boundary}, {"preflight_launch", length > kMaxPower2LeafLength}},
@@ -4357,7 +4523,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
                                                        const std::string &dtype,
                                                        const std::string &device_arch,
                                                        int64_t batch_hint,
-                                                       V2Mode mode) {
+                                                       V2Mode mode, bool standalone_ct = false) {
   if (length == 1) {
     return std::make_shared<V2IdentityNode>(complex_bytes_for(dtype));
   }
@@ -4373,7 +4539,8 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
         {"factors", factors},
         {"batch_hint", batch_hint},
     };
-    auto compiled = compile_v2_kernel(spec, device_arch, mode);
+    auto compiled = standalone_ct ? compile_ct_leaf(spec, device_arch, mode)
+                                  : compile_v2_kernel(spec, device_arch, mode);
     ConstantTable roots;
     if (compiled.requires_root_table) {
       roots = build_standalone_leaf_roots(compiled, length, direction, dtype);
@@ -7292,6 +7459,24 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           return false;
         }
       };
+      if (split.row == 0 && packed_mixed) split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
+      const auto wave = caps.value("warp_size", int64_t{32});
+      const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+      const bool sparse_binary = is_pow2(n) && desc.batch == 1 && elem_bytes > int64_t{sizeof(uint64_t)} &&
+          std::min(split.row, split.col) * elem_bytes >= wave * registers / 2;
+      // A single-word mixed register axis already coalesces the edges
+      // when its column fits in one CTA. Seek the resident exchange when
+      // that schedule would otherwise materialize global stages.
+      const bool mixed_candidate = !is_pow2(n) && (!packed_mixed || split.split_column);
+      if (mixed_candidate || sparse_binary) {
+        // Keep double-precision mixed complex tiles only when both
+        // strided edges can group a 64-byte sector of adjacent values.
+        const auto sector_pack = mixed_candidate && elem_bytes > int64_t{sizeof(uint64_t)}
+            ? 64 / elem_bytes : 1;
+        const auto resident = resident_fourstep_split(n, elem_bytes, desc.batch, caps, sector_pack);
+        if (resident.row && try_mixed(resident, "resident Stockham")) return out;
+      }
+
       if (split.row == 0 && elem_bytes > int64_t{sizeof(uint64_t)} &&
           wide_register_only_exchange(caps) &&
           desc.batch >= ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2)) {
@@ -7313,7 +7498,6 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         }
       }
       if (segmented.row && try_mixed(segmented, "segmented")) return out;
-      if (split.row == 0 && packed_mixed) split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
       const auto shared = probe_fourstep_split(n, elem_bytes, desc.batch, split, caps);
       if (shared.row) {
         try {
@@ -7362,8 +7546,8 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
     } else if (real_inv) {
       out.inverse = compile_v2_1d_real(n, true, dtype, desc.device_arch, desc.batch, mode);
     } else {
-      out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode);
-      out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode);
+      out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode, true);
+      out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode, true);
     }
     return out;
   }
