@@ -1,8 +1,8 @@
-# FlagFFT 算子测试结果
+# FlagFFT Operator Benchmark Results
 
-> 更新时间：2026-12-24 00:02（UTC+8）
+> Last updated 2026-12-24 00:02 (UTC+8)
 
-| 算子 | 算子标准命名 | BW1000 | MTT S5000 | C550 | BI-V150 | H800 | PPU-ZW810E | Ascend910B | P800 | S60 | H100 | H20 | W7900D | BW1100 | L600 |
+| Operator | Standard Operator Name | BW1000 | MTT S5000 | C550 | BI-V150 | H800 | PPU-ZW810E | Ascend910B | P800 | S60 | H100 | H20 | W7900D | BW1100 | L600 |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
 | 1d_ct_batch_c2c | - | 0.95 | 0.84 | 1.01 | 0.96 | 0.85 | 4.61 | 0.94 | / | / | / | / | / | / | / |
 | 1d_ct_batch_c2r | - | 0.88 | 0.96 | 1.04 | 1.00 | 0.85 | 4.67 | 0.87 | / | / | / | / | / | / | / |
