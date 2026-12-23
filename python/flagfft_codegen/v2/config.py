@@ -2282,6 +2282,25 @@ def _select_register_exchange_tile(caps, spec, cfg):
     if not is_power_of_two(spec.length):
         return cfg
 
+    contiguous_plane = (dense and src and dst and not src.transposed and not dst.transposed
+                        and not src.inner_lines and not dst.inner_lines)
+    packed_forward = (spec.dtype == "complex64" and spec.real_boundary == "packed_r2c"
+                      and (standalone or contiguous_plane) and wave_bytes <= 2 * line_bytes <= 4 * wave_bytes)
+    packed_single = (standalone and cfg.io_mode == "packed_u64" and cfg.algorithm == "dif_register"
+                     and caps.standalone_compile_backend and 2 * line_bytes == wave_bytes
+                     and (spec.real_boundary in ("packed_c2r", "packed_r2c_direct") or
+                          (spec.real_boundary == "none" and 2 * spec.batch_hint < caps.multiprocessor_count)))
+    radix_limit = min(16, cooperative_register_budget(caps, spec) // spec.complex_bytes)
+    if (packed_forward or packed_single) and radix_limit >= 2:
+        # Keep the FFT banks within the register budget of one resident CTA.
+        # A smaller codelet also leaves room for Hermitian separation.
+        order = tuple(sorted(cooperative_radices(spec.length, radix_limit), reverse=True))
+        work = spec.length // min(order)
+        warps = _clamp_warps(caps, max(2, math.ceil(work / wave)))
+        return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                       twiddle_mode="table_recurrence", stage_radices=order, batch_pack=1,
+                       num_warps=warps, block_size=work, wave_radix=0, reorder_output_in_wave=False)
+
     if (standalone and cfg.io_mode == "packed_u64" and cfg.leaf_pack == 1
             and spec.real_boundary == "packed_c2r"
             and 4 * line_bytes == wave_bytes and 2 * spec.batch_hint >= caps.multiprocessor_count):
@@ -2420,15 +2439,18 @@ def select_config(
         return cfg
     if spec.tiled_transpose:
         short, long = sorted((spec.n1, spec.n2))
-        spectrum_plane = (spec.kind == "transpose2d" and is_power_of_two(long)
-                          and long >= 16 * caps.warp_size and short == long // 2 + 1)
+        spectrum_plane = (spec.kind == "transpose2d" and long >= 16 * caps.warp_size
+                          and ((is_power_of_two(long) and short == long // 2 + 1)
+                               or (short % 2 != 0 and short <= caps.warp_size)))
+        dense_binary = (spec.kind == "transpose2d" and is_power_of_two(short)
+                        and short >= 16 * caps.warp_size)
         tile = 32 if (spec.dtype == "complex64" and
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
                       else "interleaved_pair" if spec.dtype == "complex128" and (
                           spec.perm == "210" or spec.volume_rotation or (
-                              mode != "fallback" and (spec.kind == "transpose3d" or spectrum_plane)
+                              mode != "fallback" and (spec.kind == "transpose3d" or spectrum_plane or dense_binary)
                               and caps.is_simt and caps.warp_size > 32
                               and not caps.supports_tle_smem and not caps.supports_wave_gather
                           ))

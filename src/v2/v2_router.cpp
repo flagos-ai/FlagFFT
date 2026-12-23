@@ -3631,8 +3631,7 @@ struct FourStepSplit {
   int64_t column_prepare = 0;
 };
 
-bool coalesced_fourstep_axis(int64_t length, int64_t elem_bytes, const json &caps) {
-  if (elem_bytes != 2 * int64_t{sizeof(double)} || !wide_register_only_exchange(caps)) return false;
+bool has_prime_pair_axis(int64_t length) {
   const auto [a, b] = register_ct_split(length);
   return a > 2 && b > 2 && a != b && is_prime_length(a) && is_prime_length(b);
 }
@@ -3655,12 +3654,12 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const auto row_count = n2 / 2 + 1;
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto elem_bytes = complex_bytes_for(dtype);
-  const auto tile_fits = [&](int64_t length) {
+  const auto tile_fits = [&](int64_t length, int64_t budget_waves = 1) {
     const auto [a, b] = register_ct_split(length);
     const auto bytes = caps.value("register_file_bytes_per_thread", int64_t{128});
     const auto wave = caps.value("warp_size", int64_t{32});
     return a && b * elem_bytes <= 2 * bytes &&
-           ceil_power_of_two(a) * ceil_power_of_two(b) * 2 * elem_bytes <= wave * bytes;
+           ceil_power_of_two(a) * ceil_power_of_two(b) * 2 * elem_bytes <= budget_waves * wave * bytes;
   };
   const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&
       !is_pow2(n1) && !is_pow2(n2) && elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
@@ -3670,11 +3669,16 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool coalesced_staged_row = split_column && !packed && !endpoints && !direct && !probe_fourstep_smem &&
       elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
       batch >= ceil_div(8 * cores, n2) && tile_fits(n1);
-  const bool wide_mixed_lines = !packed && !endpoints && !direct && !split_column && !probe_fourstep_smem &&
+  const bool wide_mixed_lines = !packed && !direct && !probe_fourstep_smem &&
       elem_bytes == int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
       caps.value("supports_packed_u64_io", false) &&
-      std::min(n1, n2) * elem_bytes > half_wave_registers / 2 &&
-      batch >= ceil_div(8 * cores, std::min(n1, n2)) && tile_fits(n1) && tile_fits(n2);
+      ((!endpoints && !is_pow2(n1) && !is_pow2(n2) &&
+        std::min(n1, n2) * elem_bytes > half_wave_registers / 2) ||
+       (endpoints && coalesced_plane && endpoints->input.lines % 2 == 0 &&
+        endpoints->input.lines <= caps.value("warp_size", int64_t{1}) &&
+        has_prime_pair_axis(n1) && has_prime_pair_axis(n2))) &&
+      batch >= ceil_div((split_column ? 8 : 2) * cores, std::min(n1, n2)) &&
+      tile_fits(n1, 2) && (split_column || tile_fits(n2, 2));
   const bool fold_hermitian_rows = direct && inverse &&
       batch >= ceil_div(4 * caps.value("multiprocessor_count", int64_t{1}), row_count);
   auto compile_axis = [&](int64_t length, int64_t inner, const char *layout, int64_t budget, bool aligned = false) {
@@ -3698,11 +3702,12 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (column_prepare) {
       spec["segmented_fourstep_row"] = true;
       spec["coalesced_fourstep"] = true;
-    } else if (packed_lines || wide_mixed_lines ||
+    } else if (packed_lines || (wide_mixed_lines && (!split_column || std::string_view(layout) == "fourstep_row")) ||
                (coalesced_staged_row && std::string_view(layout) == "fourstep_row") ||
                ((!endpoints || coalesced_plane) && !probe_fourstep_smem && !packed &&
                 batch >= ceil_div(8 * cores, std::min(n1, n2)) &&
-                coalesced_fourstep_axis(n1, elem_bytes, caps) && coalesced_fourstep_axis(n2, elem_bytes, caps))) {
+                elem_bytes == 2 * int64_t{sizeof(double)} && wide_register_only_exchange(caps) &&
+                has_prime_pair_axis(n1) && has_prime_pair_axis(n2))) {
       spec["coalesced_fourstep"] = true;
       try {
         return compile_v2_kernel(spec, device_arch, mode);
@@ -5391,7 +5396,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const auto wave = caps.value("warp_size", int64_t{1});
   // Two dense transposes share one temporary plane. Use the full plan
   // budget when reserving half for another slot would split a batch.
-  const bool single_slot = desc.real_output && wide_register_only_exchange(caps) &&
+  const bool dense_complex = !real && std::min(n0, n1) >= 16 * wave;
+  const bool single_slot = (desc.real_output || dense_complex) && wide_register_only_exchange(caps) &&
       is_pow2(n0) && is_pow2(n1) && n0 >= 16 * wave && n1 > wave &&
       intermediate <= budget / 2 && needs_single_volume_slot(desc.batch, 2 * intermediate, budget);
   const std::size_t slots = single_slot ? 1 : Slice4Storage::kSlots;

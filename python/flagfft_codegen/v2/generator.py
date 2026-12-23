@@ -1183,6 +1183,21 @@ def _store_dif_half_plane(io: _LeafIO) -> None:
     ])
 
 
+def _gather_register_hermitian(
+    io: _LeafIO, caps: HardwareCapabilities, peer_index: str,
+) -> tuple[str, str]:
+    n, pack = io.spec.length, io.cfg.leaf_pack
+    if pack != 1 or caps.warp_size <= 32 or caps.supports_wave_gather or caps.supports_tle_smem:
+        return io.gather_pair("real", "imag", peer_index, (pack, n))
+    # A one-dimensional gather lets the compiler use a block exchange
+    # when the backend cannot lower a multidimensional wave gather.
+    io.lines.append(f"    _partner = tl.reshape({peer_index}, ({n},))")
+    for component, peer_name in (("real", "_pr"), ("imag", "_pi")):
+        io.lines.append(f"    {peer_name} = tl.reshape(tl.gather(tl.reshape({component}, ({n},)), "
+                        f"_partner, axis=0), (1, {n}))")
+    return "_pr", "_pi"
+
+
 def _emit_dif_register_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -1269,14 +1284,7 @@ def _emit_dif_register_leaf(
                 pos += bits
             lines.append(f"    _negative_k = {peer_index}")
             peer_index = " | ".join(terms)
-        if pack == 1 and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem:
-            lines.append(f"    _partner = tl.reshape({peer_index}, ({n},))")
-            for component, peer_name in (("real", "_pr"), ("imag", "_pi")):
-                lines.append(f"    {peer_name} = tl.reshape(tl.gather(tl.reshape({component}, ({n},)), "
-                             f"_partner, axis=0), (1, {n}))")
-            peer = "_pr", "_pi"
-        else:
-            peer = io.gather_pair("real", "imag", peer_index, (pack, n))
+        peer = _gather_register_hermitian(io, caps, peer_index)
     if (cfg.io_layout == "fourstep_r2c_col" and spec.output_axis is not None
             and dst_idx_expr == "idx" and spec.n1 % pack == 0):
         _store_dif_half_plane(io)
@@ -2513,7 +2521,7 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     if packed_forward:
         setup(f"tl.arange(0, {pack})[:, None]", "")
         lines.append(f"    idx = tl.arange(0, {n})[None, :]")
-        peer = io.gather_pair("real", "imag", f"({n} - idx) % {n}", (pack, n))
+        peer = _gather_register_hermitian(io, caps, f"({n} - idx) % {n}")
         io.store("idx", "valid", "real", "imag", "_out", peer=peer)
     return name, "\n".join(lines) + "\n", params, factors
 
