@@ -573,6 +573,8 @@ into the SQLite tuning database. `--api` accepts `c2c` or `z2z` today, and
 
 ## Testing
 
+See the [operator benchmark results](./FlagFFT.md) in the repository root.
+
 FlagFFT has three layers of testing: a unified Python test runner, C++ unit
 tests (Google Test), and Python codegen tests (pytest).
 
