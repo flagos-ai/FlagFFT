@@ -543,7 +543,7 @@ class TransformSpec:
     stage_radix: int = 0
     stage_span: int = 0
     stockham_real: bool = False
-    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain"] = ""
+    vector_dif_layout: Literal["", "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain", "mixed_chain"] = ""
     vector_wide_rotation: bool = field(default=False, repr=False)
     vector_dif_resident: bool = field(default=False, repr=False)
     vector_dif_wide: bool = field(default=False, repr=False)
@@ -619,15 +619,15 @@ class TransformSpec:
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
-                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain")
+                "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain", "mixed_chain")
             or (self.input_axis and self.input_axis.transposed and not self.vector_dif_padded_prefix)
             or (self.output_axis and self.output_axis.transposed and self.vector_dif_layout != "compact")
             or (self.stockham_real and self.direction != "forward")
         ):
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         if (self.vector_dif_plane_pitch < 0 or not 1 <= self.vector_dif_batch_group <= 16
-                or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_suffix", "matrix_chain"))
-                or (self.vector_dif_previous_radix and self.vector_dif_layout != "matrix_suffix")
+                or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_suffix", "matrix_chain", "mixed_chain"))
+                or (self.vector_dif_previous_radix and self.vector_dif_layout not in ("matrix_suffix", "mixed_chain"))
                 or (self.vector_dif_batch_group != 1 and not self.vector_dif_plane_pitch)):
             raise ValueError("invalid padded DIF workspace")
         axis = self.vector_dif_padded_prefix
@@ -1176,6 +1176,26 @@ def validate_config(
         if spec.vector_dif_layout == "transpose":
             if not 1 < spec.stage_span < spec.length or spec.length % spec.stage_span:
                 raise ValueError("invalid vector DIF transpose extent")
+            return
+        if spec.vector_dif_layout == "mixed_chain":
+            first, radix, prefix = spec.n1, spec.stage_radix, spec.stage_span
+            previous = spec.vector_dif_previous_radix
+            if (not caps.supports_matrix_unit or not 64 <= first <= 256
+                    or first * 20 < 17 * next_power_of_two(first) or spec.length % first
+                    or radix < 2 or spec.length % (prefix * radix)
+                    or spec.vector_dif_plane_pitch != spec.length // first * next_power_of_two(first)
+                    or prefix == 1 and (radix != first or previous or spec.n2 and not 2 <= spec.n2 <= 16)
+                    or prefix > 1 and spec.n2 and (prefix not in (first, first * spec.n2)
+                                    or (prefix == first and (radix != spec.n2
+                                                              or radix // 2 + 1 > cfg.tile_size))
+                                    or (prefix != first and (not previous or previous != spec.n2
+                                                            or prefix * radix != spec.length)))
+                    or prefix > 1 and (prefix % first or radix > 128 or previous and prefix % previous)
+                    or prefix > 1 and radix > 16 and prefix * radix < spec.length and (previous or prefix != first)
+                    or radix <= 16 and prefix * radix < spec.length and spec.vector_dif_batch_group < 2
+                    or radix > 16 and prefix * radix == spec.length and previous < 2
+                    or spec.input_axis or spec.output_axis or spec.stockham_real):
+                raise ValueError("invalid mixed DIF chain")
             return
         if spec.vector_dif_layout == "matrix_chain":
             first, middle = spec.n1, spec.n2
@@ -2643,6 +2663,27 @@ def select_config(
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
             if spec.vector_dif_plane_pitch and spec.stage_span == 1 and spec.vector_dif_batch_group > 1:
+                cfg = replace(cfg, num_stages=2)
+        elif spec.vector_dif_layout == "mixed_chain":
+            first, radix, prefix = spec.n1, spec.stage_radix, spec.stage_span
+            stride = next_power_of_two(first)
+            rows = spec.vector_dif_tile_hint
+            lanes = 64 if spec.vector_dif_wide else 32
+            tail = prefix * radix == spec.length
+            if radix <= 16:
+                rows = 1
+                lanes = min(stride, 128) if not tail else stride
+                if tail:
+                    rows = min(8, 2 ** max(0, (4096 // (radix * stride)).bit_length() - 1))
+            elif prefix > 1 and lanes == 64:
+                lanes = min(stride, 256 if radix <= 32 or tail else 64)
+            if radix > 16 and (rows not in (16, 32, 64)
+                    or 4 * (2 * rows * lanes + 2 * next_power_of_two(radix) * lanes)
+                    > 2 * caps.max_shared_memory_bytes):
+                raise ValueError("mixed DIF chain tile exceeds local storage")
+            cfg = replace(cfg, block_size=lanes, tile_size=rows, num_stages=1 if tail else 2,
+                          io_mode="vector_interleaved", twiddle_mode="table")
+            if tail and 16 < radix <= 32:
                 cfg = replace(cfg, num_stages=2)
         elif spec.vector_dif_layout == "matrix_chain":
             rows = spec.vector_dif_tile_hint

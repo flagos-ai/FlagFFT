@@ -2836,6 +2836,7 @@ class V2StockhamNode final : public CompiledRawNode {
     int64_t compact_words_per_sample = 0;
     std::size_t roots_byte_offset = 0;
     bool sector_output = false;
+    bool in_place = false;
 
     int64_t blocks(int64_t length, int64_t lines) const {
       if (compact_words_per_sample)
@@ -2849,11 +2850,13 @@ class V2StockhamNode final : public CompiledRawNode {
 
   V2StockhamNode(int64_t length, std::string dtype, std::vector<Stage> stages, ConstantTable roots,
                  int64_t scratch_length = 0, bool padded_vector_axes = false,
-                 bool fit_matrix_workspace = false)
+                 bool fit_matrix_workspace = false,
+                 int64_t workspace_default = kFusedFourStepWorkspaceBytes)
       : length_(length),
         scratch_length_(scratch_length ? scratch_length : length),
         padded_vector_axes_(padded_vector_axes),
         fit_matrix_workspace_(fit_matrix_workspace),
+        workspace_default_(workspace_default),
         dtype_(std::move(dtype)),
         stages_(std::move(stages)),
         roots_(std::move(roots)), workspace_(true, !roots_.owns_uncached_buffer()) {}
@@ -2875,25 +2878,27 @@ class V2StockhamNode final : public CompiledRawNode {
         blocks_per_batch = std::max(blocks_per_batch,
             stage.blocks(length_, 1));
       }
+      const auto scratch_planes = scratch_plane_count() +
+          (scratch_plane_count() == 1 && (output % 32 || out_dist != length_) ? 1 : 0);
       const auto batch_limit = stages_.front().grid_x ? kV2MaxGridYZ : std::numeric_limits<int32_t>::max();
       auto chunk = padded_vector_axes_
           ? std::min({batch_limit, outer_limit(1),
-                      std::max(int64_t{1}, workspace_budget(kFusedFourStepWorkspaceBytes) /
-                                           (2 * scratch_length_ * elem_bytes))})
-          : fallback_chunk_limit(2 * scratch_length_ * elem_bytes, blocks_per_batch, batch_limit);
+                      std::max(int64_t{1}, workspace_budget(workspace_default_) /
+                                           (scratch_planes * scratch_length_ * elem_bytes))})
+          : fallback_chunk_limit(scratch_planes * scratch_length_ * elem_bytes, blocks_per_batch, batch_limit);
       constexpr int64_t alignment = 512;
       const auto line_bytes = scratch_length_ * elem_bytes;
       chunk = std::min(chunk, ctx.batch);
       auto device_bytes = launch_workspace(chunk);
       if (device_bytes) {
-        const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes);
-        if (fit_matrix_workspace_ && 2 * chunk * line_bytes + device_bytes + alignment > budget) {
+        const auto budget = workspace_budget(workspace_default_);
+        if (fit_matrix_workspace_ && scratch_planes * chunk * line_bytes + device_bytes + alignment > budget) {
           int64_t low = 1, high = chunk;
           // Workspace grows in steps when a program handles several batches.
           // Recompute that component for each proposed chunk.
           while (low < high) {
             const auto trial = low + (high - low + 1) / 2;
-            if (2 * trial * line_bytes + launch_workspace(trial) + alignment <= budget)
+            if (scratch_planes * trial * line_bytes + launch_workspace(trial) + alignment <= budget)
               low = trial;
             else
               high = trial - 1;
@@ -2901,17 +2906,18 @@ class V2StockhamNode final : public CompiledRawNode {
           chunk = low;
           device_bytes = launch_workspace(chunk);
         }
-        while (chunk > 1 && 2 * chunk * line_bytes + device_bytes + alignment > budget) {
-          chunk = std::clamp((budget - device_bytes - alignment) / (2 * line_bytes), int64_t{1}, chunk - 1);
+        while (chunk > 1 && scratch_planes * chunk * line_bytes + device_bytes + alignment > budget) {
+          chunk = std::clamp((budget - device_bytes - alignment) / (scratch_planes * line_bytes), int64_t{1}, chunk - 1);
           device_bytes = launch_workspace(chunk);
         }
       }
       const auto bytes = static_cast<std::size_t>(chunk * line_bytes);
       const auto extra = device_bytes ? device_bytes + alignment : 0;
       flagfftResult result = FLAGFFT_SUCCESS;
-      workspace_.submit(ctx.stream, {bytes, stages_.size() > 1 ? bytes + extra : 0}, [&](const auto &buffers) {
+      const auto secondary = stages_.size() > 1 && scratch_planes == 2 ? bytes : 0;
+      workspace_.submit(ctx.stream, {bytes, secondary + extra}, [&](const auto &buffers) {
         const auto workspace = device_bytes
-            ? (buffers[1] + bytes + alignment - 1) & ~adaptor::DevicePtr{alignment - 1}
+            ? (buffers[1] + secondary + alignment - 1) & ~adaptor::DevicePtr{alignment - 1}
             : adaptor::DevicePtr{0};
         result = execute_chunks(input, output, ctx, chunk, in_dist * elem_bytes, out_dist * elem_bytes,
                                 [&](auto in, auto out, const auto &sub) {
@@ -2966,6 +2972,10 @@ class V2StockhamNode final : public CompiledRawNode {
 
   int64_t scratch_length() const { return scratch_length_; }
 
+  int64_t scratch_plane_count() const {
+    return stages_.size() == 3 && stages_[1].in_place ? 1 : 2;
+  }
+
   int64_t launches() const { return static_cast<int64_t>(stages_.size()); }
 
   std::string source_digest() const {
@@ -2982,6 +2992,7 @@ class V2StockhamNode final : public CompiledRawNode {
       oss << ", radix=" << stage.radix << " span=" << stage.span;
       if (stage.grid_x) oss << " grid_per_line=" << stage.blocks(length_, 1);
       if (stage.compact) oss << " compact";
+      if (stage.in_place) oss << " in_place";
       oss << " [" << stage.compiled.describe() << "]";
     }
     oss << ")";
@@ -3011,12 +3022,12 @@ class V2StockhamNode final : public CompiledRawNode {
     for (std::size_t s = 0; s < stages_.size(); ++s) {
       const bool last = (s + 1 == stages_.size());
       const auto &st = stages_[s];
-      auto cur_out = last ? output : scratch[s % 2];
+      auto cur_out = last ? output : st.in_place ? cur_in : scratch[s % 2];
       if (last && (cur_out == cur_in || (st.compact && out_dist != length_) ||
                    (st.sector_output && (out_dist != length_ || cur_out % 32)))) {
         // The compact pass owns consecutive output sectors. Copy a dense
         // temporary to each destination row when the output has a pitch.
-        cur_out = scratch[s % 2];
+        cur_out = scratch[s % 2] == cur_in ? scratch[1 - s % 2] : scratch[s % 2];
       }
       const int64_t cur_out_dist = last && cur_out == output ? out_dist : length_;
       const int64_t grid_x = st.compact && !st.compact_plane_lines
@@ -3059,6 +3070,7 @@ class V2StockhamNode final : public CompiledRawNode {
   int64_t scratch_length_;
   bool padded_vector_axes_;
   bool fit_matrix_workspace_;
+  int64_t workspace_default_;
   std::string dtype_;
   std::vector<Stage> stages_;
   ConstantTable roots_;
@@ -4795,6 +4807,236 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   NodeWorkspace<1> workspace_;
 };
 
+std::vector<int64_t> mixed_dif_axes(int64_t length) {
+  std::vector<int64_t> best;
+  int64_t best_cost = std::numeric_limits<int64_t>::max();
+  const auto largest_prime = [](int64_t n) {
+    int64_t largest = 1;
+    for (int64_t d = 2; d <= n / d; ++d) {
+      while (n % d == 0) {
+        largest = d;
+        n /= d;
+      }
+    }
+    return std::max(largest, n);
+  };
+  const auto largest = largest_prime(length);
+  for (int64_t head = 64; head <= 256; ++head) {
+    const auto padded = ceil_power_of_two(head);
+    const auto remaining = length / head;
+    if (length % head || head % largest || is_pow2(head) ||
+        head * 20 < 17 * padded || remaining < 4 * 64) continue;
+    const auto consider = [&](std::vector<int64_t> axes, int64_t cost) {
+      // Penalize padding in every traversal of the intermediate planes.
+      cost += static_cast<int64_t>(axes.size()) * (padded - head) * 32;
+      if (cost < best_cost) {
+        best_cost = cost;
+        best = std::move(axes);
+      }
+    };
+    const auto residual_prime = largest_prime(remaining);
+    if (residual_prime <= 7) {
+      // A nearly full small terminal matrix replaces its factor codelets.
+      // Retain native vector codelets before it and avoid padding each digit.
+      for (int64_t terminal = 28; terminal <= 32; ++terminal) {
+        if (remaining % terminal) continue;
+        const auto rest = remaining / terminal;
+        if (rest >= 5 && rest <= 10)
+          consider({head, rest, terminal}, padded + 64 + 4 * rest);
+        for (int64_t a = 5; a <= 10; ++a) {
+          const auto b = rest / a;
+          if (rest % a == 0 && b >= 5 && b <= 10)
+            consider({head, a, b, terminal}, padded + 128 + 4 * (a + b));
+        }
+      }
+    }
+    for (int64_t middle = 17; middle <= 128; ++middle) {
+      if (remaining % middle || middle % residual_prime) continue;
+      const auto tail = remaining / middle;
+      if (tail < 2 || (tail > 10 && tail <= 16) || tail > 128) continue;
+      // A vector terminal avoids the expanded phase banks of a shifted
+      // matrix. For a matrix terminal, penalize banks by the middle radix.
+      const auto cost = 2 * padded + (tail <= 16
+          ? ceil_power_of_two(middle) + 4 * tail + (is_pow2(tail) ? 0 : 32)
+          : 256 + 4 * ceil_power_of_two(middle) + 2 * ceil_power_of_two(tail) + 4 * middle);
+      consider({head, middle, tail}, cost);
+    }
+  }
+  return best;
+}
+
+std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
+    int64_t length, const std::string &direction, const std::string &dtype,
+    const std::string &arch, int64_t batch, const json &caps, bool packed = false) {
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto cores = caps.value("multiprocessor_count", int64_t{1});
+  if (dtype != "complex64" || caps.value("warp_size", 32) != 1 ||
+      !caps.value("supports_matrix_unit", false) || caps.value("supports_packed_u64_io", true) ||
+      is_pow2(length) || length <= 2 * local / complex_bytes_for(dtype) ||
+      factorize_v2(length).size() < 4) return {};
+  const auto axes = mixed_dif_axes(length);
+  if (axes.empty()) return {};
+  const auto first = axes.front();
+  const bool vector_middle = axes[1] <= 16;
+  // The vector middle uses a packed batch schedule. Preserve the
+  // established single-row path when a full group cannot occupy the cores.
+  if (vector_middle && batch < cores) return {};
+  const auto stride = ceil_power_of_two(first);
+  const auto pitch = length / first * stride;
+  const auto standard_budget = workspace_budget(kFusedFourStepWorkspaceBytes);
+  // With a single half-frequency tile, all samples for one middle
+  // butterfly can be read before updating the same independent bands.
+  const auto elem_bytes = complex_bytes_for(dtype);
+  const auto edge_bytes = packed ? length * elem_bytes : 0;
+  const bool can_update_middle = axes.size() == 3 && axes[1] > 16 && axes[1] / 2 + 1 <= 64;
+  const auto bytes_per_batch = [&](bool in_place) {
+    return (in_place ? pitch : 2 * pitch) * elem_bytes + edge_bytes;
+  };
+  bool in_place_middle = can_update_middle && batch > standard_budget / bytes_per_batch(false);
+  // An auto-scheduled matmul can spill per logical program. Allow this
+  // one-plane schedule to use a bounded share of the volume pool for those
+  // temporaries, while leaving room for ordered tables and other plans.
+  const auto workspace_limit = [&](bool in_place) {
+    return in_place ? 3 * kVolumeWorkspaceBytes / 4 : kFusedFourStepWorkspaceBytes;
+  };
+  if (batch > workspace_budget(workspace_limit(in_place_middle)) / bytes_per_batch(in_place_middle)) return {};
+
+  const auto sign = direction == "inverse" ? 1 : -1;
+  int64_t prefix = 1;
+  std::vector<V2StockhamNode::Stage> stages;
+  std::vector<float> roots;
+  try {
+    for (std::size_t index = 0; index < axes.size(); ++index) {
+      const auto radix = axes[index];
+      const auto remaining = length / (prefix * radix);
+      const bool head = index == 0;
+      const bool tail = remaining == 1;
+      const bool vector = radix <= 16;
+      const auto previous = index >= 2 || (index == 1 && vector_middle) ? axes[index - 1] : 0;
+      const auto physical_prefix = prefix / first * stride;
+      const auto half = radix / 2 + 1;
+      const auto reduction = ceil_power_of_two(radix);
+      const auto row_hint = vector ? 1 : std::max<int64_t>(16, std::min<int64_t>(64,
+          ceil_power_of_two(tail ? radix : half)));
+      const auto pack = head || batch < cores ? 1 : vector ? (tail ? 1 : 4) : 8;
+      std::optional<V2CompiledKernel> axis;
+      for (const auto &[rows, wide] : {std::pair{row_hint, true}, {row_hint, false}, {row_hint / 2, false}}) {
+        if (rows < 16 && !vector) continue;
+        if (in_place_middle && index == 1 && rows < half) continue;
+        if (vector && !wide) break;
+        try {
+          axis.emplace(compile_v2_kernel(
+              {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+               {"n1", first}, {"n2", ((head && vector_middle) || (!head && in_place_middle)) ? axes[1] : 0},
+               {"stage_span", prefix}, {"stage_radix", radix},
+               {"vector_dif_layout", "mixed_chain"}, {"vector_dif_plane_pitch", pitch},
+               {"vector_dif_tile_hint", rows}, {"vector_dif_wide", wide},
+               {"vector_dif_previous_radix", previous}, {"vector_dif_batch_group", pack},
+               {"batch_hint", batch}, {"preflight_launch", true}}, arch, V2Mode::Slice2));
+          break;
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("mixed DIF tile unavailable: %s", error.what());
+        }
+      }
+      if (!axis) return {};
+      const auto rows = axis->tile_size;
+      const auto lanes = axis->block_size;
+      const auto tiles = ceil_div(tail ? radix : half, rows);
+      const auto grid = vector ? (tail ? ceil_div(prefix / first, rows)
+                                      : remaining * (physical_prefix / lanes))
+          : head ? tiles * ceil_div(remaining, lanes)
+                 : tiles * (tail ? prefix / first : remaining) * (stride / lanes);
+      const auto programs = grid * ceil_div(batch, pack);
+      if (programs > max_grid_blocks() || programs < ceil_div(cores, 4)) return {};
+      const auto workspace = static_cast<int64_t>(axis->kernel->device_workspace_per_program());
+      const auto workspace_fits = [&](bool in_place) {
+        constexpr int64_t alignment = 512;
+        const auto available = workspace_budget(workspace_limit(in_place)) - batch * bytes_per_batch(in_place);
+        return available >= 0 &&
+            (!workspace || (available >= alignment && workspace <= (available - alignment) / programs));
+      };
+      // The producer uses the same output bands in either schedule. Its
+      // compiled spill size can now decide whether to reuse the plane.
+      if (head && can_update_middle && !in_place_middle && !workspace_fits(false)) in_place_middle = true;
+      if (!workspace_fits(in_place_middle)) {
+        if (trace_planning())
+          plan_event("mixed DIF radix=%lld exceeds single-chunk workspace (%lld programs, %lld bytes each)",
+                     static_cast<long long>(radix), static_cast<long long>(programs),
+                     static_cast<long long>(workspace));
+        return {};
+      }
+      const auto offset = roots.size();
+      if (vector) {
+        roots.resize(offset + (previous ? 2 * pitch : 1));
+        if (previous && prefix == first) {
+          for (int64_t j = 0; j < radix * remaining; ++j) {
+            for (int64_t k = 0; k < first; ++k) {
+              const auto w = prime_phase(2 * k * j, length, sign);
+              roots[offset + j * stride + k] = static_cast<float>(w.real());
+              roots[offset + pitch + j * stride + k] = static_cast<float>(w.imag());
+            }
+          }
+        } else if (previous) {
+          for (int64_t k = 0; k < prefix / first; ++k) {
+            const auto previous_digit = k / (prefix / (first * previous));
+            for (int64_t j = 0; j < radix * remaining; ++j) {
+              const auto w = prime_phase(2 * previous_digit * j, previous * radix * remaining, sign);
+              const auto base = offset + j * physical_prefix + k * stride;
+              std::fill_n(roots.begin() + base, first, static_cast<float>(w.real()));
+              std::fill_n(roots.begin() + base + pitch, first, static_cast<float>(w.imag()));
+            }
+          }
+        }
+      } else {
+        const auto matrix_words = tiles * (tail ? 4 * previous : 2) * rows * reduction;
+        roots.resize(offset + matrix_words + (head && !vector_middle ? 2 * pitch : 0));
+        const auto frequencies = tail ? radix : tiles == 1 ? std::min(rows, radix) : half;
+        for (int64_t band = 0; band < (tail ? previous : 1); ++band) {
+          for (int64_t k = 0; k < frequencies; ++k) {
+            const auto tile = k / rows;
+            auto *basis = roots.data() + offset +
+                (band * tiles + tile) * (tail ? 4 : 2) * rows * reduction +
+                (k % rows) * (tail ? 2 : 1) * reduction;
+            for (int64_t d = 0; d < radix; ++d) {
+              if (tail) {
+                const auto w = prime_phase(2 * (k * previous + band) * d, previous * radix, sign);
+                basis[d] = static_cast<float>(w.real());
+                basis[d + reduction] = static_cast<float>(-w.imag());
+                basis[d + 2 * rows * reduction] = static_cast<float>(w.imag());
+                basis[d + (2 * rows + 1) * reduction] = static_cast<float>(w.real());
+              } else {
+                const auto w = prime_phase(2 * k * d, radix, sign);
+                basis[d] = static_cast<float>(w.real());
+                basis[d + rows * reduction] = static_cast<float>(w.imag());
+              }
+            }
+          }
+        }
+        if (head && !vector_middle) {
+          for (int64_t j = 0; j < remaining; ++j) {
+            for (int64_t k = 0; k < radix; ++k) {
+              const auto w = prime_phase(2 * k * j, length, sign);
+              const auto at = offset + matrix_words + j * stride + k;
+              roots[at] = static_cast<float>(w.real());
+              roots[at + pitch] = static_cast<float>(w.imag());
+            }
+          }
+        }
+      }
+      stages.push_back({radix, prefix, std::move(*axis), grid, 0, false, 0, 0,
+                        offset * sizeof(float), tail, in_place_middle && index == 1});
+      roots.resize(ceil_div(roots.size(), std::size_t{8}) * 8);
+      prefix *= radix;
+    }
+    adaptor::Stream init;
+    auto table = upload_table(roots, &init);
+    return std::make_shared<V2StockhamNode>(length, dtype, std::move(stages), std::move(table), pitch, true, true, workspace_limit(in_place_middle));
+  } catch (const std::exception &error) {
+    if (trace_planning()) plan_event("mixed DIF chain unavailable: %s", error.what());
+    return {};
+  }
+}
+
 std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &arch, int64_t batch, const json &caps, bool packed = false) {
@@ -5122,7 +5364,9 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     auto dif = is_pow2(half)
         ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps)
         : nullptr;
-    if (!is_pow2(half) && desc.batch > 1)
+    if (!is_pow2(half))
+      dif = try_mixed_dif_chain(half, direction, dtype, desc.device_arch, desc.batch, caps, true);
+    if (!dif && !is_pow2(half) && desc.batch > 1)
       dif = try_matrix_dif_chain(half, direction, dtype, desc.device_arch, desc.batch, caps, true);
     if (!dif && is_pow2(half) && half > local / (2 * elem_bytes))
       dif = try_vector_power_axes(half, direction, dtype, desc.device_arch);
@@ -5132,7 +5376,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     if (!dif) dif = try_vector_dif(half, direction, dtype, desc.device_arch, V2Mode::Slice2,
                                    nullptr, false, 0, false, true, axis_batch, false, true);
     if (!dif) return {};
-    scratch = 2 * dif->scratch_length() * elem_bytes;
+    scratch = dif->scratch_plane_count() * dif->scratch_length() * elem_bytes;
     fft_limit = dif->outer_limit(1);
     fft = std::move(dif);
   }
@@ -9472,6 +9716,13 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         }
       }
       if (desc.idist == n && desc.odist == n) {
+        if (auto forward = try_mixed_dif_chain(n, "forward", dtype, desc.device_arch, desc.batch, caps)) {
+          if (auto inverse = try_mixed_dif_chain(n, "inverse", dtype, desc.device_arch, desc.batch, caps)) {
+            out.forward = std::move(forward);
+            out.inverse = std::move(inverse);
+            return out;
+          }
+        }
         if (auto forward = try_matrix_dif_chain(n, "forward", dtype, desc.device_arch, desc.batch, caps)) {
           if (auto inverse = try_matrix_dif_chain(n, "inverse", dtype, desc.device_arch, desc.batch, caps)) {
             out.forward = std::move(forward);
