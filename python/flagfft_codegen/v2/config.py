@@ -1577,7 +1577,8 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
         raise ValueError("coalesced FourStep leaf has no bounded local factorization")
     wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
     warps = max(w for w in caps.legal_num_warps() if w <= 4)
-    line_limit = spec.batch_hint // (2 * caps.multiprocessor_count)
+    lines_per_core = 1 if spec.compact_fourstep and spec.single_outer_batch else 2
+    line_limit = spec.batch_hint // (lines_per_core * caps.multiprocessor_count)
     edge_limit = (spec.n1 if spec.io_layout in FOURSTEP_COL_LAYOUTS else spec.n2)
     if segment:
         edge_limit = max(1, 128 // lanes)
@@ -2446,8 +2447,18 @@ def _select_register_exchange_tile(caps, spec, cfg):
 
 
 def resident_stockham_digit_major(spec: TransformSpec) -> bool:
-    return (spec.io_layout != "contiguous" and not spec.packed_fourstep_axis
-            and (spec.dtype == "complex64" or max(spec.factors, default=1) <= 10))
+    if not spec.packed_fourstep_axis:
+        return (spec.io_layout != "contiguous"
+                and (spec.dtype == "complex64" or max(spec.factors, default=1) <= 10))
+    if is_power_of_two(spec.n1 * spec.n2):
+        return True
+    if (spec.io_layout != "fourstep_row" or spec.batch_hint <= spec.n2
+            or max(spec.factors, default=1) > 10):
+        return False
+    if spec.dtype == "complex64":
+        return math.gcd(spec.n1, spec.n2) > 1
+    col = choose_ct2d_split(spec.n2)
+    return col is not None and col[0] != col[1] and all(_is_odd_prime(radix) for radix in col)
 
 
 def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
@@ -2466,11 +2477,27 @@ def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -
                           for radix in factors)
     if elements * spec.complex_bytes > caps.max_shared_memory_bytes:
         raise ValueError("resident Stockham exchange exceeds shared-memory capacity")
+    short_binary = (fourstep and spec.packed_fourstep_axis and pack * spec.complex_bytes >= 128
+                    and is_power_of_two(spec.n1) and is_power_of_two(spec.n2)
+                    and max(spec.n1, spec.n2) <= 2 * caps.warp_size)
     threads = min(512, max(256, work)) if fourstep else 2 * caps.warp_size
+    if short_binary:
+        threads = min(8 * caps.warp_size, max(2 * caps.warp_size, work))
     fourstep_twiddle: FourStepTwiddle = "compute"
     if spec.io_layout == "fourstep_row":
-        fourstep_twiddle = ("recurrence" if resident_stockham_digit_major(spec)
-                            and spec.batch_hint >= 8 * caps.multiprocessor_count else "table")
+        # Sparse wide rows can amortize their phase loads with one
+        # anchor for a short group of butterfly outputs.
+        amortize_phase = (spec.dtype == "complex128" and spec.single_outer_batch
+                          and not spec.packed_fourstep_axis and spec.direction == "inverse"
+                          and len(factors) >= 4 and factors[-1] >= 4
+                          and spec.batch_hint >= 4 * caps.multiprocessor_count)
+        phase_grid = 8 * caps.multiprocessor_count
+        if (spec.dtype == "complex64" and not spec.packed_fourstep_axis and factors[-1] >= 8
+                and spec.length * spec.n2 * spec.complex_bytes >= 8 * caps.max_shared_memory_bytes):
+            phase_grid //= 2
+        fourstep_twiddle = ("recurrence" if amortize_phase or (
+            resident_stockham_digit_major(spec) and spec.batch_hint >= phase_grid
+        ) else "table")
     io = ("packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
           else "interleaved_pair" if fourstep else "scalar")
     return OptimizationConfig(
