@@ -2525,6 +2525,68 @@ std::shared_ptr<V2PrimeNode> compile_prime(
                                       io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr);
 }
 
+// Use one fixed scratch allocation for all passes on a bound stream.
+// Keep scratch and coefficient tables live until the final submission retires.
+class FourStepSubmission {
+ public:
+  ~FourStepSubmission() {
+    if (!completion_) return;
+    try {
+      completion_->wait_on(retirement_->get());
+      retirement_->sync();
+    } catch (const std::exception &error) {
+      std::fprintf(stderr, "[flagfft-v2] FourStep submission retirement failed: %s\n", error.what());
+      try {
+        adaptor::synchronize();
+      } catch (const std::exception &) {
+      }
+    }
+  }
+
+  template <typename Launch>
+  bool submit(adaptor::DevicePtr src, adaptor::DevicePtr dst, adaptor::StreamHandle stream,
+              std::size_t bytes, Launch &&launch) {
+    if (src == dst || !stream) return false;
+    std::lock_guard lock(mutex_);
+    if (failed_ || (completion_ && (src != src_ || dst != dst_ || stream != stream_))) return false;
+    if (!adaptor::CudaGraph::fixed_capture_available(stream)) return false;
+    if (!completion_) {
+      try {
+        auto retirement = std::make_unique<adaptor::Stream>();
+        auto completion = std::make_unique<adaptor::CompletionEvent>();
+        scratch_ = DeviceAllocation(bytes);
+        retirement_ = std::move(retirement);
+        completion_ = std::move(completion);
+        src_ = src;
+        dst_ = dst;
+        stream_ = stream;
+      } catch (const std::exception &error) {
+        failed_ = true;
+        if (trace_planning()) plan_event("FourStep submission preparation unavailable: %s", error.what());
+        return false;
+      }
+    }
+    try {
+      launch(scratch_.get());
+      completion_->record(stream);
+    } catch (...) {
+      adaptor::synchronize();
+      throw;
+    }
+    return true;
+  }
+
+ private:
+  std::mutex mutex_;
+  DeviceAllocation scratch_;
+  std::unique_ptr<adaptor::Stream> retirement_;
+  std::unique_ptr<adaptor::CompletionEvent> completion_;
+  adaptor::DevicePtr src_ = 0;
+  adaptor::DevicePtr dst_ = 0;
+  adaptor::StreamHandle stream_ = nullptr;
+  bool failed_ = false;
+};
+
 class V2FusedFourStepNode final : public CompiledRawNode {
  public:
   struct PackedBoundary {
@@ -2837,6 +2899,7 @@ class V2StockhamNode final : public CompiledRawNode {
     std::size_t roots_byte_offset = 0;
     bool sector_output = false;
     bool in_place = false;
+    std::optional<V2CompiledKernel> aligned{};
 
     int64_t blocks(int64_t length, int64_t lines) const {
       if (compact_words_per_sample)
@@ -2970,6 +3033,23 @@ class V2StockhamNode final : public CompiledRawNode {
     });
   }
 
+  int64_t fixed_scratch_bytes() const {
+    if (!std::all_of(stages_.begin(), stages_.end(), [&](const auto &stage) {
+          return stage.compiled.kernel->compiled &&
+                 (padded_vector_axes_ || !stage.compiled.kernel->device_workspace_per_program());
+        })) return 0;
+    constexpr int64_t alignment = 512;
+    return 2 * scratch_length_ * complex_bytes_for(dtype_) + launch_workspace(1) + alignment;
+  }
+
+  void launch_fixed_axes(adaptor::StreamHandle stream, adaptor::DevicePtr input,
+                         adaptor::DevicePtr output, adaptor::DevicePtr scratch) const {
+    constexpr adaptor::DevicePtr alignment = 512;
+    const auto bytes = scratch_length_ * complex_bytes_for(dtype_);
+    const auto workspace = (scratch + 2 * bytes + alignment - 1) & ~(alignment - 1);
+    execute_chunk(input, output, stream, 1, length_, length_, {scratch, scratch + bytes}, workspace);
+  }
+
   int64_t scratch_length() const { return scratch_length_; }
 
   int64_t scratch_plane_count() const {
@@ -2994,6 +3074,7 @@ class V2StockhamNode final : public CompiledRawNode {
       if (stage.compact) oss << " compact";
       if (stage.in_place) oss << " in_place";
       oss << " [" << stage.compiled.describe() << "]";
+      if (stage.aligned) oss << " aligned=[" << stage.aligned->describe() << "]";
     }
     oss << ")";
     return oss.str();
@@ -3004,9 +3085,10 @@ class V2StockhamNode final : public CompiledRawNode {
     if (!padded_vector_axes_) return 0;
     int64_t bytes = 0;
     for (const auto &stage : stages_) {
-      bytes = std::max(bytes, PlaneSide::checked_product(
-          static_cast<int64_t>(stage.compiled.kernel->device_workspace_per_program()),
-          stage.blocks(length_, batch)));
+      auto per_program = stage.compiled.kernel->device_workspace_per_program();
+      if (stage.aligned) per_program = std::max(per_program, stage.aligned->kernel->device_workspace_per_program());
+      bytes = std::max(bytes, PlaneSide::checked_product(static_cast<int64_t>(per_program),
+                                                       stage.blocks(length_, batch)));
     }
     return bytes;
   }
@@ -3046,7 +3128,8 @@ class V2StockhamNode final : public CompiledRawNode {
       args.push_back(JitKernelArg::i32(static_cast<int32_t>(batch)));
       args.push_back(JitKernelArg::i64(cur_in_dist));
       args.push_back(JitKernelArg::i64(cur_out_dist));
-      st.compiled.kernel->launch_args_with_workspace(stream, args, grid_x, grid_y, grid_z, launch_workspace);
+      const auto &kernel = st.aligned && (cur_in | cur_out) % 16 == 0 ? *st.aligned : st.compiled;
+      kernel.kernel->launch_args_with_workspace(stream, args, grid_x, grid_y, grid_z, launch_workspace);
 
       if (last && cur_out != output) {
         if (out_dist == length_) {
@@ -4740,11 +4823,24 @@ class V2PackedVectorDIF final : public CompiledRawNode {
  public:
   V2PackedVectorDIF(int64_t half, int64_t chunk, bool inverse, V2CompiledKernel edge,
                     ConstantTable roots, std::shared_ptr<CompiledRawNode> fft,
-                    std::function<std::shared_ptr<CompiledRawNode>()> fallback)
+                    std::function<std::shared_ptr<CompiledRawNode>()> fallback,
+                    bool allow_fixed_submission, int64_t submission_budget)
       : half_(half), chunk_(chunk), inverse_(inverse), edge_(std::move(edge)), roots_(std::move(roots)),
-        fft_(std::move(fft)), make_fallback_(std::move(fallback)), workspace_(true, !roots_.owns_uncached_buffer()) {}
+        fft_(std::move(fft)), make_fallback_(std::move(fallback)), workspace_(true, !roots_.owns_uncached_buffer()) {
+    if (!allow_fixed_submission || !edge_.kernel->compiled || edge_.kernel->device_workspace_per_program()) return;
+    const auto packed_bytes = half_ * 2 * int64_t{sizeof(float)};
+    if (const auto *dif = dynamic_cast<const V2StockhamNode *>(fft_.get())) {
+      const auto bytes = dif->fixed_scratch_bytes();
+      if (bytes && bytes <= submission_budget - packed_bytes) {
+        fixed_bytes_ = packed_bytes + bytes;
+        fixed_axes_ = dif;
+        submission_ = std::make_unique<FourStepSubmission>();
+      }
+    }
+  }
 
   ~V2PackedVectorDIF() override {
+    submission_.reset();
     workspace_.retire([this](auto stream) { roots_.release_ordered(stream); });
   }
 
@@ -4762,24 +4858,28 @@ class V2PackedVectorDIF final : public CompiledRawNode {
         std::call_once(fallback_once_, [&] { fallback_ = make_fallback_(); });
         return fallback_ ? fallback_->execute(input, output, ctx) : FLAGFFT_NOT_SUPPORTED;
       }
+      const auto launch_edge = [&](auto stream, auto src, auto dst, auto count) {
+        const auto work = inverse_ ? half_ : half_ / 2;
+        edge_.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
+            JitKernelArg::device(roots_.get()), JitKernelArg::i32(static_cast<int32_t>(count)),
+            JitKernelArg::i64(inverse_ ? in_dist : half_),
+            JitKernelArg::i64(inverse_ ? half_ : out_dist)}, ceil_div(work, edge_.block_size), count, 1);
+      };
+      if (submission_ && ctx.batch == 1 &&
+          submission_->submit(input, output, ctx.stream, fixed_bytes_, [&](auto packed) {
+            fixed_axes_->launch_fixed_axes(ctx.stream, input, packed, packed + bytes);
+            launch_edge(ctx.stream, packed, output, 1);
+          })) return FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes}, [&](const auto &buffers) {
         result = execute_chunks(input, output, ctx, chunk_, in_bytes, out_bytes, [&](auto src, auto dst, const auto &sub) {
           const auto packed = buffers[0];
           const RawExecutionContext child{sub.request, sub.stream, sub.batch, half_, half_};
           if (inverse_) {
-            edge_.kernel->launch(sub.stream, {JitKernelArg::device(src), JitKernelArg::device(packed),
-                JitKernelArg::device(roots_.get()), JitKernelArg::i32(static_cast<int32_t>(sub.batch)),
-                JitKernelArg::i64(in_dist), JitKernelArg::i64(half_)},
-                ceil_div(half_, edge_.block_size), sub.batch, 1);
+            launch_edge(sub.stream, src, packed, sub.batch);
             return fft_->execute(packed, dst, child);
           }
           const auto status = fft_->execute(src, packed, child);
-          if (status == FLAGFFT_SUCCESS) {
-            const auto blocks = ceil_div(half_ / 2, edge_.block_size);
-            edge_.kernel->launch(sub.stream, {JitKernelArg::device(packed), JitKernelArg::device(dst),
-                JitKernelArg::device(roots_.get()), JitKernelArg::i32(static_cast<int32_t>(sub.batch)),
-                JitKernelArg::i64(half_), JitKernelArg::i64(out_dist)}, blocks, sub.batch, 1);
-          }
+          if (status == FLAGFFT_SUCCESS) launch_edge(sub.stream, packed, dst, sub.batch);
           return status;
         });
       });
@@ -4792,7 +4892,8 @@ class V2PackedVectorDIF final : public CompiledRawNode {
 
   std::string describe() const override {
     return "V2PackedVectorDIF(half=" + std::to_string(half_) + ", batch_chunk=" +
-           std::to_string(chunk_) + ", boundary=[" + edge_.describe() + "], fft=" + fft_->describe() + ")";
+           std::to_string(chunk_) + ", boundary=[" + edge_.describe() + "], fft=" + fft_->describe() +
+           (submission_ ? ", fixed_direct=1)" : ")");
   }
 
  private:
@@ -4806,6 +4907,9 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   mutable std::once_flag fallback_once_;
   mutable std::shared_ptr<CompiledRawNode> fallback_;
   NodeWorkspace<1> workspace_;
+  const V2StockhamNode *fixed_axes_ = nullptr;
+  int64_t fixed_bytes_ = 0;
+  std::unique_ptr<FourStepSubmission> submission_;
 };
 
 std::vector<int64_t> mixed_dif_axes(int64_t length) {
@@ -4893,14 +4997,19 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
   const auto bytes_per_batch = [&](bool in_place) {
     return (in_place ? pitch : 2 * pitch) * elem_bytes + edge_bytes;
   };
-  bool in_place_middle = can_update_middle && batch > standard_budget / bytes_per_batch(false);
+  // Compact matrix chains can reuse the padded bands across two alternating
+  // planes. Fit the execution chunk to the workspace before binding them.
+  const bool compact_middle = can_update_middle && batch >= cores && axes[1] <= 32 && first + 1 == stride;
+  bool in_place_middle = !compact_middle && can_update_middle &&
+                         batch > standard_budget / bytes_per_batch(false);
   // An auto-scheduled matmul can spill per logical program. Allow this
   // one-plane schedule to use a bounded share of the volume pool for those
   // temporaries, while leaving room for ordered tables and other plans.
   const auto workspace_limit = [&](bool in_place) {
-    return in_place ? 3 * kVolumeWorkspaceBytes / 4 : kFusedFourStepWorkspaceBytes;
+    return in_place || compact_middle ? 3 * kVolumeWorkspaceBytes / 4 : kFusedFourStepWorkspaceBytes;
   };
-  if (batch > workspace_budget(workspace_limit(in_place_middle)) / bytes_per_batch(in_place_middle)) return {};
+  if ((compact_middle ? 1 : batch) >
+      workspace_budget(workspace_limit(in_place_middle)) / bytes_per_batch(in_place_middle)) return {};
 
   const auto sign = direction == "inverse" ? 1 : -1;
   int64_t prefix = 1;
@@ -4921,20 +5030,34 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
           ceil_power_of_two(tail ? radix : half)));
       const bool compact_finish = tail && vector && is_pow2(radix) && first * 100 >= stride * 99;
       const auto pack = head || batch < cores ? 1 : vector ? (!tail || compact_finish ? 4 : 1) : 8;
-      std::optional<V2CompiledKernel> axis;
+      std::optional<V2CompiledKernel> axis, aligned;
       for (const auto &[rows, wide] : {std::pair{row_hint, true}, {row_hint, false}, {row_hint / 2, false}}) {
         if (rows < 16 && !vector) continue;
         if (in_place_middle && index == 1 && rows < half) continue;
         if (vector && !wide) break;
         try {
-          axis.emplace(compile_v2_kernel(
-              {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+          json spec{{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
                {"n1", first}, {"n2", ((head && vector_middle) || (!head && in_place_middle)) ? axes[1] : 0},
                {"stage_span", prefix}, {"stage_radix", radix},
                {"vector_dif_layout", "mixed_chain"}, {"vector_dif_plane_pitch", pitch},
                {"vector_dif_tile_hint", rows}, {"vector_dif_wide", wide},
                {"vector_dif_previous_radix", previous}, {"vector_dif_batch_group", pack},
-               {"batch_hint", batch}, {"preflight_launch", true}}, arch, V2Mode::Slice2));
+               {"batch_hint", batch}, {"preflight_launch", true}};
+          if (compact_middle && index == 1) {
+            spec["vector_dif_out_of_place_half"] = true;
+            spec["vector_dif_aligned_io"] = true;
+          }
+          axis.emplace(compile_v2_kernel(spec, arch, V2Mode::Slice2));
+          if (head && wide && length % 2 == 0 && compact_middle) {
+            spec["vector_dif_aligned_io"] = true;
+            try {
+              aligned.emplace(compile_v2_kernel(spec, arch, V2Mode::Slice2));
+            } catch (const std::bad_alloc &) {
+              throw;
+            } catch (const std::exception &error) {
+              if (trace_planning()) plan_event("aligned mixed DIF producer unavailable: %s", error.what());
+            }
+          }
           break;
         } catch (const std::exception &error) {
           if (trace_planning()) plan_event("mixed DIF tile unavailable: %s", error.what());
@@ -4950,16 +5073,20 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
                  : tiles * (tail ? prefix / first : remaining) * (stride / lanes);
       const auto programs = grid * ceil_div(batch, pack);
       if (programs > max_grid_blocks() || programs < ceil_div(cores, 4)) return {};
-      const auto workspace = static_cast<int64_t>(axis->kernel->device_workspace_per_program());
+      auto workspace = static_cast<int64_t>(axis->kernel->device_workspace_per_program());
+      if (aligned) workspace = std::max(workspace, static_cast<int64_t>(aligned->kernel->device_workspace_per_program()));
       const auto workspace_fits = [&](bool in_place) {
         constexpr int64_t alignment = 512;
-        const auto available = workspace_budget(workspace_limit(in_place)) - batch * bytes_per_batch(in_place);
+        const auto resident = compact_middle ? int64_t{1} : batch;
+        const auto available = workspace_budget(workspace_limit(in_place)) - resident * bytes_per_batch(in_place);
+        const auto launches = compact_middle ? grid : programs;
         return available >= 0 &&
-            (!workspace || (available >= alignment && workspace <= (available - alignment) / programs));
+            (!workspace || (available >= alignment && workspace <= (available - alignment) / launches));
       };
       // The producer uses the same output bands in either schedule. Its
       // compiled spill size can now decide whether to reuse the plane.
-      if (head && can_update_middle && !in_place_middle && !workspace_fits(false)) in_place_middle = true;
+      if (head && can_update_middle && !compact_middle && !in_place_middle && !workspace_fits(false))
+        in_place_middle = true;
       if (!workspace_fits(in_place_middle)) {
         if (trace_planning())
           plan_event("mixed DIF radix=%lld exceeds single-chunk workspace (%lld programs, %lld bytes each)",
@@ -5026,7 +5153,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
         }
       }
       stages.push_back({radix, prefix, std::move(*axis), grid, 0, false, 0, 0,
-                        offset * sizeof(float), tail, in_place_middle && index == 1});
+                        offset * sizeof(float), tail, in_place_middle && index == 1, std::move(aligned)});
       roots.resize(ceil_div(roots.size(), std::size_t{8}) * 8);
       prefix *= radix;
     }
@@ -5385,7 +5512,8 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     auto edge = compile_v2_kernel(
         {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"}, {"length", n},
          {"direction", direction}, {"dtype", dtype}, {"batch_hint", desc.batch},
-         {"packed_vector_dif_boundary", true}, {"vector_real_boundary", true}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice2);
+         {"packed_vector_dif_boundary", true}, {"vector_real_boundary", true}, {"preflight_launch", true}},
+        desc.device_arch, V2Mode::Slice2);
     if (!edge.vector_io) return {};
     const auto edge_extent = inverse ? half : half / 2;
     const auto edge_blocks = ceil_div(edge_extent, edge.block_size);
@@ -5395,8 +5523,11 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     if (chunk < 1) return {};
     auto fallback = [desc, inverse, dtype] { return compile_large_real_fourstep(desc, inverse, dtype, false); };
     auto roots = build_root_table(n, direction, dtype, half);
+    const bool allow_fixed_submission = !inverse && is_pow2(half) && desc.batch == 1 &&
+                                        half > local / (2 * elem_bytes);
     return std::make_shared<V2PackedVectorDIF>(half, chunk, inverse, std::move(edge), std::move(roots),
-                                              std::move(fft), std::move(fallback));
+                                              std::move(fft), std::move(fallback), allow_fixed_submission,
+                                              std::min(64 * local, workspace_budget(kFusedFourStepWorkspaceBytes)));
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("packed vector DIF unavailable: %s", error.what());
     return {};
@@ -6119,8 +6250,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   constexpr int64_t sector_bytes = 32;
   constexpr int64_t sector_words = sector_bytes / scalar_bytes;
   constexpr int64_t complex_sector = sector_words / 2;
-  const bool plane_accumulator =
-      allow_plane_accumulator && tiled_mix && ends.output.transposed && std::min(a, b) >= 128;
+  const bool wide_inverse_pack = standalone && half_rows && lines >= cores;
+  const bool plane_accumulator = tiled_mix && std::min(a, b) >= 128 &&
+      ((allow_plane_accumulator && ends.output.transposed) || wide_inverse_pack);
   auto pack_group = ends.input.transposed ? complex_sector : 1;
   if (ends.input.transposed &&
       (io != FourStepIO::Complex || ends.input.lines % pack_group || ends.input.row_pitch % pack_group))
@@ -6138,16 +6270,19 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   try {
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
     const auto compile = [&](const char *stage, bool wide_pack = false, bool wide_mix = false,
-                             int64_t group = 0) {
+                             int64_t group = 0, bool direct_mix = false) {
       json spec{{"kind", "direct_dft"}, {"length", length}, {"n1", a}, {"n2", b},
                 {"direction", direction}, {"dtype", dtype}, {"real_boundary", boundary},
                 {"matrix_fourstep_stage", stage}, {"preflight_launch", true}};
       if (std::string_view(stage) == "pack") spec["input_axis"] = axis_spec(ends.input);
+      if (wide_inverse_pack && std::string_view(stage) == "pack")
+        spec["matrix_fourstep_split_hermitian_input"] = true;
       if (std::string_view(stage) == "write" || std::string_view(stage) == "rotate" ||
           std::string_view(stage) == "short_axis" ||
           (std::string_view(stage) == "finish" && !ends.output.transposed && !short_axis)) {
         spec["output_axis"] = axis_spec(ends.output);
       }
+      if (direct_mix) spec["matrix_fourstep_direct_half_mix"] = true;
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
       if (group) spec["matrix_fourstep_pack_group"] = group;
       if (wide_mix) spec["matrix_fourstep_wide_mix"] = true;
@@ -6162,7 +6297,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
       return compile_v2_kernel(spec, arch, V2Mode::Slice4);
     };
-    auto pack = [&] {
+    const auto compile_pack = [&] {
       if (ends.input.transposed && ends.input.lines >= 4 * complex_sector) {
         for (auto group = 4 * complex_sector; group > complex_sector; group /= 2) {
           if (ends.input.lines < 2 * group || ends.input.lines % group || ends.input.row_pitch % group ||
@@ -6184,8 +6319,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           ends.input.row_pitch == input_width && ends.output.row_pitch == output_width;
       const bool dense_complex_batch = standalone && io == FourStepIO::Complex && lines >= cores;
       if (!ends.input.transposed &&
-          (short_axis || single_row_tile || dense_standalone_real_input || dense_complex_batch) &&
-          !real_out && pa >= 128 && b >= 128 &&
+          (short_axis || single_row_tile || dense_standalone_real_input || dense_complex_batch ||
+           wide_inverse_pack) && (!real_out || wide_inverse_pack) && pa >= 128 && b >= 128 &&
           local / (4 * complex_bytes_for(dtype)) >= 64 * 64) {
         try {
           return compile("pack", true);
@@ -6194,8 +6329,24 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         }
       }
       return compile("pack");
-    }();
+    };
+    const bool try_direct_half_mix = standalone && !short_axis && tiled_mix && !real_out && !plane_accumulator &&
+        !ends.input.transposed && !ends.output.transposed && lines >= cores && a % 2 && pa >= 128;
+    std::optional<V2CompiledKernel> pack;
+    if (!try_direct_half_mix) pack.emplace(compile_pack());
+    bool direct_half_mix = false;
     auto mix = [&] {
+      if (try_direct_half_mix) {
+        try {
+          auto direct = compile("mix", false, false, 0, true);
+          direct_half_mix = true;
+          return direct;
+        } catch (const std::bad_alloc &) {
+          throw;
+        } catch (const std::exception &error) {
+          if (trace_planning()) plan_event("direct matrix half-spectrum mix unavailable: %s", error.what());
+        }
+      }
       if (half_rows && local >= 3 * 128 * 128 * scalar_bytes &&
           mix_rows > 64 && mix_rows <= 128) {
         try {
@@ -6206,6 +6357,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
       return compile("mix");
     }();
+    if (!direct_half_mix && !pack) pack.emplace(compile_pack());
     auto finish = compile("finish");
     std::optional<V2CompiledKernel> write, rotate, short_fft;
     std::shared_ptr<ConstantTable> short_roots;
@@ -6239,8 +6391,11 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
     }
 
-    const std::array pack_grid{ceil_div(pa, pack.block_size), ceil_div(mix_rows, pack.tile_size)};
-    const std::array mix_grid{ceil_div(2 * a, mix.tile_size), ceil_div(padded_mix_rows, mix.block_size)};
+    const std::array pack_grid{pack ? ceil_div(pa, pack->block_size) : 0,
+                               pack ? ceil_div(mix_rows, pack->tile_size) : 0};
+    const auto mix_frequencies = direct_half_mix ? a / 2 + 1 : a;
+    const std::array mix_grid{ceil_div(2 * mix_frequencies, mix.tile_size),
+                              ceil_div(padded_mix_rows, mix.block_size)};
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};
@@ -6261,7 +6416,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       return PlaneSide::checked_product(static_cast<int64_t>(compiled.kernel->device_workspace_per_program()), blocks);
     };
     const auto device_per_line = std::max({
-        ceil_div(device_bytes(pack, pack_grid[0] * pack_grid[1]), pack_group),
+        pack ? ceil_div(device_bytes(*pack, pack_grid[0] * pack_grid[1]), pack_group) : 0,
         device_bytes(mix, mix_grid[0] * mix_grid[1]),
         device_bytes(finish, finish_grid[0] * finish_grid[1]),
         write ? ceil_div(device_bytes(*write, write_grid), ends.output.lines) : 0,
@@ -6301,9 +6456,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     };
     auto first = basis(a, a, pa, pa, real_in, false);
     const auto phase_start = first.size();
-    const auto phase_pitch = plane_accumulator ? ceil_div(a, sector_words) * sector_words : a;
+    const auto phase_pitch = direct_half_mix ? pa :
+        plane_accumulator ? ceil_div(a, sector_words) * sector_words : a;
     const auto phase_words = phase_pitch * mix_rows;
-    first.resize(phase_start + 2 * phase_words);
+    first.resize(phase_start + (direct_half_mix ? 4 : 2) * phase_words);
     const auto phase_stride = tiled_mix ? 1 : 2;
     const auto imag_offset = tiled_mix ? phase_words : 1;
     for (int64_t j = 0; j < mix_rows; ++j) {
@@ -6314,6 +6470,20 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         first[index + imag_offset] = static_cast<float>(std::sin(phase));
       }
     }
+    if (direct_half_mix) {
+      const auto columns = mix.tile_size / 2;
+      const auto padded_frequencies = ceil_div(mix_frequencies, columns) * columns;
+      // The reflected phase plane uses the same aligned load as the positive half.
+      for (int64_t j = 0; j < mix_rows; ++j) {
+        for (int64_t k = 0; k < padded_frequencies; ++k) {
+          const auto reflected = a - k / columns * columns - columns + 1 + k % columns;
+          const auto phase = sign * 2.0 * kPi * (j * reflected) / length;
+          const auto index = phase_start + 2 * phase_words + j * pa + k;
+          first[index] = static_cast<float>(std::cos(phase));
+          first[index + phase_words] = static_cast<float>(std::sin(phase));
+        }
+      }
+    }
     auto mix_roots = std::make_shared<ConstantTable>(upload_table(first, &init));
     auto finish_roots = std::make_shared<ConstantTable>(upload_table(basis(b, mix_rows, padded_mix_rows, pb, false, real_out), &init));
     for (const auto &table : {mix_roots, finish_roots, short_roots}) {
@@ -6322,11 +6492,16 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
     }
     const auto name = "V2MatrixFourStep(" + std::to_string(a) + "x" + std::to_string(b) +
-        (half_rows ? ", hermitian_half_rows=1" : "") + ", pack=[" + pack.describe() + "], mix=[" + mix.describe() + "], finish=[" + finish.describe() +
+        (half_rows ? ", hermitian_half_rows=1" : "") +
+        (pack ? ", pack=[" + pack->describe() + "]" : ", direct_input=1") +
+        ", mix=[" + mix.describe() + "], finish=[" + finish.describe() +
         "]" + (write ? ", write=[" + write->describe() + "]" : "") +
         (rotate ? ", rotate=[" + rotate->describe() + "]" : "") +
         (short_fft ? ", short=[" + short_fft->describe() + "]" : "") + ")";
-    auto fingerprints = json::array({pack.launch_fingerprint(), mix.launch_fingerprint(), finish.launch_fingerprint()});
+    auto fingerprints = json::array();
+    if (pack) fingerprints.push_back(pack->launch_fingerprint());
+    fingerprints.push_back(mix.launch_fingerprint());
+    fingerprints.push_back(finish.launch_fingerprint());
     if (write) fingerprints.push_back(write->launch_fingerprint());
     if (rotate) fingerprints.push_back(rotate->launch_fingerprint());
     if (short_fft) fingerprints.push_back(short_fft->launch_fingerprint());
@@ -6335,7 +6510,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
          rotate = std::move(rotate), short_fft = std::move(short_fft), mix_roots, finish_roots,
          short_roots, short_grid, pack_grid, pack_group, mix_grid, finish_grid,
          rotate_grid, first_plane, compact_stride, out_words, plane_bytes, device_per_line,
-         persistent_grid, persistent_rotate, output = ends.output](auto stream, auto src, auto tmp, auto dst, auto count, auto) {
+         persistent_grid, persistent_rotate, output = ends.output](auto stream, auto src, auto tmp,
+                                                                    auto dst, auto count, auto) {
           const auto packed = (tmp + sector_bytes - 1) & ~adaptor::DevicePtr{sector_bytes - 1};
           const auto rotated = packed + count * first_plane * scalar_bytes;
           const auto workspace = device_per_line
@@ -6351,13 +6527,13 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
             args.insert(args.end(), {nb, zero, zero});
             kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], count / group, workspace);
           };
-          if (persistent_grid) {
+          if (pack && persistent_grid) {
             const std::array args{JitKernelArg::device(src), JitKernelArg::device(packed), nb, zero, zero};
-            pack.kernel->launch_args_with_workspace(stream, args, persistent_grid, 1, 1, workspace);
-          } else {
-            run(pack, pack_grid, src, packed, nullptr, pack_group);
+            pack->kernel->launch_args_with_workspace(stream, args, persistent_grid, 1, 1, workspace);
+          } else if (pack) {
+            run(*pack, pack_grid, src, packed, nullptr, pack_group);
           }
-          run(mix, mix_grid, packed, rotated, mix_roots.get());
+          run(mix, mix_grid, pack ? packed : src, rotated, mix_roots.get());
           run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get());
           const auto planes = count / output.lines;
           if (short_fft) {
@@ -6391,7 +6567,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           write->kernel->launch_args_with_workspace(stream, args,
               persistent_grid ? persistent_grid : ceil_div(samples * out_words + lead, write->block_size),
               1, 1, workspace);
-        }, line_limit, bytes, ends.output.transposed || short_axis ? 4 : 3, name, 0, fingerprints.dump()};
+        }, line_limit, bytes, direct_half_mix ? 2 : (ends.output.transposed || short_axis ? 4 : 3),
+        name, 0, fingerprints.dump()};
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("matrix FourStep unavailable: %s", error.what());
     return {};

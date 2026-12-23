@@ -865,6 +865,14 @@ void CudaGraph::launch(StreamHandle, CompletionEvent &) {
   throw std::runtime_error("ordered graph replay is unavailable");
 }
 
+bool CudaGraph::fixed_capture_available(StreamHandle stream) {
+  if (!stream) return false;
+  aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+  aclmdlRI active = nullptr;
+  return aclmdlRICaptureGetInfo(as_stream(stream), &status, &active) == ACL_SUCCESS &&
+         status == ACL_MODEL_RI_CAPTURE_STATUS_NONE;
+}
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_device();
   aclmdlRICaptureStatus status = ACL_MODEL_RI_CAPTURE_STATUS_NONE;

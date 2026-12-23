@@ -3530,7 +3530,8 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
     aligned_mirror = not fused_phase and tiles == 1 and rows * 2 == stride
     if aligned_mirror and spec.batch_hint > 1 and spec.vector_dif_wide:
         return _emit_vector_dif_sample_major_head(spec, cfg, name, params)
-    strip = rows if aligned_mirror else min(rows, max(16, 2048 // lanes))
+    single_padding = spec.vector_dif_aligned_io and fused_phase and radix + 1 == stride
+    strip = rows if aligned_mirror or single_padding else min(rows, max(16, 2048 // lanes))
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
@@ -3550,6 +3551,9 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
         f"    index = tl.arange(0, {strip})[None, :]",
         f"    lane = tl.arange(0, {strip * lanes})",
     ]
+    if single_padding:
+        lines[2:4] = []
+        lines = [line.replace("batch * in_dist", f"batch * {n}") for line in lines]
     if aligned_mirror:
         if spec.batch_hint > 1:
             # The public dense route and packed real interior both have
@@ -3581,7 +3585,7 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
                     f"    freq = {radix - offset - strip + 1} - tile * {rows} + index",
                     "    re = tl.gather(cr + si, reverse, 0)",
                     "    im = tl.gather(ci - sr, reverse, 0)",
-                    f"    live = (sample < {samples}) & (freq >= {positive}) & (freq < {radix})",
+                    f"    live = (sample < {samples}) & (freq >= {positive}) & (freq < {stride if single_padding else radix})",
                 ]
             else:
                 lines += [
@@ -3600,11 +3604,14 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
                     f"    wi = tl.load(roots_ptr + {matrix_words + pitch} + dst, live, 0.)",
                     "    re, im = _cmul(re, im, wr, wi)",
                 ]
+            if reflected and single_padding:
+                lines += [f"    re = tl.where(freq < {radix}, re, 0.)",
+                          f"    im = tl.where(freq < {radix}, im, 0.)"]
             lines += [
                 "    tl.store(out_ptr + base + dst, re, live)",
                 f"    tl.store(out_ptr + base + {pitch} + dst, im, live)",
             ]
-    if stride > radix and not aligned_mirror:
+    if stride > radix and not aligned_mirror and not single_padding:
         padding = next_power_of_two(stride - radix)
         lines += [
             f"    pad = tl.arange(0, {padding})[None, :]",
@@ -3756,6 +3763,8 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     name = (f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_mixed_chain_"
             f"{first}_r{rows}_c{lanes}_g{pack}")
+    if spec.vector_dif_aligned_io:
+        name += "_aligned"
     if prefix == 1:
         return _emit_vector_dif_mixed_head(spec, cfg, name, params)
     if radix <= 16 and not tail:
@@ -3765,6 +3774,9 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
         return _emit_vector_dif_mixed_finish(spec, cfg, name + "_compact", params)
     if inplace_middle:
         name += "_sample_major"
+    aligned_middle = spec.vector_dif_out_of_place_half
+    if aligned_middle:
+        name += "_aligned_reflection"
     setup, body, codelets = [], [], ()
     if radix <= 16:
         codelets = (radix,)
@@ -3896,6 +3908,8 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
                     ]
                 band = (f"{freq}[:, None] * {remaining} + group" if inplace_middle else
                         f"group * {radix} + {freq}[:, None]")
+                if aligned_middle and freq == "mirror":
+                    bound = f"mirror < {radix}"
                 body += [
                     f"    dst = base + ({band}) * {stride} + col[None, :]",
                     f"    live = ({bound})[:, None]",
@@ -4397,6 +4411,67 @@ def _emit_matrix_dft(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_matrix_fourstep_direct_half_mix(spec, cfg, name, params):
+    """Read API rows and write both first-axis frequency bands from the same half basis."""
+    a, b = spec.n1, spec.n2
+    pa = next_power_of_two(a)
+    pitch = next_power_of_two(b)
+    rows, cols = cfg.block_size, cfg.tile_size // 2
+    real_in = spec.real_boundary == "packed_r2c_direct"
+    reduction = pa if real_in else 2 * pa
+    phase_start = reduction * 2 * pa
+    positive = a // 2 + 1
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(2).to(tl.int64)",
+        f"    row = tl.program_id(1) * {rows} + tl.arange(0, {rows})",
+        f"    freq = tl.program_id(0) * {cols} + tl.arange(0, {cols})",
+        f"    word = tl.program_id(0) * {2 * cols} + tl.arange(0, {2 * cols})",
+        f"    digit = tl.arange(0, {pa})",
+        f"    basis = tl.load(roots_ptr + digit[:, None] * {2 * pa} + word[None, :])",
+    ]
+    if real_in:
+        lines += [
+            f"    src = batch * {a * b} + digit[:, None] * {b} + row[None, :]",
+            f"    raw = tl.load(in_ptr + src, (digit[:, None] < {a}) & (row[None, :] < {b}), 0.0)",
+            '    value = tl.dot(tl.trans(raw), basis, input_precision="ieee")',
+            f"    cr, sr = tl.split(tl.reshape(value, ({rows}, {cols}, 2)))",
+            "    pr, pi = cr, sr", "    nr, ni = cr, -sr",
+        ]
+    else:
+        lines += [
+            f"    words = tl.program_id(1) * {2 * rows} + tl.arange(0, {2 * rows})",
+            f"    src = 2 * (batch * {a * b} + digit[:, None] * {b}) + words[None, :]",
+            f"    raw = tl.load(in_ptr + src, (digit[:, None] < {a}) & (words[None, :] < {2 * b}), 0.0)",
+            '    value = tl.dot(tl.trans(raw), basis, input_precision="ieee")',
+            f"    co, si = tl.split(tl.reshape(value, ({2 * rows}, {cols}, 2)))",
+            f"    cr, ci = tl.split(tl.permute(tl.reshape(co, ({rows}, 2, {cols})), (0, 2, 1)))",
+            f"    sr, si = tl.split(tl.permute(tl.reshape(si, ({rows}, 2, {cols})), (0, 2, 1)))",
+            "    pr, pi = cr - si, ci + sr",
+            "    nr, ni = cr + si, ci - sr",
+        ]
+    lines += [
+        f"    reflected = {a} - tl.program_id(0) * {cols} - {cols - 1} + tl.arange(0, {cols})",
+        f"    reverse = tl.broadcast_to(({cols - 1} - tl.arange(0, {cols}))[None, :], ({rows}, {cols}))",
+        "    nr = tl.gather(nr, reverse, 1)",
+        "    ni = tl.gather(ni, reverse, 1)",
+    ]
+    for freq, r, i, valid in (("freq", "pr", "pi", f"freq < {positive}"),
+                              ("reflected", "nr", "ni", f"(reflected >= {positive}) & (reflected < {a})")):
+        phase_offset = phase_start + (2 * pa * b if freq == "reflected" else 0)
+        lines += [
+            f"    phase = {phase_offset} + row[:, None] * {pa} + freq[None, :]",
+            f"    wr = tl.load(roots_ptr + phase, row[:, None] < {b}, 0.0)",
+            f"    wi = tl.load(roots_ptr + phase + {pa * b}, row[:, None] < {b}, 0.0)",
+            f"    re, im = _cmul({r}, {i}, wr, wi)",
+            f"    dst = (batch * {a} + {freq}[:, None]) * {2 * pitch} + row[None, :]",
+            f"    write = ({valid})[:, None] & (row[None, :] < {pitch})",
+            "    tl.store(out_ptr + dst, tl.trans(re), write)",
+            f"    tl.store(out_ptr + dst + {pitch}, tl.trans(im), write)",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_matrix_fourstep(spec, cfg):
     a, b = spec.n1, spec.n2
     pa, pb = next_power_of_two(a), next_power_of_two(b)
@@ -4450,6 +4525,8 @@ def _emit_matrix_fourstep(spec, cfg):
         name += "_accum"
     if spec.matrix_fourstep_persistent_edge:
         name += "_persistent"
+    if spec.matrix_fourstep_split_hermitian_input:
+        name += "_split_input"
     params = ["in_ptr", "out_ptr"]
     if stage in ("mix", "finish", "short_axis"):
         params.append("roots_ptr")
@@ -4477,6 +4554,8 @@ def _emit_matrix_fourstep(spec, cfg):
         ]
         return name, "\n".join(lines) + "\n", params, ()
 
+    if spec.matrix_fourstep_direct_half_mix:
+        return _emit_matrix_fourstep_direct_half_mix(spec, cfg, name + "_direct_aligned_half", params)
     if stage == "pack":
         t = cfg.tile_size
         axis = spec.input_axis
@@ -4520,6 +4599,32 @@ def _emit_matrix_fourstep(spec, cfg):
                 f"    src = r[:, None] * {b} + c[None, :]",
                 f"    value = tl.load(in_ptr + base + src, (r[:, None] < {a}) & (c[None, :] < {b}), 0.0)",
                 "    tl.store(out_ptr + dst, tl.trans(value), valid)",
+            ]
+        elif real_out and spec.matrix_fourstep_split_hermitian_input:
+            half = spec.length // 2 + 1
+            lines += [
+                f"    src = r[:, None] * {b} + c[None, :]",
+                f"    word = tl.arange(0, {2 * t})",
+                f"    first = r[:, None] * {b} + tl.program_id(1) * {t}",
+                f"    reverse_start = {spec.length} - first - {t - 1}",
+                f"    high = first >= {half}",
+                f"    crossing = (first < {half}) & (first + {t - 1} >= {half})",
+                "    read_start = tl.where(high, reverse_start, first)",
+                "    sample = read_start + word[None, :] // 2",
+                f"    words = tl.load(in_ptr + 2 * (base + read_start) + word[None, :],"
+                f" (r[:, None] < {a}) & (sample >= 0) & (sample < {half}), 0.0)",
+                f"    tail = reverse_start + word[None, :] // 2",
+                f"    tail_words = tl.load(in_ptr + 2 * (base + reverse_start) + word[None, :],"
+                f" crossing & (r[:, None] < {a}) & (tail > 0) & (tail < {half}), 0.0)",
+                f"    real, imag = tl.split(tl.reshape(words, ({t}, {t}, 2)))",
+                f"    tail_r, tail_i = tl.split(tl.reshape(tail_words, ({t}, {t}, 2)))",
+                f"    reverse = tl.broadcast_to(({t - 1} - tl.arange(0, {t}))[None, :], ({t}, {t}))",
+                "    mirror_r = tl.gather(tl.where(crossing, tail_r, real), reverse, 1)",
+                "    mirror_i = tl.gather(tl.where(crossing, tail_i, imag), reverse, 1)",
+                f"    real = tl.where(src >= {half}, mirror_r, real)",
+                f"    imag = tl.where(src == 0, 0.0, tl.where(src >= {half}, -mirror_i, imag))",
+                "    tl.store(out_ptr + dst, tl.trans(real), valid)",
+                f"    tl.store(out_ptr + dst + {pa}, tl.trans(imag), valid)",
             ]
         elif real_out:
             half = spec.length // 2 + 1
@@ -6189,7 +6294,7 @@ def generate_kernel(
     source = ("from triton.experimental.tle.language import dsa\n" if "dsa." in body else "") + header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
-        spec.input_axis or spec.output_axis or spec.stockham_real or spec.kind == "stockham_stage"
+        spec.input_axis or spec.output_axis or spec.stockham_real or (spec.kind == "stockham_stage" and not spec.vector_dif_aligned_io)
         # Staged transforms may start a chunk at an odd complex or real offset.
         or (spec.preflight_launch and spec.kind in (
             "bluestein_prepare", "bluestein_finish",
@@ -6255,6 +6360,7 @@ def generate_kernel(
         single_buffer=(spec.vector_dif_layout in ("matrix_suffix", "matrix_chain")
                        or spec.vector_dif_layout == "mixed_chain"
                        and not (spec.stage_span == 1 and spec.n2 and spec.batch_hint > 1)
+                       and not spec.vector_dif_out_of_place_half
                        and (spec.vector_dif_batch_group == 1 or spec.stage_radix > 32
                             or spec.stage_radix > 16 and spec.stage_span * spec.stage_radix != spec.length)),
         block_size=cfg.block_size,

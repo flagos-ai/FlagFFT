@@ -557,6 +557,8 @@ class TransformSpec:
     vector_hermitian_padded: bool = field(default=False, repr=False)
     vector_dif_flat_output: bool = field(default=False, repr=False)
     vector_dif_i32_compact: bool = field(default=False, repr=False)
+    vector_dif_aligned_io: bool = field(default=False, repr=False)
+    vector_dif_out_of_place_half: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
     matrix_dft: bool = field(default=False, repr=False)
@@ -567,6 +569,8 @@ class TransformSpec:
     matrix_fourstep_pack_group: int = field(default=4, repr=False)
     matrix_fourstep_tiled_mix: bool = field(default=False, repr=False)
     matrix_fourstep_wide_mix: bool = field(default=False, repr=False)
+    matrix_fourstep_direct_half_mix: bool = field(default=False, repr=False)
+    matrix_fourstep_split_hermitian_input: bool = field(default=False, repr=False)
     matrix_fourstep_plane_accumulator: bool = field(default=False, repr=False)
     matrix_fourstep_half_rows: bool = field(default=False, repr=False)
     vector_structured_axis: bool = field(default=False, repr=False)
@@ -2562,7 +2566,7 @@ def select_config(
         if rotated_pack:
             tile = 16
         if stage == "pack" and spec.matrix_fourstep_wide_pack:
-            if (spec.real_boundary == "packed_c2r"
+            if ((spec.real_boundary == "packed_c2r" and not spec.matrix_fourstep_split_hermitian_input)
                     or 4 * 64 ** 2 * spec.complex_bytes > caps.max_shared_memory_bytes):
                 raise ValueError("wide matrix pack exceeds its layout or local memory budget")
             block = tile = 64
@@ -2572,6 +2576,8 @@ def select_config(
                     or 4 * 16 * 16 * group * spec.complex_bytes > caps.max_shared_memory_bytes):
                 raise ValueError("grouped matrix pack exceeds its layout or local memory budget")
             block = tile = 16
+        if stage == "mix" and spec.matrix_fourstep_direct_half_mix:
+            block, tile = 32, 64
         if stage == "short_axis":
             block = spec.output_axis.lines
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))
@@ -2684,7 +2690,7 @@ def select_config(
             dense_head = prefix == 1 and spec.n2 and spec.batch_hint > 1
             if prefix == 1 and spec.n2 and spec.batch_hint == 1 and rows * 2 == stride:
                 lanes = 32
-            if dense_head and 4 in caps.legal_num_warps():
+            if (dense_head or prefix == 1 and spec.vector_dif_aligned_io) and 4 in caps.legal_num_warps():
                 cfg = replace(cfg, num_warps=4)
             if radix > 16 and (rows not in (16, 32, 64)
                     or 4 * (2 * rows * lanes + 2 * next_power_of_two(radix) * lanes)

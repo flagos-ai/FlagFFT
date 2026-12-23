@@ -167,6 +167,11 @@ class CudaGraph {
   // outlive this executable and may be used by other streams after launch.
   void end_capture(StreamHandle stream, CompletionEvent &completion);
   static std::uint64_t stream_id(StreamHandle stream);
+#if defined(FLAGFFT_BACKEND_NPU)
+  static bool fixed_capture_available(StreamHandle stream);
+#else
+  static bool fixed_capture_available(StreamHandle) { return false; }
+#endif
 
   void launch(StreamHandle stream);
   // Use the same completion event that was attached during end_capture.
