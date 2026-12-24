@@ -1480,12 +1480,12 @@ def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -
     return factors
 
 
-def _vector_dense_direct_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
-    # One contiguous transform per vector block. Reserve the full padded
-    # coefficient square and the same live-tile allowance as vector complex IO.
+def _vector_dense_direct_fits(caps: HardwareCapabilities, spec: TransformSpec, pack: int = 1) -> bool:
+    # Budget the padded coefficient square and live vector tiles per row.
     return (spec.kind == "prime_direct" and vector_io_supported(caps, spec)
             and not (spec.input_axis or spec.output_axis)
-            and next_power_of_two(spec.length) ** 2 <= vector_local_elements(caps, spec))
+            and (pack == 1 or (pack == 2 and spec.prime_io == "complex"))
+            and pack * next_power_of_two(spec.length) ** 2 <= vector_local_elements(caps, spec))
 
 
 def _prime_direct_needs_gather_free(caps: HardwareCapabilities) -> bool:
@@ -1565,7 +1565,7 @@ def _validate_prime_config(
             raise PrimeCapacityError("prefetched pair tile exceeds the vector layout or memory budget")
         return
     if cfg.algorithm == "dense_direct" and not caps.is_simt:
-        if (not _vector_dense_direct_fits(caps, spec) or cfg.batch_pack != 1 or cfg.num_warps != 1
+        if (not _vector_dense_direct_fits(caps, spec, cfg.batch_pack) or cfg.num_warps != 1
                 or cfg.io_mode != "vector_interleaved" or cfg.exchange != "register_permute"
                 or cfg.twiddle_mode != "table" or cfg.reverse_fourstep_axis != "none"
                 or cfg.reorder_output_in_wave or cfg.wave_radix):
@@ -1679,9 +1679,11 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
                 )
     direct = spec.kind == "prime_direct"
     if _vector_dense_direct_fits(caps, spec):
+        # Share the coefficient tile once the batch needs multiple waves.
+        pair = spec.batch_hint > caps.multiprocessor_count and _vector_dense_direct_fits(caps, spec, 2)
         return OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
                                   io_mode="vector_interleaved", twiddle_mode="table",
-                                  num_warps=1, batch_pack=1)
+                                  num_warps=1, batch_pack=2 if pair else 1)
     wide = caps.warp_size
     if (direct and wide > 32 and caps.supports_wave_gather and caps.supports_packed_u64_io
             and spec.dtype == "complex64" and not (spec.input_axis or spec.output_axis)

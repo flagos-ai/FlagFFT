@@ -429,7 +429,7 @@ def _emit_prefetched_direct(spec, cfg, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_vector_dense_direct(spec, name):
+def _emit_vector_dense_direct(spec, pack, name):
     """Reduce interleaved input words directly into interleaved output words."""
     n, half = spec.length, spec.length // 2 + 1
     real_in, real_out = spec.prime_io == "real_forward", spec.prime_io == "real_inverse"
@@ -437,9 +437,10 @@ def _emit_vector_dense_direct(spec, name):
     outputs = n if real_out else 2 * (half if real_in else n)
     cols, rows = 1 << (inputs - 1).bit_length(), 1 << (outputs - 1).bit_length()
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist", "non_aliasing"]
+    first = "tl.program_id(0).to(tl.int64)"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    batch = tl.program_id(0).to(tl.int64)",
+        f"    batch = {first}" if pack == 1 else f"    batch = {first} * {pack}",
         "    if batch >= nbatch:",
         "        return",
         f"    j = tl.arange(0, {cols})",
@@ -449,6 +450,15 @@ def _emit_vector_dense_direct(spec, name):
         "    y = tl.sum(w * x[None, :], axis=1)",
         f"    tl.store(out_ptr + batch * out_dist * {1 if real_out else 2} + k, y, k < {outputs})",
     ]
+    if pack == 2:
+        # The shared tile was loaded for the first row. A final odd row
+        # needs no masked second reduction and may end exactly at the buffer.
+        lines.extend([
+            "    if batch + 1 < nbatch:",
+            f"        x = tl.load(in_ptr + (batch + 1) * in_dist * 2 + j, j < {inputs}, 0.0)",
+            "        y = tl.sum(w * x[None, :], axis=1)",
+            f"        tl.store(out_ptr + (batch + 1) * out_dist * 2 + k, y, k < {outputs})",
+        ])
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -682,7 +692,7 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
         if cfg.algorithm == "dense_direct":
             if cfg.io_mode == "vector_interleaved":
-                return _emit_vector_dense_direct(spec, name + "_vector_dense")
+                return _emit_vector_dense_direct(spec, pack, name + "_vector_dense")
             return _emit_dense_direct(spec, cfg, name + "_dense")
         if cfg.io_mode == "vector_interleaved":
             return _emit_vector_direct(spec, name + "_vector")

@@ -494,9 +494,10 @@ def test_fourstep_row_carries_contiguous_twiddles(pack):
 def test_dense_vector_prime_complex(direction, batch):
     n, width, pitch = 29, 32, 33
     spec = TransformSpec("prime_direct", n, direction, batch_hint=batch)
-    kernel = generate_kernel(spec, select_config(VECTOR, spec, mode="slice3"), VECTOR)
+    caps = replace(VECTOR, multiprocessor_count=4)
+    kernel = generate_kernel(spec, select_config(caps, spec, mode="slice3"), caps)
     assert kernel.config.algorithm == "dense_direct" and kernel.requires_root_table
-    assert kernel.batch_per_block == 1 and "tl.gather(" not in kernel.source
+    assert kernel.batch_per_block == (1 if batch == 1 else 2) and "tl.gather(" not in kernel.source
     rng = np.random.default_rng(703)
     signal = rng.normal(size=(batch, pitch)) + 1j * rng.normal(size=(batch, pitch))
     sign = 1 if direction == "inverse" else -1
@@ -508,7 +509,7 @@ def test_dense_vector_prime_complex(direction, batch):
     matrix[::2, 1::2], matrix[1::2, ::2] = -roots.imag, roots.imag
     table = _SimPointer(matrix.ravel().tolist())
     ptr = _SimPointer(signal.view(float).ravel().tolist())
-    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch + 1, 1, 1),
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (math.ceil(batch / kernel.batch_per_block) + 1, 1, 1),
                           ptr, ptr, table, batch, pitch, pitch, 0)
     actual = np.array(ptr.buf).view(complex).reshape(signal.shape)
     expected = np.fft.fft(signal[:, :n]) if sign < 0 else n * np.fft.ifft(signal[:, :n])
