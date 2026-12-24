@@ -154,18 +154,20 @@ def test_wide_register_bluestein_groups(dtype):
             assert scalar == replace(cfg, io_mode="scalar")
 
 
-def test_pitched_double_prime_register_budget():
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_pitched_prime_register_budget(dtype):
     caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
                                 register_file_bytes_per_thread=256, max_shared_memory_bytes=65536)
     n, groups, rows = 509, 32, 16
     count = groups * rows
-    spec = TransformSpec("prime_leaf", n, dtype="complex128", conv_length=1024, batch_hint=count,
+    spec = TransformSpec("prime_leaf", n, dtype=dtype, conv_length=1024, batch_hint=count,
                          input_axis=AxisLayout(count, groups * n, count * n, inner_lines=rows, group_pitch=n),
                          output_axis=AxisLayout(count, count, count * n, True))
     cfg = select_config(caps, spec, mode="slice4")
-    assert cfg.prime_digit_order and cfg.io_mode == "interleaved_pair"
-    assert cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread >= (
-        2 * spec.conv_length * spec.complex_bytes
+    assert cfg.prime_digit_order and cfg.batch_pack * spec.complex_bytes == 16
+    assert cfg.io_mode == ("interleaved_pair" if dtype == "complex128" else "packed_u64")
+    assert cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread == (
+        2 * cfg.batch_pack * spec.conv_length * spec.complex_bytes
     )
     assert not select_config(caps, replace(spec, batch_hint=1), mode="slice4").prime_digit_order
 

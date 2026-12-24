@@ -1821,23 +1821,28 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
-            and spec.dtype == "complex128" and spec.prime_io == "complex"
+            and spec.prime_io == "complex" and spec.direction == "forward"
             and spec.input_axis.inner_lines and not spec.input_axis.transposed and spec.output_axis.transposed
             and _wide_register_only_exchange(caps) and spec.batch_hint >= 4 * caps.multiprocessor_count
-            and 8 * spec.complex_bytes <= cooperative_register_budget(caps, spec)
-            and spec.prime_axis >= 8 * caps.warp_size and is_power_of_two(spec.prime_axis)
-            and 2 * axis_bytes <= caps.max_shared_memory_bytes
-            and 2 * axis_bytes <= max(caps.legal_num_warps()) * caps.warp_size * caps.register_file_bytes_per_thread):
-        # Keep the spectrum in digit order through the pointwise multiply
-        # and expose contiguous real/imaginary pairs at both pitched edges.
-        factors = cooperative_radices(spec.prime_axis, 8)[::-1]
+            and (spec.dtype == "complex128" or caps.supports_packed_u64_io)
+            and cooperative_register_budget(caps, spec) >= 128
+            and spec.prime_axis >= 8 * caps.warp_size and is_power_of_two(spec.prime_axis)):
+        # Coalesce a 16-byte strip at the transposed store. Start with the
+        # smaller butterfly and keep the product in digit order, so that
+        # the inverse reuses the same registers as the forward transform.
+        pack = 16 // spec.complex_bytes
+        tile = pack * axis_bytes
         wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
-        warps = _clamp_warps(caps, math.ceil(2 * axis_bytes / wave_bytes))
-        return OptimizationConfig(
-            algorithm="stockham_reg", exchange="register_permute", io_mode="scalar",
-            twiddle_mode="table_recurrence", stage_radices=factors, prime_digit_order=True,
-            num_warps=warps, block_size=spec.prime_axis // min(factors),
-        )
+        warps = _clamp_warps(caps, math.ceil(2 * tile / wave_bytes))
+        if (2 * tile <= min(caps.max_shared_memory_bytes, warps * wave_bytes)
+                and (spec.output_axis.inner_lines or spec.output_axis.lines) % pack == 0):
+            factors = cooperative_radices(spec.prime_axis, 128 // spec.complex_bytes)[::-1]
+            return OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", batch_pack=pack,
+                io_mode="packed_u64" if spec.dtype == "complex64" else "scalar",
+                twiddle_mode="table_recurrence", stage_radices=factors, prime_digit_order=True,
+                num_warps=warps, block_size=pack * spec.prime_axis // min(factors),
+            )
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
             and spec.dtype == "complex64" and caps.supports_packed_u64_io
             and caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
