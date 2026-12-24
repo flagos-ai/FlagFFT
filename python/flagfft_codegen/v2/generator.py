@@ -916,11 +916,13 @@ def _emit_wave_dif_leaf(
     axis = 0 if adjacent_lines else 1
     shape = (w, pack) if adjacent_lines else (max(pack, groups), w)
     row_dims, lane_dims = ("None, :", ":, None") if adjacent_lines else (":, None", "None, :")
-    mirror_frequency = (spec.disjoint_complex_bands and spec.single_band_row and spec.direction == "inverse"
-                        and bands >= caps.warp_size // 4)
-    phase_spec = replace(spec, direction="forward") if mirror_frequency else spec
-    sign = _sign(phase_spec.direction)
+    sign = _sign(spec.direction)
     use_table = cfg.twiddle_mode == "table"
+    compact_complex_band = (spec.disjoint_complex_bands and bands == caps.warp_size // 8
+                            and n >= 2 * caps.warp_size)
+    # W^(lane*band) is shared by the local butterfly's inputs. Move it
+    # through the butterfly and combine it with the following phase.
+    delay_band_phase = compact_complex_band and radix == 2
 
     params = _leaf_parameters(spec, cfg, use_table)
 
@@ -1016,17 +1018,19 @@ def _emit_wave_dif_leaf(
             values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
             for j, (r, i) in enumerate(values):
                 io.load(f"{q * w + n * j} + lane", "valid", r, i, f"_in_band_{j}")
-            compact_complex_band = (spec.disjoint_complex_bands and bands == caps.warp_size // 8
-                                    and n >= 2 * caps.warp_size)
             if compact_complex_band or (fold_bands and n > caps.warp_size):
-                r, i = _emit_antipodal_band_bin(lines, phase_spec, cfg, values, complex_input=compact_complex_band)
+                r, i = _emit_antipodal_band_bin(lines, spec, cfg, values, complex_input=compact_complex_band)
             else:
-                r, i = _emit_selected_bin(lines, phase_spec, cfg, values, "band", "_bin_",
+                r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
                                           reuse_phase=cfg.real_boundary == "packed_r2c_direct")
-            phase = phase_angle(f"({q * w} + lane) * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
-            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
-                                   angle_expr=phase, cos_var="_wr", sin_var="_wi"))
-            lines.append(f"    r{q}, i{q} = _cmul({r}, {i}, _wr, _wi)")
+            if delay_band_phase and q == 0:
+                lines.append(f"    r{q}, i{q} = {r}, {i}")
+            else:
+                position = str(q * w) if delay_band_phase else f"({q * w} + lane)"
+                phase = phase_angle(f"{position} * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
+                lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                       angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+                lines.append(f"    r{q}, i{q} = _cmul({r}, {i}, _wr, _wi)")
 
     # Step 2: Local radix-R DFT across the R register elements in each lane
     if radix == 32:
@@ -1034,7 +1038,7 @@ def _emit_wave_dif_leaf(
         # Split the codelet by input parity and combine its two natural spectra.
         for parity in range(2):
             lines.extend(emit_codelet_call(
-                "    ", half, phase_spec.direction,
+                "    ", half, spec.direction,
                 [f"r{q}" for q in range(parity, radix, 2)],
                 [f"i{q}" for q in range(parity, radix, 2)],
                 out_r_vars=[f"_r{parity}_{q}" for q in range(half)],
@@ -1049,7 +1053,7 @@ def _emit_wave_dif_leaf(
             ])
     elif radix > 1:
         lines.extend(emit_codelet_call(
-            "    ", radix, phase_spec.direction, [f"r{q}" for q in range(radix)],
+            "    ", radix, spec.direction, [f"r{q}" for q in range(radix)],
             [f"i{q}" for q in range(radix)],
         ))
 
@@ -1090,14 +1094,16 @@ def _emit_wave_dif_leaf(
                 )
                 lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, _twr_{q}, _twi_{q})")
         else:
-            for q in range(1, radix):
-                step = _fmt_float(sign * 2.0 * math.pi * q * groups / n)
+            for q in range(0 if delay_band_phase else 1, radix):
+                step = _fmt_float(sign * math.tau / spec.length if delay_band_phase
+                                  else sign * math.tau * q * groups / n)
+                angle_index = f"lane * (band + {q * bands})" if delay_band_phase else "lane"
                 lines.extend(
                     emit_trig(
                         "    ",
                         twiddle_mode=cfg.twiddle_mode,
                         dtype=spec.dtype,
-                        angle_expr=phase_angle("lane", step, spec.dtype),
+                        angle_expr=phase_angle(angle_index, step, spec.dtype),
                         cos_var=f"_twr_{q}",
                         sin_var=f"_twi_{q}",
                     )
@@ -1247,9 +1253,6 @@ def _emit_wave_dif_leaf(
         index = f"{k1_expr} * {radix} + {q}"
         if bands > 1:
             index = f"({index}) * {bands} + band"
-        if mirror_frequency:
-            # An unnormalized inverse uses the forward result at -k mod N.
-            index = f"(-({index})) & {spec.length - 1}"
         if grouped_inverse:
             index = f"({index}) * {groups} + group"
         if fold_bands:

@@ -501,10 +501,12 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
         units = 1 << (caps.multiprocessor_count.bit_length() - 1)
         bands = min(wave // 4, units, n // wave)
         if bands >= 2 and 2 * spec.batch_hint <= caps.multiprocessor_count and n // bands in (wave, 2 * wave):
-            # Spread the work across the device once pairing would
-            # leave more than two values per tail lane.
+            # Forward tails spread their work across the device once
+            # pairing needs more than two values per lane. The inverse
+            # keeps a larger tile to limit redundant input traffic.
             paired_radix = 2 * (n // (bands * wave))
-            if (bands >= 4 and bands == wave // 4 and paired_radix <= 2
+            tail_radix = 2 if spec.direction == "forward" else 4
+            if (bands >= 4 and bands == wave // 4 and paired_radix <= tail_radix
                     and 4 * paired_radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
                 bands //= 2
             return bands, n // bands
@@ -1320,7 +1322,7 @@ def validate_config(
                 raise ValueError("wave_dif requires a power-of-two length and a legal wave radix")
             lanes = spec.length // radix
             independent_rows = (spec.io_layout == "contiguous"
-                                and spec.real_boundary in ("none", "packed_r2c_direct")
+                                and spec.real_boundary in ("none", "packed_r2c_direct", "c2r_direct")
                                 and not spec.input_axis and not spec.output_axis and lanes == spec.length)
             subwave_tile = (
                 ((spec.input_axis and spec.output_axis) or independent_rows)
@@ -1329,7 +1331,7 @@ def validate_config(
                      or (independent_rows and cfg.leaf_pack == cfg.num_warps == 1))
             )
             if lanes != caps.warp_size and not subwave_tile:
-                raise ValueError("wave_dif requires a full wave or a wave-filling subwave tile")
+                raise ValueError("wave_dif requires a full wave or a supported subwave layout")
         elif cfg.algorithm == "real_band":
             if (not real_band_factors(caps, spec) or cfg.num_warps != 1 or cfg.batch_pack != 1
                     or cfg.exchange != "wave_gather" or cfg.io_mode != "packed_u64"
@@ -4137,14 +4139,14 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                  or (standalone and spec.batch_hint == 1 and caps.warp_size >= 64
                      and spec.dtype == "complex128"))
         )
-        if (short_transform and standalone and spec.real_boundary in ("none", "packed_r2c_direct")
+        if (short_transform and standalone and spec.real_boundary in ("none", "packed_r2c_direct", "c2r_direct")
                 and io_mode == "packed_u64" and caps.warp_size > 32
                 and caps.supports_wave_gather and caps.supports_fast_trig
                 and is_power_of_two(spec.length)
                 and (spec.batch_hint == 1 or spec.batch_hint >= caps.multiprocessor_count)):
             lanes = spec.length
             if lanes >= caps.warp_size // 4:
-                if spec.batch_hint == 1 and spec.real_boundary == "none":
+                if spec.batch_hint == 1 and spec.real_boundary in ("none", "c2r_direct"):
                     return OptimizationConfig(
                         algorithm="wave_dif", exchange="wave_gather", io_mode=io_mode,
                         twiddle_mode="fast_trig", block_size=lanes, num_warps=1, wave_radix=1,

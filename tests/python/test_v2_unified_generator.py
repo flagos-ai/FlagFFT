@@ -2091,7 +2091,8 @@ class TestV2Slice2Numerical(unittest.TestCase):
             with self.subTest(n=n, direction=direction):
                 spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True, single_band_row=True)
                 kernel = generate_kernel(spec, select_config(caps, spec), caps)
-                self.assertEqual(kernel.blocks_per_transform, n // (2 * caps.warp_size))
+                expected_blocks = n // (2 * caps.warp_size) if direction == "forward" else caps.warp_size // 8
+                self.assertEqual(kernel.blocks_per_transform, expected_blocks)
                 src = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
                 dst = [sentinel] * (2 * n + 6)
                 self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, n + 2, n + 3)
