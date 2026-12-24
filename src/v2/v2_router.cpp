@@ -5780,6 +5780,33 @@ std::vector<int64_t> mixed_dif_axes(int64_t length, bool packed_batch) {
   return best;
 }
 
+// Put real and imaginary rows next to each other. The middle DFT then
+// writes both output planes directly from a single matrix accumulator.
+// Only use this when all three products fit in one frequency tile each.
+std::vector<int64_t> stacked_dif_axes(int64_t length) {
+  constexpr int64_t width = 128;
+  std::vector<int64_t> best;
+  double best_cost = std::numeric_limits<double>::infinity();
+  const auto padded_work = [](int64_t digit) {
+    const auto span = ceil_power_of_two(digit);
+    return static_cast<double>(span * span) / digit;
+  };
+  for (int64_t a = ceil_div(17 * width, int64_t{20}); a < width; ++a) {
+    if (length % a) continue;
+    for (int64_t b = width / 4 + 1; b < width; ++b) {
+      if (length / a % b) continue;
+      const auto c = length / a / b;
+      if (c <= 16 || c > width / 2 || b == width / 2) continue;
+      const auto cost = (width + padded_work(b) + 2 * padded_work(c)) * width / a;
+      if (cost < best_cost) {
+        best_cost = cost;
+        best = {a, b, c};
+      }
+    }
+  }
+  return best;
+}
+
 std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &arch, int64_t batch, const json &caps, bool packed = false) {
@@ -5791,6 +5818,14 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       factorize_v2(length).size() < 4) return {};
   auto axes = mixed_dif_axes(length, packed && batch >= cores);
   if (axes.empty()) return {};
+  bool stacked = false;
+  if (!packed && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
+      (axes.size() > 3 || axes.front() > 128)) {
+    if (auto compact = stacked_dif_axes(length); !compact.empty()) {
+      axes = std::move(compact);
+      stacked = true;
+    }
+  }
   // A single transform can save a launch and a plane traversal by
   // replacing two short vector digits with one matrix. Share one factor
   // of two with the terminal so both products fit a single row tile.
@@ -5817,7 +5852,8 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
   };
   // Compact matrix chains can reuse the padded bands across two alternating
   // planes. Fit the execution chunk to the workspace before binding them.
-  const bool compact_middle = can_update_middle && batch >= cores && axes[1] <= 32 && first + 1 == stride;
+  const bool compact_middle = stacked || (can_update_middle && batch >= cores &&
+                                          axes[1] <= 32 && first + 1 == stride);
   bool in_place_middle = !compact_middle && can_update_middle &&
                          batch > standard_budget / bytes_per_batch(false);
   // An auto-scheduled matmul can spill per logical program. Allow this
@@ -5850,6 +5886,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       const auto pack = head || batch < cores ? 1 : vector ? (!tail || compact_finish ? 4 : 1) : 8;
       std::optional<V2CompiledKernel> axis, aligned;
       for (const auto &[rows, wide] : {std::pair{row_hint, true}, {row_hint, false}, {row_hint / 2, false}}) {
+        if (stacked && !wide) break;
         if (rows < 16 && !vector) continue;
         if (in_place_middle && index == 1 && rows < half) continue;
         if (vector && !wide) break;
@@ -5867,12 +5904,14 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
           if (head && batch >= cores && ((compact_middle && !packed) ||
               (vector_middle && wide && 2 * rows == stride && rows >= half)))
             spec["vector_dif_batch_group"] = 8;
-          if (compact_middle && index == 1) {
+          if (stacked) {
+            spec["vector_dif_stacked"] = true;
+          } else if (compact_middle && index == 1) {
             spec["vector_dif_out_of_place_half"] = true;
             spec["vector_dif_aligned_io"] = true;
           }
           axis.emplace(compile_v2_kernel(spec, arch, V2Mode::Slice2));
-          if (head && wide && length % 2 == 0 && compact_middle) {
+          if (head && wide && length % 2 == 0 && compact_middle && !stacked) {
             spec["vector_dif_aligned_io"] = true;
             try {
               aligned.emplace(compile_v2_kernel(spec, arch, V2Mode::Slice2));
@@ -5919,7 +5958,21 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
         return {};
       }
       const auto offset = roots.size();
-      if (vector) {
+      if (stacked && index == 1) {
+        // Two contiguous row planes, each with a real and an imaginary
+        // coefficient block. Fold the sign into the second input block.
+        roots.resize(offset + 4 * reduction * reduction);
+        for (int64_t k = 0; k < radix; ++k) {
+          auto *re = roots.data() + offset + k * 2 * reduction;
+          auto *im = re + radix * 2 * reduction;
+          for (int64_t d = 0; d < radix; ++d) {
+            const auto w = prime_phase(2 * k * d, radix, sign);
+            re[d] = im[reduction + d] = static_cast<float>(w.real());
+            re[reduction + d] = static_cast<float>(-w.imag());
+            im[d] = static_cast<float>(w.imag());
+          }
+        }
+      } else if (vector) {
         roots.resize(offset + (previous ? 2 * pitch : 1));
         if (previous && prefix == first) {
           for (int64_t j = 0; j < radix * remaining; ++j) {

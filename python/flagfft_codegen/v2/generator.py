@@ -4368,19 +4368,51 @@ def _emit_vector_dif_sample_major_head(spec, cfg, name, params):
     body += [
         f"    sample = (start + tl.arange(0, {lanes}))[:, None]",
         f"    freq = tl.arange(0, {rows})[None, :]",
-        f"    dst = 2 * batch * {pitch} + sample * {stride} + freq",
-        f"    live = sample < {samples}",
-        "    tl.store(out_ptr + dst, cr - si, live)",
-        f"    tl.store(out_ptr + dst + {pitch}, ci + sr, live)",
-        f"    lane = tl.arange(0, {rows * lanes})",
-        f"    take = (lane // {rows}) * {rows} + tl.maximum(0, {radix - rows} - lane % {rows})",
     ]
-    for part, expr, offset in (("re", "cr + si", rows), ("im", "ci - sr", rows + pitch)):
+    if spec.vector_dif_stacked:
+        # Both planes of a sample are consecutive. Rotate into that layout
+        # before the middle matrix reads the two blocks.
         body += [
-            f"    {part} = tl.gather(tl.reshape({expr}, ({rows * lanes},)), take, 0)",
-            f"    {part} = tl.where(lane % {rows} < {radix - rows}, {part}, 0.)",
-            f"    tl.store(out_ptr + dst + {offset}, tl.reshape({part}, ({lanes}, {rows})), live)",
+            f"    live = sample < {samples}",
+            f"    index = sample * {stride} + freq",
+            f"    pair = 2 * batch * {pitch} + sample * {2 * stride} + freq",
         ]
+        for offset in (0, rows):
+            if offset:
+                body += [
+                    f"    lane = tl.arange(0, {rows * lanes})",
+                    f"    take = (lane // {rows}) * {rows} + tl.maximum(0, {radix - rows} - lane % {rows})",
+                ]
+                for part, expr in (("re", "cr + si"), ("im", "ci - sr")):
+                    body += [
+                        f"    {part} = tl.gather(tl.reshape({expr}, ({rows * lanes},)), take, 0)",
+                        f"    {part} = tl.reshape({part}, ({lanes}, {rows}))",
+                    ]
+            else:
+                body += ["    re = cr - si", "    im = ci + sr"]
+            # The padded twiddles are zero, including the unused reflected lanes.
+            body += [
+                f"    wr = tl.load(roots_ptr + {stride * stride + offset} + index, live, 0.)",
+                f"    wi = tl.load(roots_ptr + {stride * stride + pitch + offset} + index, live, 0.)",
+                "    re, im = _cmul(re, im, wr, wi)",
+                f"    tl.store(out_ptr + pair + {offset}, re, live)",
+                f"    tl.store(out_ptr + pair + {stride + offset}, im, live)",
+            ]
+    else:
+        body += [
+            f"    dst = 2 * batch * {pitch} + sample * {stride} + freq",
+            f"    live = sample < {samples}",
+            "    tl.store(out_ptr + dst, cr - si, live)",
+            f"    tl.store(out_ptr + dst + {pitch}, ci + sr, live)",
+            f"    lane = tl.arange(0, {rows * lanes})",
+            f"    take = (lane // {rows}) * {rows} + tl.maximum(0, {radix - rows} - lane % {rows})",
+        ]
+        for part, expr, offset in (("re", "cr + si", rows), ("im", "ci - sr", rows + pitch)):
+            body += [
+                f"    {part} = tl.gather(tl.reshape({expr}, ({rows * lanes},)), take, 0)",
+                f"    {part} = tl.where(lane % {rows} < {radix - rows}, {part}, 0.)",
+                f"    tl.store(out_ptr + dst + {offset}, tl.reshape({part}, ({lanes}, {rows})), live)",
+            ]
     _emit_dif_batch_loop(lines, body, pack)
     return name, "\n".join(lines) + "\n", params, ()
 
@@ -4642,6 +4674,34 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
             f"{first}_r{rows}_c{lanes}_g{pack}")
     if spec.vector_dif_aligned_io:
         name += "_aligned"
+    if spec.vector_dif_stacked:
+        name += "_stacked"
+        if prefix == 1:
+            return _emit_vector_dif_sample_major_head(spec, cfg, name, params)
+        if not tail:
+            extent = next_power_of_two(radix)
+            lines = [
+                "@triton.jit", f"def {name}({', '.join(params)}):",
+                "    group = tl.program_id(0)",
+                f"    row = tl.arange(0, {2 * extent})[:, None]",
+                f"    digit = tl.arange(0, {extent})",
+                f"    col = tl.arange(0, {stride})[None, :]",
+                f"    coeff = roots_ptr + row * {2 * extent} + digit[None, :]",
+                "    lhs_r = tl.load(coeff)",
+                f"    lhs_i = tl.load(coeff + {extent})",
+                f"    src = (digit[:, None] * {remaining} + group) * {2 * stride} + col",
+                f"    dst = (group * {2 * radix} + row) * {stride} + col",
+            ]
+            body = [
+                f"    base = 2 * batch * {pitch}",
+                f"    xr = tl.load(in_ptr + base + src, digit[:, None] < {radix}, 0.)",
+                f"    xi = tl.load(in_ptr + base + src + {stride}, digit[:, None] < {radix}, 0.)",
+                '    value = tl.dot(lhs_r, xr, input_precision="ieee")',
+                '    value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
+                f"    tl.store(out_ptr + base + dst, value, row < {2 * radix})",
+            ]
+            _emit_dif_batch_loop(lines, body, pack)
+            return name, "\n".join(lines) + "\n", params, ()
     if prefix == 1:
         return _emit_vector_dif_mixed_head(spec, cfg, name, params)
     if radix <= 16 and not tail:
@@ -4715,7 +4775,11 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
             f"    k = tl.arange(0, {reduction})[None, :]",
         ]
         physical_prefix = prefix // first * stride
-        if tail:
+        imag_offset = pitch
+        if spec.vector_dif_stacked:
+            index = f"digit * {2 * physical_prefix} + group * {stride}"
+            imag_offset = physical_prefix
+        elif tail:
             index = (f"(group * {radix} + digit) * {stride}" if inplace_middle else
                      f"digit * {physical_prefix} + group * {stride}")
         else:
@@ -4727,7 +4791,7 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
             f"    src = {src} + base + {index} + col[None, :]",
             f"    live = digit < {radix}",
             "    xr = tl.load(src, live, 0.)",
-            f"    xi = tl.load(src + {pitch}, live, 0.)",
+            f"    xi = tl.load(src + {imag_offset}, live, 0.)",
         ]
         if tail:
             setup += [
@@ -4742,11 +4806,27 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
                 f"    word = tl.arange(0, {2 * lanes})[None, :]",
             ]
             strip = min(rows, max(1, 2048 // lanes))
+            if spec.vector_dif_stacked:
+                # Interleave directly from the accumulator. The gather index
+                # is common to every row strip and every batch in the group.
+                setup += [
+                    f"    slot = tl.arange(0, {strip * 2 * lanes})",
+                    f"    interleave = (slot & 1) * {rows * lanes} + slot // 2",
+                ]
+                body.append(f"    plane = tl.reshape(value, ({2 * rows * lanes},))")
             for offset in range(0, rows, strip):
+                if spec.vector_dif_stacked:
+                    body += [
+                        f"    pair = tl.gather(plane, interleave + {offset * lanes}, 0)",
+                        f"    packed = tl.reshape(pair, ({strip}, {2 * lanes}))",
+                    ]
+                else:
+                    body += [
+                        f"    re = dsa.extract_slice(value, [{offset}, 0], [{strip}, {lanes}], [1, 1])",
+                        f"    im = dsa.extract_slice(value, [{rows + offset}, 0], [{strip}, {lanes}], [1, 1])",
+                        f"    packed = tl.reshape(tl.join(re, im), ({strip}, {2 * lanes}))",
+                    ]
                 body += [
-                    f"    re = dsa.extract_slice(value, [{offset}, 0], [{strip}, {lanes}], [1, 1])",
-                    f"    im = dsa.extract_slice(value, [{rows + offset}, 0], [{strip}, {lanes}], [1, 1])",
-                    f"    packed = tl.reshape(tl.join(re, im), ({strip}, {2 * lanes}))",
                     f"    out_freq = (tile * {rows} + {offset} + tl.arange(0, {strip}))[:, None]",
                     f"    dst = 2 * (batch * out_dist + out_freq * {prefix} + group * {first} + start)",
                     f"    tl.store(out_ptr + dst + word, packed, (out_freq < {radix}) & (2 * start + word < {2 * first}))",
@@ -4796,7 +4876,9 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
     body.insert(0, f"    base = 2 * batch * {pitch}")
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):", "    if nbatch == 0:", "        return"]
     lines += setup
-    if pack > 1:
+    if spec.vector_dif_stacked:
+        _emit_dif_batch_loop(lines, body, pack)
+    elif pack > 1:
         lines += [
             f"    begin = tl.program_id(1) * {pack}",
             "    step = 0",

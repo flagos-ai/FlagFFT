@@ -649,6 +649,7 @@ class TransformSpec:
     vector_dif_flat_output: bool = field(default=False, repr=False)
     vector_dif_i32_compact: bool = field(default=False, repr=False)
     vector_dif_aligned_io: bool = field(default=False, repr=False)
+    vector_dif_stacked: bool = field(default=False, repr=False)
     vector_dif_out_of_place_half: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
@@ -3841,7 +3842,18 @@ def select_config(
                     rows = min(8, 2 ** max(0, (4096 // (radix * stride * spec.vector_dif_batch_group)).bit_length() - 1))
             elif prefix > 1 and lanes == 64:
                 lanes = min(stride, 256 if radix <= 32 or tail else 64)
-            dense_head = prefix == 1 and spec.n2 and spec.batch_hint > 1
+            if spec.vector_dif_stacked:
+                if (not spec.vector_dif_wide or spec.n2 or stride != 128 or first == stride
+                        or caps.max_shared_memory_bytes < 3 * stride * stride * 4
+                        or spec.batch_hint <= 1 or spec.vector_dif_batch_group == 1
+                        or spec.vector_dif_out_of_place_half or spec.vector_dif_aligned_io
+                        or (prefix == 1 and rows * 2 != stride)
+                        or (prefix > 1 and not tail and not (prefix == first and 32 < radix < 128))
+                        or (tail and not (16 < radix <= 64 and prefix == first * spec.vector_dif_previous_radix))):
+                    raise ValueError("invalid stacked matrix axes")
+                if prefix > 1:
+                    lanes = stride
+            dense_head = prefix == 1 and (spec.n2 or spec.vector_dif_stacked) and spec.batch_hint > 1
             if prefix == 1 and spec.n2 and spec.batch_hint == 1 and rows * 2 == stride:
                 lanes = 32
             if (dense_head or prefix == 1 and spec.vector_dif_aligned_io) and 4 in caps.legal_num_warps():

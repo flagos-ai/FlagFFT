@@ -561,3 +561,40 @@ def test_fourstep_grouped_complex_bands(direction):
         select_config(replace(caps, max_shared_memory_bytes=128 * 1024), finish)
     scalar = replace(finish, matrix_fourstep_batch_group=1)
     assert generate_kernel(scalar, select_config(caps, scalar), caps).batch_per_block == 1
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (123, 97, 42, 64)])
+def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    n = a * b * c
+    head = TransformSpec(
+        "stockham_stage", n, direction, n1=a, stage_span=1, stage_radix=a,
+        vector_dif_layout="mixed_chain", vector_dif_plane_pitch=b * c * 128,
+        vector_dif_batch_group=8, batch_hint=48, vector_dif_stacked=True,
+        vector_dif_tile_hint=64, vector_dif_wide=True,
+    )
+    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=rows)
+    tail = replace(head, stage_span=a * b, stage_radix=c, vector_dif_previous_radix=b,
+                   vector_dif_tile_hint=rows)
+    for stage, width in ((head, 64), (middle, 128), (tail, 128)):
+        cfg = select_config(caps, stage)
+        kernel = generate_kernel(stage, cfg, caps)
+        assert cfg.block_size == width
+        assert kernel.batch_per_block == 8
+        assert "stacked" in kernel.kernel_name
+        assert "range(tl.minimum(8, nbatch - begin))" in kernel.source
+        compile(kernel.source, "<stacked>", "exec")
+    for invalid in (replace(head, batch_hint=1), replace(middle, vector_dif_wide=False),
+                    replace(middle, vector_dif_out_of_place_half=True),
+                    replace(tail, vector_dif_previous_radix=b - 1)):
+        with pytest.raises(ValueError, match="invalid stacked"):
+            select_config(caps, invalid)
+    with pytest.raises(ValueError, match="invalid stacked"):
+        select_config(replace(caps, max_shared_memory_bytes=128 * 1024), tail)
+    ordinary = replace(tail, vector_dif_stacked=False)
+    stacked_source = generate_kernel(tail, select_config(caps, tail), caps).source
+    ordinary_source = generate_kernel(ordinary, select_config(caps, ordinary), caps).source
+    assert "tl.gather(plane, interleave" in stacked_source
+    assert "tl.join(re, im)" in ordinary_source
+    assert "interleave" not in ordinary_source
