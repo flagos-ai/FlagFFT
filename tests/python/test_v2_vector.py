@@ -527,3 +527,37 @@ def test_fourstep_row_carries_contiguous_twiddles(pack):
     np.testing.assert_allclose(np.asarray(out[:-2]).view(np.complex128).reshape(a, b),
                                np.fft.fft(signal, axis=0) * phase, atol=1e-12)
     assert out[-2:] == [173., 173.]
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_fourstep_grouped_complex_bands(direction):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    a, b = 153, 211
+    mix = TransformSpec(
+        "direct_dft", a * b, direction, n1=a, n2=b,
+        matrix_fourstep_stage="mix", matrix_fourstep_tiled_mix=True,
+        matrix_fourstep_direct_half_mix=True, matrix_fourstep_batch_group=8,
+    )
+    finish = replace(mix, matrix_fourstep_stage="finish", matrix_fourstep_direct_half_mix=False,
+                     output_axis=AxisLayout(1, a * b, a * b, False))
+    for spec, columns in ((mix, 128), (finish, 256)):
+        cfg = select_config(caps, spec)
+        assert (cfg.block_size, cfg.tile_size) == (32, columns)
+        kernel = generate_kernel(spec, cfg, caps)
+        compile(kernel.source, "<matrix bands>", "exec")
+        assert kernel.batch_per_block == 8
+        assert "range(tl.minimum(8, nbatch - begin))" in kernel.source
+        assert kernel.source.index("basis = tl.load") < kernel.source.index("for step in range")
+        assert "reflected" in kernel.source
+    for invalid in (
+        replace(mix, n1=a + 1, length=(a + 1) * b),
+        replace(finish, output_axis=None),
+        replace(mix, matrix_fourstep_batch_group=3),
+        replace(mix, matrix_fourstep_direct_half_mix=False),
+    ):
+        with pytest.raises(ValueError, match="grouped matrix bands"):
+            select_config(caps, invalid)
+    with pytest.raises(ValueError, match="grouped matrix bands"):
+        select_config(replace(caps, max_shared_memory_bytes=128 * 1024), finish)
+    scalar = replace(finish, matrix_fourstep_batch_group=1)
+    assert generate_kernel(scalar, select_config(caps, scalar), caps).batch_per_block == 1

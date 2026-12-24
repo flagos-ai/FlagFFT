@@ -5331,15 +5331,28 @@ def _emit_matrix_fourstep_direct_half_mix(spec, cfg, name, params):
     reduction = pa if real_in else 2 * pa
     phase_start = reduction * 2 * pa
     positive = a // 2 + 1
-    lines = [
-        "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    batch = tl.program_id(2).to(tl.int64)",
+    pack = spec.matrix_fourstep_batch_group
+    if pack > 1:
+        name += f"_g{pack}"
+    lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
+    if pack == 1:
+        lines.append("    batch = tl.program_id(2).to(tl.int64)")
+    lines += [
         f"    row = tl.program_id(1) * {rows} + tl.arange(0, {rows})",
         f"    freq = tl.program_id(0) * {cols} + tl.arange(0, {cols})",
         f"    word = tl.program_id(0) * {2 * cols} + tl.arange(0, {2 * cols})",
         f"    digit = tl.arange(0, {pa})",
         f"    basis = tl.load(roots_ptr + digit[:, None] * {2 * pa} + word[None, :])",
     ]
+    if not real_in:
+        lines.append(f"    words = tl.program_id(1) * {2 * rows} + tl.arange(0, {2 * rows})")
+    if pack > 1:
+        lines += [
+            f"    begin = tl.program_id(2) * {pack}",
+            f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+            "        batch = (begin + step).to(tl.int64)",
+        ]
+    body_start = len(lines)
     if real_in:
         lines += [
             f"    src = batch * {a * b} + digit[:, None] * {b} + row[None, :]",
@@ -5350,7 +5363,6 @@ def _emit_matrix_fourstep_direct_half_mix(spec, cfg, name, params):
         ]
     else:
         lines += [
-            f"    words = tl.program_id(1) * {2 * rows} + tl.arange(0, {2 * rows})",
             f"    src = 2 * (batch * {a * b} + digit[:, None] * {b}) + words[None, :]",
             f"    raw = tl.load(in_ptr + src, (digit[:, None] < {a}) & (words[None, :] < {2 * b}), 0.0)",
             '    value = tl.dot(tl.trans(raw), basis, input_precision="ieee")',
@@ -5379,6 +5391,48 @@ def _emit_matrix_fourstep_direct_half_mix(spec, cfg, name, params):
             "    tl.store(out_ptr + dst, tl.trans(re), write)",
             f"    tl.store(out_ptr + dst + {pitch}, tl.trans(im), write)",
         ]
+    if pack > 1:
+        lines[body_start:] = ["    " + line for line in lines[body_start:]]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_matrix_half_finish(spec, cfg, name, params):
+    """Combine cosine and sine projections into both complex frequency bands."""
+    a, b, pack = spec.n1, spec.n2, spec.matrix_fourstep_batch_group
+    pitch = next_power_of_two(b)
+    lanes, rows = cfg.block_size, cfg.tile_size // 4
+    name += f"_bands_g{pack}"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    tile = tl.program_id(0)",
+        f"    start = tl.program_id(1) * {lanes}",
+        f"    col = start + tl.arange(0, {lanes})",
+        f"    digit = tl.arange(0, {pitch})",
+        f"    coeff = tile * {2 * rows} + tl.arange(0, {2 * rows})",
+        f"    basis = tl.load(roots_ptr + digit[:, None] * {2 * pitch} + coeff[None, :])",
+        f"    word = 2 * start + tl.arange(0, {2 * lanes})",
+        f"    freq = tile * {rows} + tl.arange(0, {rows})",
+        f"    reflected = {b - rows + 1} - tile * {rows} + tl.arange(0, {rows})",
+        f"    take = tl.arange(0, {rows * 2 * lanes}) ^ {(rows - 1) * 2 * lanes}",
+        f"    begin = tl.program_id(2) * {pack}",
+        f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+        "        batch = (begin + step).to(tl.int64)",
+        f"        src = (batch * {a} + col[:, None]) * {2 * pitch} + digit[None, :]",
+        f"        xr = tl.load(in_ptr + src, col[:, None] < {a}, 0.)",
+        f"        xi = tl.load(in_ptr + src + {pitch}, col[:, None] < {a}, 0.)",
+        '        vr = tl.dot(tl.trans(basis), tl.trans(xr), input_precision="ieee")',
+        '        vi = tl.dot(tl.trans(basis), tl.trans(xi), input_precision="ieee")',
+        f"        cr, sr = tl.split(tl.permute(tl.reshape(vr, ({rows}, 2, {lanes})), (0, 2, 1)))",
+        f"        ci, si = tl.split(tl.permute(tl.reshape(vi, ({rows}, 2, {lanes})), (0, 2, 1)))",
+        f"        pos = tl.reshape(tl.join(cr - si, ci + sr), ({rows}, {2 * lanes}))",
+        f"        neg = tl.reshape(tl.join(cr + si, ci - sr), ({rows * 2 * lanes},))",
+        f"        neg = tl.reshape(tl.gather(neg, take, 0), ({rows}, {2 * lanes}))",
+        f"        base = out_ptr + batch * {2 * a * b} + word[None, :]",
+        f"        tl.store(base + freq[:, None] * {2 * a}, pos, (freq[:, None] < {b // 2 + 1}) & (word[None, :] < {2 * a}))",
+        f"        valid = (reflected >= {b // 2 + 1}) & (reflected < {b})",
+        f"        tl.store(base + reflected[:, None] * {2 * a}, neg, valid[:, None] & (word[None, :] < {2 * a}))",
+    ]
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -5464,6 +5518,8 @@ def _emit_matrix_fourstep(spec, cfg):
         ]
         return name, "\n".join(lines) + "\n", params, ()
 
+    if stage == "finish" and spec.matrix_fourstep_batch_group > 1:
+        return _emit_matrix_half_finish(spec, cfg, name, params)
     if spec.matrix_fourstep_direct_half_mix:
         return _emit_matrix_fourstep_direct_half_mix(spec, cfg, name + "_direct_aligned_half", params)
     if stage == "pack":
@@ -7364,6 +7420,8 @@ def generate_kernel(
 
     if spec.kind in PRIME_KERNELS or spec.matrix_dft:
         batch_per_block = cfg.batch_pack
+    if spec.matrix_fourstep_stage:
+        batch_per_block = spec.matrix_fourstep_batch_group
     if spec.vector_dif_plane_pitch:
         batch_per_block = spec.vector_dif_batch_group
     if spec.kind == "bluestein_finish" and cfg.io_mode == "vector_interleaved" and spec.output_axis:

@@ -660,6 +660,7 @@ class TransformSpec:
     matrix_fourstep_pack_group: int = field(default=4, repr=False)
     matrix_fourstep_tiled_mix: bool = field(default=False, repr=False)
     matrix_fourstep_wide_mix: bool = field(default=False, repr=False)
+    matrix_fourstep_batch_group: int = field(default=1, repr=False)
     matrix_fourstep_direct_half_mix: bool = field(default=False, repr=False)
     matrix_fourstep_split_hermitian_input: bool = field(default=False, repr=False)
     matrix_fourstep_plane_accumulator: bool = field(default=False, repr=False)
@@ -3702,6 +3703,19 @@ def select_config(
             block = tile = 16
         if stage == "mix" and spec.matrix_fourstep_direct_half_mix:
             block, tile = 32, 64
+        if spec.matrix_fourstep_batch_group != 1:
+            # A grouped tile covers 64 frequencies and their reflections.
+            # Keep the live rotated complex bands within vector storage.
+            if (spec.matrix_fourstep_batch_group != VECTOR_DIF_SECTOR_WORDS
+                    or spec.real_boundary != "none" or not spec.matrix_fourstep_tiled_mix
+                    or min(spec.n1, spec.n2) <= 128 or spec.n1 % 2 == 0 or spec.n2 % 2 == 0
+                    or 3 * 128 ** 2 * 4 > caps.max_shared_memory_bytes
+                    or not ((stage == "mix" and spec.matrix_fourstep_direct_half_mix)
+                            or (stage == "finish" and not spec.matrix_fourstep_direct_half_mix
+                                and spec.output_axis and not spec.output_axis.transposed
+                                and spec.output_axis.lines == 1 and spec.output_axis.row_pitch == spec.length))):
+                raise ValueError("grouped matrix bands require dense odd complex axes")
+            block, tile = 32, 128 if stage == "mix" else 256
         if stage == "short_axis":
             block = spec.output_axis.lines
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))

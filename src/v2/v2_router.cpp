@@ -7134,6 +7134,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   const bool persistent_rotate = persistent_grid && ends.output.row_pitch % complex_sector == 0;
   try {
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
+    int64_t matrix_group = 1;
     const auto compile = [&](const char *stage, bool wide_pack = false, bool wide_mix = false,
                              int64_t group = 0, bool direct_mix = false) {
       json spec{{"kind", "direct_dft"}, {"length", length}, {"n1", a}, {"n2", b},
@@ -7148,6 +7149,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         spec["output_axis"] = axis_spec(ends.output);
       }
       if (direct_mix) spec["matrix_fourstep_direct_half_mix"] = true;
+      if (matrix_group > 1 && (direct_mix || std::string_view(stage) == "finish"))
+        spec["matrix_fourstep_batch_group"] = matrix_group;
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
       if (group) spec["matrix_fourstep_pack_group"] = group;
       if (wide_mix) spec["matrix_fourstep_wide_mix"] = true;
@@ -7200,7 +7203,25 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     std::optional<V2CompiledKernel> pack;
     if (!try_direct_half_mix) pack.emplace(compile_pack());
     bool direct_half_mix = false;
+    std::optional<V2CompiledKernel> grouped_finish;
     auto mix = [&] {
+      // Both odd axes have disjoint positive and reflected bands. Reuse
+      // the tile across independent rows, including a partial final group.
+      if (try_direct_half_mix && io == FourStepIO::Complex && b % 2 &&
+          std::min(a, b) > 128 && local >= 3 * 128 * 128 * scalar_bytes) {
+        try {
+          matrix_group = sector_words;
+          auto direct = compile("mix", false, false, 0, true);
+          grouped_finish.emplace(compile("finish"));
+          direct_half_mix = true;
+          return direct;
+        } catch (const std::bad_alloc &) {
+          throw;
+        } catch (const std::exception &error) {
+          matrix_group = 1;
+          if (trace_planning()) plan_event("grouped matrix bands unavailable: %s", error.what());
+        }
+      }
       if (try_direct_half_mix) {
         try {
           auto direct = compile("mix", false, false, 0, true);
@@ -7223,7 +7244,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       return compile("mix");
     }();
     if (!direct_half_mix && !pack) pack.emplace(compile_pack());
-    auto finish = compile("finish");
+    auto finish = grouped_finish ? std::move(*grouped_finish) : compile("finish");
     std::optional<V2CompiledKernel> write, rotate, short_fft;
     std::shared_ptr<ConstantTable> short_roots;
     const bool short_matrix = short_axis && ends.output.transposed;
@@ -7350,7 +7371,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
     }
     auto mix_roots = std::make_shared<ConstantTable>(upload_table(first, &init));
-    auto finish_roots = std::make_shared<ConstantTable>(upload_table(basis(b, mix_rows, padded_mix_rows, pb, false, real_out), &init));
+    // The grouped finish applies the same real basis to both input planes.
+    auto finish_roots = std::make_shared<ConstantTable>(
+        upload_table(basis(b, mix_rows, padded_mix_rows, pb, matrix_group > 1, real_out), &init));
     for (const auto &table : {mix_roots, finish_roots, short_roots}) {
       if (table && table->owns_uncached_buffer()) {
         storage.tables.emplace_back([table](auto stream) { table->release_ordered(stream); });
@@ -7373,7 +7396,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     return Slice4Axis{
         [pack = std::move(pack), mix = std::move(mix), finish = std::move(finish), write = std::move(write),
          rotate = std::move(rotate), short_fft = std::move(short_fft), mix_roots, finish_roots,
-         short_roots, short_grid, pack_grid, pack_group, mix_grid, finish_grid,
+         short_roots, short_grid, pack_grid, pack_group, mix_grid, finish_grid, matrix_group,
          rotate_grid, first_plane, compact_stride, out_words, plane_bytes, device_per_line,
          persistent_grid, persistent_rotate, output = ends.output](auto stream, auto src, auto tmp,
                                                                     auto dst, auto count, auto) {
@@ -7390,7 +7413,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
             std::vector<JitKernelArg> args{JitKernelArg::device(in), JitKernelArg::device(out)};
             if (roots) args.push_back(JitKernelArg::device(roots->get()));
             args.insert(args.end(), {nb, zero, zero});
-            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], count / group, workspace);
+            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], ceil_div(count, group), workspace);
           };
           if (pack && persistent_grid) {
             const std::array args{JitKernelArg::device(src), JitKernelArg::device(packed), nb, zero, zero};
@@ -7398,8 +7421,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           } else if (pack) {
             run(*pack, pack_grid, src, packed, nullptr, pack_group);
           }
-          run(mix, mix_grid, pack ? packed : src, rotated, mix_roots.get());
-          run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get());
+          run(mix, mix_grid, pack ? packed : src, rotated, mix_roots.get(), matrix_group);
+          run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get(), matrix_group);
           const auto planes = count / output.lines;
           if (short_fft) {
             const std::array args{JitKernelArg::device(packed), JitKernelArg::device(dst),
