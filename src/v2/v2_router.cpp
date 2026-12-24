@@ -5286,13 +5286,23 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const bool sparse_inverse = sparse_binary && n <= wave * (wave / 4);
   const bool mixed_bands = mixed_real &&
       (!inverse || batch < caps.value("multiprocessor_count", int64_t{64}));
-  if (wide_wave && (mixed_bands || (inverse ? sparse_inverse : sparse_binary))) {
+  // A single forward transform can use otherwise idle compute units for
+  // independent frequency bands. Load phases when native trig is unavailable.
+  const bool table_bands = !inverse && batch == 1 && wave > 32 &&
+      caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
+      !caps.value("supports_fast_trig", false) && (mixed_bands || (sparse_binary && n >= 8 * wave));
+  if (table_bands || (wide_wave && (mixed_bands || (inverse ? sparse_inverse : sparse_binary)))) {
     try {
       auto bands = compile_v2_kernel(
           {{"kind", "leaf_c2c"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
            {"batch_hint", batch}, {"real_boundary", inverse ? "c2r_direct" : "packed_r2c_direct"},
            {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
-      if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
+      if (bands.blocks_per_transform <= max_grid_blocks()) {
+        if (bands.requires_root_table && !compiled.requires_root_table) {
+          roots = build_standalone_leaf_roots(bands, n, direction, dtype);
+        }
+        disjoint = std::move(bands);
+      }
     } catch (const std::exception &error) {
       if (trace_planning()) plan_event("real band candidate unavailable: %s", error.what());
     }
