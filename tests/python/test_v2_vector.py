@@ -49,7 +49,8 @@ def _roots(artifact, direction, *, cross=False):
             for power in range(1, 4):
                 tile = np.exp(sign * 2j * np.pi * power * np.arange(span // 4) / span)
                 if artifact.vector_expanded_roots:
-                    tile = np.tile(np.repeat(tile, artifact.batch_per_block), axis // span)
+                    trailing = axis if artifact.config.algorithm == "fused_tensor" else artifact.batch_per_block
+                    tile = np.tile(np.repeat(tile, trailing), axis // span)
                 values.extend(tile.real)
                 values.extend(tile.imag)
             span //= 4
@@ -593,3 +594,32 @@ def test_table_rotation_short_rows_and_tail(cols):
     got = np.asarray(out.buf).reshape(batches, pitch, 2)
     np.testing.assert_array_equal(got[:, :size], src.transpose(0, 2, 1, 3).reshape(batches, size, 2))
     np.testing.assert_array_equal(got[:, size:], -1.)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_fused_vector_square_strips(direction):
+    side = 32
+    spec = TransformSpec("fused_tensor", side**2, direction, n0=1, n1=side, n2=side,
+                         vector_structured_axis=True, batch_hint=1)
+    kernel = generate_kernel(spec, select_config(VECTOR, spec, mode="slice4"), VECTOR)
+    assert kernel.vector_expanded_roots and "tl.trans(real_slab)" in kernel.source
+    rng = np.random.default_rng(340)
+    shape = (side, side)
+    signal = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    ptr = _SimPointer(signal.ravel().view(float).tolist() + [151., 151.])
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1),
+                          ptr, ptr, _roots(kernel, direction), 1, side**2, side**2)
+    expected = np.fft.fft2(signal) if direction == "forward" else side**2 * np.fft.ifft2(signal)
+    np.testing.assert_allclose(np.array(ptr.buf[:-2]).view(complex).reshape(shape), expected, atol=1e-11)
+    assert ptr.buf[-2:] == [151., 151.]
+
+
+def test_vector_plane_distributes_one_plane_before_packing_more_rows():
+    n, lines = 64, 128
+    spec = TransformSpec("leaf_c2c", n, "forward", batch_hint=lines,
+                         vector_structured_axis=True, vector_expanded_roots=True,
+                         input_axis=AxisLayout(lines, n, n * lines),
+                         output_axis=AxisLayout(lines, lines, n * lines, transposed=True))
+    single = select_config(VECTOR, spec, mode="slice4")
+    multi = select_config(VECTOR, replace(spec, batch_hint=4 * lines), mode="slice4")
+    assert single.batch_pack == 8 and single.batch_pack < multi.batch_pack

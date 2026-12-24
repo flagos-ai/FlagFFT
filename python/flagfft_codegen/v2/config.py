@@ -2883,6 +2883,10 @@ def _select_plane_axis_config(
             and src.lines == dst.lines == dst.row_pitch and src.row_pitch == spec.length
             and is_power_of_two(spec.length)):
         local_pack = vector_local_elements(caps, spec) // spec.length
+        # Keep one sector of each component together while spreading
+        # a single plane over the available vector cores.
+        if spec.batch_hint == src.lines and src.lines < VECTOR_DIF_SECTOR_WORDS * caps.multiprocessor_count:
+            local_pack = min(local_pack, VECTOR_DIF_SECTOR_WORDS)
         sector_rows = 2 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
         if local_pack >= sector_rows:
             pack = math.gcd(src.lines, 1 << (local_pack.bit_length() - 1))

@@ -2527,6 +2527,22 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
     restore = tuple(order.index(i) for i in range(len(shape)))
+    if expanded and spec.n0 == 1 and spec.batch_hint == 1 and not (spec.tensor_real_forward or spec.tensor_real_inverse):
+        # Each strip owns contiguous output rows. Transpose it locally so
+        # the store needs neither scattered indices nor a plane-sized join.
+        strip = VECTOR_DIF_SECTOR_WORDS
+        for part in ("real", "imag"):
+            lines.append(f"    {part} = tl.reshape({part}, ({spec.n2}, {spec.n1}))")
+        for start in range(0, spec.n1, strip):
+            for part in ("real", "imag"):
+                lines.append(f"    {part}_slab = dsa.extract_slice({part}, [0, {start}], [{spec.n2}, {strip}], [1, 1])")
+            lines.extend([
+                "    pair = tl.join(tl.trans(real_slab), tl.trans(imag_slab))",
+                f"    word = tl.arange(0, {2 * strip * spec.n2})",
+                f"    tl.store(out_ptr + 2 * row * out_dist + {2 * start * spec.n2} + word,"
+                f" tl.reshape(pair, ({2 * strip * spec.n2},)))",
+            ])
+        return name, "\n".join(lines) + "\n", params, ()
     if expanded:
         # Restore physical order while writing each output tile. This keeps
         # the full plane permutation and interleave out of the live tile.
