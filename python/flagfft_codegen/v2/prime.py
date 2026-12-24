@@ -508,6 +508,11 @@ def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
     """Run DIF and its adjoint with the convolution spectrum in digit order."""
     axis, pack = spec.prime_axis, cfg.batch_pack
     factors = cfg.stage_radices
+    # Neighboring FourStep rows are contiguous in memory. Restore the
+    # butterfly axis for the codelet banks, then return to the I/O layout.
+    transpose = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") and pack > 1
+    if transpose:
+        lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
     groups = axis if inverse else 1
     for radix in reversed(factors) if inverse else factors:
         if inverse:
@@ -549,6 +554,8 @@ def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
             )
         if not inverse:
             groups *= radix
+    if transpose:
+        lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
 
 
 def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages, split, join):
@@ -711,12 +718,13 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         return _emit_wave_column(spec, cfg, caps, name)
     if cfg.algorithm == "coop_smem":
         return _emit_cooperative(spec, cfg, caps, name)
-    if cfg.algorithm == "stockham_reg":
+    if cfg.algorithm == "stockham_reg" and spec.kind == "prime_leaf":
         tag = "x".join(map(str, cfg.stage_radices))
         layout = "dif" if cfg.prime_digit_order else "stockham"
         return _emit_stockham_prime(spec, cfg, caps, f"{name}_{layout}_{tag}", stockham_stages, split_bank, join_bank)
 
-
+    if cfg.prime_digit_order:
+        name += "_dif_" + "x".join(map(str, cfg.stage_radices))
     if cfg.prime_natural_order:
         name += "_natural"
     leaf = spec.kind == "prime_leaf"
@@ -731,7 +739,7 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         "        return",
         f"    j = tl.arange(0, {axis})[None, :]",
     ]
-    factors = factors_for(axis)
+    factors = cfg.stage_radices if cfg.prime_digit_order else factors_for(axis)
     if leaf:
         lines.append(f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]")
         lines.append("    index = j")
@@ -746,6 +754,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
             valid = "batch < nbatch"
         else:
             lines.append(f"    j2 = tl.program_id(0) * {pack} + tl.arange(0, {pack})[:, None]")
+            if cfg.prime_digit_order and pack > 1:
+                lines.extend(["    j = tl.trans(j)", "    j2 = tl.trans(j2)"])
             lines.append(f"    index = j * {spec.n2} + j2")
             valid = "(batch < nbatch)"
         lines.append(f"    scratch = batch * {spec.conv_length}")
@@ -762,8 +772,11 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         _load(lines, spec, cfg, "in_ptr", f"scratch + k1 * {spec.n2} + j2", valid, "real", "imag")
 
     if leaf or prepare or pointwise:
-        butterfly_spec = replace(spec, length=axis, direction="forward", prime_io="complex")
-        dif_stages(lines, butterfly_spec, cfg)
+        if cfg.prime_digit_order:
+            _digit_order_stages(lines, spec, cfg, split_bank, join_bank, inverse=False)
+        else:
+            butterfly_spec = replace(spec, length=axis, direction="forward", prime_io="complex")
+            dif_stages(lines, butterfly_spec, cfg)
         if cfg.prime_natural_order:
             _natural_register_order(lines, factors, axis)
             lines.append("    k = j")
@@ -785,6 +798,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
             dif_stages(lines, butterfly_spec, cfg)
             _natural_register_order(lines, factors, axis)
             lines.append("    imag = -imag")
+        elif cfg.prime_digit_order:
+            _digit_order_stages(lines, spec, cfg, split_bank, join_bank, inverse=True)
         else:
             _inverse_stages(lines, spec, cfg, factors, split, join)
         if pointwise:
@@ -796,6 +811,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
             _load(lines, spec, cfg, "chirp_ptr", "index", f"index < {n}", "hr", "hi")
             lines.append("    real, imag = _cmul(real, imag, hr, hi)")
             _store_output(lines, spec, cfg, "index", valid)
+    if cfg.prime_digit_order:
+        return name, "\n".join(lines) + "\n", params, factors
     return name, ("" if prepare else _INVERSE4) + "\n".join(lines) + "\n", params, ()
 
 
