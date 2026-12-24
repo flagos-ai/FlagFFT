@@ -585,6 +585,10 @@ def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
         assert kernel.batch_per_block == stage.vector_dif_batch_group
         assert "stacked" in kernel.kernel_name
         assert f"range(tl.minimum({stage.vector_dif_batch_group}, nbatch - begin))" in kernel.source
+        if stage is head:
+            assert f"block_shape=(128, {a})" in kernel.source
+            assert f"block_shape=({a}, 128)" in kernel.source
+            assert 'boundary_check=(1,), padding_option="zero"' in kernel.source
         if stage is middle:
             assert kernel.source.count("tl.dot(") == 2
             assert f"block_shape=({2 * b}, {b})" in kernel.source

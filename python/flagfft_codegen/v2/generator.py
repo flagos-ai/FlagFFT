@@ -4348,17 +4348,33 @@ def _emit_vector_dif_sample_major_head(spec, cfg, name, params):
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         f"    start = tl.program_id(0) * {lanes}",
-        f"    digit = tl.arange(0, {stride})[:, None]",
-        f"    word = 2 * start + tl.arange(0, {2 * lanes})[None, :]",
     ]
-    body = [
-        f"    raw = tl.load(in_ptr + 2 * (batch * {n} + digit * {samples}) + word,"
-        f" (digit < {radix}) & (word < {2 * samples}), 0.)",
-        f"    row = tl.arange(0, {stride})[:, None]",
-        f"    coeff = row * {stride} + tl.arange(0, {stride})[None, :]",
-        "    basis = tl.load(roots_ptr + coeff)",
-        '    value = tl.dot(tl.trans(raw), tl.trans(basis), input_precision="ieee")',
-    ]
+    if spec.vector_dif_stacked:
+        # The last sample tile can be short. Limit only that dimension,
+        # keeping the dot reduction equal to the true first radix.
+        basis = _matrix_block("roots_ptr", stride, radix, stride)
+        lines.append(f"    basis = tl.load({basis})")
+        body = [
+            f"    src = in_ptr + batch * {2 * n}",
+            f"    block = tl.make_block_ptr(base=src, shape=({radix}, {2 * samples}), "
+            f"strides=({2 * samples}, 1), offsets=(0, 2 * start), "
+            f"block_shape=({radix}, {2 * lanes}), order=(1, 0))",
+            '    raw = tl.load(block, boundary_check=(1,), padding_option="zero")',
+            '    value = tl.dot(tl.trans(raw), tl.trans(basis), input_precision="ieee")',
+        ]
+    else:
+        lines += [
+            f"    digit = tl.arange(0, {stride})[:, None]",
+            f"    word = 2 * start + tl.arange(0, {2 * lanes})[None, :]",
+        ]
+        body = [
+            f"    raw = tl.load(in_ptr + 2 * (batch * {n} + digit * {samples}) + word,"
+            f" (digit < {radix}) & (word < {2 * samples}), 0.)",
+            f"    row = tl.arange(0, {stride})[:, None]",
+            f"    coeff = row * {stride} + tl.arange(0, {stride})[None, :]",
+            "    basis = tl.load(roots_ptr + coeff)",
+            '    value = tl.dot(tl.trans(raw), tl.trans(basis), input_precision="ieee")',
+        ]
     for plane, offset, real, imag in (("cos", 0, "cr", "ci"), ("sin", rows, "sr", "si")):
         body += [
             f"    {plane} = dsa.extract_slice(value, [0, {offset}], [{2 * lanes}, {rows}], [1, 1])",
