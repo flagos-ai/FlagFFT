@@ -2091,8 +2091,7 @@ class TestV2Slice2Numerical(unittest.TestCase):
             with self.subTest(n=n, direction=direction):
                 spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True, single_band_row=True)
                 kernel = generate_kernel(spec, select_config(caps, spec), caps)
-                expected_blocks = n // (2 * caps.warp_size) if direction == "forward" else caps.warp_size // 8
-                self.assertEqual(kernel.blocks_per_transform, expected_blocks)
+                self.assertEqual(kernel.blocks_per_transform, n // (2 * caps.warp_size))
                 src = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
                 dst = [sentinel] * (2 * n + 6)
                 self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, n + 2, n + 3)
@@ -2109,7 +2108,7 @@ class TestV2Slice2Numerical(unittest.TestCase):
                                     register_file_bytes_per_thread=256)
         half, sentinel = 512, 46.5
         spec = TransformSpec("leaf_c2c", half, "inverse", "complex64",
-                             real_boundary="packed_c2r", disjoint_real_bands=True)
+                             real_boundary="packed_c2r", disjoint_real_bands=True, single_band_row=True)
         cfg = select_config(caps, spec)
         kernel = generate_kernel(spec, cfg, caps)
         self.assertEqual(cfg.algorithm, "real_band")
@@ -2123,6 +2122,34 @@ class TestV2Slice2Numerical(unittest.TestCase):
         self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, half + 3, 2 * half + 4)
         self.assertLess(_max_rel_error([dst[:2 * half]], [expected]), 4e-6)
         self.assertEqual(src[-4:], [sentinel] * 4)
+        self.assertEqual(dst[-4:], [sentinel] * 4)
+
+    def test_direct_inverse_bands_with_multi_value_wave_tails(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    supports_fast_trig=True, supports_wave_gather=True,
+                                    register_file_bytes_per_thread=256)
+        n, sentinel = 2048, 36.25
+        spec = TransformSpec("leaf_c2c", n, "inverse", "complex64",
+                             real_boundary="c2r_direct", disjoint_real_bands=True, single_band_row=True)
+        kernel = generate_kernel(spec, select_config(caps, spec), caps)
+        self.assertEqual(kernel.blocks_per_transform, n // (4 * caps.warp_size))
+        spectrum = [0j] * (n // 2 + 1)
+        tones = ((13, 1 + 2j), (n // 4 + 1, -2 + 0.5j))
+        for frequency, value in tones:
+            spectrum[frequency] = value
+        spectrum[0], spectrum[-1] = 3.0, -2.0
+        src = _pack_complex_flat([spectrum], len(spectrum))
+        dst = [sentinel] * (n + 4)
+        self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, len(spectrum), n + 4)
+        expected = [
+            3 - 2 * (-1) ** sample + 2 * sum(
+                value.real * math.cos(math.tau * sample * frequency / n)
+                - value.imag * math.sin(math.tau * sample * frequency / n)
+                for frequency, value in tones
+            )
+            for sample in range(n)
+        ]
+        self.assertLess(_max_rel_error([dst[:n]], [expected]), 4e-6)
         self.assertEqual(dst[-4:], [sentinel] * 4)
 
     def test_shared_radix_two_finish_preserves_self_paired_bins_and_padding(self):

@@ -501,12 +501,10 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
         units = 1 << (caps.multiprocessor_count.bit_length() - 1)
         bands = min(wave // 4, units, n // wave)
         if bands >= 2 and 2 * spec.batch_hint <= caps.multiprocessor_count and n // bands in (wave, 2 * wave):
-            # Forward tails spread their work across the device once
-            # pairing needs more than two values per lane. The inverse
-            # keeps a larger tile to limit redundant input traffic.
+            # Spread the work across the device once pairing would
+            # leave more than two values per tail lane.
             paired_radix = 2 * (n // (bands * wave))
-            tail_radix = 2 if spec.direction == "forward" else 4
-            if (bands >= 4 and bands == wave // 4 and paired_radix <= tail_radix
+            if (bands >= 4 and bands == wave // 4 and paired_radix <= 2
                     and 4 * paired_radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
                 bands //= 2
             return bands, n // bands
@@ -521,6 +519,9 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
         # Fewer forward bands read fewer copies of the real input. Each
         # block owns a conjugate pair and can keep several bins per lane.
         compact = min(wave // 8, n // wave)
+        if (spec.real_boundary == "c2r_direct" and spec.single_band_row and compact >= 2
+                and 2 * compact <= caps.multiprocessor_count and n // compact == 4 * wave):
+            return compact, n // compact
         if (spec.real_boundary == "packed_r2c_direct" and compact >= 2
                 and 2 * spec.batch_hint <= caps.multiprocessor_count):
             per_lane = n // (compact * wave)
@@ -815,8 +816,10 @@ class TransformSpec:
             raise ValueError(f"invalid dtype: {self.dtype}")
         if self.length <= 0:
             raise ValueError(f"invalid length: {self.length}")
-        if self.single_band_row and (not self.disjoint_complex_bands or self.batch_hint != 1):
-            raise ValueError("a single band row requires a disjoint complex transform with batch one")
+        if self.single_band_row and (
+            not (self.disjoint_complex_bands or self.disjoint_real_bands) or self.batch_hint != 1
+        ):
+            raise ValueError("a single band row requires a disjoint transform with batch one")
         if self.single_outer_batch and (
             self.io_layout == "contiguous" or not 0 < 2 * self.n1 * self.n2 < (1 << 31)
         ):

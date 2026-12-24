@@ -916,7 +916,10 @@ def _emit_wave_dif_leaf(
     axis = 0 if adjacent_lines else 1
     shape = (w, pack) if adjacent_lines else (max(pack, groups), w)
     row_dims, lane_dims = ("None, :", ":, None") if adjacent_lines else (":, None", "None, :")
-    sign = _sign(spec.direction)
+    mirror_frequency = (spec.disjoint_complex_bands and spec.single_band_row and spec.direction == "inverse"
+                        and bands >= caps.warp_size // 4)
+    phase_spec = replace(spec, direction="forward") if mirror_frequency else spec
+    sign = _sign(phase_spec.direction)
     use_table = cfg.twiddle_mode == "table"
 
     params = _leaf_parameters(spec, cfg, use_table)
@@ -1016,9 +1019,9 @@ def _emit_wave_dif_leaf(
             compact_complex_band = (spec.disjoint_complex_bands and bands == caps.warp_size // 8
                                     and n >= 2 * caps.warp_size)
             if compact_complex_band or (fold_bands and n > caps.warp_size):
-                r, i = _emit_antipodal_band_bin(lines, spec, cfg, values, complex_input=compact_complex_band)
+                r, i = _emit_antipodal_band_bin(lines, phase_spec, cfg, values, complex_input=compact_complex_band)
             else:
-                r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
+                r, i = _emit_selected_bin(lines, phase_spec, cfg, values, "band", "_bin_",
                                           reuse_phase=cfg.real_boundary == "packed_r2c_direct")
             phase = phase_angle(f"({q * w} + lane) * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
             lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
@@ -1031,7 +1034,7 @@ def _emit_wave_dif_leaf(
         # Split the codelet by input parity and combine its two natural spectra.
         for parity in range(2):
             lines.extend(emit_codelet_call(
-                "    ", half, spec.direction,
+                "    ", half, phase_spec.direction,
                 [f"r{q}" for q in range(parity, radix, 2)],
                 [f"i{q}" for q in range(parity, radix, 2)],
                 out_r_vars=[f"_r{parity}_{q}" for q in range(half)],
@@ -1046,7 +1049,7 @@ def _emit_wave_dif_leaf(
             ])
     elif radix > 1:
         lines.extend(emit_codelet_call(
-            "    ", radix, spec.direction, [f"r{q}" for q in range(radix)],
+            "    ", radix, phase_spec.direction, [f"r{q}" for q in range(radix)],
             [f"i{q}" for q in range(radix)],
         ))
 
@@ -1244,6 +1247,9 @@ def _emit_wave_dif_leaf(
         index = f"{k1_expr} * {radix} + {q}"
         if bands > 1:
             index = f"({index}) * {bands} + band"
+        if mirror_frequency:
+            # An unnormalized inverse uses the forward result at -k mod N.
+            index = f"(-({index})) & {spec.length - 1}"
         if grouped_inverse:
             index = f"({index}) * {groups} + group"
         if fold_bands:

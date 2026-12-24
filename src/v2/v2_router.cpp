@@ -5288,7 +5288,13 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const bool packed_inverse_bands = sparse_binary && batch == 1 && inverse && !direct &&
       4 * length * complex_bytes_for(dtype) >= wave * registers &&
       length / wave <= std::min(wave / 4, compute_units / 2);
-  const bool sparse_inverse = sparse_binary && (packed_inverse_bands || n <= wave * (wave / 4));
+  // A longer direct tail gives each wave a larger piece of the result
+  // without replicating Hermitian loads into another wave of blocks.
+  const auto compact_bands = wave / 8;
+  const bool compact_inverse_bands = sparse_binary && batch == 1 && inverse && compact_bands >= 2 &&
+      2 * compact_bands <= compute_units && n / wave == 4 * compact_bands;
+  const bool sparse_inverse = sparse_binary &&
+      (packed_inverse_bands || compact_inverse_bands || n <= wave * (wave / 4));
   const bool mixed_bands = mixed_real && (!inverse || batch < compute_units);
   if (wide_wave && (mixed_bands || (inverse ? sparse_inverse : sparse_binary))) {
     try {
@@ -5298,6 +5304,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
       auto bands = compile_v2_kernel(
           {{"kind", "leaf_c2c"}, {"length", band_length}, {"direction", direction}, {"dtype", dtype},
            {"batch_hint", batch}, {"real_boundary", band_boundary},
+           {"single_band_row", packed_inverse_bands || compact_inverse_bands},
            {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
     } catch (const std::exception &error) {
