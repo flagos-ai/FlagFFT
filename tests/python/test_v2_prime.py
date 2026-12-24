@@ -3,13 +3,14 @@
 from dataclasses import replace
 from itertools import product
 from pathlib import Path
+import math
 import re
 
 import numpy as np
 import pytest
 
 from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
-from flagfft_codegen.v2.config import AxisLayout, PRIME_AXES, PrimeCapacityError
+from flagfft_codegen.v2.config import AxisLayout, PRIME_AXES, PrimeCapacityError, prime_cooperative_radices
 from test_v2_unified_generator import _SimPointer, _run_simulated_kernel
 
 
@@ -66,14 +67,16 @@ def test_cooperative_column_reverses_stockham_stages(axis):
     np.testing.assert_allclose(actual, expected, atol=2e-12, rtol=2e-12)
 
 
-def test_packed_register_columns_stay_independent_in_place():
+@pytest.mark.parametrize("native_wave", (False, True))
+def test_packed_register_columns_stay_independent_in_place(native_wave):
     rows, axis, batch = 16, 128, 2
     caps = HardwareCapabilities(warp_size=64, register_file_bytes_per_thread=256,
-                                multiprocessor_count=16)
+                                multiprocessor_count=16, supports_fast_trig=native_wave,
+                                supports_tle_smem=native_wave)
     spec = TransformSpec("bluestein_pointwise_col", 1009, conv_length=rows * axis,
                          n1=rows, n2=axis, batch_hint=64)
     kernel = artifact(spec, caps)
-    assert kernel.batch_per_block == 4
+    assert kernel.batch_per_block == (8 if native_wave else 4)
     rng = np.random.default_rng(41)
     tiles = (rng.normal(size=(batch, rows, axis)) +
              1j * rng.normal(size=(batch, rows, axis))).astype(np.complex64)
@@ -91,6 +94,45 @@ def test_packed_register_columns_stay_independent_in_place():
     actual = np.asarray(work.buf, dtype=np.float32).view(np.complex64).reshape(tiles.shape)
     expected = np.fft.ifft(np.fft.fft(tiles) * spectrum) * axis * phase.conj()
     np.testing.assert_allclose(actual, expected, atol=2e-4, rtol=2e-6)
+
+
+@pytest.mark.parametrize("n", (30, 31))
+@pytest.mark.parametrize("split", (False, True))
+def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n, split):
+    rows, columns, batch = 8, 8, 3
+    m = rows * columns
+    half = n // 2 + 1
+    rng = np.random.default_rng(41)
+    samples = rng.normal(size=(batch, half)) + 1j * rng.normal(size=(batch, half))
+    source = fp64(samples)
+    original = np.asarray(source.buf).reshape(batch, 2 * half).copy()
+    work = fp64(np.full(((batch + 1) // 2) * m, complex(np.nan, np.nan)))
+    chirp = np.exp(1j * np.pi * np.arange(n)**2 / n)
+    convolution = np.zeros(m, dtype=np.complex128)
+    convolution[:n] = chirp.conj()
+    convolution[-(n - 1):] = chirp[:0:-1].conj()
+    spectrum = np.fft.fft(convolution) / m
+    if split:
+        for phase, src, dst in (("prepare", source, work), ("finish", work, source)):
+            spec = TransformSpec("prime_leaf", n, dtype="complex128", conv_length=m, prime_phase=phase,
+                                 direction="inverse", prime_io="real_inverse", prime_real_pair=True)
+            kernel = artifact(spec)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, ((batch + 1) // 2, 1, 1),
+                                  src, dst, roots(m), fp64(chirp), fp64(spectrum), fp64([]),
+                                  batch, half, 2 * half)
+    else:
+        spectrum = spectrum.reshape(columns, rows).T
+        twiddle = np.exp(-2j * np.pi * np.outer(np.arange(rows), np.arange(columns)) / m)
+        for kind, src, dst in zip(PRIME_AXES, (source, work, work), (work, work, source), strict=True):
+            spec = TransformSpec(kind, n, dtype="complex128", conv_length=m, n1=rows, n2=columns,
+                                 direction="inverse", prime_io="real_inverse", prime_real_pair=True)
+            kernel = artifact(spec, batch_pack=1)
+            _run_simulated_kernel(kernel.source, kernel.kernel_name, (rows, (batch + 1) // 2, 1),
+                                  src, dst, roots(rows), fp64(chirp), fp64(spectrum), fp64(twiddle),
+                                  batch, half, 2 * half)
+    actual = np.asarray(source.buf).reshape(batch, 2 * half)
+    np.testing.assert_allclose(actual[:, :n], n * np.fft.irfft(samples, n=n), atol=5e-13)
+    np.testing.assert_array_equal(actual[:, n:], original[:, n:])
 
 
 @pytest.mark.parametrize(("n", "impl", "n1", "n2", "shared"), [
@@ -247,6 +289,19 @@ def test_rader_cooperative_compact_boundaries(io, direction):
     np.testing.assert_allclose(output, expected, rtol=3e-14, atol=3e-14)
 
 
+@pytest.mark.parametrize("boundary", ["complex", "real_forward", "real_inverse"])
+def test_populated_smooth_rader_selects_mixed_codelets(boundary):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_fast_trig=True,
+                                max_shared_memory_bytes=65536, multiprocessor_count=16)
+    spec = TransformSpec(kind="prime_rader", length=1009, conv_length=1008, batch_hint=64,
+                         direction="inverse" if boundary == "real_inverse" else "forward", prime_io=boundary)
+    kernel = artifact(spec, caps)
+    assert kernel.config.algorithm == "coop_smem"
+    radices = prime_cooperative_radices(caps, spec)
+    assert math.prod(radices) == spec.conv_length
+    assert len(radices) == 3 and any(radix % 2 for radix in radices)
+
+
 def test_rader_admission_accounts_for_binary_register_tile():
     caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
     complex_leaf = TransformSpec(kind="prime_rader", length=1009, conv_length=1008)
@@ -284,6 +339,18 @@ def test_direct_fp64_reductions_use_more_waves_on_an_underfilled_grid():
     assert narrow.num_warps == 4
     assert wide.num_warps == filled.num_warps == 1
     assert "tl.debug_barrier()" in narrow.source
+
+
+@pytest.mark.parametrize(("boundary", "direction", "warps"), [
+    ("complex", "forward", 2), ("real_forward", "forward", 4), ("real_inverse", "inverse", 4),
+])
+def test_populated_direct_prime_uses_one_dense_row_per_cta(boundary, direction, warps):
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16, register_file_bytes_per_thread=256)
+    spec = TransformSpec("prime_direct", 23, direction, prime_io=boundary, batch_hint=64)
+    cfg = select_config(caps, spec, mode="slice3")
+    assert (cfg.algorithm, cfg.twiddle_mode, cfg.num_warps, cfg.batch_pack) == ("dense_direct", "table", warps, 1)
+    sparse = select_config(caps, replace(spec, batch_hint=1), mode="slice3")
+    assert sparse.algorithm == "direct"
 
 
 @pytest.mark.parametrize("aliased", [False, True])
@@ -520,3 +587,68 @@ def test_pitched_chirp_honors_volume_and_transposed_frequency(kind, direction):
         dist[idx] = expected / m
     np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128),
                                dense.ravel() if prepare else dist, rtol=1e-10, atol=1e-10)
+
+
+@pytest.mark.parametrize("n", (30, 31))
+def test_bluestein_forward_pair_accepts_an_unpaired_inplace_tail(n):
+    rows = columns = 8
+    batch = 3
+    pairs = (batch + 1) // 2
+    m = rows * columns
+    half = n // 2 + 1
+    pitch = 2 * half + 2
+    rng = np.random.default_rng(104)
+    samples = rng.normal(size=(batch, n))
+    padded = np.full((batch, pitch), 353.0)
+    padded[:, :n] = samples
+    source = _SimPointer(padded.ravel().tolist(), "f64")
+    work = fp64(np.full((pairs, m), complex(np.nan, np.nan)))
+    packed = fp64(np.full((pairs, n), complex(np.nan, np.nan)))
+    chirp = np.exp(-1j * np.pi * np.arange(n)**2 / n)
+    convolution = np.zeros(m, dtype=np.complex128)
+    convolution[:n] = chirp.conj()
+    convolution[-(n - 1):] = chirp[:0:-1].conj()
+    spectrum = np.fft.fft(convolution).reshape(columns, rows).T / m
+    twiddle = np.exp(-2j * np.pi * np.outer(np.arange(rows), np.arange(columns)) / m)
+    for kind, src, dst in zip(PRIME_AXES, (source, work, work), (work, work, packed), strict=True):
+        spec = TransformSpec(kind, n, dtype="complex128", conv_length=m, n1=rows, n2=columns,
+                             prime_io="real_forward", prime_real_pair=True)
+        kernel = artifact(spec, batch_pack=1)
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (rows, pairs, 1),
+                              src, dst, roots(rows), fp64(chirp), fp64(spectrum), fp64(twiddle),
+                              batch, pitch, n)
+    spec = TransformSpec("prime_pair_unpack", n, dtype="complex128")
+    kernel = artifact(spec)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, pairs, 1),
+                          packed, source, batch, n, pitch // 2)
+    actual = np.asarray(source.buf).reshape(batch, pitch)
+    spectrum = actual[:, :2 * half].copy().view(np.complex128)
+    np.testing.assert_allclose(spectrum, np.fft.rfft(samples), atol=5e-13)
+    np.testing.assert_array_equal(actual[:, 2 * half:], padded[:, 2 * half:])
+
+
+@pytest.mark.parametrize("direction", ("forward", "inverse"))
+def test_split_bluestein_leaf_keeps_chirp_edges(direction):
+    n, m, batch = 61, 128, 3
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
+    rng = np.random.default_rng(341)
+    samples = rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))
+    src = fp64(samples)
+    scratch = fp64(np.full((batch, m), complex(np.nan, np.nan)))
+    dst = fp64(np.full((batch, n), complex(np.nan, np.nan)))
+    sign = -1 if direction == "forward" else 1
+    chirp = np.exp(1j * sign * np.pi * np.arange(n)**2 / n)
+    conv = np.zeros(m, dtype=np.complex128)
+    conv[:n] = chirp.conj()
+    conv[-(n - 1):] = chirp[:0:-1].conj()
+    spectrum = np.fft.fft(conv) / m
+    args = roots(m), fp64(chirp), fp64(spectrum), fp64([])
+    for phase, source, output in (("prepare", src, scratch), ("finish", scratch, dst)):
+        spec = TransformSpec("prime_leaf", n, dtype="complex128", conv_length=m,
+                             direction=direction, prime_phase=phase, batch_hint=batch)
+        kernel = artifact(spec, caps)
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch, 1, 1),
+                              source, output, *args, batch, n, n)
+    expected = np.fft.fft(samples) if sign == -1 else n * np.fft.ifft(samples)
+    actual = np.asarray(dst.buf).view(np.complex128).reshape(expected.shape)
+    np.testing.assert_allclose(actual, expected, atol=5e-13)

@@ -24,6 +24,7 @@ from .primitives import (
     emit_complex_store,
     emit_smem_alloc,
     emit_smem_barrier,
+    emit_trig,
     smem_ptr,
 )
 
@@ -67,19 +68,35 @@ def _axis_address(layout, index, distance):
 
 def _load_input(lines, spec, cfg, index, mask):
     if spec.prime_io == "real_forward":
-        lines.extend([
-            f"    real = tl.load(in_ptr + {_axis_address(spec.input_axis, index, 'in_dist')}, {mask}, other=0)",
-            f"    imag = tl.full(real.shape, 0, {spec.real_dtype_str})",
-        ])
+        if spec.prime_real_pair:
+            lines.extend([
+                f"    real = tl.load(in_ptr + 2 * batch * in_dist + {index}, {mask}, other=0)",
+                f"    imag = tl.load(in_ptr + (2 * batch + 1) * in_dist + {index}, "
+                f"({mask}) & (2 * batch + 1 < nbatch), other=0)",
+            ])
+        else:
+            lines.extend([
+                f"    real = tl.load(in_ptr + {_axis_address(spec.input_axis, index, 'in_dist')}, {mask}, other=0)",
+                f"    imag = tl.full(real.shape, 0, {spec.real_dtype_str})",
+            ])
     elif spec.prime_io == "real_inverse":
         n = spec.length
         lines.extend([
             f"    reflect = {index} > {n // 2}",
             f"    compact_k = tl.where(reflect, {n} - {index}, {index})",
         ])
-        _load(lines, spec, cfg, "in_ptr", _axis_address(spec.input_axis, "compact_k", "in_dist"), mask, "real", "imag")
+        offset = "2 * batch * in_dist + compact_k" if spec.prime_real_pair else _axis_address(
+            spec.input_axis, "compact_k", "in_dist")
+        _load(lines, spec, cfg, "in_ptr", offset, mask, "real", "imag")
         endpoints = "compact_k == 0" if n % 2 else f"(compact_k == 0) | (compact_k == {n // 2})"
         lines.append(f"    imag = tl.where({endpoints}, 0.0, tl.where(reflect, -imag, imag))")
+        if spec.prime_real_pair:
+            _load(lines, spec, cfg, "in_ptr", "(2 * batch + 1) * in_dist + compact_k",
+                  f"({mask}) & (2 * batch + 1 < nbatch)", "second_r", "second_i")
+            lines.extend([
+                f"    second_i = tl.where({endpoints}, 0.0, tl.where(reflect, -second_i, second_i))",
+                "    real, imag = real - second_i, imag + second_r",
+            ])
     else:
         _load(lines, spec, cfg, "in_ptr", _axis_address(spec.input_axis, index, "in_dist"), mask, "real", "imag")
 
@@ -88,7 +105,14 @@ def _store_output(lines, spec, cfg, index, valid):
     extent = spec.length // 2 + 1 if spec.prime_io == "real_forward" else spec.length
     mask = f"({valid}) & ({index} < {extent})"
     dest = _axis_address(spec.output_axis, index, "out_dist")
-    if spec.prime_io == "real_inverse":
+    if spec.prime_real_pair and spec.prime_io == "real_forward":
+        _store(lines, spec, cfg, "out_ptr", dest, f"({valid}) & ({index} < {spec.length})", "real", "imag")
+    elif spec.prime_real_pair:
+        lines.extend([
+            f"    tl.store(out_ptr + 2 * batch * out_dist + {index}, real, {mask})",
+            f"    tl.store(out_ptr + (2 * batch + 1) * out_dist + {index}, imag, ({mask}) & (2 * batch + 1 < nbatch))",
+        ])
+    elif spec.prime_io == "real_inverse":
         lines.append(f"    tl.store(out_ptr + {dest}, real, {mask})")
     else:
         if spec.prime_io == "real_forward":
@@ -97,6 +121,33 @@ def _store_output(lines, spec, cfg, index, valid):
                 endpoints = f"({endpoints}) | ({index} == {spec.length // 2})"
             lines.append(f"    imag = tl.where({endpoints}, 0.0, imag)")
         _store(lines, spec, cfg, "out_ptr", dest, mask, "real", "imag")
+
+
+def emit_prime_pair_unpack(spec, cfg):
+    n = spec.length
+    block = cfg.block_size
+    name = f"v2_prime_pair_unpack_n{n}_b{block}_{spec.dtype_suffix}"
+    params = ["in_ptr", "out_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit",
+        f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    k = tl.program_id(0) * {block} + tl.arange(0, {block})",
+        f"    valid = k < {n // 2 + 1}",
+        "    src = batch * in_dist",
+    ]
+    _load(lines, spec, cfg, "in_ptr", "src + k", "valid", "r", "i")
+    _load(lines, spec, cfg, "in_ptr", f"src + tl.where(k == 0, 0, {n} - k)", "valid", "pr", "pi")
+    lines.extend([
+        "    first_r = 0.5 * (r + pr)",
+        "    first_i = 0.5 * (i - pi)",
+        "    second_r = 0.5 * (i + pi)",
+        "    second_i = 0.5 * (pr - r)",
+    ])
+    _store(lines, spec, cfg, "out_ptr", "2 * batch * out_dist + k", "valid", "first_r", "first_i")
+    _store(lines, spec, cfg, "out_ptr", "(2 * batch + 1) * out_dist + k",
+           "valid & (2 * batch + 1 < nbatch)", "second_r", "second_i")
+    return name, "\n".join(lines) + "\n", params, ()
 
 
 def _natural_register_order(lines, factors, axis):
@@ -448,25 +499,114 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
         f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
         f"    j = tl.arange(0, {axis})[None, :]",
     ]
-    mask = f"(batch < nbatch) & (j < {n})"
-    _load_input(lines, spec, cfg, "j", mask)
-    _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
-    lines.append("    real, imag = _cmul(real, imag, hr, hi)")
-    if cfg.num_warps > 1:
-        lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
-                      "        tl.debug_barrier()"])
+    prepare = spec.prime_phase != "finish"
+    finish = spec.prime_phase != "prepare"
+    valid = "2 * batch < nbatch" if spec.prime_real_pair else "batch < nbatch"
+    if prepare:
+        mask = f"({valid}) & (j < {n})"
+        _load_input(lines, spec, cfg, "j", mask)
+        _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
+        lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+        if cfg.num_warps > 1 and finish:
+            lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+                          "        tl.debug_barrier()"])
+    else:
+        _load(lines, spec, cfg, "in_ptr", f"batch * {axis} + j", valid, "real", "imag")
     butterfly = replace(spec, length=axis, direction="forward", prime_io="complex",
                         input_axis=None, output_axis=None)
-    stockham_stages(lines, butterfly, cfg, caps)
-    lines.append(f"    j = tl.arange(0, {axis})[None, :]")
-    _load(lines, spec, cfg, "b_ptr", "j", None, "br", "bi")
-    lines.append("    real, imag = _cmul(real, imag, br, bi)")
-    stockham_stages(lines, replace(butterfly, direction="inverse"), cfg, caps, conjugate_roots=True)
-    lines.append(f"    j = tl.arange(0, {axis})[None, :]")
-    _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
-    lines.append("    real, imag = _cmul(real, imag, hr, hi)")
-    _store_output(lines, spec, cfg, "j", "batch < nbatch")
+    if prepare:
+        stockham_stages(lines, butterfly, cfg, caps)
+        lines.append(f"    j = tl.arange(0, {axis})[None, :]")
+    if finish:
+        _load(lines, spec, cfg, "b_ptr", "j", None, "br", "bi")
+        lines.append("    real, imag = _cmul(real, imag, br, bi)")
+        stockham_stages(lines, replace(butterfly, direction="inverse"), cfg, caps, conjugate_roots=True)
+        lines.append(f"    j = tl.arange(0, {axis})[None, :]")
+        _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
+        lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+        _store_output(lines, spec, cfg, "j", valid)
+    else:
+        _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + j", valid, "real", "imag")
+
     return name, "\n".join(lines) + "\n", params, cfg.stage_radices
+
+
+def _emit_wave_column(spec, cfg, caps, name):
+    """Keep each column's forward DIF, product and inverse DIT in one wave."""
+    width, radix, pack = caps.warp_size, cfg.wave_radix, cfg.batch_pack
+    params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr",
+              "nbatch", "in_dist", "out_dist"]
+    name += f"_wave{width}"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
+        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    lane = tl.arange(0, {width})[None, :]",
+        f"    column = tl.program_id(0) * {pack} + tl.arange(0, {pack})[:, None]",
+        f"    offset = batch * {spec.conv_length} + column * {spec.n2}",
+        "    valid = batch < nbatch",
+    ]
+    reals = [f"r{q}" for q in range(radix)]
+    imags = [f"i{q}" for q in range(radix)]
+    for q, (r, i) in enumerate(zip(reals, imags)):
+        _load(lines, spec, cfg, "in_ptr", f"offset + lane + {q * width}", "valid", r, i)
+
+    def cross_phase(direction):
+        sign = -1 if direction == "forward" else 1
+        for q in range(1, radix):
+            step = sign * math.tau * q / spec.n2
+            lines.extend(emit_trig("    ", twiddle_mode="fast_trig", dtype=spec.dtype,
+                                   angle_expr=f"lane * {step:.17g}", cos_var="wr", sin_var="wi"))
+            lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, wr, wi)")
+
+    def wave_stage(half, inverse):
+        sign = 1 if inverse else -1
+        lines.append(f"    peer = tl.broadcast_to(lane ^ {half}, ({pack}, {width}))")
+        lines.append(f"    high = (lane & {half}) != 0")
+        lines.append(f"    phase = (lane & {half - 1}) * {sign * math.pi / half:.17g}")
+        lines.extend(emit_trig("    ", twiddle_mode="fast_trig", dtype=spec.dtype,
+                               angle_expr="phase", cos_var="wr", sin_var="wi"))
+        for r, i in zip(reals, imags):
+            lines.extend([
+                f"    pr = tl.gather({r}, peer, axis=1)",
+                f"    pi = tl.gather({i}, peer, axis=1)",
+            ])
+            if inverse:
+                # The high lane held the rotated difference from forward DIF.
+                lines.extend([
+                    f"    dr, di = _cmul(tl.where(high, {r}, pr), tl.where(high, {i}, pi), wr, wi)",
+                    f"    {r} = tl.where(high, pr - dr, {r} + dr)",
+                    f"    {i} = tl.where(high, pi - di, {i} + di)",
+                ])
+            else:
+                lines.extend([
+                    f"    sr = pr + tl.where(high, -{r}, {r})",
+                    f"    si = pi + tl.where(high, -{i}, {i})",
+                    f"    dr, di = _cmul(sr, si, wr, wi)",
+                    f"    {r}, {i} = tl.where(high, dr, sr), tl.where(high, di, si)",
+                ])
+
+    lines.extend(emit_codelet_call("    ", radix, "forward", reals, imags))
+    cross_phase("forward")
+    bits = width.bit_length() - 1
+    for b in reversed(range(bits)):
+        wave_stage(1 << b, inverse=False)
+    reverse = _frequency((2,) * bits, "lane")
+    lines.append(f"    k = column * {spec.n2} + ({reverse}) * {radix}")
+    for q, (r, i) in enumerate(zip(reals, imags)):
+        _load(lines, spec, cfg, "b_ptr", f"k + {q}", None, "br", "bi")
+        lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
+    for b in range(bits):
+        wave_stage(1 << b, inverse=True)
+    cross_phase("inverse")
+    lines.extend(emit_codelet_call("    ", radix, "inverse", reals, imags))
+    for q, (r, i) in enumerate(zip(reals, imags)):
+        index = f"lane + {q * width}"
+        _load(lines, spec, cfg, "tw_ptr", f"column * {spec.n2} + {index}", None, "wr", "wi")
+        lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, -wi)")
+        _store(lines, spec, cfg, "out_ptr", f"offset + {index}", "valid", r, i)
+    return name, "\n".join(lines) + "\n", params, (radix,) if radix > 1 else ()
 
 
 def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join,
@@ -474,6 +614,10 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     """Fuse the prime boundary around whole CTA register FFTs."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
+    if spec.prime_real_pair and spec.kind != "bluestein_pointwise_col":
+        name += "_paired"
+    if spec.prime_phase != "both":
+        name += "_" + spec.prime_phase
     if spec.kind == "prime_direct":
         if cfg.algorithm == "prefetched_direct":
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
@@ -484,6 +628,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         if cfg.io_mode == "vector_interleaved":
             return _emit_vector_direct(spec, name + "_vector")
         return _emit_paired_direct(spec, cfg, name)
+    if cfg.algorithm == "wave_dif":
+        return _emit_wave_column(spec, cfg, caps, name)
     if cfg.algorithm == "coop_smem":
         return _emit_cooperative(spec, cfg, caps, name)
     if cfg.algorithm == "stockham_reg":
@@ -608,6 +754,12 @@ def _emit_cooperative(spec, cfg, caps, name):
             if cfg.smem_buffers == 1 and caps.warp_size >= 64 and cfg.swizzle_smem:
                 _emit_reversed_cooperative_column(lines, spec, cfg, radices)
                 return name, "\n".join(lines) + "\n", params, radices
+    if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
+            and spec.prime_io == "complex" and pack == 1 and cfg.smem_buffers == 1
+            and caps.warp_size > 32 and caps.supports_fast_trig and cfg.swizzle_smem):
+        lines.append("    batch = tl.program_id(0).to(tl.int64)")
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+        return name, "\n".join(lines) + "\n", params, radices
     if rader:
         lines.extend(["    batch = tl.program_id(0).to(tl.int64)", "    valid = batch < nbatch"])
         _load_input(lines, spec, cfg, "0", "valid")
@@ -736,6 +888,7 @@ def _emit_cooperative(spec, cfg, caps, name):
 def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
     """Undo the forward Stockham stages in reverse order around the spectrum."""
     axis = spec.prime_axis
+    leaf = spec.kind == "prime_leaf"
     spans = [1]
     for radix in radices[:-1]:
         spans.append(spans[-1] * radix)
@@ -765,7 +918,12 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
         real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"k + {rows * d}"
-            if stage == 0:
+            if stage == 0 and leaf:
+                mask = f"(batch < nbatch) & (({index}) < {spec.length})"
+                _load_input(lines, spec, cfg, f"({index})", mask)
+                _load(lines, spec, cfg, "chirp_ptr", index, mask, "hr", "hi")
+                lines.append(f"    {r}, {i} = _cmul(real, imag, hr, hi)")
+            elif stage == 0:
                 _load(lines, spec, cfg, "in_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
             else:
                 load_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
@@ -780,7 +938,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"start + {span * d}"
             if last:
-                _load(lines, spec, cfg, "b_ptr", f"base + {index}", None, "br", "bi")
+                _load(lines, spec, cfg, "b_ptr", index if leaf else f"base + {index}", None, "br", "bi")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
             else:
                 store_shared(exchange(index, span, radix), r, i)
@@ -812,6 +970,10 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, -wi{d})")
             if stage:
                 store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+            elif leaf:
+                _load(lines, spec, cfg, "chirp_ptr", index, f"({index}) < {spec.length}", "hr", "hi")
+                lines.append(f"    real, imag = _cmul({r}, {i}, hr, hi)")
+                _store_output(lines, spec, cfg, f"({index})", "batch < nbatch")
             else:
                 _load(lines, spec, cfg, "tw_ptr", f"base + {index}", None, "wr", "wi")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, -wi)")

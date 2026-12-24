@@ -38,6 +38,7 @@ from typing import Any
 
 from .capabilities import HardwareCapabilities
 from .config import (
+    MAX_POWER2_LEAF_LENGTH,
     FOURSTEP_COL_LAYOUTS,
     FOURSTEP_ROW_LAYOUTS,
     FOURSTEP_TWIDDLE_GROUP_SIZE,
@@ -57,11 +58,12 @@ from .config import (
     grouped_pitched_axis,
     is_power_of_two,
     next_power_of_two,
+    real_band_factors,
     tensor_axes,
     validate_config,
     vector_ct_factors,
 )
-from .prime import _axis_address, emit_prime
+from .prime import _axis_address, emit_prime, emit_prime_pair_unpack
 from .primitives import (
     arg_signature,
     emit_codelet_call,
@@ -354,6 +356,18 @@ class _LeafIO:
                 f"    {i} = tl.zeros({r}.shape, dtype={spec.real_dtype_str})",
             ])
             return
+        if cfg.real_boundary == "c2r_direct":
+            n = spec.length
+            lines.extend([
+                f"    _k = {index}",
+                f"    _negative = _k > {n // 2}",
+                f"    _src_k = tl.where(_negative, {n} - _k, _k)",
+            ])
+            lines.extend(emit_complex_load("    ", idx_expr=self.input_index("_src_k"),
+                                          r_var=r, i_var=i, pair_var=tmp, **kwargs))
+            lines.append(f"    {i} = tl.where((_k == 0) | (_k == {n // 2}), 0.0,"
+                         f" tl.where(_negative, -{i}, {i}))")
+            return
         if cfg.io_mode == "vector_interleaved" and cfg.io_layout == "contiguous" and index == "idx" and (
             not spec.input_axis or not spec.input_axis.transposed
         ) and cfg.real_boundary != "packed_c2r":
@@ -392,6 +406,18 @@ class _LeafIO:
                 f"    _peer_i = tl.where(idx == 0, 0.0, {pi})",
             ])
             self._unpack_hermitian_pairs(index, r, i)
+            return
+        if spec.fused_packed_inverse_row:
+            n = spec.n1 * spec.n2
+            k = f"{tmp}_frequency"
+            lines.append(f"    {k} = {self.row} + ({index}) * {spec.n2}")
+            lines.extend(emit_complex_load("    ", idx_expr=idx, r_var=r, i_var=i, pair_var=tmp, **kwargs))
+            lines.extend(emit_complex_load(
+                "    ", idx_expr=f"outer * in_dist + {n} - {k}",
+                r_var="_peer_r", i_var="_peer_i", pair_var="_peer", **kwargs,
+            ))
+            self._compute_phase(k, math.pi / n, "fast_trig")
+            self._combine_hermitian_pairs(k, r, i)
             return
         if cfg.io_layout == "fourstep_hermitian_row":
             n = spec.n1 * spec.n2
@@ -447,6 +473,9 @@ class _LeafIO:
 
     def _unpack_hermitian_pairs(self, index: str, r: str, i: str) -> None:
         self._real_phase(index)
+        self._combine_hermitian_pairs(index, r, i)
+
+    def _combine_hermitian_pairs(self, index: str, r: str, i: str) -> None:
         self.lines.extend([
             f"    _dr = {r} - _peer_r",
             f"    _di = {i} + _peer_i",
@@ -506,13 +535,16 @@ class _LeafIO:
     def store(
         self, index: str, mask: str, r: str, i: str, tmp: str,
         *, row: str = "row", peer: tuple[str, str] | None = None, may_store_dc: bool = True,
-        phase_prepared: bool = False,
+        phase_prepared: bool = False, reflected_pair: bool = False,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         linear_row = cfg.io_layout == "contiguous" and index == "idx" and (
             not spec.output_axis or not spec.output_axis.transposed
         )
         contiguous = linear_row and cfg.io_mode == "vector_interleaved"
+        if cfg.real_boundary == "c2r_direct":
+            lines.append(f"    tl.store(out_ptr + {self.output_index(index)}, {r}, mask={mask})")
+            return
         if cfg.real_boundary == "packed_c2r":
             axis = spec.output_axis
             padded = axis is not None and (
@@ -573,13 +605,23 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c":
             assert peer is not None
             pr, pi = peer
-            self._real_phase(index)
+            if not phase_prepared:
+                self._real_phase(index)
             lines.extend([
                 f"    _dr = {r} - {pr}",
                 f"    _di = {i} + {pi}",
                 f"    _xr = 0.5 * ({r} + {pr} + (_wi * _dr + _wr * _di))",
                 f"    _xi = 0.5 * ({i} - {pi} + (_wi * _di - _wr * _dr))",
             ])
+            if reflected_pair:
+                # W_(2n)^(n-k) = -conj(W_(2n)^k). Both bins share the rotation.
+                lines.extend([
+                    f"    _qr = ({r} + {pr}) - _xr",
+                    f"    _qi = _xi - ({i} - {pi})",
+                ])
+                store_pair(f"out_base + {spec.length} - ({index})",
+                           f"({mask}) & (({index}) > 0) & (({index}) < {spec.length // 2})",
+                           "_qr", "_qi")
             if may_store_dc:
                 lines.append(f"    _xi = tl.where(({index}) == 0, 0.0, _xi)")
                 if contiguous:
@@ -667,13 +709,133 @@ class _LeafIO:
         return "_pr", "_pi"
 
 
+def _emit_selected_bin(lines, spec, cfg, values, frequency, name, *, reuse_phase=False):
+    """Evaluate one small DFT bin, combining symmetric input positions."""
+    radix = len(values)
+    r, i = f"{name}r", f"{name}i"
+    lines.append(f"    {r}, {i} = {values[0][0]}, {values[0][1]}")
+    for j in range(1, (radix + 1) // 2):
+        ar, ai = values[j]
+        br, bi = values[-j]
+        if reuse_phase and j > 1:
+            left = j // 2
+            right = j - left
+            lines.append(f"    _wr, _wi = _cmul(_br{left}, _bi{left}, _br{right}, _bi{right})")
+        else:
+            phase = phase_angle(f"({frequency} * {j}) % {radix}",
+                                _fmt_float(_sign(spec.direction) * math.tau / radix), spec.dtype)
+            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                   angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+        if reuse_phase:
+            lines.append(f"    _br{j}, _bi{j} = _wr, _wi")
+        lines.extend([
+            f"    {r} = {r} + _wr * ({ar} + {br}) - _wi * ({ai} - {bi})",
+            f"    {i} = {i} + _wr * ({ai} + {bi}) + _wi * ({ar} - {br})",
+        ])
+    if radix % 2 == 0:
+        ar, ai = values[radix // 2]
+        lines.extend([
+            f"    _edge = tl.where(({frequency} & 1) == 0, 1.0, -1.0)",
+            f"    {r} = {r} + _edge * {ar}",
+            f"    {i} = {i} + _edge * {ai}",
+        ])
+    return r, i
+
+
+def _emit_antipodal_band_bin(lines, spec, cfg, values, *, complex_input=False):
+    """Fold samples a half-band apart before applying their common phase."""
+    half = len(values) // 2
+    lines.append("    _band_sign = tl.where((band & 1) == 0, 1.0, -1.0)")
+    for j in range(half):
+        ar, ai = values[j]
+        br, bi = values[j + half]
+        lines.append(f"    _band_vr = {ar} + _band_sign * {br}")
+        if complex_input:
+            lines.append(f"    _band_vi = {ai} + _band_sign * {bi}")
+        if j == 0:
+            imag = "_band_vi" if complex_input else "0.0"
+            lines.append(f"    _band_binr, _band_bini = _band_vr, {imag}")
+            continue
+        if j == 1:
+            phase = phase_angle("band", _fmt_float(_sign(spec.direction) * math.tau / (2 * half)), spec.dtype)
+            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                   angle_expr=phase, cos_var="_band_wr1", sin_var="_band_wi1"))
+        else:
+            a, b = j // 2, j - j // 2
+            lines.append(
+                f"    _band_wr{j}, _band_wi{j} = _cmul(_band_wr{a}, _band_wi{a}, _band_wr{b}, _band_wi{b})"
+            )
+        if complex_input:
+            rotation = f"_cmul(_band_vr, _band_vi, _band_wr{j}, _band_wi{j})"
+        else:
+            rotation = f"_band_vr * _band_wr{j}, _band_vr * _band_wi{j}"
+        lines.extend([
+            f"    _band_tr, _band_ti = {rotation}",
+            "    _band_binr, _band_bini = _band_binr + _band_tr, _band_bini + _band_ti",
+        ])
+    return "_band_binr", "_band_bini"
+
+
+def _emit_real_band_leaf(spec, cfg, caps):
+    bands, *axes = real_band_factors(caps, spec)
+    if len(axes) == 1:
+        return _emit_wave_dif_leaf(spec, cfg, caps, bands=bands)
+    a, b = axes
+    n, width = spec.length, next_power_of_two(a * b)
+    inverse = spec.direction == "inverse"
+    blocks = bands if inverse else bands // 2 + 1
+    name = f"v2_real_band_pfa_n{n}_{bands}x{a}x{b}"
+    params = _leaf_parameters(spec, cfg)
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    pid = tl.program_id(0)",
+        f"    band = pid % {blocks}",
+        f"    row = (pid // {blocks}).to(tl.int64)",
+        f"    lane = tl.arange(0, {width})",
+        f"    p = tl.where(lane < {a * b}, lane // {b}, {a - 1})",
+        f"    q = lane % {b}",
+        f"    valid = (row < nbatch) & (lane < {a * b})",
+    ]
+    io = _LeafIO(spec, cfg, lines)
+    lines.extend(io.bases())
+    values = [(f"r{j}", f"i{j}") for j in range(bands)]
+    for j, (r, i) in enumerate(values):
+        source = f"(p * {n // a} + q * {n // b} + {j * (n // bands)}) % {n}"
+        io.load(source, "valid", r, i, f"_input{j}")
+    r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_band_")
+    for radix, stride, base, coordinate in ((a, b, "q", "p"), (b, 1, f"p * {b}", "q")):
+        gathered = [(f"r{j}", f"i{j}") for j in range(radix)]
+        for j, (ar, ai) in enumerate(gathered):
+            index = f"{base} + {j * stride}"
+            lines.extend([f"    {ar} = tl.gather({r}, {index}, 0)",
+                          f"    {ai} = tl.gather({i}, {index}, 0)"])
+        r, i = _emit_selected_bin(lines, spec, cfg, gathered, coordinate, "_axis_")
+    crt_band, crt_a, crt_b = ((n // d) * pow(n // d, -1, d) for d in (bands, a, b))
+    lines.append(f"    frequency = (band * {crt_band} + p * {crt_a} + q * {crt_b}) % {n}")
+    if not inverse:
+        lines.extend([
+            f"    negative = frequency > {n // 2}",
+            f"    valid = valid & ((frequency <= {n // 2}) | (band != 0))",
+            f"    frequency = tl.where(negative, {n} - frequency, frequency)",
+            f"    {i} = tl.where(negative, -{i}, {i})",
+        ])
+    io.store("frequency", "valid", r, i, "_out")
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _folds_binary_real_bands(spec: TransformSpec, caps: HardwareCapabilities, bands: int) -> bool:
+    return (spec.real_boundary == "packed_r2c_direct" and bands > 1
+            and (bands > caps.warp_size // 4 or spec.length // bands > caps.warp_size))
+
+
 def _emit_wave_dif_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
     caps: HardwareCapabilities,
+    *, bands: int = 1,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Warp/wavefront-local register DIF FFT parameterized over ``caps.warp_size``."""
-    n = spec.length
+    n = spec.length // bands
     radix = cfg.wave_radix or (n // caps.warp_size)
     w = n // radix
     w_bits = w.bit_length() - 1
@@ -705,6 +867,10 @@ def _emit_wave_dif_leaf(
     )
     if grouped_inverse:
         name += f"_groups{groups}"
+    if bands > 1:
+        name += f"_bands{bands}"
+        if cfg.real_boundary == "packed_r2c_direct":
+            name += "_band_phase_ladder"
 
     lines = [
         "@triton.jit",
@@ -713,6 +879,19 @@ def _emit_wave_dif_leaf(
         f"    lane = tl.arange(0, {w})[{lane_dims}]",
         "    valid = row < nbatch",
     ]
+    fold_bands = _folds_binary_real_bands(spec, caps, bands)
+    if bands > 1:
+        blocks = bands // 2 + 1 if fold_bands else bands
+        lines[2:3] = [
+            f"    band = tl.program_id(0) % {blocks}",
+            f"    row = (tl.program_id(0) // {blocks}).to(tl.int64) + tl.arange(0, 1)[:, None]",
+        ]
+        if fold_bands and n > caps.warp_size:
+            lines[-1:] = [
+                f"    if tl.program_id(0) // {blocks} >= nbatch:",
+                "        return",
+                "    valid = True",
+            ]
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
@@ -754,19 +933,48 @@ def _emit_wave_dif_leaf(
         lines.append(f"    group = tl.arange(0, {groups})[:, None]")
     else:
         for q in range(radix):
-            io.load(f"{q * w} + lane", "valid", f"r{q}", f"i{q}", f"_in_pair_{q}")
+            if bands == 1:
+                io.load(f"{q * w} + lane", "valid", f"r{q}", f"i{q}", f"_in_pair_{q}")
+                continue
+            values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
+            for j, (r, i) in enumerate(values):
+                io.load(f"{q * w + n * j} + lane", "valid", r, i, f"_in_band_{j}")
+            compact_complex_band = (spec.disjoint_complex_bands and bands == caps.warp_size // 8
+                                    and n >= 2 * caps.warp_size)
+            if compact_complex_band or (fold_bands and n > caps.warp_size):
+                r, i = _emit_antipodal_band_bin(lines, spec, cfg, values, complex_input=compact_complex_band)
+            else:
+                r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
+                                          reuse_phase=cfg.real_boundary == "packed_r2c_direct")
+            phase = phase_angle(f"({q * w} + lane) * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
+            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                   angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+            lines.append(f"    r{q}, i{q} = _cmul({r}, {i}, _wr, _wi)")
 
     # Step 2: Local radix-R DFT across the R register elements in each lane
-    if radix > 1:
-        lines.extend(
-            emit_codelet_call(
-                "    ",
-                radix,
-                spec.direction,
-                [f"r{q}" for q in range(radix)],
-                [f"i{q}" for q in range(radix)],
-            )
-        )
+    if radix == 32:
+        half = radix // 2
+        # Split the codelet by input parity and combine its two natural spectra.
+        for parity in range(2):
+            lines.extend(emit_codelet_call(
+                "    ", half, spec.direction,
+                [f"r{q}" for q in range(parity, radix, 2)],
+                [f"i{q}" for q in range(parity, radix, 2)],
+                out_r_vars=[f"_r{parity}_{q}" for q in range(half)],
+                out_i_vars=[f"_i{parity}_{q}" for q in range(half)],
+            ))
+        for q in range(half):
+            angle = sign * math.tau * q / radix
+            lines.extend([
+                f"    _or, _oi = _cmul(_r1_{q}, _i1_{q}, {_fmt_float(math.cos(angle))}, {_fmt_float(math.sin(angle))})",
+                f"    r{q}, i{q} = _r0_{q} + _or, _i0_{q} + _oi",
+                f"    r{q+half}, i{q+half} = _r0_{q} - _or, _i0_{q} - _oi",
+            ])
+    elif radix > 1:
+        lines.extend(emit_codelet_call(
+            "    ", radix, spec.direction, [f"r{q}" for q in range(radix)],
+            [f"i{q}" for q in range(radix)],
+        ))
 
     # Step 3: Inter-stage twiddle multiply W_N^{sign * lane * q} for q = 1..R-1
     if radix > 1:
@@ -883,6 +1091,48 @@ def _emit_wave_dif_leaf(
         lines.append(f"    _k1 = {rev_expr}")
         k1_expr = "_k1"
 
+    chunked_store = (
+        not adjacent_lines and not cfg.reorder_output_in_wave and radix >= 8
+        and cfg.twiddle_mode == "fast_trig" and cfg.num_warps == pack
+        and cfg.io_mode == "packed_u64" and spec.output_axis and spec.output_axis.transposed
+        and not spec.output_axis.lines % pack and not spec.output_axis.plane_pitch % pack
+        and not spec.output_axis.group_pitch % pack
+        and cfg.real_boundary in ("none", "packed_r2c_direct")
+    )
+    if chunked_store:
+        # Convert a small bank at a time to the layout of the destination.
+        # Bit reversal stays in the address, so no additional wave gather is needed.
+        bank = min(radix, 4)
+        lines.extend([
+            "    out_base = tl.trans(out_base)",
+            "    valid = tl.trans(valid)",
+            f"    out_base = tl.max_contiguous(tl.multiple_of(out_base, (1, {pack})), (1, {pack}))",
+            f"    store_lane = tl.arange(0, {w * bank})[:, None]",
+            f"    store_wave = {_bit_reverse_expr(f'(store_lane // {bank})', w_bits)}",
+        ])
+        for start in range(0, radix, bank):
+            values = []
+            for q in range(start, start + bank):
+                lines.extend([
+                    f"    _lo = tl.cast(tl.cast(r{q}, tl.uint32, bitcast=True), tl.uint64)",
+                    f"    _hi = tl.cast(tl.cast(i{q}, tl.uint32, bitcast=True), tl.uint64)",
+                    f"    _pair{q} = _lo | (_hi << 32)",
+                ])
+                values.append(f"_pair{q}")
+            lines.extend([
+                f"    _packed = tl.trans(tl.reshape({_join_register_bank(values)}, ({pack}, {w * bank})))",
+                f"    _idx = store_wave * {radix} + store_lane % {bank} + {start}",
+            ])
+            mask = "valid"
+            if cfg.real_boundary == "packed_r2c_direct":
+                mask = f"valid & (_idx <= {n // 2})"
+                lines.append(f"    _packed = tl.where((_idx == 0) | (_idx == {n // 2}), _packed & 0xffffffff, _packed)")
+            lines.append(
+                f"    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + "
+                f"({io.output_index('_idx')}), _packed, mask={mask})"
+            )
+        return name, "\n".join(lines) + "\n", params, (radix if radix <= 16 else radix // 2,)
+
     if io.coalesces_output() and not adjacent_lines and cfg.reorder_output_in_wave:
         for component in ("r", "i"):
             bank = _join_register_bank([f"{component}{q}" for q in range(radix)])
@@ -918,11 +1168,26 @@ def _emit_wave_dif_leaf(
             peer_q = (-q) % radix
             peer = io.gather_pair(f"r{peer_q}", f"i{peer_q}", peer_lane, shape, axis)
         index = f"{k1_expr} * {radix} + {q}"
+        if bands > 1:
+            index = f"({index}) * {bands} + band"
         if grouped_inverse:
             index = f"({index}) * {groups} + group"
-        io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
+        if fold_bands:
+            lines.extend([
+                f"    frequency = {index}",
+                f"    negative = frequency > {spec.length // 2}",
+                f"    active = valid & ((negative == 0) | ((band != 0) & (band != {bands // 2})))",
+                f"    frequency = tl.where(negative, {spec.length} - frequency, frequency)",
+                f"    imag = tl.where(negative, -i{q}, i{q})",
+            ])
+            io.store("frequency", "active", f"r{q}", "imag", f"_out_{q}")
+        elif (io.coalesces_output() and not adjacent_lines and not cfg.reorder_output_in_wave
+                and n <= 2 * caps.warp_size and cfg.num_warps == pack and cfg.twiddle_mode == "fast_trig"):
+            io.store_pitched(index, "valid", f"r{q}", f"i{q}", w)
+        else:
+            io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
 
-    used_radices = (*((groups,) if grouped_inverse else ()), *((radix,) if radix > 1 else ()))
+    used_radices = (*((groups,) if grouped_inverse else ()), *((min(radix, 16),) if radix > 1 else ()))
     return name, "\n".join(lines) + "\n", params, used_radices
 
 
@@ -1395,6 +1660,13 @@ def _emit_tensor_real_load(lines, indent, index, r, i):
     ])
 
 
+def _tensor_real_input_index(spec, index):
+    if spec.tensor_padded_real:
+        width = 2 * (spec.n2 // 2 + 1)
+        return f"row * in_dist + ({index}) // {spec.n2} * {width} + ({index}) % {spec.n2}"
+    return f"row * in_dist + {index}"
+
+
 def _emit_tensor_spectrum_store(lines, spec, cfg, index):
     width = spec.n2 // 2 + 1
     lines.append(f"    freq = {index}")
@@ -1530,7 +1802,7 @@ def _emit_flat_tensor(spec, cfg, partitions):
     if cfg.io_mode == "scalar" and not spec.tensor_real_forward and not folded:
         lines.append("    src = 2 * (row * in_dist + source)")
     if partitions == 1 and spec.tensor_real_forward:
-        _emit_tensor_real_load(lines, "    ", "row * in_dist + source", "real", "imag")
+        _emit_tensor_real_load(lines, "    ", _tensor_real_input_index(spec, "source"), "real", "imag")
     elif partitions == 1:
         lines.extend(emit_complex_load(
             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
@@ -1678,7 +1950,8 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
     ]
     offset = 0
     if partitions == 1 and spec.tensor_real_forward:
-        _emit_tensor_real_load(lines, "    ", f"row * in_dist + tl.arange(0, {n})", "real", "imag")
+        _emit_tensor_real_load(lines, "    ", _tensor_real_input_index(spec, f"tl.arange(0, {n})"),
+                               "real", "imag")
     elif partitions == 1:
         lines.extend([
             f"    raw = tl.load(in_ptr + row * in_dist * 2 + tl.arange(0, {2 * n}))",
@@ -2242,6 +2515,17 @@ def _emit_padded_bank_split(lines, bank, values, *, pack, lanes, block, interlea
     _split_register_bank(lines, bank, values)
 
 
+def _uses_compact_stockham_tail(spec, cfg, caps):
+    # The last codelet can write a smaller bank directly. Keep the
+    # preceding banks padded so their cross-wave layouts still agree.
+    factors = cfg.stage_radices
+    return (spec.kind == "leaf_c2c" and cfg.real_boundary == "none"
+            and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+            and cfg.leaf_pack == 1 and cfg.io_mode == "packed_u64" and caps.warp_size >= 64
+            and spec.length <= MAX_POWER2_LEAF_LENGTH and spec.batch_hint >= caps.multiprocessor_count
+            and factors[-1] > min(factors) and spec.length // factors[-1] >= 2 * caps.warp_size)
+
+
 def _emit_stockham_register_stages(
     lines, spec, cfg, caps, *, load=None, store=None, conjugate_roots=False,
 ):
@@ -2252,15 +2536,23 @@ def _emit_stockham_register_stages(
         axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)
     )
 
-    def lane_block(radix):
+    compact_tail = _uses_compact_stockham_tail(spec, cfg, caps)
+
+    def lane_block(radix, stage):
+        if compact_tail and stage + 1 == len(factors):
+            return n // radix
         if caps.warp_size > 32:
+            # Wide single-row CTAs can change the lane bank at a shorter
+            # radix without padding all earlier exchanges to the tail.
+            if (n > MAX_POWER2_LEAF_LENGTH and cfg.real_boundary == "none" and not interleaved):
+                return n // radix
             return max(n // min(factors), 2 * caps.warp_size // pack)
         return max(n // radix, caps.warp_size // pack)
 
     span = 1
     for stage, radix in enumerate(factors):
         lanes = n // radix
-        block = lane_block(radix)
+        block = lane_block(radix, stage)
         last = stage == len(factors) - 1
         reals = [f"r{digit}" for digit in range(radix)]
         imags = [f"i{digit}" for digit in range(radix)]
@@ -2342,7 +2634,7 @@ def _emit_stockham_register_stages(
                 prefix = "r" if bank == "real" else "i"
                 next_values = [f"{prefix}{d}" for d in range(next_radix)]
                 _emit_padded_bank_split(lines, "_bank", next_values, pack=pack, lanes=next_lanes,
-                                        block=lane_block(next_radix), interleaved=interleaved)
+                                        block=lane_block(next_radix, stage + 1), interleaved=interleaved)
         span *= radix
 
 
@@ -2351,7 +2643,28 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     factors = cfg.stage_radices
     tag = "x".join(map(str, factors))
     name = f"v2_stockham_reg_{spec.direction}_n{n}_f{tag}_p{pack}_{cfg.io_mode}_{cfg.twiddle_mode}_{spec.dtype_suffix}"
+    uniform_batch = (
+        cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        and cfg.real_boundary == "none" and cfg.io_mode == "packed_u64" and pack == 1
+        and caps.warp_size >= 64 and spec.length >= 16 * caps.warp_size
+        and spec.batch_hint >= caps.multiprocessor_count
+    )
+    if uniform_batch:
+        name += "_uniform_batch"
+    if _uses_compact_stockham_tail(spec, cfg, caps):
+        name += "_compact_tail"
     params = _leaf_parameters(spec, cfg, cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1)
+    rolling_phase = (
+        cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle == "fast_trig"
+        and (n >= 8 * caps.warp_size or (
+            spec.direction == "inverse" and pack * spec.complex_bytes >= 64
+            and spec.n1 == spec.n2 and n >= 2 * caps.warp_size
+        )) and not (spec.input_axis or spec.output_axis)
+        and (spec.fused_packed_inverse_row or
+             (not spec.packed_fourstep_axis and spec.batch_hint == spec.n2))
+    )
+    if rolling_phase:
+        name += "_rolling_phase"
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     io = _LeafIO(spec, cfg, lines)
     bound = "nbatch"
@@ -2362,10 +2675,14 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
         # The warmup launch passes null pointers and zero work.
         lines.extend(["    if nbatch == 0:", "        return"])
 
+    if uniform_batch:
+        lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
+
     def setup(slot, mask):
+        valid = "True" if uniform_batch else f"(row < {bound})"
         lines.extend([
             f"    row = tl.program_id(0).to(tl.int64) * {pack} + {slot}",
-            f"    valid = (row < {bound}){mask}",
+            f"    valid = {valid}{mask}",
             *io.bases(),
         ])
 
@@ -2379,12 +2696,21 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
 
     def store(block, lanes, reals, imags):
         setup("slot", f" & (k < {lanes})" if block != lanes else "")
+        if rolling_phase:
+            step = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
+            io._compute_phase(f"row * {lanes}", step, "fast_trig")
+            lines.append("    _step_r, _step_i = _wr, _wi")
         for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
             index = f"k + {digit * lanes}"
+            if rolling_phase:
+                if digit % _FOURSTEP_RECURRENCE_INTERVAL == 0:
+                    io._compute_phase(f"({index}) * row", step, "fast_trig")
+                else:
+                    lines.append("    _wr, _wi = _cmul(_wr, _wi, _step_r, _step_i)")
             if io.coalesces_output():
                 io.store_pitched(index, "valid", r, i, block, interleaved=True)
             else:
-                io.store(index, "valid", r, i, f"_out_{digit}")
+                io.store(index, "valid", r, i, f"_out_{digit}", phase_prepared=rolling_phase)
 
     packed_forward = cfg.real_boundary == "packed_r2c"
     _emit_stockham_register_stages(lines, spec, cfg, caps, load=load,
@@ -2395,6 +2721,104 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
         peer = io.gather_pair("real", "imag", f"({n} - idx) % {n}", (pack, n))
         io.store("idx", "valid", "real", "imag", "_out", peer=peer)
     return name, "\n".join(lines) + "\n", params, factors
+
+
+def _emit_paired_inverse_first_stage(io, shared_index, threads):
+    """Reconstruct both mirrored packed values and consume them in radix two."""
+    spec, cfg, lines = io.spec, io.cfg, io.lines
+    n, half = spec.length, spec.length // 2
+    lanes = min(threads, half // 2)
+    stripes = half // (2 * lanes)
+    start = len(lines)
+    lines.extend([
+        f"    k = tl.arange(0, {lanes}) + 1",
+        *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
+        f"    q = {half} - k",
+        "    batch = tl.program_id(0).to(tl.int64)",
+        "    mask = batch < nbatch",
+        "    slot = 0",
+    ])
+    lines.extend(io.bases("batch"))
+    for index, name in (("k", "a"), (f"k + {half}", "b"), ("q", "c"), (f"q + {half}", "d")):
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+            idx_expr=io.input_index(index), mask_expr="mask", r_var=f"{name}r",
+            i_var=f"{name}i", pair_var=f"_{name}",
+        ))
+    io._real_phase("k")
+    lines.extend([
+        "    tr, ti = _cmul(ar - dr, ai + di, _wr, _wi)",
+        "    ur, ui = _cmul(br - cr, bi + ci, -_wi, _wr)",
+        "    kr0, ki0 = ar + dr - ti, ai - di + tr",
+        "    kr1, ki1 = br + cr - ui, bi - ci + ur",
+        "    qr0, qi0 = br + cr + ui, ci - bi + ur",
+        "    qr1, qi1 = ar + dr + ti, di - ai + tr",
+    ])
+    for name, mask in (("k", "mask"), ("q", "mask & (k != q)")):
+        for digit, op in ((0, "+"), (1, "-")):
+            ptr_index = shared_index(f"2 * {name} + {digit}", 1, 2)
+            for component in "ri":
+                ptr = smem_ptr(f"smem_0_{component}", ptr_index)
+                lines.append(f"    tl.store({ptr}, {name}{component}0 {op} {name}{component}1, mask={mask})")
+    # The first frequency is special. Use real-only DC and Nyquist and
+    # the conjugate-paired midpoint of the spectrum.
+    end_mask = "mask & (k == 1)"
+    io.load("k * 0", end_mask, "zr0", "zi0", "_zero_bin")
+    io.load(f"k * 0 + {half}", end_mask, "zr1", "zi1", "_mid_bin")
+    for digit, op in ((0, "+"), (1, "-")):
+        ptr_index = shared_index(f"k * 0 + {digit}", 1, 2)
+        for component in "ri":
+            ptr = smem_ptr(f"smem_0_{component}", ptr_index)
+            lines.append(f"    tl.store({ptr}, z{component}0 {op} z{component}1, mask={end_mask})")
+    if stripes > 1:
+        lines[start:] = [f"    for stripe in tl.static_range({stripes}):",
+                         *("    " + line for line in lines[start:])]
+    lines.append(emit_smem_barrier())
+
+
+def _emit_paired_forward_tail(io, shared_index, buffer):
+    """Consume conjugate radix-two butterflies with one real root per pair."""
+    spec, lines = io.spec, io.lines
+    half = spec.length // 2
+    lines.extend([
+        f"    k = tl.arange(0, {half // 2}) + 1",
+        "    slot = 0",
+        "    batch = tl.program_id(0).to(tl.int64)",
+        "    mask = True",
+        *io.bases("batch"),
+    ])
+
+    def load(index, name, mask):
+        for digit in range(2):
+            offset = shared_index(f"({index}) + {digit * half}", 1, 2)
+            for component in "ri":
+                ptr = smem_ptr(f"smem_{buffer}_{component}", offset)
+                lines.append(f"    {name}{digit}{component} = tl.load({ptr}, mask={mask}, other=0.0)")
+
+    load("k", "a", "mask")
+    load(f"{half} - k", "b", "mask")
+    io._real_phase("k")
+    lines.extend([
+        "    wr, wi = _wr, _wi",
+        "    tr, ti = _cmul(wr, wi, wr, wi)",
+        "    a1r, a1i = _cmul(a1r, a1i, tr, ti)",
+        "    b1r, b1i = _cmul(b1r, b1i, -tr, ti)",
+    ])
+    io.store("k", "mask", "(a0r + a1r)", "(a0i + a1i)", "_lower",
+             peer=("(b0r - b1r)", "(b0i - b1i)"), may_store_dc=False,
+             reflected_pair=True, phase_prepared=True)
+    lines.append("    _wr, _wi = -wi, -wr")
+    io.store(f"{half} - k", f"mask & (k < {half // 2})", "(b0r + b1r)", "(b0i + b1i)", "_upper",
+             peer=("(a0r - a1r)", "(a0i - a1i)"), may_store_dc=False,
+             reflected_pair=True, phase_prepared=True)
+    # At zero residue the DC and midpoint inputs are their own mirrors.
+    end = "mask & (k == 1)"
+    load("k * 0", "edge", end)
+    for index, op, root in ((0, "+", (1, 0)), (half, "-", (0, -1))):
+        lines.append(f"    _wr, _wi = {float(root[0])}, {float(root[1])}")
+        pair = tuple(f"(edge0{c} {op} edge1{c})" for c in "ri")
+        io.store(f"k * 0 + {index}", end, *pair, "_edge",
+                 peer=pair, may_store_dc=index == 0, phase_prepared=True)
 
 
 def _emit_coop_smem_leaf(
@@ -2415,12 +2839,80 @@ def _emit_coop_smem_leaf(
     phase_stride = _fourstep_recurrence_stride(spec, cfg, factors)
     reuse_table = (cfg.reuse_fourstep_table and cfg.io_layout in FOURSTEP_ROW_LAYOUTS
                    and cfg.fourstep_twiddle == "table")
+    phase_recurrence = (
+        cfg.io_layout == "fourstep_row" and cfg.fourstep_twiddle == "fast_trig"
+        and not pfa and caps.warp_size > 32 and cfg.io_mode == "packed_u64"
+        and n >= 8 * caps.warp_size and pack * spec.complex_bytes >= 64
+    )
     ftag = "x".join(str(r) for r in factors)
     layout = "_b1" if cfg.smem_buffers == 1 else ""
     if cfg.swizzle_smem:
         layout += "_swizzle"
+    fold_banks = (
+        cfg.swizzle_smem and cfg.io_layout == "contiguous" and n > MAX_POWER2_LEAF_LENGTH
+        and not (spec.input_axis or spec.output_axis) and caps.warp_size > 32
+        and cfg.io_mode == "packed_u64" and cfg.real_boundary == "none"
+        and cfg.twiddle_mode == "table_recurrence"
+    )
+    mixed_inverse_banks = (
+        cfg.io_layout == "contiguous" and cfg.stage_radices and not is_power_of_two(n)
+        and not (spec.input_axis or spec.output_axis) and cfg.io_mode == "packed_u64"
+        and cfg.real_boundary == "c2r_direct" and caps.warp_size > 32 and pack > 1
+    )
+    paired_forward = (
+        cfg.real_boundary == "packed_r2c" and cfg.io_layout == "contiguous"
+        and not (spec.input_axis or spec.output_axis) and pack == 1
+        and cfg.io_mode == "packed_u64"
+        and (cfg.twiddle_mode == "table_recurrence"
+             or (cfg.twiddle_mode == "fast_trig" and cfg.smem_buffers == 2
+                 and 4 * caps.warp_size < n <= 8 * caps.warp_size))
+        and cfg.swizzle_smem and caps.warp_size >= 64 and factors[-1] == 2
+        and cfg.real_pair_exchange == "smem" and spec.batch_hint >= 2 * caps.multiprocessor_count
+    )
+    # The CTA owns a complete row, so bounds on a wide binary leaf can be
+    # enforced once before its shared-memory exchanges.
+    uniform_batch = (
+        cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        and pack == 1 and cfg.io_mode == "packed_u64" and caps.warp_size >= 64
+        and n >= 8 * caps.warp_size and spec.batch_hint >= 2 * caps.multiprocessor_count
+        and (cfg.real_boundary == "packed_r2c"
+             or (cfg.real_boundary == "none" and n > MAX_POWER2_LEAF_LENGTH and is_power_of_two(n)))
+    )
+    if uniform_batch:
+        layout += "_uniform_batch"
+    if paired_forward:
+        layout += "_paired_tail"
+    phase_ladder = (
+        cfg.real_boundary in ("packed_r2c", "packed_c2r") and cfg.io_layout == "contiguous"
+        and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
+        and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
+    )
+    wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
+                         and factors[0] <= 4 < max(factors))
+    paired_inverse = wide_real_stripes and factors[0] == 2 and cfg.leaf_pack == 1
+    short_phase_ladder = (
+        cfg.real_boundary == "packed_r2c" and cfg.smem_buffers == 2
+        and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
+    )
+    if fold_banks or mixed_inverse_banks:
+        layout += "_fold_banks"
+    if phase_ladder or short_phase_ladder:
+        layout += "_phase_ladder"
+    if wide_real_stripes:
+        layout += "_stripes"
+    if paired_inverse:
+        layout += "_paired_input_fold_banks"
+    reflected_pair = (
+        phase_ladder and cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem"
+        and spec.batch_hint >= 2 * caps.multiprocessor_count
+    )
+    if reflected_pair:
+        layout += "_paired_output"
     if reuse_table:
         layout += "_reuse"
+    if phase_recurrence:
+        layout += "_phase_recurrence"
     name = (
         f"v2_coop_smem_{spec.direction}_n{n}_f{ftag}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}{layout}_{spec.dtype_suffix}"
@@ -2432,10 +2924,19 @@ def _emit_coop_smem_leaf(
     pitch = cooperative_smem_pitch(spec, pack)
     allocation_size = pack * next_power_of_two(n)
     pair_in_wave = cfg.real_pair_exchange == "wave"
-    unpack = cfg.real_boundary == "packed_r2c" and not pair_in_wave
+    unpack = cfg.real_boundary == "packed_r2c" and not (pair_in_wave or paired_forward)
     buffer_count = min(cfg.smem_buffers, len(factors) - 1 + unpack)
     transpose_row = cfg.swizzle_smem and not is_power_of_two(n)
+    skew_columns = (
+        cfg.io_layout == "fourstep_col" and cfg.swizzle_smem and is_power_of_two(n)
+        and caps.warp_size > 32 and caps.supports_fast_trig and cfg.io_mode == "packed_u64"
+        and n >= 8 * caps.warp_size and pack * spec.complex_bytes >= 64
+    )
+    if skew_columns:
+        name += "_skew_slots"
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
+    if uniform_batch or paired_forward:
+        lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
     io = _LeafIO(spec, cfg, lines)
     for buf in range(buffer_count):
         for component in ("r", "i"):
@@ -2447,14 +2948,20 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if cfg.swizzle_smem and not transpose_row:
+        if paired_forward or paired_inverse:
+            index = f"(({index}) ^ (({index}) // {caps.warp_size // 4}))"
+        elif fold_banks or mixed_inverse_banks:
+            # Fold the bank-line number into the lane index on every edge.
+            # This permutation is bijective over the power-of-two tile.
+            index = f"(({index}) ^ (({index}) // {caps.warp_size // 2}))"
+        elif cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             return f"({index}) * {pack} + slot"
-        if strided_plane and pack > 1 and is_power_of_two(n):
-            # Neighboring rows cross different shared-memory banks when the
-            # final butterfly exchanges the contiguous axis with the line axis.
+        if skew_columns or (strided_plane and pack > 1 and is_power_of_two(n)):
+            # Neighboring FFTs occupy different banks when the output
+            # interleaves their lanes after reading a slot-major tile.
             bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))
             index = f"(({index}) ^ (slot * {bank_skew}))"
         return f"slot * {pitch} + {index}"
@@ -2482,8 +2989,20 @@ def _emit_coop_smem_leaf(
         stride_b = a * pow(a, -1, b)
     for stage, radix in enumerate(factors):
         first, last = stage == 0, stage == len(factors) - 1
+        if last and paired_forward:
+            _emit_paired_forward_tail(io, shared_index, (stage - 1) % buffer_count)
+            break
+        if first and paired_inverse:
+            _emit_paired_inverse_first_stage(io, shared_index, cfg.num_warps * caps.warp_size)
+            span *= radix
+            continue
         m = n // radix
-        lanes = next_power_of_two(m)
+        # Hold the same lane count across a short initial or terminal
+        # codelet. The stripes only read or only write the shared tile.
+        stripe_edge = (fold_banks and last) or (wide_real_stripes and (first or last))
+        lanes = n // max(factors) if stripe_edge else next_power_of_two(m)
+        stripes = m // lanes if stripe_edge else 1
+        stripe_start = len(lines)
         strided_edge = ((first and spec.input_axis and spec.input_axis.transposed) or
                         (last and spec.output_axis and spec.output_axis.transposed))
         inner_first = strided_edge or (
@@ -2496,6 +3015,7 @@ def _emit_coop_smem_leaf(
             f"    lane = tl.arange(0, {pack * lanes})",
             f"    slot = {slot}",
             f"    k = {k}",
+            *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
             f"    j = k % {span}",
         ])
         if group_outer:
@@ -2507,7 +3027,7 @@ def _emit_coop_smem_leaf(
         else:
             lines.extend([
                 f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
-                f"    mask = (batch < {batch_bound}) & (k < {m})",
+                f"    mask = k < {m}" if uniform_batch else f"    mask = (batch < {batch_bound}) & (k < {m})",
             ])
         if first or last:
             lines.extend(io.bases("batch"))
@@ -2532,7 +3052,15 @@ def _emit_coop_smem_leaf(
                     ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
             if not pfa and d > 0 and span > 1:
-                if recurrence:
+                if phase_ladder or short_phase_ladder:
+                    if d == 1:
+                        _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
+                        lines.append("    wr1, wi1 = _w1r, _w1i")
+                    else:
+                        a = d // 2
+                        lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{d-a}, wi{d-a})")
+                        lines.append(f"    r{d}, i{d} = _cmul(r{d}, i{d}, wr{d}, wi{d})")
+                elif recurrence:
                     if d == 1 or (short_recurrence and (d - 1) % 8 == 0):
                         lines.extend(emit_complex_load(
                             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
@@ -2556,8 +3084,12 @@ def _emit_coop_smem_leaf(
             # For a nonzero residue j, -(j + d*span) has residue span-j
             # and quotient radix-1-d. At j=0 the partner stays in this lane.
             lines.append(f"    peer_lane = slot * {lanes} + ({span} - j) % {span}")
-        phase_prepared = last and (phase_stride != 0 or reuse_table)
-        if phase_prepared:
+        phase_prepared = last and (phase_stride != 0 or reuse_table or phase_recurrence)
+        if last and phase_recurrence:
+            phase_scale = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
+            io._compute_phase(f"batch * {span}", phase_scale, "fast_trig")
+            lines.append("    _step_r, _step_i = _wr, _wi")
+        elif phase_prepared:
             step_index = (stride_b if pfa else span) * spec.n2 if reuse_table else 0
             # The grouped grid assigns a valid inner line to the whole CTA.
             # Its shared phase anchors are scalar even when some outer lanes are masked.
@@ -2579,7 +3111,9 @@ def _emit_coop_smem_leaf(
                     if pfa:
                         lines.append(f"    phase_index = {index}")
                         index = "phase_index"
-                    if d % interval == 0:
+                    if d % interval == 0 and phase_recurrence:
+                        io._compute_phase(f"({index}).to(tl.int64) * batch", phase_scale, "fast_trig")
+                    elif d % interval == 0:
                         base = 1 + int(pfa) + (d // interval) * phase_stride
                         anchor = index if reuse_table else f"{base} + j"
                         io._load_phase("twiddle_ptr", f"({anchor}) * {spec.n2} + batch",
@@ -2615,19 +3149,27 @@ def _emit_coop_smem_leaf(
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                     lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
+        if stripes > 1:
+            lines[stripe_start:] = [f"    for stripe in tl.static_range({stripes}):",
+                                    *("    " + line for line in lines[stripe_start:])]
         if not last or unpack:
             lines.append(emit_smem_barrier())
         span *= radix
     if unpack:
+        width = pitch // 2 if reflected_pair else pitch
         strided_output = spec.output_axis and spec.output_axis.transposed
-        slot = f"lane % {pack}" if strided_output else f"lane // {pitch}"
-        idx = f"lane // {pack}" if strided_output else f"lane % {pitch}"
+        slot = f"lane % {pack}" if strided_output else f"lane // {width}"
+        idx = f"lane // {pack}" if strided_output else f"lane % {width}"
+        if reflected_pair:
+            # The midpoint is its own peer. Process it with the lower half
+            # and leave DC and Nyquist to the co-located zero-frequency lane.
+            idx = f"({idx}) + 1"
         lines.extend([
-            f"    lane = tl.arange(0, {pack * pitch})",
+            f"    lane = tl.arange(0, {pack * width})",
             f"    slot = {slot}",
             f"    idx = {idx}",
             f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
-            f"    mask = (batch < nbatch) & (idx < {n})",
+            f"    mask = idx < {n}" if uniform_batch else f"    mask = (batch < nbatch) & (idx < {n})",
         ])
         lines.extend(io.bases("batch"))
         for k, index in (("z", "idx"), ("p", f"({n} - idx) % {n}")):
@@ -2635,7 +3177,14 @@ def _emit_coop_smem_leaf(
             for component in ("r", "i"):
                 ptr = smem_ptr(f"smem_{(len(factors) - 1) % buffer_count}_{component}", src)
                 lines.append(f"    {k}{component} = tl.load({ptr}, mask=mask, other=0.0)")
-        io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"))
+        io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"),
+                 reflected_pair=reflected_pair)
+        if reflected_pair:
+            src = shared_index("idx * 0", span // factors[-1], factors[-1])
+            for component in "ri":
+                ptr = smem_ptr(f"smem_{(len(factors) - 1) % buffer_count}_{component}", src)
+                lines.append(f"    dc_{component} = tl.load({ptr}, mask=mask & (idx == 1), other=0.0)")
+            io.store("0", "mask & (idx == 1)", "dc_r", "dc_i", "_dc", row="batch", peer=("dc_r", "dc_i"))
     return name, "\n".join(lines) + "\n", params, factors
 
 
@@ -3552,6 +4101,11 @@ def generate_kernel(
             kernel_name, body, params, radices = _emit_stockham_register_leaf(spec, cfg, caps)
         elif cfg.algorithm == "coop_smem":
             kernel_name, body, params, radices = _emit_coop_smem_leaf(spec, cfg, caps)
+        elif cfg.algorithm == "real_band":
+            kernel_name, body, params, radices = _emit_real_band_leaf(spec, cfg, caps)
+            bands, *axes = real_band_factors(caps, spec)
+            folded = len(axes) != 1 or _folds_binary_real_bands(spec, caps, bands)
+            partitions = bands // 2 + 1 if folded and spec.direction == "forward" else bands
         elif cfg.algorithm == "wave_dif":
             kernel_name, body, params, radices = _emit_wave_dif_leaf(spec, cfg, caps)
         elif cfg.algorithm == "dif_register":
@@ -3592,6 +4146,8 @@ def generate_kernel(
         kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg)
     elif spec.kind in PACKED_FOURSTEP_BOUNDARIES:
         kernel_name, body, params, radices = _emit_packed_fourstep_boundary(spec, cfg)
+    elif spec.kind == "prime_pair_unpack":
+        kernel_name, body, params, radices = emit_prime_pair_unpack(spec, cfg)
     elif spec.kind in ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand"):
         kernel_name, body, params, radices = _emit_real_boundary(spec, cfg)
     else:
@@ -3600,6 +4156,8 @@ def generate_kernel(
     if cfg.io_layout != "contiguous" or cfg.real_boundary != "none":
         outer_tag = "_one_outer" if spec.single_outer_batch else ""
         alignment_tag = "_unaligned" if spec.packed_fourstep_axis else ""
+        if spec.fused_packed_inverse_row:
+            alignment_tag += "_packed_inverse"
         if spec.aligned_complex_edge:
             alignment_tag = "_aligned"
         fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"
@@ -3670,7 +4228,7 @@ def generate_kernel(
         )) else arg_signature(p, spec)
         for p in params
     )
-    if spec.kind in PRIME_KERNELS:
+    if spec.kind in PRIME_KERNELS or spec.kind == "prime_pair_unpack":
         signature = signature.replace(":16", "")
     requires_root_table = "roots_ptr" in params
     recurrence_stride = _fourstep_recurrence_stride(spec, cfg, radices)

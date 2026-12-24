@@ -110,7 +110,9 @@ def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
     merged = _parse_env_overrides() if mode != "fallback" else {}
     if mode != "fallback" and overrides:
         merged.update(overrides)
-    eligible = spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS) or spec.tiled_transpose
+    eligible = not (spec.disjoint_real_bands or spec.disjoint_complex_bands) and (
+        spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS) or spec.tiled_transpose
+    )
     reason = ("fallback" if mode == "fallback" else "overrides" if merged else
               "supported" if eligible else "unsupported_kind")
     _trace_plan("tuning", kind=spec.kind, length=spec.length, mode=autotune, eligibility=reason)
