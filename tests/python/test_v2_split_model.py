@@ -350,11 +350,15 @@ def test_binary_exchange_tiles_respect_shared_and_register_limits(dtype, layout,
 
 
 @pytest.mark.parametrize("layout", ["fourstep_row", "fourstep_col"])
-def test_static_outer_axis_preflight_uses_no_buffers(layout):
+@pytest.mark.parametrize("packed", [False, True])
+def test_static_outer_axis_preflight_uses_no_buffers(layout, packed):
     caps = HardwareCapabilities(warp_size=32, supports_tle_smem=True, supports_fast_trig=True,
                                 register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024)
-    spec = TransformSpec("leaf_c2c", 512, dtype="complex128", n1=512, n2=512,
-                         io_layout=layout, batch_hint=512, packed_fourstep_axis=True, single_outer_batch=True)
+    n1, n2 = 512, 512 if packed else 1024
+    row = layout == "fourstep_row"
+    spec = TransformSpec("leaf_c2c", n1 if row else n2, dtype="complex128", n1=n1, n2=n2,
+                         io_layout=layout, batch_hint=n2 if row else n1,
+                         packed_fourstep_axis=packed, single_outer_batch=True)
     cfg = select_config(caps, spec, mode="slice2")
     for variant in (cfg, replace(cfg, io_mode="scalar")):
         kernel = generate_kernel(spec, variant, caps)

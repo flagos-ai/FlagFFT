@@ -7128,7 +7128,7 @@ def generate_kernel(
     # Single outer axes use a static line bound. The alignment sibling is
     # preflighted with no buffers even when the main kernel is loaded lazily.
     if spec.preflight_launch or (spec.single_outer_batch and has_large_exchange_tiles(caps)
-                                 and cfg.algorithm == "coop_smem" and spec.packed_fourstep_axis):
+                                 and cfg.algorithm == "coop_smem"):
         entry = f"def {kernel_name}({', '.join(params)}):\n"
         guard = "    if nbatch == 0:\n        return\n"
         if entry + guard not in body:
