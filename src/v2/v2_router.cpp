@@ -5928,6 +5928,57 @@ std::vector<int64_t> single_dif_axes(int64_t length, int64_t vector_cores) {
   return result;
 }
 
+// Put real and imaginary rows next to each other. The middle DFT then
+// writes both output planes directly from a single matrix accumulator.
+// Only use this when all three products fit in one frequency tile each.
+std::vector<int64_t> stacked_dif_axes(int64_t length) {
+  constexpr int64_t width = 128;
+  std::vector<int64_t> best;
+  double best_cost = std::numeric_limits<double>::infinity();
+  const auto padded_work = [](int64_t digit) {
+    const auto span = ceil_power_of_two(digit);
+    return static_cast<double>(span * span) / digit;
+  };
+  for (int64_t a = ceil_div(17 * width, int64_t{20}); a < width; ++a) {
+    if (length % a) continue;
+    for (int64_t b = width / 4 + 1; b < width; ++b) {
+      if (length / a % b) continue;
+      const auto c = length / a / b;
+      if (c <= 16 || c > width / 2 || b == width / 2) continue;
+      const auto cost = (width + padded_work(b) + 2 * padded_work(c)) * width / a;
+      if (cost < best_cost) {
+        best_cost = cost;
+        best = {a, b, c};
+      }
+    }
+  }
+  return best;
+}
+
+// The upper and lower frequency halves have the same even-index
+// projection and opposite odd-index projections. Include the preceding
+// digit in each projection so the kernel only has to add or subtract.
+void append_split_terminal_roots(std::vector<float> &roots, int64_t radix, int64_t previous, int sign) {
+  const auto width = ceil_power_of_two(radix);
+  const auto half = radix / 2;
+  const auto offset = roots.size();
+  roots.resize(offset + previous * 2 * width * width);
+  for (int64_t band = 0; band < previous; ++band) {
+    for (int64_t part = 0; part < 2; ++part) {
+      for (int64_t k = 0; k < half; ++k) {
+        auto *re = roots.data() + offset + ((2 * band + part) * width + k) * width;
+        auto *im = re + width / 2 * width;
+        for (int64_t j = 0; j < half; ++j) {
+          const auto w = prime_phase(2 * (k * previous + band) * (2 * j + part), previous * radix, sign);
+          re[j] = im[width / 2 + j] = static_cast<float>(w.real());
+          re[width / 2 + j] = static_cast<float>(-w.imag());
+          im[j] = static_cast<float>(w.imag());
+        }
+      }
+    }
+  }
+}
+
 std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &arch, int64_t batch, const json &caps, bool packed = false) {
@@ -5941,6 +5992,14 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       factorize_v2(length).size() < 4) return {};
   auto axes = binary ? std::vector<int64_t>{} : mixed_dif_axes(length, packed && batch >= cores);
   if (!binary && axes.empty()) return {};
+  bool batch_stacked = false;
+  if (!packed && batch > 1 && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
+      (axes.size() > 3 || axes.front() > 128)) {
+    if (auto compact = stacked_dif_axes(length); !compact.empty()) {
+      axes = std::move(compact);
+      batch_stacked = true;
+    }
+  }
   // A single transform can save a launch and a plane traversal by
   // replacing two short vector digits with one matrix. Share one factor
   // of two with the terminal so both products fit a single row tile.
@@ -5950,8 +6009,9 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       axes = {axes.front(), product / 2, 2 * axes.back()};
   }
   auto single = single_complex ? single_dif_axes(length, cores) : std::vector<int64_t>{};
-  const bool stacked = !single.empty();
-  if (stacked) axes = std::move(single);
+  const bool single_stacked = !single.empty();
+  if (single_stacked) axes = std::move(single);
+  const bool stacked = single_stacked || batch_stacked;
   if (axes.empty()) return {};
   const auto first = axes.front();
   const bool vector_middle = axes[1] <= 16;
@@ -5971,7 +6031,8 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
   };
   // Compact matrix chains can reuse the padded bands across two alternating
   // planes. Fit the execution chunk to the workspace before binding them.
-  const bool compact_middle = can_update_middle && batch >= cores && axes[1] <= 32 && first + 1 == stride;
+  const bool compact_middle = batch_stacked || (can_update_middle && batch >= cores &&
+                                          axes[1] <= 32 && first + 1 == stride);
   bool in_place_middle = !compact_middle && can_update_middle &&
                          batch > standard_budget / bytes_per_batch(false);
   // An auto-scheduled matmul can spill per logical program. Allow this
@@ -6021,7 +6082,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       const auto physical_prefix = prefix / first * stride;
       const auto half = radix / 2 + 1;
       const auto reduction = ceil_power_of_two(radix);
-      const auto row_hint = stacked ? (head ? stride / 2 : reduction)
+      const auto row_hint = single_stacked ? (head ? stride / 2 : reduction)
           : vector ? 1 : std::max<int64_t>(16, std::min<int64_t>(64, ceil_power_of_two(tail ? radix : half)));
       const bool compact_finish = tail && vector && is_pow2(radix) && first * 100 >= stride * 99;
       const auto pack = head || batch < cores ? 1 : vector ? (!tail || compact_finish ? 4 : 1) : 8;
@@ -6039,7 +6100,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
                {"vector_dif_tile_hint", rows}, {"vector_dif_wide", wide},
                {"vector_dif_previous_radix", previous}, {"vector_dif_batch_group", pack},
                {"batch_hint", batch}, {"preflight_launch", true}};
-          if (stacked) {
+          if (single_stacked) {
             spec["single_complex_fourstep"] = true;
             if (index == 1) spec["vector_dif_aligned_io"] = true;
           }
@@ -6049,12 +6110,18 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
           if (head && batch >= cores && ((compact_middle && !packed) ||
               (vector_middle && wide && 2 * rows == stride && rows >= half)))
             spec["vector_dif_batch_group"] = 8;
-          if (compact_middle && index == 1) {
+          if (batch_stacked) {
+            spec["vector_dif_stacked"] = true;
+            // The smaller matrix digits can reuse their coefficient tile
+            // for longer without reducing the grid below two waves.
+            if (!head && radix <= 64 && (tail ? axes[1] : remaining) * ceil_div(batch, int64_t{16}) >= 2 * cores)
+              spec["vector_dif_batch_group"] = 16;
+          } else if (compact_middle && index == 1) {
             spec["vector_dif_out_of_place_half"] = true;
             spec["vector_dif_aligned_io"] = true;
           }
           axis.emplace(compile_v2_kernel(spec, arch, V2Mode::Slice2));
-          if (head && wide && length % 2 == 0 && compact_middle) {
+          if (head && wide && length % 2 == 0 && compact_middle && !stacked) {
             spec["vector_dif_aligned_io"] = true;
             try {
               aligned.emplace(compile_v2_kernel(spec, arch, V2Mode::Slice2));
@@ -6101,7 +6168,23 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
         return {};
       }
       const auto offset = roots.size();
-      if (vector) {
+      if (batch_stacked && index == 1) {
+        // Two contiguous row planes, each with a real and an imaginary
+        // coefficient block. Fold the sign into the second input block.
+        roots.resize(offset + 4 * reduction * reduction);
+        for (int64_t k = 0; k < radix; ++k) {
+          auto *re = roots.data() + offset + k * 2 * reduction;
+          auto *im = re + radix * 2 * reduction;
+          for (int64_t d = 0; d < radix; ++d) {
+            const auto w = prime_phase(2 * k * d, radix, sign);
+            re[d] = im[reduction + d] = static_cast<float>(w.real());
+            re[reduction + d] = static_cast<float>(-w.imag());
+            im[d] = static_cast<float>(w.imag());
+          }
+        }
+      } else if (batch_stacked && tail && radix > 32 && radix % 2 == 0) {
+        append_split_terminal_roots(roots, radix, previous, sign);
+      } else if (vector) {
         roots.resize(offset + (previous ? 2 * pitch : 1));
         if (previous && prefix == first) {
           for (int64_t j = 0; j < radix * remaining; ++j) {
@@ -6122,7 +6205,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
             }
           }
         }
-      } else if (stacked && !head) {
+      } else if (single_stacked && !head) {
         // The head writes two planes. The middle dot packs a real
         // and imaginary band together per sample, so the last dot
         // alternates real and imaginary columns in its reduction.
@@ -6321,7 +6404,8 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
 
 std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, const json &caps, bool allow_single = false) {
+    const std::string &device_arch, int64_t batch, const json &caps, bool allow_single,
+    bool dense_complex = false) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto bytes = complex_bytes_for(dtype);
@@ -6330,7 +6414,13 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   const int64_t first = int64_t{1} << (bits / 3);
   const int64_t middle = int64_t{1} << ((bits + 1) / 3);
   const auto last = length / (first * middle);
-  const auto pitch = length + first * sector_words;
+  // Equal vector digits let the two producers pad each row by a
+  // complete frequency band, avoiding identical power-of-two strides.
+  // The terminal then owns every column of its middle digit.
+  const auto padding = dense_complex && batch > 1 && batch >= cores &&
+      first == middle && last == 2 * first && first >= 8 * sector_words &&
+      local >= 3 * last * last * static_cast<int64_t>(sizeof(float)) ? first : 0;
+  const auto pitch = length + first * sector_words + last * padding;
   if (!caps.value("supports_matrix_unit", false) ||
       (batch < ceil_div(cores, 2) && !(allow_single && batch == 1)) || length <= 4 * local / bytes ||
       first < 2 * sector_words || last > 128 || middle > local / (6 * bytes * sector_words) ||
@@ -6352,7 +6442,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
            {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
-           {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
+           {"vector_dif_row_padding", padding}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       const auto grid = length / (radix * axis.block_size);
       if (grid > max_grid_blocks() || axis.block_size < sector_words) return {};
       if (head) {
@@ -6380,6 +6470,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
             {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
              {"stage_radix", last}, {"stage_span", prefix}, {"vector_dif_layout", "matrix_suffix"},
              {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
+             {"vector_dif_row_padding", padding},
              {"vector_dif_previous_radix", middle}, {"vector_dif_tile_hint", tile},
              {"preflight_launch", true}}, device_arch, V2Mode::Slice2));
         break;
@@ -6395,16 +6486,20 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     const auto grid = prefix / terminal->block_size * tiles;
     if (grid > max_grid_blocks()) return {};
     const auto offset = roots.size();
-    roots.resize(offset + middle * tiles * 4 * rows * last);
-    for (int64_t digit = 0; digit < middle; ++digit) {
-      for (int64_t k = 0; k < last; ++k) {
-        auto *basis = roots.data() + offset + ((digit * tiles + k / rows) * 2 * rows + k % rows) * 2 * last;
-        for (int64_t j = 0; j < last; ++j) {
-          const auto w = prime_phase(2 * (k * middle + digit) * j, middle * last, sign);
-          basis[j] = static_cast<float>(w.real());
-          basis[last + j] = static_cast<float>(-w.imag());
-          basis[2 * rows * last + j] = static_cast<float>(w.imag());
-          basis[(2 * rows + 1) * last + j] = static_cast<float>(w.real());
+    if (padding && rows == last) {
+      append_split_terminal_roots(roots, last, middle, sign);
+    } else {
+      roots.resize(offset + middle * tiles * 4 * rows * last);
+      for (int64_t digit = 0; digit < middle; ++digit) {
+        for (int64_t k = 0; k < last; ++k) {
+          auto *basis = roots.data() + offset + ((digit * tiles + k / rows) * 2 * rows + k % rows) * 2 * last;
+          for (int64_t j = 0; j < last; ++j) {
+            const auto w = prime_phase(2 * (k * middle + digit) * j, middle * last, sign);
+            basis[j] = static_cast<float>(w.real());
+            basis[last + j] = static_cast<float>(-w.imag());
+            basis[2 * rows * last + j] = static_cast<float>(w.imag());
+            basis[(2 * rows + 1) * last + j] = static_cast<float>(w.real());
+          }
         }
       }
     }
@@ -7344,6 +7439,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const bool compact_plane = io == FourStepIO::Complex && ends.output.transposed &&
         ends.input.lines % complex_sector && !ends.input.transposed && ends.input.row_pitch == length;
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
+    int64_t matrix_group = 1;
     const auto compile = [&](const char *stage, bool wide_pack = false, bool wide_mix = false,
                              int64_t group = 0, bool direct_mix = false) {
       json spec{{"kind", "direct_dft"}, {"length", length}, {"n1", a}, {"n2", b},
@@ -7362,6 +7458,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         if (!direct_mix) spec["matrix_fourstep_plane_accumulator"] = true;
       }
       if (direct_mix) spec["matrix_fourstep_direct_half_mix"] = true;
+      if (matrix_group > 1 && (direct_mix || std::string_view(stage) == "finish"))
+        spec["matrix_fourstep_batch_group"] = matrix_group;
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;
       if (group) spec["matrix_fourstep_pack_group"] = group;
       if (wide_mix) spec["matrix_fourstep_wide_mix"] = true;
@@ -7416,7 +7514,26 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     std::optional<V2CompiledKernel> pack;
     if (!try_direct_half_mix) pack.emplace(compile_pack());
     bool direct_half_mix = false;
+    std::optional<V2CompiledKernel> grouped_finish;
     auto mix = [&] {
+      // Both odd axes have disjoint positive and reflected bands. Reuse
+      // the tile across independent rows, including a partial final group.
+      if (try_direct_half_mix && standalone && lines > 1 && io == FourStepIO::Complex && b % 2 &&
+          std::min(a, b) > 128 && local >= 3 * 128 * 128 * scalar_bytes) {
+        try {
+          // Reuse both projection tables longer when the batch can fill two waves.
+          matrix_group = lines >= 2 * cores ? 2 * sector_words : sector_words;
+          auto direct = compile("mix", false, false, 0, true);
+          grouped_finish.emplace(compile("finish"));
+          direct_half_mix = true;
+          return direct;
+        } catch (const std::bad_alloc &) {
+          throw;
+        } catch (const std::exception &error) {
+          matrix_group = 1;
+          if (trace_planning()) plan_event("grouped matrix bands unavailable: %s", error.what());
+        }
+      }
       if (try_direct_half_mix) {
         try {
           auto direct = compile("mix", false, false, 0, true);
@@ -7439,7 +7556,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       return compile("mix");
     }();
     if (!direct_half_mix && !pack) pack.emplace(compile_pack());
-    auto finish = compile("finish");
+    auto finish = grouped_finish ? std::move(*grouped_finish) : compile("finish");
     std::optional<V2CompiledKernel> write, rotate, short_fft;
     std::shared_ptr<ConstantTable> short_roots;
     const bool short_matrix = short_axis && ends.output.transposed;
@@ -7475,8 +7592,11 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const std::array pack_grid{pack ? ceil_div(pa, pack->block_size) : 0,
                                pack ? ceil_div(mix_rows, pack->tile_size) : 0};
     const auto mix_frequencies = direct_half_mix ? a / 2 + 1 : a;
+    // The grouped finish bounds its reduction by the true row count.
+    // Skip tiles that would write only zeros beyond this interval.
+    const auto produced_rows = matrix_group > 1 ? mix_rows : padded_mix_rows;
     const std::array mix_grid{ceil_div(2 * mix_frequencies, mix.tile_size),
-                              ceil_div(padded_mix_rows, mix.block_size)};
+                              ceil_div(produced_rows, mix.block_size)};
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};
@@ -7566,7 +7686,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
     }
     auto mix_roots = std::make_shared<ConstantTable>(upload_table(first, &init));
-    auto finish_roots = std::make_shared<ConstantTable>(upload_table(basis(b, mix_rows, padded_mix_rows, pb, false, real_out), &init));
+    // The grouped finish applies the same real basis to both input planes.
+    auto finish_roots = std::make_shared<ConstantTable>(
+        upload_table(basis(b, mix_rows, padded_mix_rows, pb, matrix_group > 1, real_out), &init));
     for (const auto &table : {mix_roots, finish_roots, short_roots}) {
       if (table && table->owns_uncached_buffer()) {
         storage.tables.emplace_back([table](auto stream) { table->release_ordered(stream); });
@@ -7589,7 +7711,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     return Slice4Axis{
         [pack = std::move(pack), mix = std::move(mix), finish = std::move(finish), write = std::move(write),
          rotate = std::move(rotate), short_fft = std::move(short_fft), mix_roots, finish_roots,
-         short_roots, short_grid, pack_grid, pack_group, mix_grid, finish_grid,
+         short_roots, short_grid, pack_grid, pack_group, mix_grid, finish_grid, matrix_group,
          rotate_grid, first_plane, compact_stride, out_words, plane_bytes, device_per_line,
          persistent_grid, persistent_rotate, output = ends.output](auto stream, auto src, auto tmp,
                                                                     auto dst, auto count, auto) {
@@ -7606,7 +7728,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
             std::vector<JitKernelArg> args{JitKernelArg::device(in), JitKernelArg::device(out)};
             if (roots) args.push_back(JitKernelArg::device(roots->get()));
             args.insert(args.end(), {nb, zero, zero});
-            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], count / group, workspace);
+            const auto batches = matrix_group > 1 ? ceil_div(count, group) : count / group;
+            kernel.kernel->launch_args_with_workspace(stream, args, grid[0], grid[1], batches, workspace);
           };
           if (pack && persistent_grid) {
             const std::array args{JitKernelArg::device(src), JitKernelArg::device(packed), nb, zero, zero};
@@ -7614,8 +7737,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           } else if (pack) {
             run(*pack, pack_grid, src, packed, nullptr, pack_group);
           }
-          run(mix, mix_grid, pack ? packed : src, rotated, mix_roots.get());
-          run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get());
+          run(mix, mix_grid, pack ? packed : src, rotated, mix_roots.get(), matrix_group);
+          run(finish, finish_grid, rotated, write || short_fft ? packed : dst, finish_roots.get(), matrix_group);
           const auto planes = count / output.lines;
           if (short_fft) {
             const std::array args{JitKernelArg::device(packed), JitKernelArg::device(dst),
@@ -11554,9 +11677,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
             }
           }
           if (auto forward = try_padded_power_axes(n, "forward", dtype, desc.device_arch,
-                                                   desc.batch, caps, true)) {
+                                                   desc.batch, caps, true, true)) {
             if (auto inverse = try_padded_power_axes(n, "inverse", dtype, desc.device_arch,
-                                                     desc.batch, caps, true)) {
+                                                     desc.batch, caps, true, true)) {
               out.forward = std::move(forward);
               out.inverse = std::move(inverse);
               return out;

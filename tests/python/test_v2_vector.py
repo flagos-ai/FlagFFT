@@ -665,3 +665,134 @@ def test_vector_plane_distributes_one_plane_before_packing_more_rows():
     single = select_config(VECTOR, spec, mode="slice4")
     multi = select_config(VECTOR, replace(spec, batch_hint=4 * lines), mode="slice4")
     assert single.batch_pack == 8 and single.batch_pack < multi.batch_pack
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_fourstep_padded_power_bands(direction):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    band = 64
+    n = 2 * band ** 3
+    head = TransformSpec(
+        "stockham_stage", n, direction, stage_span=1, stage_radix=band,
+        vector_dif_layout="power_axis", vector_dif_plane_pitch=n + band * (2 * band + 8),
+        vector_dif_row_padding=band, vector_dif_batch_group=16,
+    )
+    middle = replace(head, stage_span=band, vector_dif_batch_group=1)
+    suffix = replace(head, stage_span=band ** 2, stage_radix=2 * band,
+                     vector_dif_layout="matrix_suffix", vector_dif_previous_radix=band,
+                     vector_dif_tile_hint=2 * band, vector_dif_batch_group=8)
+
+    def source(spec):
+        kernel = generate_kernel(spec, select_config(caps, spec), caps)
+        compile(kernel.source, "<padded digit>", "exec")
+        return kernel.source
+
+    assert f"dst += tile // 2 * {band}" in source(head)
+    assert f"digit * {2 * band ** 2 + band}" in source(middle)
+    assert f"dst += group * {band}" in source(middle)
+    split = source(suffix)
+    assert split.count("tl.dot(") == 4
+    assert f"strides=({2 * (band ** 2 + band)}, 1)" in split
+    assert f"dst + {n}, tl.reshape(even - odd" in split
+    # A smaller output tile uses the full basis with the same padded input.
+    tiled = source(replace(suffix, vector_dif_tile_hint=band))
+    assert f"index = k * {band ** 2 + band} + col" in tiled
+    assert "even - odd" not in tiled
+    assert "even - odd" not in source(replace(suffix, vector_dif_row_padding=0))
+    for invalid in (replace(head, vector_dif_plane_pitch=n),
+                    replace(middle, stage_span=band // 2),
+                    replace(suffix, vector_dif_previous_radix=band // 2)):
+        with pytest.raises(ValueError, match="padd|split matrix"):
+            select_config(caps, invalid)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("group", [8, 16])
+def test_fourstep_grouped_complex_bands(direction, group):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    a, b = 153, 211
+    mix = TransformSpec(
+        "direct_dft", a * b, direction, n1=a, n2=b,
+        matrix_fourstep_stage="mix", matrix_fourstep_tiled_mix=True,
+        matrix_fourstep_direct_half_mix=True, matrix_fourstep_batch_group=group,
+    )
+    finish = replace(mix, matrix_fourstep_stage="finish", matrix_fourstep_direct_half_mix=False,
+                     output_axis=AxisLayout(1, a * b, a * b, False))
+    for spec, samples in ((mix, 16), (finish, 32)):
+        cfg = select_config(caps, spec)
+        assert (cfg.block_size, cfg.tile_size) == (samples, 256)
+        kernel = generate_kernel(spec, cfg, caps)
+        compile(kernel.source, "<matrix bands>", "exec")
+        assert kernel.batch_per_block == group
+        assert f"range(tl.minimum({group}, nbatch - begin))" in kernel.source
+        assert kernel.source.index("basis = tl.load") < kernel.source.index("for step in range")
+        assert "reflected" in kernel.source
+        if spec is finish:
+            assert f"digit[None, :] < {b}" in kernel.source
+    for invalid in (
+        replace(mix, n1=a + 1, length=(a + 1) * b),
+        replace(finish, output_axis=None),
+        replace(mix, matrix_fourstep_batch_group=3),
+        replace(mix, matrix_fourstep_direct_half_mix=False),
+    ):
+        with pytest.raises(ValueError, match="grouped matrix bands"):
+            select_config(caps, invalid)
+    with pytest.raises(ValueError, match="grouped matrix bands"):
+        select_config(replace(caps, max_shared_memory_bytes=128 * 1024), finish)
+    scalar = replace(finish, matrix_fourstep_batch_group=1)
+    assert generate_kernel(scalar, select_config(caps, scalar), caps).batch_per_block == 1
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64), (123, 97, 43, 64)])
+def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    n = a * b * c
+    head = TransformSpec(
+        "stockham_stage", n, direction, n1=a, stage_span=1, stage_radix=a,
+        vector_dif_layout="mixed_chain", vector_dif_plane_pitch=b * c * 128,
+        vector_dif_batch_group=8, batch_hint=48, vector_dif_stacked=True,
+        vector_dif_tile_hint=64, vector_dif_wide=True,
+    )
+    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=rows,
+                     vector_dif_batch_group=16 if b <= 64 else 8)
+    tail = replace(head, stage_span=a * b, stage_radix=c, vector_dif_previous_radix=b,
+                   vector_dif_tile_hint=rows, vector_dif_batch_group=16)
+    for stage, width in ((head, 64), (middle, 128), (tail, 128)):
+        cfg = select_config(caps, stage)
+        kernel = generate_kernel(stage, cfg, caps)
+        assert cfg.block_size == width
+        assert kernel.batch_per_block == stage.vector_dif_batch_group
+        assert "stacked" in kernel.kernel_name
+        assert f"range(tl.minimum({stage.vector_dif_batch_group}, nbatch - begin))" in kernel.source
+        if stage is head:
+            assert f"block_shape=(128, {a})" in kernel.source
+            assert f"block_shape=({a}, 128)" in kernel.source
+            assert 'boundary_check=(1,), padding_option="zero"' in kernel.source
+        if stage is middle:
+            assert kernel.source.count("tl.dot(") == 2
+            assert f"block_shape=({2 * b}, {b})" in kernel.source
+            assert f"block_shape=({b}, 128)" in kernel.source
+            assert f"block_shape=({2 * b}, 128)" in kernel.source
+            assert "boundary_check" not in kernel.source
+        compile(kernel.source, "<stacked>", "exec")
+    for invalid in (replace(head, batch_hint=1), replace(middle, vector_dif_wide=False),
+                    replace(middle, vector_dif_out_of_place_half=True),
+                    replace(tail, vector_dif_previous_radix=b - 1)):
+        with pytest.raises(ValueError, match="invalid stacked"):
+            select_config(caps, invalid)
+    with pytest.raises(ValueError, match="invalid stacked"):
+        select_config(replace(caps, max_shared_memory_bytes=128 * 1024), tail)
+    ordinary = replace(tail, vector_dif_stacked=False)
+    stacked_source = generate_kernel(tail, select_config(caps, tail), caps).source
+    ordinary_source = generate_kernel(ordinary, select_config(caps, ordinary), caps).source
+    if c > 32 and c % 2 == 0:
+        assert stacked_source.count("tl.dot(") == 4
+        assert "tl.gather(f0, pick" in stacked_source
+        assert "tl.gather(f1, pick" in stacked_source
+        assert "tl.reshape(even + odd" in stacked_source
+        assert f"dst + {n}, tl.reshape(even - odd" in stacked_source
+    else:
+        assert "tl.gather(plane, interleave" in stacked_source
+    assert "tl.join(re, im)" in ordinary_source
+    assert "interleave" not in ordinary_source

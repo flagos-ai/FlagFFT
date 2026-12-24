@@ -693,6 +693,8 @@ class TransformSpec:
     vector_dif_i32_compact: bool = field(default=False, repr=False)
     vector_dif_aligned_io: bool = field(default=False, repr=False)
     single_complex_fourstep: bool = field(default=False, repr=False)
+    vector_dif_row_padding: int = field(default=0, repr=False)
+    vector_dif_stacked: bool = field(default=False, repr=False)
     vector_dif_out_of_place_half: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
@@ -704,6 +706,7 @@ class TransformSpec:
     matrix_fourstep_pack_group: int = field(default=4, repr=False)
     matrix_fourstep_tiled_mix: bool = field(default=False, repr=False)
     matrix_fourstep_wide_mix: bool = field(default=False, repr=False)
+    matrix_fourstep_batch_group: int = field(default=1, repr=False)
     matrix_fourstep_direct_half_mix: bool = field(default=False, repr=False)
     matrix_fourstep_split_hermitian_input: bool = field(default=False, repr=False)
     matrix_fourstep_plane_accumulator: bool = field(default=False, repr=False)
@@ -804,6 +807,7 @@ class TransformSpec:
             dif = self.kind == "stockham_stage" and self.vector_dif_layout == "mixed_chain"
             if (self.batch_hint != 1 or self.real_boundary != "none" or self.packed_fourstep_axis
                     or not (matrix or dif) or self.vector_dif_batch_group != 1
+                    or self.vector_dif_stacked or self.matrix_fourstep_batch_group != 1
                     or self.stockham_real or self.input_axis
                     or self.output_axis and (self.output_axis.lines != 1 or self.output_axis.transposed)):
                 raise ValueError("single complex FourStep requires one dense complex transform")
@@ -817,6 +821,7 @@ class TransformSpec:
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         if (self.vector_dif_plane_pitch < 0 or not 1 <= self.vector_dif_batch_group <= 16
                 or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_suffix", "matrix_chain", "mixed_chain"))
+                or (self.vector_dif_row_padding and self.vector_dif_layout not in ("power_axis", "matrix_suffix"))
                 or (self.vector_dif_previous_radix and self.vector_dif_layout not in ("matrix_suffix", "mixed_chain"))
                 or (self.vector_dif_batch_group != 1 and not self.vector_dif_plane_pitch)):
             raise ValueError("invalid padded DIF workspace")
@@ -3957,6 +3962,23 @@ def select_config(
             block, tile = 32, 64
         if spec.single_complex_fourstep:
             block, tile = (32, 128) if stage == "mix" else (32, 64)
+        elif spec.matrix_fourstep_batch_group != 1:
+            # Keep the live rotated complex bands within vector storage.
+            if (spec.matrix_fourstep_batch_group not in (VECTOR_DIF_SECTOR_WORDS, 2 * VECTOR_DIF_SECTOR_WORDS)
+                    or spec.real_boundary != "none" or not spec.matrix_fourstep_tiled_mix
+                    or min(spec.n1, spec.n2) <= 128 or spec.n1 % 2 == 0 or spec.n2 % 2 == 0
+                    or 3 * 128 ** 2 * 4 > caps.max_shared_memory_bytes
+                    or not ((stage == "mix" and spec.matrix_fourstep_direct_half_mix)
+                            or (stage == "finish" and not spec.matrix_fourstep_direct_half_mix
+                                and spec.output_axis and not spec.output_axis.transposed
+                                and spec.output_axis.lines == 1 and spec.output_axis.row_pitch == spec.length))):
+                raise ValueError("grouped matrix bands require dense odd complex axes")
+            # A full half-spectrum tile reads each complex input row once.
+            # Halve the sample count to keep the live output size fixed.
+            if stage == "mix" and next_power_of_two(spec.n1) == 256:
+                block, tile = 16, 256
+            else:
+                block, tile = 32, 128 if stage == "mix" else 256
         if stage == "short_axis":
             block = spec.output_axis.lines
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))
@@ -4069,12 +4091,18 @@ def select_config(
         if not vector_io_supported(caps, spec):
             raise ValueError("vector DIF requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
+        pad = spec.vector_dif_row_padding
+        if pad and (pad < 16 or not is_power_of_two(pad) or spec.length != 2 * pad ** 3
+                    or spec.vector_dif_plane_pitch < spec.length + 2 * pad ** 2):
+            raise ValueError("invalid row padding for vector DIF")
         if spec.vector_dif_layout == "power_axis":
             radix = spec.stage_radix
             local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
+            if pad and (radix != pad or spec.stage_span not in (1, pad) or cfg.block_size > pad):
+                raise ValueError("invalid padded vector digit")
             if spec.vector_dif_plane_pitch and spec.stage_span == 1 and spec.vector_dif_batch_group > 1:
                 cfg = replace(cfg, num_stages=2)
         elif spec.vector_dif_layout == "mixed_chain":
@@ -4097,7 +4125,18 @@ def select_config(
                     raise ValueError("single complex DIF requires a positive row tile")
                 lanes = 32 if prefix == 1 else min(stride, (4096 if tail else 8192) // rows)
                 cfg = replace(cfg, num_warps=_clamp_warps(caps, 4))
-            dense_head = prefix == 1 and spec.n2 and spec.batch_hint > 1
+            elif spec.vector_dif_stacked:
+                if (not spec.vector_dif_wide or spec.n2 or stride != 128 or first == stride
+                        or caps.max_shared_memory_bytes < 3 * stride * stride * 4
+                        or spec.batch_hint <= 1 or spec.vector_dif_batch_group == 1
+                        or spec.vector_dif_out_of_place_half or spec.vector_dif_aligned_io
+                        or (prefix == 1 and rows * 2 != stride)
+                        or (prefix > 1 and not tail and not (prefix == first and 32 < radix < 128))
+                        or (tail and not (16 < radix <= 64 and prefix == first * spec.vector_dif_previous_radix))):
+                    raise ValueError("invalid stacked matrix axes")
+                if prefix > 1:
+                    lanes = stride
+            dense_head = prefix == 1 and (spec.n2 or spec.vector_dif_stacked) and spec.batch_hint > 1
             if prefix == 1 and spec.n2 and spec.batch_hint == 1 and rows * 2 == stride:
                 lanes = 32
             if (dense_head or prefix == 1 and spec.vector_dif_aligned_io) and 4 in caps.legal_num_warps():
@@ -4134,6 +4173,8 @@ def select_config(
             # The coefficient matrices reside in matrix-engine storage.
             # Reserve vector storage for input planes and output slices.
             columns = min(previous, 64, caps.max_shared_memory_bytes // (4 * (4 * radix + 2 * rows)))
+            if pad and (columns != pad or previous != pad or spec.vector_dif_previous_radix != pad):
+                raise ValueError("split matrix suffix requires one complete digit tile")
             if columns < 16:
                 raise ValueError("matrix DIF suffix exceeds the local tile budget")
             cfg = replace(cfg, block_size=1 << (columns.bit_length() - 1), tile_size=rows,
