@@ -791,6 +791,72 @@ def test_flat_tensor_wave_gather_matches_fft(slabs):
                                expected, rtol=2e-6, atol=3e-6)
 
 
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_folded_outer_with_register_permutations(direction):
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
+                                register_file_bytes_per_thread=256)
+    shape = (8, 4, 4)
+    spec = TransformSpec("fused_tensor", math.prod(shape), n0=shape[0], n1=shape[1], n2=shape[2],
+                         dtype="complex128", batch_hint=2, direction=direction)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert (cfg.exchange, cfg.io_mode, cfg.tile_size) == ("register_permute", "interleaved_pair", 1)
+    kernel = generate_kernel(spec, cfg, caps)
+    assert kernel.blocks_per_transform == shape[0]
+    assert "tl.gather" not in kernel.source
+    rng = np.random.default_rng(91)
+    x = rng.normal(size=(2, *shape)) + 1j * rng.normal(size=(2, *shape))
+    src = _SimPointer(x.ravel().view(np.float64).tolist(), "f64")
+    dst = _SimPointer([np.nan] * (2 * x.size), "f64")
+    sign = 1 if direction == "inverse" else -1
+    r = np.arange(shape[0])
+    phases = np.exp(sign * 2j * np.pi * np.outer(r, r) / shape[0])
+    roots = phases.ravel().view(np.float64).tolist() + _build_roots_flat(max(shape[1:]), direction)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (2 * shape[0], 1, 1), src, dst,
+                          _SimPointer(roots, "f64"), 2, spec.length, spec.length)
+    expected = np.fft.fftn(x, axes=(1, 2, 3)) if direction == "forward" else (
+        np.fft.ifftn(x, axes=(1, 2, 3), norm="forward")
+    )
+    np.testing.assert_allclose(np.asarray(dst.buf).view(np.complex128).reshape(x.shape),
+                               expected, rtol=1e-12, atol=1e-12)
+
+
+@pytest.mark.parametrize("io", ["scalar", "interleaved_pair"])
+def test_grouped_hermitian_load_preserves_padded_rows(io):
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
+                                register_file_bytes_per_thread=256)
+    groups, inner = 2, 16
+    length = caps.warp_size // 2
+    width, pitch = length + 1, 2 * length + 2
+    rows = groups * inner
+    spec = TransformSpec("leaf_c2c", length, dtype="complex128", direction="inverse",
+                         real_boundary="packed_c2r", batch_hint=8 * caps.multiprocessor_count,
+                         input_axis=AxisLayout(rows, inner, rows * width, True, inner, inner * width),
+                         output_axis=AxisLayout(rows, pitch, rows * pitch))
+    signal = np.random.default_rng(17).normal(size=(groups, inner, 2 * length))
+    spectrum = np.fft.rfft(signal).transpose(0, 2, 1).copy()
+    out = [-11.0] * (rows * pitch)
+    cfg = launch(spec, spectrum.ravel().view(np.float64).tolist(), out, rows, caps, {"io_mode": io})
+    assert cfg.leaf_pack == inner and cfg.exchange == "register_permute"
+    assert cfg.num_warps == 2 and cfg.stage_radices == (4, 8)
+    data = np.asarray(out).reshape(groups, inner, pitch)
+    np.testing.assert_allclose(data[..., :2 * length], signal * (2 * length), atol=1e-12)
+    assert np.all(data[..., 2 * length:] == -11.0)
+
+
+def test_register_volume_store_uses_aligned_strips():
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
+                                register_file_bytes_per_thread=256, max_shared_memory_bytes=65536)
+    lines, length = caps.warp_size ** 2, 2 * caps.warp_size
+    spec = TransformSpec("leaf_c2c", length, dtype="complex128", batch_hint=lines,
+                         input_axis=AxisLayout(lines, length, lines * length),
+                         output_axis=AxisLayout(lines, lines, lines * length, True))
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.algorithm == "stockham_reg" and cfg.batch_pack * spec.complex_bytes == 128
+    assert cfg.batch_pack * length * spec.complex_bytes <= caps.max_shared_memory_bytes // 2
+    assert cfg.exchange == "register_permute"
+    assert not select_config(caps, replace(spec, batch_hint=1), mode="slice4").stage_radices
+
+
 @pytest.mark.parametrize("partitions", [2, 4, 8, 16])
 @pytest.mark.parametrize("direction,real_forward", [
     ("forward", False), ("inverse", False), ("forward", True),

@@ -135,6 +135,46 @@ def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n, split):
     np.testing.assert_array_equal(actual[:, n:], original[:, n:])
 
 
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_wide_register_bluestein_groups(dtype):
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, supports_packed_u64_io=True,
+                                register_file_bytes_per_thread=256, multiprocessor_count=96)
+    for kind in PRIME_AXES:
+        spec = TransformSpec(kind, 6007, dtype=dtype, n1=128, n2=128, conv_length=16384, batch_hint=32)
+        cfg = select_config(caps, spec, mode="slice3")
+        column = kind == "bluestein_pointwise_col"
+        assert cfg.batch_pack == (4 if column else 128 // spec.complex_bytes)
+        assert cfg.prime_digit_order == (column or dtype == "complex64")
+        assert cfg.exchange == "register_permute"
+        assert cfg.io_mode == ("packed_u64" if dtype == "complex64" else "interleaved_pair")
+        single = select_config(caps, replace(spec, batch_hint=1), mode="slice3")
+        assert not single.prime_digit_order
+        if dtype == "complex128":
+            scalar = select_config(caps, spec, mode="slice3", prefer_paired_io=False)
+            assert scalar == replace(cfg, io_mode="scalar")
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_pitched_prime_register_budget(dtype, inverse):
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
+                                register_file_bytes_per_thread=256, max_shared_memory_bytes=65536)
+    n, groups, rows = 509, 32, 16
+    count = groups * rows
+    spec = TransformSpec("prime_leaf", n, dtype=dtype, conv_length=1024, batch_hint=count,
+                         input_axis=AxisLayout(count, groups * n, count * n, inner_lines=rows, group_pitch=n),
+                         output_axis=AxisLayout(count, count, count * n, True))
+    if inverse:
+        spec = replace(spec, direction="inverse", input_axis=spec.output_axis, output_axis=spec.input_axis)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.prime_digit_order and cfg.batch_pack * spec.complex_bytes == 16
+    assert cfg.io_mode == ("interleaved_pair" if dtype == "complex128" else "packed_u64")
+    assert cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread == (
+        2 * cfg.batch_pack * spec.conv_length * spec.complex_bytes
+    )
+    assert not select_config(caps, replace(spec, batch_hint=1), mode="slice4").prime_digit_order
+
+
 @pytest.mark.parametrize(("n", "impl", "n1", "n2", "shared"), [
     (17, "prime_direct", 0, 1, False),
     (31, "prime_direct", 0, 1, False),
@@ -144,6 +184,7 @@ def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n, split):
     (61, "fourstep", 8, 16, True),
     (53, "fourstep", 16, 8, False),
     (53, "fourstep", 16, 8, True),
+    (59, "indexed", 8, 16, False),
 ])
 @pytest.mark.parametrize(("io", "direction"), [
     ("complex", "forward"), ("complex", "inverse"),
@@ -151,6 +192,8 @@ def test_bluestein_inverse_pair_accepts_an_unpaired_inplace_tail(n, split):
 ])
 def test_emitted_prime_numerics(n, impl, n1, n2, shared, io, direction):
     caps = HardwareCapabilities(supports_tle_smem=shared)
+    if impl == "indexed":
+        caps = replace(caps, warp_size=64, supports_wave_gather=False)
     batch, pack = 3, 2
     m = n1 * n2
     half = n // 2 + 1
@@ -201,8 +244,15 @@ def test_emitted_prime_numerics(n, impl, n1, n2, shared, io, direction):
             for stage, axis, source, target in zip(
                 PRIME_AXES, (n1, n2, n1), (memory, work, work), (work, work, memory)
             ):
-                kernel = artifact(replace(base, kind=stage), caps, batch_pack=1 if axis == n2 else pack)
-                grid = (n1 if axis == n2 else n2 // pack, batch, 1)
+                group = 1 if axis == n2 else pack
+                options = {}
+                if impl == "indexed":
+                    group = pack
+                    options = dict(algorithm="stockham_reg", exchange="register_permute",
+                                   prime_digit_order=True, twiddle_mode="table_recurrence",
+                                   stage_radices=(4, axis // 4), io_mode="interleaved_pair")
+                kernel = artifact(replace(base, kind=stage), caps, batch_pack=group, **options)
+                grid = ((n1 if axis == n2 else n2) // group, batch, 1)
                 _run_simulated_kernel(kernel.source, kernel.kernel_name, grid, source, target,
                                       roots(axis), fp64(chirp), spectrum, twiddle, *counts)
     output = np.asarray(memory.buf)

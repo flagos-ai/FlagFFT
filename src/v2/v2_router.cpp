@@ -2612,11 +2612,13 @@ std::shared_ptr<V2PrimeNode> compile_prime(
         caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
         caps.value("supports_packed_u64_io", false) &&
         m * elem_bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && desc.batch >= 2 * cores;
-    // On a large shared-memory SIMT core, pair full convolutions once the
-    // half grid still covers the cores with independent row tiles.
+    // Pair full convolutions once the half grid still covers the cores.
+    // Register-only exchanges can reuse the digit-ordered column tile.
     const auto columns = int64_t{1} << (std::bit_width(static_cast<uint64_t>(m)) / 2);
-    paired_axes = has_large_exchange_tiles(caps) && autotune_mode_v2() == "off" &&
-        m >= 16 * wave * wave && desc.batch / 2 >= ceil_div(8 * cores, columns);
+    const bool indexed_axes = wide_register_only_exchange(caps) && caps.value("supports_packed_u64_io", false) &&
+        m >= 4 * wave * wave;
+    paired_axes = ((has_large_exchange_tiles(caps) && m >= 16 * wave * wave) || indexed_axes) &&
+        autotune_mode_v2() == "off" && desc.batch / 2 >= ceil_div(8 * cores, columns);
     real_pair = real_pair || paired_axes;
     if (io == FourStepIO::RealForward && real_pair) {
       real_pair = autotune_mode_v2() == "off";
@@ -9895,6 +9897,15 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       aligned_pack = std::gcd(aligned_pack, std::gcd(fused.input.inner_lines, fused.output.inner_lines));
     }
     const auto legal_pack = std::min(aligned_pack, registers / (2 * axis_length * elem_bytes));
+    // A grouped input already indexes the output rows in plane order.
+    // Let a full strip of neighboring transforms write the final volume
+    // directly if the exchange tile leaves room for a second resident CTA.
+    if (mode == "off" && plane_local && !reverse && !real && wide_register_only_exchange(caps) &&
+        io == FourStepIO::Complex && is_pow2(axis_length) && axis_length >= wave &&
+        axis_length <= smem / (2 * 128) && legal_pack * elem_bytes >= 128 &&
+        strided.lines >= wave * wave && fused.input.inner_lines && !fused.input.transposed) {
+      return compile_fused();
+    }
     // A well-packed terminal store can absorb the final permutation and
     // save a full-volume pass when the preceding axis already rotates.
     if (mode == "off" && !tiled_inverse_axis &&

@@ -2447,6 +2447,10 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
             f"    raw = tl.load(in_ptr + row * in_dist * 2 + tl.arange(0, {2 * n}))",
             f"    real, imag = tl.split(tl.reshape(raw, ({n}, 2)))",
         ])
+    elif (width == 1 and 2 < partitions <= 16 and slabs == 1 and cfg.io_mode == "interleaved_pair"
+          and not (spec.tensor_real_forward or spec.tensor_real_inverse)):
+        lines.append(f"    lane = tl.arange(0, {plane})")
+        _emit_folded_tensor_outer(lines, spec, cfg, partitions, plane)
     else:
         # Each program computes one frequency residue on the leading axis.
         lines.extend([
