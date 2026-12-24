@@ -228,6 +228,8 @@ def main(argv: list[str] | None = None) -> None:
     parser.add_argument("--mode", choices=("auto", "slice1", "slice2", "slice3", "slice4", "fallback"), default="auto")
     parser.add_argument("--overrides-json", default="", help="Optional JSON OptimizationConfig overrides")
     parser.add_argument("--compile-script", default="", help="Optional standalone compile script")
+    parser.add_argument("--prepare-context-local-launch", action="store_true",
+                        help="Emit the native binary for context-local dispatch")
     parser.add_argument("--emit-unaligned", action="store_true", help="Emit the scalar IO sibling if needed")
     actions = parser.add_mutually_exclusive_group()
     actions.add_argument("--prepare-autotune", action="store_true")
@@ -254,7 +256,7 @@ def main(argv: list[str] | None = None) -> None:
         print(json.dumps({"path": str(path)}))
         return
     compile_script = args.compile_script or None
-    if compile_script is None and caps.standalone_compile_backend:
+    if compile_script is None and (caps.standalone_compile_backend or args.prepare_context_local_launch):
         compile_script = _bundled_compile_script()
 
     try:

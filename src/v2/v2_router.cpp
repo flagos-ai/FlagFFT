@@ -419,7 +419,8 @@ struct V2CompiledKernel {
   }
 
   std::string describe() const {
-    return "kernel=" + kernel->kernel_name + ", " + config_summary;
+    return "kernel=" + kernel->kernel_name + ", " + config_summary +
+           (kernel->context_local_launch ? ", prepared_launch=1" : "");
   }
 
   json launch_fingerprint() const {
@@ -749,6 +750,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
       << " --device-json " << shell_quote(device_json)
       << " --out-dir " << shell_quote(out_dir.string())
       << " --mode " << shell_quote(mode_str);
+  if (context_local_launch && analytic) cmd << " --prepare-context-local-launch";
   const auto command = cmd.str();
   if (trace) plan_event("codegen.begin id=%s", lock_id.c_str());
   const auto started = TuneClock::now();
