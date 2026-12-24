@@ -786,7 +786,7 @@ class TransformSpec:
                 raise ValueError("compact DIF requires a dense transposed output plane")
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
-        if self.kind == "stockham_stage" and self.n1 and (
+        if self.kind == "stockham_stage" and self.n1 and not self.vector_dif_layout and (
             self.n1 < 2 or self.n2 < 2 or self.n1 * self.n2 != self.length
             or self.stage_radix < 2 or self.stage_span < 1
             or self.n2 % (self.stage_radix * self.stage_span) or self.stockham_real
@@ -2075,7 +2075,7 @@ def _select_fourstep_config(
     )
     compact_real_edge = (
         sparse_wave and caps.warp_size > 32 and caps.supports_tle_smem
-        and cfg.io_mode == "packed_u64" and spec.direction == "forward"
+        and caps.supports_fast_trig and cfg.io_mode == "packed_u64" and spec.direction == "forward"
         and spec.io_layout in ("fourstep_real_row", "fourstep_r2c_col")
         and not (spec.input_axis or spec.output_axis) and spec.batch_hint == other
     )
@@ -2214,7 +2214,7 @@ def _select_fourstep_config(
             and is_power_of_two(spec.length)
             and (spec.batch_hint == other or
                  (spec.packed_fourstep_axis and spec.direction == "forward"
-                  and spec.batch_hint >= other * caps.warp_size // 2))):
+                  and caps.supports_fast_trig and spec.batch_hint >= other * caps.warp_size // 2))):
         factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
         if len(factors) == 2:
             # A whole 128-byte segment reduces transactions across the
@@ -2223,8 +2223,9 @@ def _select_fourstep_config(
             lanes = next_power_of_two(spec.length // min(factors))
             warps = math.ceil(lanes * pack / caps.warp_size)
             smem = cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers)
-            # Only one live codelet bank crosses the explicitly shared exchange.
-            live = spec.length * pack * spec.complex_bytes
+            # Native fast phase evaluation needs one live bank across the exchange.
+            live_banks = 1 if caps.supports_fast_trig else 2
+            live = spec.length * pack * spec.complex_bytes * live_banks
             if (other >= pack and smem <= caps.max_shared_memory_bytes
                     and warps <= caps.max_warps_per_block
                     and live <= warps * caps.warp_size * caps.register_file_bytes_per_thread):
@@ -3746,8 +3747,6 @@ def select_config(
                       io_mode="vector_interleaved" if vector else io,
                       twiddle_mode="table" if spec.stage_span > 1 else "compute")
     elif spec.kind == "fused_tensor":
-        if spec.tensor_real_inverse and not vector_io_supported(caps, spec):
-            raise ValueError("inverse plane tensor requires vector FP32 IO")
         if caps.is_simt:
             volume_plane = (spec.tensor_volume_plane and caps.warp_size > 32
                             and caps.supports_fast_trig and caps.supports_tle_smem

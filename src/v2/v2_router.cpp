@@ -7736,6 +7736,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
          {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines}, {"real_boundary", boundary},
          {"input_axis", axis_spec(endpoints.input)}, {"output_axis", axis_spec(endpoints.output)},
          {"completion_signal", signal}, {"volume_rotation", volume_rotation}};
+    if (desc.rank == 2 && io == FourStepIO::RealInverse) spec["real_plane_edge"] = true;
     if (cyclic_store) {
       spec["vector_structured_axis"] = true;
       if (io == FourStepIO::Complex) spec["vector_expanded_roots"] = true;

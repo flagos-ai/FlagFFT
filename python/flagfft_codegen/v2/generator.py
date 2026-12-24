@@ -3872,7 +3872,7 @@ def _emit_vector_power_axis(spec, cfg):
         lines.append(f"    real, imag = tl.reshape(xr, ({points},)), tl.reshape(xi, ({points},))")
         if not fused_phase:
             lines.append(f"    roots_ptr += {2 * n}")
-    fft = replace(spec, length=radix, vector_dif_layout="",
+    fft = replace(spec, length=radix, n1=0, n2=0, vector_dif_layout="",
                   vector_dif_plane_pitch=0, vector_dif_batch_group=1)
     _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True,
                               root_offset=2 * n if fused_phase and prefix == 1 else 0,
