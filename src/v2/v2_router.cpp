@@ -5304,7 +5304,12 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const bool sparse_inverse = sparse_binary &&
       (packed_inverse_bands || compact_inverse_bands || n <= wave * (wave / 4));
   const bool mixed_bands = mixed_real && (!inverse || batch < compute_units);
-  if (wide_wave && (mixed_bands || (inverse ? sparse_inverse : sparse_binary))) {
+  // A single forward transform can use otherwise idle compute units for
+  // independent frequency bands. Load phases when native trig is unavailable.
+  const bool table_bands = !inverse && batch == 1 && wave > 32 &&
+      caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
+      !caps.value("supports_fast_trig", false) && (mixed_bands || (sparse_binary && n >= 8 * wave));
+  if (table_bands || (wide_wave && (mixed_bands || (inverse ? sparse_inverse : sparse_binary)))) {
     try {
       const auto band_length = packed_inverse_bands ? length : n;
       const auto band_boundary = packed_inverse_bands ? "packed_c2r" :
@@ -5314,7 +5319,12 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
            {"batch_hint", batch}, {"real_boundary", band_boundary},
            {"single_band_row", packed_inverse_bands || compact_inverse_bands},
            {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
-      if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
+      if (bands.blocks_per_transform <= max_grid_blocks()) {
+        if (bands.requires_root_table && !compiled.requires_root_table) {
+          roots = build_standalone_leaf_roots(bands, n, direction, dtype);
+        }
+        disjoint = std::move(bands);
+      }
     } catch (const std::exception &error) {
       if (trace_planning()) plan_event("real band candidate unavailable: %s", error.what());
     }
@@ -9976,7 +9986,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const auto align = std::gcd(n0, sector_bytes / elem_bytes);
   const auto resident_lines = registers / 8 / n1 / elem_bytes;
   const auto group_bytes = std::min(align, resident_lines) * elem_bytes;
-  const bool split_grouped_middle = !caps.value("supports_tle_smem", false) && is_pow2(n1) &&
+  const bool long_grouped_columns = !real && elem_bytes == sizeof(uint64_t) && wave > 32 &&
+      caps.value("supports_wave_gather", false) && !caps.value("supports_fast_trig", false) &&
+      smem > 0 && n1 >= smem / (4 * elem_bytes);
+  const bool split_grouped_middle =
+      (!caps.value("supports_tle_smem", false) || long_grouped_columns) && is_pow2(n1) &&
       group_bytes > 0 && group_bytes <= sector_bytes / 2;
 
   // Keep two CTAs resident when one sector of lines fits in half the

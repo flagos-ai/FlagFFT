@@ -930,7 +930,7 @@ class TestV2ArchitectureGates(unittest.TestCase):
     def test_large_tile_cooperation_uses_register_budget_and_grid_size(self) -> None:
         tight = HardwareCapabilities(
             warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
-            register_file_bytes_per_thread=128, multiprocessor_count=60,
+            register_file_bytes_per_thread=112, multiprocessor_count=60,
         )
         roomy = HardwareCapabilities(supports_tle_smem=True, register_file_bytes_per_thread=256)
         small_grid = TransformSpec("leaf_c2c", 2048, dtype="complex128")
@@ -2094,6 +2094,52 @@ class TestV2Slice2Numerical(unittest.TestCase):
                 for row in range(batch):
                     self.assertEqual(output[2 * (row * out_dist + bins):2 * (row + 1) * out_dist],
                                      [sentinel] * 4)
+
+    def test_table_real_bands_keep_both_endpoints_and_padded_output(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=64,
+                                    supports_tle_smem=True, supports_wave_gather=True,
+                                    supports_fast_trig=False, register_file_bytes_per_thread=128)
+        sentinel = 172.25
+        for n, dtype in ((210, "complex128"), (1024, "complex64"), (1024, "complex128")):
+            with self.subTest(n=n, dtype=dtype):
+                spec = TransformSpec("leaf_c2c", n, dtype=dtype,
+                                     real_boundary="packed_r2c_direct", disjoint_real_bands=True)
+                kernel = generate_kernel(spec, select_config(caps, spec), caps)
+                self.assertTrue(kernel.requires_root_table)
+                self.assertGreater(kernel.blocks_per_transform, 1)
+                empty = _SimPointer([])
+                _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1),
+                                      empty, empty, empty, 0, 0, 0)
+                row = [z.real for z in _random_complex_batch(1, n)[0]]
+                bins = n // 2 + 1
+                output = [sentinel] * (2 * bins + 4)
+                self._launch(kernel, spec, row, output, (kernel.blocks_per_transform, 1, 1),
+                             1, n, bins + 2)
+                expected = [_naive_dft_1d(row, "forward")[:bins]]
+                tolerance = 4e-6 if dtype == "complex64" else 4e-11
+                self.assertLess(_max_rel_error(_unpack_complex_flat(output, 1, bins, bins + 2), expected), tolerance)
+                self.assertEqual(output[1], 0.0)
+                self.assertEqual(output[2 * bins - 1], 0.0)
+                self.assertEqual(output[-4:], [sentinel] * 4)
+
+    def test_sparse_double_stockham_at_register_capacity(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=64,
+                                    supports_tle_smem=True, supports_wave_gather=True,
+                                    supports_fast_trig=False, register_file_bytes_per_thread=128)
+        n = 2048
+        for direction, sign in (("forward", -1), ("inverse", 1)):
+            with self.subTest(direction=direction):
+                spec = TransformSpec("leaf_c2c", n, direction, dtype="complex128")
+                cfg = select_config(caps, spec)
+                self.assertEqual((cfg.algorithm, cfg.stage_radices, cfg.num_warps),
+                                 ("stockham_reg", (8, 8, 8, 4), 4))
+                kernel = generate_kernel(spec, cfg, caps)
+                data = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n)
+                output = [0.0] * (2 * n)
+                self._launch(kernel, spec, data, output, (1, 1, 1), 1, n, n)
+                expected = [[(1 + 2j) * complex(math.cos(angle), math.sin(angle))
+                             for angle in (sign * math.tau * k / n for k in range(n))]]
+                self.assertLess(_max_rel_error(_unpack_complex_flat(output, 1, n, n), expected), 4e-12)
 
     def test_disjoint_complex_bands_cover_full_padded_spectrum(self):
         caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,

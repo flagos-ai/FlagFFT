@@ -773,6 +773,20 @@ class _LeafIO:
         return "_pr", "_pi"
 
 
+def _emit_band_phase(lines, spec, cfg, index, period, real, imag):
+    if cfg.twiddle_mode == "table":
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
+            idx_expr=f"({index}) * {spec.length // period}", mask_expr=None,
+            r_var=real, i_var=imag, pair_var="_band_root",
+        ))
+    else:
+        step = _fmt_float(_sign(spec.direction) * math.tau / period)
+        lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                               angle_expr=phase_angle(index, step, spec.dtype),
+                               cos_var=real, sin_var=imag))
+
+
 def _emit_selected_bin(lines, spec, cfg, values, frequency, name, *, reuse_phase=False):
     """Evaluate one small DFT bin, combining symmetric input positions."""
     radix = len(values)
@@ -786,10 +800,7 @@ def _emit_selected_bin(lines, spec, cfg, values, frequency, name, *, reuse_phase
             right = j - left
             lines.append(f"    _wr, _wi = _cmul(_br{left}, _bi{left}, _br{right}, _bi{right})")
         else:
-            phase = phase_angle(f"({frequency} * {j}) % {radix}",
-                                _fmt_float(_sign(spec.direction) * math.tau / radix), spec.dtype)
-            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
-                                   angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+            _emit_band_phase(lines, spec, cfg, f"({frequency} * {j}) % {radix}", radix, "_wr", "_wi")
         if reuse_phase:
             lines.append(f"    _br{j}, _bi{j} = _wr, _wi")
         lines.extend([
@@ -821,9 +832,7 @@ def _emit_antipodal_band_bin(lines, spec, cfg, values, *, complex_input=False):
             lines.append(f"    _band_binr, _band_bini = _band_vr, {imag}")
             continue
         if j == 1:
-            phase = phase_angle("band", _fmt_float(_sign(spec.direction) * math.tau / (2 * half)), spec.dtype)
-            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
-                                   angle_expr=phase, cos_var="_band_wr1", sin_var="_band_wi1"))
+            _emit_band_phase(lines, spec, cfg, "band", 2 * half, "_band_wr1", "_band_wi1")
         else:
             a, b = j // 2, j - j // 2
             lines.append(
@@ -849,9 +858,10 @@ def _emit_real_band_leaf(spec, cfg, caps):
     inverse = spec.direction == "inverse"
     blocks = bands if inverse else bands // 2 + 1
     name = f"v2_real_band_pfa_n{n}_{bands}x{a}x{b}"
-    params = _leaf_parameters(spec, cfg)
+    params = _leaf_parameters(spec, cfg, use_table=cfg.twiddle_mode == "table")
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
+        *(["    if nbatch == 0:", "        return"] if cfg.twiddle_mode == "table" else []),
         "    pid = tl.program_id(0)",
         f"    band = pid % {blocks}",
         f"    row = (pid // {blocks}).to(tl.int64)",
@@ -982,6 +992,9 @@ def _emit_wave_dif_leaf(
                 "        return",
                 "    valid = True",
             ]
+        elif use_table:
+            # Launch preflight passes a zero batch and null phase table.
+            lines.extend(["    if nbatch == 0:", "        return"])
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
@@ -1057,9 +1070,7 @@ def _emit_wave_dif_leaf(
                 lines.append(f"    r{q}, i{q} = {r}, {i}")
             else:
                 position = str(q * w) if delay_band_phase else f"({q * w} + lane)"
-                phase = phase_angle(f"{position} * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
-                lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
-                                       angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+                _emit_band_phase(lines, spec, cfg, f"{position} * band", spec.length, "_wr", "_wi")
                 lines.append(f"    r{q}, i{q} = _cmul({r}, {i}, _wr, _wi)")
 
     # Step 2: Local radix-R DFT across the R register elements in each lane
@@ -1115,7 +1126,7 @@ def _emit_wave_dif_leaf(
                         io_mode=cfg.io_mode,
                         dtype=spec.dtype,
                         ptr_expr="roots_ptr",
-                        idx_expr=_root_index(spec, cfg, f"lane * {q}"),
+                        idx_expr=_root_index(spec, cfg, f"lane * {q * bands}"),
                         mask_expr=None,
                         r_var=f"_twr_{q}",
                         i_var=f"_twi_{q}",
@@ -1146,7 +1157,7 @@ def _emit_wave_dif_leaf(
         lines.append(f"    _peer = tl.broadcast_to(lane ^ {half}, {shape})")
         lines.append(f"    _high = (lane & {half}) != 0")
         if half > 2 and use_table:
-            root = f"tl.where(_high, (lane & {half - 1}) * {n // (2 * half)}, 0)"
+            root = f"tl.where(_high, (lane & {half - 1}) * {spec.length // (2 * half)}, 0)"
             lines.extend(emit_complex_load(
                 "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
                 idx_expr=_root_index(spec, cfg, root), mask_expr=None, r_var="_w_cos", i_var="_w_sin",

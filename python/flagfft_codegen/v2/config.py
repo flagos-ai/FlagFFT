@@ -529,13 +529,19 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
                 bands //= 2
             return bands, n // bands
         return ()
+    table_forward = (spec.real_boundary == "packed_r2c_direct" and not caps.supports_fast_trig
+                     and caps.supports_tle_smem and spec.batch_hint == 1
+                     and (spec.dtype == "complex64" or caps.supports_fp64))
+    fast_real = (spec.dtype == "complex64" and caps.supports_fast_trig and caps.supports_packed_u64_io)
     if (not spec.disjoint_real_bands or spec.kind != "leaf_c2c"
             or spec.real_boundary not in ("packed_r2c_direct", "packed_c2r", "c2r_direct")
             or spec.io_layout != "contiguous"
-            or spec.input_axis or spec.output_axis or wave <= 32 or spec.dtype != "complex64"
-            or not (caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_packed_u64_io)):
+            or spec.input_axis or spec.output_axis or wave <= 32
+            or not caps.supports_wave_gather or not (fast_real or table_forward)):
         return ()
     if is_power_of_two(n):
+        if table_forward and n < 8 * wave:
+            return ()
         # Fewer forward bands read fewer copies of the real input. Each
         # block owns a conjugate pair and can keep several bins per lane.
         compact = min(wave // 8, n // wave)
@@ -1357,10 +1363,11 @@ def validate_config(
             if lanes != caps.warp_size and not subwave_tile:
                 raise ValueError("wave_dif requires a full wave or a supported subwave layout")
         elif cfg.algorithm == "real_band":
+            mode = "fast_trig" if caps.supports_fast_trig else "table"
+            io = "packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar"
             if (not real_band_factors(caps, spec) or cfg.num_warps != _complex_band_waves(caps, spec)
                     or cfg.batch_pack != 1 or cfg.wave_radix
-                    or cfg.exchange != "wave_gather" or cfg.io_mode != "packed_u64"
-                    or cfg.twiddle_mode != "fast_trig"):
+                    or cfg.exchange != "wave_gather" or cfg.io_mode != io or cfg.twiddle_mode != mode):
                 raise ValueError("invalid wave layout for disjoint output bands")
         elif cfg.algorithm == "dif_register":
             if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > MAX_POWER2_LEAF_LENGTH:
@@ -3931,8 +3938,12 @@ def select_config(
         if not real_band_factors(caps, spec):
             raise ValueError("real output bands exceed the wave budget")
         waves = _complex_band_waves(caps, spec)
-        cfg = OptimizationConfig(algorithm="real_band", exchange="wave_gather", io_mode="packed_u64",
-                                 twiddle_mode="fast_trig", num_warps=waves, block_size=waves * caps.warp_size)
+        cfg = OptimizationConfig(
+            algorithm="real_band", exchange="wave_gather",
+            io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar",
+            twiddle_mode="fast_trig" if caps.supports_fast_trig else "table",
+            num_warps=waves, block_size=waves * caps.warp_size,
+        )
     elif spec.tiled_transpose:
         short, long = sorted((spec.n1, spec.n2))
         spectrum_plane = (spec.kind == "transpose2d" and long >= 16 * caps.warp_size
@@ -4413,6 +4424,21 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             and spec.length * spec.complex_bytes >= cta_register_budget
             and 4 * spec.batch_hint < caps.multiprocessor_count
         )
+        if (standalone and spec.batch_hint == 1 and spec.real_boundary == "none" and not mixed
+                and register_pressure and tile_bytes <= cta_register_budget
+                and caps.warp_size > 32 and caps.supports_tle_smem and caps.supports_wave_gather
+                and not caps.supports_fast_trig):
+            # Split the butterfly bank across the resident waves and read
+            # one root per butterfly, keeping full-row exchanges out of LDS.
+            radix_limit = min(8, caps.register_file_bytes_per_thread // spec.complex_bytes)
+            warps = min(256, caps.max_threads_per_block) // caps.warp_size
+            if radix_limit >= 2 and warps in caps.legal_num_warps():
+                factors = cooperative_radices(spec.length, radix_limit)
+                return OptimizationConfig(
+                    algorithm="stockham_reg", exchange="register_permute", io_mode=io_mode,
+                    twiddle_mode="table_recurrence", stage_radices=factors, num_warps=warps,
+                    block_size=spec.length // min(factors),
+                )
         if caps.is_simt and caps.supports_tle_smem and (mixed or register_pressure):
             factors = cooperative_radices(spec.length)
             if factors:
