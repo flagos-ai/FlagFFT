@@ -5248,6 +5248,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto compute_units = caps.value("multiprocessor_count", int64_t{64});
   const bool wide_wave = wave > 32 && dtype == "complex64" &&
       caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
       caps.value("supports_packed_u64_io", false);
@@ -5256,7 +5257,10 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const bool mixed_real = n >= 2 * wave && n <= 4 * wave && n / 2 % 2 == 1 && has_single_cta_leaf(n) &&
       n * (2 * complex_bytes_for(dtype)) <= wave * registers &&
       caps.value("supports_tle_smem", false);
+  const bool short_inverse = wide_wave && inverse && n == wave / 4 &&
+      (batch == 1 || subwave_real);
   const bool direct = (wide_wave && mixed_real) ||
+      short_inverse ||
       (!inverse && (use_full_real_forward(n, dtype, true) || (wide_wave && subwave_real)));
   const int64_t length = direct ? n : n / 2;
   const std::string direction = inverse ? "inverse" : "forward";
@@ -5284,16 +5288,29 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
   std::optional<V2CompiledKernel> disjoint;
   const bool sparse_binary = is_pow2(n) && n >= 2 * wave && n <= wave * wave / 2 &&
-      batch <= caps.value("multiprocessor_count", int64_t{64}) / 2;
-  // A full-wave tail gives each inverse band a compact Hermitian tile.
-  const bool sparse_inverse = sparse_binary && n <= wave * (wave / 4);
-  const bool mixed_bands = mixed_real &&
-      (!inverse || batch < caps.value("multiprocessor_count", int64_t{64}));
+      batch <= compute_units / 2;
+  // Pack the Hermitian pairs before partitioning a register-heavy inverse.
+  // Keep the uniform full-wave tails within half the device's compute units.
+  const bool packed_inverse_bands = sparse_binary && batch == 1 && inverse && !direct &&
+      4 * length * complex_bytes_for(dtype) >= wave * registers &&
+      length / wave <= std::min(wave / 4, compute_units / 2);
+  // A longer direct tail gives each wave a larger piece of the result
+  // without replicating Hermitian loads into another wave of blocks.
+  const auto compact_bands = wave / 8;
+  const bool compact_inverse_bands = sparse_binary && batch == 1 && inverse && compact_bands >= 2 &&
+      2 * compact_bands <= compute_units && n / wave == 4 * compact_bands;
+  const bool sparse_inverse = sparse_binary &&
+      (packed_inverse_bands || compact_inverse_bands || n <= wave * (wave / 4));
+  const bool mixed_bands = mixed_real && (!inverse || batch < compute_units);
   if (wide_wave && (mixed_bands || (inverse ? sparse_inverse : sparse_binary))) {
     try {
+      const auto band_length = packed_inverse_bands ? length : n;
+      const auto band_boundary = packed_inverse_bands ? "packed_c2r" :
+          inverse ? "c2r_direct" : "packed_r2c_direct";
       auto bands = compile_v2_kernel(
-          {{"kind", "leaf_c2c"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
-           {"batch_hint", batch}, {"real_boundary", inverse ? "c2r_direct" : "packed_r2c_direct"},
+          {{"kind", "leaf_c2c"}, {"length", band_length}, {"direction", direction}, {"dtype", dtype},
+           {"batch_hint", batch}, {"real_boundary", band_boundary},
+           {"single_band_row", packed_inverse_bands || compact_inverse_bands},
            {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
     } catch (const std::exception &error) {
@@ -6572,6 +6589,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
           && caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false)
           && caps.value("supports_packed_u64_io", false)) {
         spec["disjoint_complex_bands"] = true;
+        spec["single_band_row"] = true;
         spec["preflight_launch"] = true;
         try {
           auto kernel = compile_v2_kernel(spec, device_arch, mode);

@@ -910,7 +910,8 @@ def _emit_wave_dif_leaf(
         and caps.warp_size >= 64 and pack == 1 and 1 < cfg.num_warps <= radix
         and radix % cfg.num_warps == 0
     )
-    groups = cfg.num_warps if grouped_inverse else 1
+    grouped_band = spec.disjoint_complex_bands and bands > 1 and cfg.num_warps > 1
+    groups = cfg.num_warps if grouped_inverse or grouped_band else 1
     radix //= groups
     # Place adjacent strided lines beside each other in the wave.
     adjacent_lines = w < caps.warp_size and pack > 1 and any(
@@ -921,6 +922,11 @@ def _emit_wave_dif_leaf(
     row_dims, lane_dims = ("None, :", ":, None") if adjacent_lines else (":, None", "None, :")
     sign = _sign(spec.direction)
     use_table = cfg.twiddle_mode == "table"
+    compact_complex_band = (spec.disjoint_complex_bands and bands == caps.warp_size // 8
+                            and n >= 2 * caps.warp_size)
+    # W^(lane*band) is shared by the local butterfly's inputs. Move it
+    # through the butterfly and combine it with the following phase.
+    delay_band_phase = compact_complex_band and radix == 2
 
     params = _leaf_parameters(spec, cfg, use_table)
 
@@ -929,10 +935,12 @@ def _emit_wave_dif_leaf(
         f"v2_wave_dif_{spec.direction}_n{n}_w{w}_r{radix}_p{pack}_"
         f"{cfg.io_mode}_{cfg.twiddle_mode}_{reord_tag}_{spec.dtype_suffix}"
     )
-    if grouped_inverse:
+    if grouped_inverse or grouped_band:
         name += f"_groups{groups}"
     if bands > 1:
         name += f"_bands{bands}"
+        if spec.single_band_row:
+            name += "_single_row"
         if cfg.real_boundary == "packed_r2c_direct":
             name += "_band_phase_ladder"
 
@@ -944,7 +952,25 @@ def _emit_wave_dif_leaf(
         "    valid = row < nbatch",
     ]
     fold_bands = _folds_binary_real_bands(spec, caps, bands)
-    if bands > 1:
+    if grouped_inverse and caps.supports_fast_trig and spec.batch_hint >= caps.multiprocessor_count:
+        # All waves share one row, including at the end of a partial grid.
+        lines[-1:] = [
+            "    if tl.program_id(0) >= nbatch:",
+            "        return",
+            "    valid = True",
+        ]
+    if spec.single_band_row:
+        # One CTA per band and one transform. Keep pointer arithmetic
+        # independent of the row pitches and retain the zero-work preflight.
+        lines[2:] = [
+            "    if nbatch == 0:",
+            "        return",
+            "    band = tl.program_id(0)",
+            "    row = tl.full((1, 1), 0, tl.int64)",
+            f"    lane = tl.arange(0, {w})[{lane_dims}]",
+            "    valid = True",
+        ]
+    elif bands > 1:
         blocks = bands // 2 + 1 if fold_bands else bands
         lines[2:3] = [
             f"    band = tl.program_id(0) % {blocks}",
@@ -959,7 +985,26 @@ def _emit_wave_dif_leaf(
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
-    if grouped_inverse:
+    if grouped_band:
+        # Project the contiguous samples onto one frequency residue. Split
+        # position = lane * groups + group only after the coalesced loads.
+        lines.extend([
+            f"    group = tl.arange(0, {groups})[:, None]",
+            f"    pos = tl.arange(0, {n})[None, :]",
+        ])
+        values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
+        for j, (r, i) in enumerate(values):
+            io.load(f"{j * n} + pos", "valid", r, i, f"_in_band_{j}")
+        r, i = _emit_antipodal_band_bin(lines, spec, cfg, values, complex_input=True)
+        lines.extend(emit_trig(
+            "    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+            angle_expr=phase_angle("band * pos", _fmt_float(sign * math.tau / spec.length), spec.dtype),
+            cos_var="_wr", sin_var="_wi",
+        ))
+        lines.append(f"    r0, i0 = _cmul({r}, {i}, _wr, _wi)")
+        for component in ("r0", "i0"):
+            lines.append(f"    {component} = tl.trans(tl.reshape({component}, ({w}, {groups})))")
+    elif grouped_inverse:
         # One CTA owns the packed input. Rotate a short leading butterfly
         # into independent wave-local FFTs of length span.
         span = w * radix
@@ -1003,17 +1048,19 @@ def _emit_wave_dif_leaf(
             values = [(f"_ir{j}", f"_ii{j}") for j in range(bands)]
             for j, (r, i) in enumerate(values):
                 io.load(f"{q * w + n * j} + lane", "valid", r, i, f"_in_band_{j}")
-            compact_complex_band = (spec.disjoint_complex_bands and bands == caps.warp_size // 8
-                                    and n >= 2 * caps.warp_size)
             if compact_complex_band or (fold_bands and n > caps.warp_size):
                 r, i = _emit_antipodal_band_bin(lines, spec, cfg, values, complex_input=compact_complex_band)
             else:
                 r, i = _emit_selected_bin(lines, spec, cfg, values, "band", "_bin_",
                                           reuse_phase=cfg.real_boundary == "packed_r2c_direct")
-            phase = phase_angle(f"({q * w} + lane) * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
-            lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
-                                   angle_expr=phase, cos_var="_wr", sin_var="_wi"))
-            lines.append(f"    r{q}, i{q} = _cmul({r}, {i}, _wr, _wi)")
+            if delay_band_phase and q == 0:
+                lines.append(f"    r{q}, i{q} = {r}, {i}")
+            else:
+                position = str(q * w) if delay_band_phase else f"({q * w} + lane)"
+                phase = phase_angle(f"{position} * band", _fmt_float(sign * math.tau / spec.length), spec.dtype)
+                lines.extend(emit_trig("    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+                                       angle_expr=phase, cos_var="_wr", sin_var="_wi"))
+                lines.append(f"    r{q}, i{q} = _cmul({r}, {i}, _wr, _wi)")
 
     # Step 2: Local radix-R DFT across the R register elements in each lane
     if radix == 32:
@@ -1077,14 +1124,16 @@ def _emit_wave_dif_leaf(
                 )
                 lines.append(f"    r{q}, i{q} = _cmul(r{q}, i{q}, _twr_{q}, _twi_{q})")
         else:
-            for q in range(1, radix):
-                step = _fmt_float(sign * 2.0 * math.pi * q * groups / n)
+            for q in range(0 if delay_band_phase else 1, radix):
+                step = _fmt_float(sign * math.tau / spec.length if delay_band_phase
+                                  else sign * math.tau * q * groups / n)
+                angle_index = f"lane * (band + {q * bands})" if delay_band_phase else "lane"
                 lines.extend(
                     emit_trig(
                         "    ",
                         twiddle_mode=cfg.twiddle_mode,
                         dtype=spec.dtype,
-                        angle_expr=phase_angle("lane", step, spec.dtype),
+                        angle_expr=phase_angle(angle_index, step, spec.dtype),
                         cos_var=f"_twr_{q}",
                         sin_var=f"_twi_{q}",
                     )
@@ -1154,6 +1203,28 @@ def _emit_wave_dif_leaf(
     else:
         lines.append(f"    _k1 = {rev_expr}")
         k1_expr = "_k1"
+
+    if grouped_band:
+        # The wave transforms are interleaved subsequences of the band.
+        # Combine equal frequencies in registers after the second transpose.
+        lines.extend(emit_trig(
+            "    ", twiddle_mode=cfg.twiddle_mode, dtype=spec.dtype,
+            angle_expr=phase_angle(f"group * {k1_expr}", _fmt_float(sign * math.tau / n), spec.dtype),
+            cos_var="_wr", sin_var="_wi",
+        ))
+        lines.append("    r0, i0 = _cmul(r0, i0, _wr, _wi)")
+        dims = (1, w, *((2,) * (groups.bit_length() - 1)))
+        for component in ("r", "i"):
+            lines.append(f"    _bank = tl.reshape(tl.trans({component}0), {dims})")
+            _split_register_bank(lines, "_bank", [f"{component}{g}" for g in range(groups)])
+        lines.extend(emit_codelet_call(
+            "    ", groups, spec.direction,
+            [f"r{g}" for g in range(groups)], [f"i{g}" for g in range(groups)],
+        ))
+        for g in range(groups):
+            index = f"({k1_expr} + {g * w}) * {bands} + band"
+            io.store(index, "valid", f"r{g}", f"i{g}", f"_out_{g}")
+        return name, "\n".join(lines) + "\n", params, (groups,)
 
     chunked_store = (
         not adjacent_lines and not cfg.reorder_output_in_wave and radix >= 8

@@ -724,20 +724,22 @@ class TestV2ArchitectureGates(unittest.TestCase):
                     self.assertEqual(cfg.algorithm, "dif_register")
                     self.assertEqual(cfg.io_mode, "packed_u64")
 
-    def test_dense_mixed_leaf_uses_output_width_to_bound_pack(self) -> None:
+    def test_dense_mixed_leaf_finishes_with_widest_digit_and_reserves_two_tiles(self) -> None:
         caps = capabilities_from_device({
             "warp_size": 64, "max_threads_per_block": 1024,
             "max_dynamic_shared_memory": 131072, "register_file_bytes_per_thread": 256,
             "multiprocessor_count": 16, "supports_fast_trig": True,
             "supports_tle_smem": True, "supports_packed_u64_io": True,
         })
-        for boundary, direction, pack in (("none", "forward", 8), ("c2r_direct", "inverse", 16)):
+        for boundary, direction in (("none", "forward"), ("c2r_direct", "inverse")):
             with self.subTest(boundary=boundary):
                 spec = TransformSpec(kind="leaf_c2c", length=210, direction=direction,
                                      dtype="complex64", batch_hint=64, real_boundary=boundary)
                 cfg = select_config(caps, spec)
-                self.assertEqual((cfg.leaf_pack, cfg.num_warps), (pack, pack))
-                self.assertEqual(cfg.stage_radices, (7, 6, 5))
+                self.assertEqual((cfg.leaf_pack, cfg.num_warps), (16, 16))
+                self.assertEqual(cfg.stage_radices, (5, 6, 7))
+                limited = dataclasses.replace(caps, max_shared_memory_bytes=caps.max_shared_memory_bytes // 2)
+                self.assertEqual(select_config(limited, spec).leaf_pack, 8)
                 self._assert_triton_source_hygiene(generate_kernel(spec, cfg, caps).source, cfg)
 
     def test_fallback_ignores_tuning_overrides_and_unknown_fp64_is_opt_in(self) -> None:
@@ -1086,6 +1088,17 @@ class TestV2Slice1Numerical(unittest.TestCase):
                 self.assertIn("tl.gather(", generate_kernel(spec, cfg, caps).source)
                 self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=3, in_place=inplace,
                                   in_dist=n + 2, out_dist=n + (2 if inplace else 3))
+
+    def test_sparse_mixed_leaf_uses_selected_phase_recurrence_order(self):
+        caps = capabilities_from_device(device_fixture("ix"))
+        for direction in ("forward", "inverse"):
+            with self.subTest(direction=direction):
+                spec = TransformSpec("leaf_c2c", 210, direction)
+                cfg = select_config(caps, spec)
+                self.assertEqual(cfg.stage_radices, (7, 5, 6))
+                self.assertEqual(cfg.twiddle_mode, "table_recurrence")
+                self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=1, in_place=False,
+                                  in_dist=210, out_dist=210)
 
     def test_ct2d_register_transforms_and_tail_pack(self) -> None:
         caps = HardwareCapabilities()
@@ -2089,9 +2102,10 @@ class TestV2Slice2Numerical(unittest.TestCase):
         sentinel = 72.0
         for n, (direction, sign) in itertools.product((1024, 2048), (("forward", -1), ("inverse", 1))):
             with self.subTest(n=n, direction=direction):
-                spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True)
+                spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True, single_band_row=True)
                 kernel = generate_kernel(spec, select_config(caps, spec), caps)
-                self.assertEqual(kernel.blocks_per_transform, 8)
+                expected_blocks = n // (2 * caps.warp_size) if direction == "forward" else caps.warp_size // 8
+                self.assertEqual(kernel.blocks_per_transform, expected_blocks)
                 src = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
                 dst = [sentinel] * (2 * n + 6)
                 self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, n + 2, n + 3)
@@ -2101,6 +2115,99 @@ class TestV2Slice2Numerical(unittest.TestCase):
                 self.assertLess(_max_rel_error(actual, expected), 4e-6)
                 self.assertEqual(src[-4:], [sentinel] * 4)
                 self.assertEqual(dst[-6:], [sentinel] * 6)
+
+    def test_grouped_complex_bands_recombine_decimated_waves(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    supports_tle_smem=True, supports_fast_trig=True,
+                                    register_file_bytes_per_thread=256)
+        for n, (direction, sign) in itertools.product((1024, 2048), (("forward", -1), ("inverse", 1))):
+            with self.subTest(n=n, direction=direction):
+                spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True, single_band_row=True)
+                cfg = select_config(caps, spec)
+                self.assertEqual(cfg.num_warps, 4)
+                kernel = generate_kernel(spec, cfg, caps)
+                self.assertEqual(kernel.blocks_per_transform * cfg.num_warps * caps.warp_size, n)
+                values = [0j] * n
+                points = [(0, 1j), (5, 1 - 2j), (n // 2 + 2, 0.5j), (n - 1, -1)]
+                for index, value in points:
+                    values[index] = value
+                src = _pack_complex_flat([values], n)
+                dst = [3.0] * (2 * n + 6)
+                grid = (kernel.blocks_per_transform, 1, 1)
+                self._launch(kernel, spec, src, dst, grid, 1, n, n + 3)
+                expected = [[sum(v * complex(math.cos(a), math.sin(a)) for j, v in points
+                                 for a in [sign * math.tau * (j * k % n) / n]) for k in range(n)]]
+                self.assertLess(_max_rel_error(_unpack_complex_flat(dst, 1, n, n + 3), expected), 4e-6)
+                self.assertEqual(dst[-6:], [3.0] * 6)
+                limited = dataclasses.replace(caps, max_threads_per_block=caps.warp_size)
+                self.assertEqual(select_config(limited, spec).num_warps, 1)
+
+    def test_dense_direct_real_subwaves_keep_partial_tiles_masked(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16, supports_fast_trig=True)
+        n, batch = caps.warp_size // 4, 63
+        bins = n // 2 + 1
+        spec = TransformSpec("leaf_c2c", n, "inverse", batch_hint=batch, real_boundary="c2r_direct")
+        cfg = select_config(caps, spec)
+        self.assertEqual((cfg.algorithm, cfg.batch_pack), ("wave_dif", 32))
+        kernel = generate_kernel(spec, cfg, caps)
+        rows = _random_complex_batch(batch, bins, seed=21)
+        for row in rows:
+            row[0], row[-1] = row[0].real, row[-1].real
+        expected = [_naive_dft_1d(row + [z.conjugate() for z in row[-2:0:-1]], "inverse") for row in rows]
+        data = _pack_complex_flat(rows, bins)
+        self._launch(kernel, spec, data, data, (2, 1, 1), batch, bins, 2 * bins)
+        actual = [data[b * 2 * bins:b * 2 * bins + n] for b in range(batch)]
+        self.assertLess(_max_rel_error(actual, expected), 4e-6)
+
+    def test_packed_inverse_bands_store_interleaved_real_samples(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    supports_fast_trig=True, supports_wave_gather=True,
+                                    register_file_bytes_per_thread=256)
+        half, sentinel = 512, 46.5
+        spec = TransformSpec("leaf_c2c", half, "inverse", "complex64",
+                             real_boundary="packed_c2r", disjoint_real_bands=True, single_band_row=True)
+        cfg = select_config(caps, spec)
+        kernel = generate_kernel(spec, cfg, caps)
+        self.assertEqual(cfg.algorithm, "real_band")
+        self.assertEqual(kernel.blocks_per_transform, half // caps.warp_size)
+        spectrum = _random_complex_batch(1, half + 1, seed=851)[0]
+        spectrum[0], spectrum[-1] = spectrum[0].real, spectrum[-1].real
+        full = spectrum + [sample.conjugate() for sample in spectrum[1:-1][::-1]]
+        expected = _naive_dft_1d(full, "inverse")
+        src = _pack_complex_flat([spectrum], half + 1) + [sentinel] * 4
+        dst = [sentinel] * (2 * half + 4)
+        self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, half + 3, 2 * half + 4)
+        self.assertLess(_max_rel_error([dst[:2 * half]], [expected]), 4e-6)
+        self.assertEqual(src[-4:], [sentinel] * 4)
+        self.assertEqual(dst[-4:], [sentinel] * 4)
+
+    def test_direct_inverse_bands_with_multi_value_wave_tails(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    supports_fast_trig=True, supports_wave_gather=True,
+                                    register_file_bytes_per_thread=256)
+        n, sentinel = 2048, 36.25
+        spec = TransformSpec("leaf_c2c", n, "inverse", "complex64",
+                             real_boundary="c2r_direct", disjoint_real_bands=True, single_band_row=True)
+        kernel = generate_kernel(spec, select_config(caps, spec), caps)
+        self.assertEqual(kernel.blocks_per_transform, n // (4 * caps.warp_size))
+        spectrum = [0j] * (n // 2 + 1)
+        tones = ((13, 1 + 2j), (n // 4 + 1, -2 + 0.5j))
+        for frequency, value in tones:
+            spectrum[frequency] = value
+        spectrum[0], spectrum[-1] = 3.0, -2.0
+        src = _pack_complex_flat([spectrum], len(spectrum))
+        dst = [sentinel] * (n + 4)
+        self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, len(spectrum), n + 4)
+        expected = [
+            3 - 2 * (-1) ** sample + 2 * sum(
+                value.real * math.cos(math.tau * sample * frequency / n)
+                - value.imag * math.sin(math.tau * sample * frequency / n)
+                for frequency, value in tones
+            )
+            for sample in range(n)
+        ]
+        self.assertLess(_max_rel_error([dst[:n]], [expected]), 4e-6)
+        self.assertEqual(dst[-4:], [sentinel] * 4)
 
     def test_shared_radix_two_finish_preserves_self_paired_bins_and_padding(self):
         caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
