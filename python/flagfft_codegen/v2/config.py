@@ -633,6 +633,17 @@ class AxisLayout:
         if not 0 <= self.valid_inner_lines <= (self.inner_lines or self.lines):
             raise ValueError("valid lines must fit within an axis group")
 
+    def entry_key(self, *, include_valid_lines: bool) -> str:
+        """Serialize the physical mapping for a stable kernel entry name."""
+        fields = (
+            f"lines={self.lines}", f"row_pitch={self.row_pitch}",
+            f"plane_pitch={self.plane_pitch}", f"transposed={self.transposed}",
+            f"inner_lines={self.inner_lines}", f"group_pitch={self.group_pitch}",
+        )
+        if include_valid_lines or self.valid_inner_lines:
+            fields += (f"valid_inner_lines={self.valid_inner_lines}",)
+        return f"AxisLayout({', '.join(fields)})"
+
     def base(self, line: str) -> str:
         if self.inner_lines > 0:
             index = f"({line}).to(tl.int32)"

@@ -7556,8 +7556,20 @@ def generate_kernel(
         body = body.replace(f"def {kernel_name}(", f"def {edge}(", 1)
         kernel_name = edge
     if spec.input_axis or spec.output_axis:
-        # Keep distinct entry names for different physical mappings.
-        tag = hashlib.sha256(repr((spec.input_axis, spec.output_axis)).encode()).hexdigest()[:12]
+        # Keep the original axis keys for established layouts. The native
+        # shared-memory probe path includes the valid-line field, even when
+        # a particular axis has no padding to mask.
+        native_smem_probe = (
+            16 <= caps.warp_size <= 32 and not caps.supports_tle_smem
+            and not caps.supports_wave_gather and not caps.standalone_compile_backend
+            and caps.max_shared_memory_bytes >= 2 * caps.warp_size * caps.register_file_bytes_per_thread
+        )
+        axes = [
+            axis.entry_key(include_valid_lines=spec.dense_volume_axis or native_smem_probe)
+            if axis is not None else "None"
+            for axis in (spec.input_axis, spec.output_axis)
+        ]
+        tag = hashlib.sha256(f"({', '.join(axes)})".encode()).hexdigest()[:12]
         axis_name = f"{kernel_name}_plane_{tag}"
         entry = f"def {kernel_name}({', '.join(params)}):\n"
         body = body.replace(entry, f"def {axis_name}({', '.join(params)}):\n"
