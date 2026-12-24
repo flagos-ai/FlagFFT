@@ -488,9 +488,24 @@ def cooperative_pfa_active(factors: tuple[int, ...], cfg: OptimizationConfig) ->
     fused = cfg.io_layout in FOURSTEP_ROW_LAYOUTS or cfg.real_boundary != "none"
     return fused and cfg.use_pfa and len(factors) == 2 and math.gcd(*factors) == 1
 
+
+def _complex_band_waves(caps: HardwareCapabilities, spec: TransformSpec) -> int:
+    """Distribute a band over one radix-four tile when both transposes fit."""
+    waves = 4
+    tile = waves * caps.warp_size
+    bands, remainder = divmod(spec.length, tile)
+    if (spec.disjoint_complex_bands and spec.single_band_row and caps.supports_tle_smem
+            and not remainder and waves in caps.legal_num_warps()
+            and waves <= bands <= min(caps.warp_size // 8, caps.multiprocessor_count)
+            and 2 * tile * spec.complex_bytes <= caps.max_shared_memory_bytes
+            and 4 * bands * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+        return waves
+    return 1
+
+
 @lru_cache(maxsize=1024)
 def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
-    """Compose independent output bands from the resources of one wave."""
+    """Compose independent output bands from the resources of one CTA."""
     n, wave = spec.length, caps.warp_size
     if spec.disjoint_complex_bands:
         if (spec.kind != "leaf_c2c" or spec.real_boundary != "none" or spec.io_layout != "contiguous"
@@ -498,6 +513,9 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
                 or spec.dtype != "complex64" or not is_power_of_two(n)
                 or not (caps.supports_wave_gather and caps.supports_fast_trig and caps.supports_packed_u64_io)):
             return ()
+        waves = _complex_band_waves(caps, spec)
+        if waves > 1:
+            return n // (wave * waves), wave * waves
         units = 1 << (caps.multiprocessor_count.bit_length() - 1)
         bands = min(wave // 4, units, n // wave)
         if bands >= 2 and 2 * spec.batch_hint <= caps.multiprocessor_count and n // bands in (wave, 2 * wave):
@@ -1333,10 +1351,11 @@ def validate_config(
             if lanes != caps.warp_size and not subwave_tile:
                 raise ValueError("wave_dif requires a full wave or a supported subwave layout")
         elif cfg.algorithm == "real_band":
-            if (not real_band_factors(caps, spec) or cfg.num_warps != 1 or cfg.batch_pack != 1
+            if (not real_band_factors(caps, spec) or cfg.num_warps != _complex_band_waves(caps, spec)
+                    or cfg.batch_pack != 1 or cfg.wave_radix
                     or cfg.exchange != "wave_gather" or cfg.io_mode != "packed_u64"
                     or cfg.twiddle_mode != "fast_trig"):
-                raise ValueError("real output bands require a disjoint single-wave transform")
+                raise ValueError("invalid wave layout for disjoint output bands")
         elif cfg.algorithm == "dif_register":
             if not is_power_of_two(spec.length) or spec.length < 2 or spec.length > MAX_POWER2_LEAF_LENGTH:
                 raise ValueError(
@@ -3332,13 +3351,13 @@ def _select_dense_standalone_cooperative(
     # One wave handles the butterflies of each row. Reserve shared memory
     # for two resident tiles and keep independent CTAs in the batch.
     tile_bytes = cooperative_smem_bytes(spec, 1, len(factors), 2)
-    scalar_bytes = spec.complex_bytes // 2
-    output_bytes = scalar_bytes if spec.real_boundary == "c2r_direct" else spec.complex_bytes
-    wave_limit = caps.max_warps_per_block * scalar_bytes // output_bytes
-    limit = min(wave_limit, spec.batch_hint // 4, caps.max_shared_memory_bytes // (2 * tile_bytes))
+    limit = min(caps.max_warps_per_block, spec.batch_hint // 4, caps.max_shared_memory_bytes // (2 * tile_bytes))
     if limit <= cfg.leaf_pack:
         return cfg
     pack = 1 << (limit.bit_length() - 1)
+    # Leave the widest butterfly for the final stores. This also keeps
+    # the number of Hermitian reflections per input lane small.
+    factors = tuple(sorted(factors))
     return replace(cfg, stage_radices=factors, batch_pack=pack, num_warps=pack,
                    block_size=pack * wave, smem_buffers=2, twiddle_mode="table_recurrence")
 
@@ -3761,8 +3780,9 @@ def select_config(
     elif spec.disjoint_real_bands or spec.disjoint_complex_bands:
         if not real_band_factors(caps, spec):
             raise ValueError("real output bands exceed the wave budget")
+        waves = _complex_band_waves(caps, spec)
         cfg = OptimizationConfig(algorithm="real_band", exchange="wave_gather", io_mode="packed_u64",
-                                 twiddle_mode="fast_trig", num_warps=1, block_size=caps.warp_size)
+                                 twiddle_mode="fast_trig", num_warps=waves, block_size=waves * caps.warp_size)
     elif spec.tiled_transpose:
         short, long = sorted((spec.n1, spec.n2))
         spectrum_plane = (spec.kind == "transpose2d" and long >= 16 * caps.warp_size
@@ -4157,7 +4177,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 max_warps = max(caps.legal_num_warps())
                 tile_lanes = spec.batch_hint * lanes
                 wide_block_lanes = max_warps * caps.warp_size
-                if (spec.real_boundary == "none" and max_warps > 8
+                if (spec.real_boundary in ("none", "packed_r2c_direct") and max_warps > 8
                         and wide_block_lanes // 2 < tile_lanes <= wide_block_lanes):
                     # A single wide block can own the short batch and reuse its roots.
                     warps = max_warps
