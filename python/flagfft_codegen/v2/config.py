@@ -1820,14 +1820,18 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
+    # In the forward volume pass, the transposed store joins neighboring
+    # lines. The inverse consumes the same strip from its input spectrum.
+    inverse = spec.direction == "inverse"
+    spectrum = spec.input_axis if inverse else spec.output_axis
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
-            and spec.prime_io == "complex" and spec.direction == "forward"
-            and spec.input_axis.inner_lines and not spec.input_axis.transposed and spec.output_axis.transposed
+            and spec.prime_io == "complex" and spectrum.transposed
+            and (inverse or (spec.input_axis.inner_lines and not spec.input_axis.transposed))
             and _wide_register_only_exchange(caps) and spec.batch_hint >= 4 * caps.multiprocessor_count
             and (spec.dtype == "complex128" or caps.supports_packed_u64_io)
             and cooperative_register_budget(caps, spec) >= 128
             and spec.prime_axis >= 8 * caps.warp_size and is_power_of_two(spec.prime_axis)):
-        # Coalesce a 16-byte strip at the transposed store. Start with the
+        # Coalesce a 16-byte strip at the transposed edge. Start with the
         # smaller butterfly and keep the product in digit order, so that
         # the inverse reuses the same registers as the forward transform.
         pack = 16 // spec.complex_bytes
@@ -1835,7 +1839,7 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
         warps = _clamp_warps(caps, math.ceil(2 * tile / wave_bytes))
         if (2 * tile <= min(caps.max_shared_memory_bytes, warps * wave_bytes)
-                and (spec.output_axis.inner_lines or spec.output_axis.lines) % pack == 0):
+                and (spectrum.inner_lines or spectrum.lines) % pack == 0):
             factors = cooperative_radices(spec.prime_axis, 128 // spec.complex_bytes)[::-1]
             return OptimizationConfig(
                 algorithm="stockham_reg", exchange="register_permute", batch_pack=pack,
@@ -3606,10 +3610,13 @@ def _select_register_exchange_tile(caps, spec, cfg):
         # A full contiguous column already uses the transfer sector. More
         # columns per block increase the scratch used for cross-wave exchange.
         pack_limit = 1
+    grouped_inverse = (short_real and spec.real_boundary == "packed_c2r" and spec.dtype == "complex128"
+                       and src.transposed and src.inner_lines and spec.length < wave)
     if short_real:
-        # Fill the lane groups with independent short rows. Grouped pitches
-        # must remain divisible by the chosen pack.
-        pack_limit = min(wave // 4, src.lines, dst.lines, max(1, wave_bytes // (3 * line_bytes)))
+        # Let two waves span a full strip of grouped Hermitian inputs.
+        # Leave room for the reflected spectrum and pair reconstruction.
+        tile_budget = wave_bytes * (2 if grouped_inverse else 1)
+        pack_limit = min(wave // 4, src.lines, dst.lines, max(1, tile_budget // (3 * line_bytes)))
     pack_limit = min(pack_limit, cta_warps * wave_bytes // (2 * line_bytes))
     pack = 1 << (pack_limit.bit_length() - 1)
     large_codelet = (standalone and line_bytes <= wave_bytes) or (
@@ -3623,9 +3630,9 @@ def _select_register_exchange_tile(caps, spec, cfg):
     order = cooperative_radices(spec.length, radix_limit)
     if len(order) < 2:
         return cfg
-    # Place the narrowest butterfly at the end to minimize the live phase
-    # state at the strided store.
-    order = tuple(sorted(order, reverse=True))
+    # Put the narrow butterfly next to the strided edge. On grouped
+    # inverse reads this frees registers for the scalar peer addresses.
+    order = tuple(sorted(order, reverse=not grouped_inverse))
     work = spec.length // min(order) * pack
     lanes_per_thread = 2 if standalone and line_bytes > wave_bytes else 1
     warps = _clamp_warps(caps, min(cta_warps, max(

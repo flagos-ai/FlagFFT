@@ -820,6 +820,29 @@ def test_folded_outer_with_register_permutations(direction):
                                expected, rtol=1e-12, atol=1e-12)
 
 
+@pytest.mark.parametrize("io", ["scalar", "interleaved_pair"])
+def test_grouped_hermitian_load_preserves_padded_rows(io):
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
+                                register_file_bytes_per_thread=256)
+    groups, inner = 2, 16
+    length = caps.warp_size // 2
+    width, pitch = length + 1, 2 * length + 2
+    rows = groups * inner
+    spec = TransformSpec("leaf_c2c", length, dtype="complex128", direction="inverse",
+                         real_boundary="packed_c2r", batch_hint=8 * caps.multiprocessor_count,
+                         input_axis=AxisLayout(rows, inner, rows * width, True, inner, inner * width),
+                         output_axis=AxisLayout(rows, pitch, rows * pitch))
+    signal = np.random.default_rng(17).normal(size=(groups, inner, 2 * length))
+    spectrum = np.fft.rfft(signal).transpose(0, 2, 1).copy()
+    out = [-11.0] * (rows * pitch)
+    cfg = launch(spec, spectrum.ravel().view(np.float64).tolist(), out, rows, caps, {"io_mode": io})
+    assert cfg.leaf_pack == inner and cfg.exchange == "register_permute"
+    assert cfg.num_warps == 2 and cfg.stage_radices == (4, 8)
+    data = np.asarray(out).reshape(groups, inner, pitch)
+    np.testing.assert_allclose(data[..., :2 * length], signal * (2 * length), atol=1e-12)
+    assert np.all(data[..., 2 * length:] == -11.0)
+
+
 def test_register_volume_store_uses_aligned_strips():
     caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
                                 register_file_bytes_per_thread=256, max_shared_memory_bytes=65536)

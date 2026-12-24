@@ -155,7 +155,8 @@ def test_wide_register_bluestein_groups(dtype):
 
 
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
-def test_pitched_prime_register_budget(dtype):
+@pytest.mark.parametrize("inverse", [False, True])
+def test_pitched_prime_register_budget(dtype, inverse):
     caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, multiprocessor_count=96,
                                 register_file_bytes_per_thread=256, max_shared_memory_bytes=65536)
     n, groups, rows = 509, 32, 16
@@ -163,6 +164,8 @@ def test_pitched_prime_register_budget(dtype):
     spec = TransformSpec("prime_leaf", n, dtype=dtype, conv_length=1024, batch_hint=count,
                          input_axis=AxisLayout(count, groups * n, count * n, inner_lines=rows, group_pitch=n),
                          output_axis=AxisLayout(count, count, count * n, True))
+    if inverse:
+        spec = replace(spec, direction="inverse", input_axis=spec.output_axis, output_axis=spec.input_axis)
     cfg = select_config(caps, spec, mode="slice4")
     assert cfg.prime_digit_order and cfg.batch_pack * spec.complex_bytes == 16
     assert cfg.io_mode == ("interleaved_pair" if dtype == "complex128" else "packed_u64")
