@@ -1106,7 +1106,9 @@ static_assert(needs_single_volume_slot(1, 27, 50));
 
 int main(int, char **args) {
   const int64_t n0 = 4, n1 = 8, n2 = std::atoi(args[1]), w2 = n2 / 2 + 1;
-  const auto rev = std::atoi(args[2]);
+  const auto order = static_cast<PlaneLocalOrder>(std::atoi(args[2]));
+  const bool rev = order == PlaneLocalOrder::MiddleFirst || order == PlaneLocalOrder::OuterFirst ||
+      order == PlaneLocalOrder::CompactOuterFirst || order == PlaneLocalOrder::SlicesFirst;
   const bool alias = std::atoi(args[3]);
   const int64_t real_bytes = std::atoi(args[4]);
   const int64_t r = alias ? 2 * w2 : n2;
@@ -1114,7 +1116,7 @@ int main(int, char **args) {
   const VolumeSide real{r, n1 * r, n0 * n1 * r, n0 * n1 * r + gap, real_bytes};
   const VolumeSide complex{w2, n1 * w2, n0 * n1 * w2, n0 * n1 * w2 + gap, 2 * real_bytes};
   const VolumeLayout layout = rev ? VolumeLayout{complex, real} : VolumeLayout{real, complex};
-  const auto axes = plane_local_cyclic_axes(layout, n0, n1, n2, w2, static_cast<PlaneLocalOrder>(rev), !rev && !alias);
+  const auto axes = plane_local_cyclic_axes(layout, n0, n1, n2, w2, order, !rev && !alias);
   for (const auto &axis : axes) {
     std::cout << axis.length << ' ' << axis.lines;
     for (const auto &edge : {axis.endpoints.input, axis.endpoints.output}) {
@@ -1143,6 +1145,12 @@ int main(int, char **args) {
     (2, True, 2, 256, "complex128", 1, 0),
     (3, False, 1, 64, "complex64", 0, 3),
     (3, True, 2, 256, "complex128", 1, 0),
+    (4, False, 2, 64, "complex64", 0, 0),
+    (4, True, 2, 64, "complex128", 1, 0),
+    (5, False, 2, 64, "complex128", 0, 3),
+    (5, True, 2, 64, "complex64", 1, 0),
+    (6, False, 2, 64, "complex64", 0, 0),
+    (6, True, 2, 64, "complex64", 1, 0),
 ])
 def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, dtype, offset, gap):
     scalar_dtype = np.float64 if dtype == "complex128" else np.float32
@@ -1150,6 +1158,7 @@ def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, d
     itemsize = np.dtype(scalar_dtype).itemsize
     axes = subprocess.check_output([cyclic_axes_program, str(n2), str(reverse), str(int(alias)),
                                     str(itemsize), str(gap)], text=True)
+    reverse = reverse in (1, 2, 3, 5)
     dims = (4, 8, n2)
     width = n2 // 2 + 1
     real = np.random.default_rng(24).normal(size=(batch, *dims)).astype(scalar_dtype)
@@ -1187,7 +1196,8 @@ def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, d
         direction = "inverse" if reverse else "forward"
         spec = TransformSpec("leaf_c2c", length, dtype=dtype, direction=direction, batch_hint=count,
                              input_axis=src_axis, output_axis=dst_axis, real_boundary=boundary)
-        cfg = select_config(caps, spec, mode="slice4")
+        overrides = {"io_mode": "scalar"} if offset else None
+        cfg = select_config(caps, spec, mode="slice4", overrides=overrides)
         artifact = generate_kernel(spec, cfg, caps)
         params = [inp + offset if offset and (inp is signal or inp is result) else inp,
                   out + offset if offset and out is result else out]
@@ -1203,6 +1213,80 @@ def test_plane_local_cyclic_3d(cyclic_axes_program, reverse, alias, batch, n2, d
     actual = rows[:, :32 * real_row].reshape(batch, 32, real_row)[:, :, :n2] if reverse else rows[:, :2 * volume]
     np.testing.assert_allclose(actual.reshape(expected.shape), expected,
                                rtol=4e-6 if itemsize == 4 else 2e-12, atol=3e-4 if itemsize == 4 else 2e-10)
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_sector_columns_use_paired_banks_and_guard_scalar_preflight(dtype):
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    n, lines = 32 * caps.warp_size, 32 * caps.warp_size + 1
+    axis = AxisLayout(lines, lines, n * lines, True)
+    spec = TransformSpec("leaf_c2c", n, dtype=dtype, batch_hint=lines, input_axis=axis, output_axis=axis)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.batch_pack * spec.complex_bytes == 32
+    assert math.prod(cfg.stage_radices) == n
+    assert cfg.algorithm == ("stockham_reg" if dtype == "complex64" else "coop_smem")
+    assert cfg.io_mode == ("packed_u64" if dtype == "complex64" else "interleaved_pair")
+    for choice in (cfg, replace(cfg, io_mode="scalar")):
+        artifact = generate_kernel(spec, choice, caps)
+        assert "if nbatch == 0:" in artifact.source
+        assert "_store_base" not in artifact.source
+        if cfg.algorithm == "coop_smem":
+            assert "_offset = dst[:, None]" in artifact.source
+
+
+def test_sector_real_boundary_requires_register_and_exchange_capabilities():
+    from flagfft_codegen.v2.config import supports_sector_stockham
+
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    spec = TransformSpec("leaf_c2c", 32 * caps.warp_size, dtype="complex128", real_boundary="packed_r2c")
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.io_mode == "interleaved_pair"
+    assert cfg.real_boundary == "packed_r2c"
+    assert cfg.stage_radices[-1] == 2
+    paired = generate_kernel(spec, cfg, caps)
+    scalar = generate_kernel(spec, replace(cfg, io_mode="scalar"), caps)
+    assert paired.signature.split(",")[:2] == ["*fp64:16"] * 2
+    assert scalar.signature.split(",")[:2] == ["*fp64"] * 2
+    assert paired.requires_root_table and scalar.requires_root_table
+    for fields in (dict(warp_size=64), dict(register_file_bytes_per_thread=128),
+                   dict(supports_smem_swizzle=False), dict(supports_wave_gather=False),
+                   dict(supports_fp64=False), dict(supports_packed_u64_io=False),
+                   dict(supports_fast_trig=False), dict(supports_tle_smem=False)):
+        assert not supports_sector_stockham(replace(caps, **fields))
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_sector_odd_real_keeps_wide_radix_off_hermitian_edge(direction):
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    n = 3 * 3 * 7
+    forward = direction == "forward"
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", direction=direction,
+                         real_boundary="packed_r2c" if forward else "packed_c2r")
+    real = np.random.default_rng(42).normal(size=2 * n)
+    spectrum = np.fft.rfft(real).view(np.float64)
+    data, expected = (real, spectrum) if forward else (spectrum, real * len(real))
+    out = [0.0] * len(expected)
+    cfg = launch(spec, data.tolist(), out, 1, caps)
+    assert cfg.stage_radices[-1 if forward else 0] < max(cfg.stage_radices)
+    np.testing.assert_allclose(out, expected, rtol=1e-12, atol=1e-11)
+
+
+def test_pitched_prime_scalar_sibling_has_no_alignment_constraint():
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    n, lines = 509, 768
+    spec = TransformSpec("prime_leaf", n, dtype="complex128", conv_length=1024, batch_hint=lines,
+                         input_axis=AxisLayout(lines, n, n * lines),
+                         output_axis=AxisLayout(lines, lines, n * lines, True))
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.io_mode == "interleaved_pair"
+    paired = generate_kernel(spec, cfg, caps)
+    scalar = generate_kernel(spec, replace(cfg, io_mode="scalar"), caps)
+    assert paired.signature.split(",")[:2] == ["*fp64:16"] * 2
+    assert ":16" not in scalar.signature
 
 
 def test_dense_inverse_register_tiles_fit_default_search():

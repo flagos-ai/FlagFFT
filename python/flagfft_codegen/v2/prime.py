@@ -17,7 +17,9 @@
 from dataclasses import replace
 import math
 
-from .config import OptimizationConfig, TransformSpec, next_power_of_two, prime_cooperative_radices
+from .config import (
+    OptimizationConfig, TransformSpec, next_power_of_two, prime_cooperative_radices, supports_sector_stockham,
+)
 from .primitives import (
     emit_codelet_call,
     emit_complex_load,
@@ -827,7 +829,8 @@ def _emit_cooperative(spec, cfg, caps, name):
                 return name, "\n".join(lines) + "\n", params, radices
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
             and spec.prime_io == "complex" and pack == 1 and cfg.smem_buffers == 1
-            and caps.warp_size > 32 and caps.supports_fast_trig and cfg.swizzle_smem):
+            and (caps.warp_size > 32 or supports_sector_stockham(caps))
+            and caps.supports_fast_trig and cfg.swizzle_smem):
         lines.append("    batch = tl.program_id(0).to(tl.int64)")
         _emit_reversed_cooperative_column(lines, spec, cfg, radices)
         return name, "\n".join(lines) + "\n", params, radices
