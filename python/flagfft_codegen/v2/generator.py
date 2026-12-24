@@ -63,6 +63,7 @@ from .config import (
     grouped_pitched_axis,
     is_power_of_two,
     next_power_of_two,
+    paired_vector_windows,
     real_band_factors,
     short_pitched_real_axis,
     supports_sector_stockham,
@@ -4039,8 +4040,7 @@ def _emit_vector_dif_matrix_suffix(spec, cfg):
         "    lhs_r = tl.load(roots_ptr + coefficient)",
         f"    lhs_i = tl.load(roots_ptr + coefficient + {reduction})",
         f"    begin = tl.program_id(1) * {pack}",
-        "    step = 0",
-        f"    while step < tl.minimum({pack}, nbatch - begin):",
+        f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
         "        batch = (begin + step).to(tl.int64)",
         f"        src = in_ptr + 2 * batch * {pitch} + index",
         "        xr = tl.load(src)",
@@ -4059,7 +4059,6 @@ def _emit_vector_dif_matrix_suffix(spec, cfg):
             f"        dst = 2 * (batch * out_dist + freq * {prefix} + band * {columns})",
             f"        tl.store(out_ptr + dst + tl.arange(0, {2 * columns})[None, :], packed{mask})",
         ]
-    lines.append("        step += 1")
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -4325,19 +4324,34 @@ def _emit_vector_dif_matrix_chain(spec, cfg):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_dif_batch_loop(lines, body, pack):
+    """Stream independent rows through one tile, including a short final group."""
+    if pack > 1:
+        lines += [
+            f"    begin = tl.program_id(1) * {pack}",
+            f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+            "        batch = (begin + step).to(tl.int64)",
+        ]
+    else:
+        lines.append("    batch = tl.program_id(1).to(tl.int64)")
+    lines.extend("    " + line if pack > 1 else line for line in body)
+
+
 def _emit_vector_dif_sample_major_head(spec, cfg, name, params):
     """Emit the half-frequency dot in store order."""
     n, radix = spec.length, spec.stage_radix
     samples, pitch = n // radix, spec.vector_dif_plane_pitch
     rows, lanes = cfg.tile_size, cfg.block_size
     stride = 2 * rows
+    pack = spec.vector_dif_batch_group
     name += "_sample_major"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    batch = tl.program_id(1).to(tl.int64)",
         f"    start = tl.program_id(0) * {lanes}",
         f"    digit = tl.arange(0, {stride})[:, None]",
         f"    word = 2 * start + tl.arange(0, {2 * lanes})[None, :]",
+    ]
+    body = [
         f"    raw = tl.load(in_ptr + 2 * (batch * {n} + digit * {samples}) + word,"
         f" (digit < {radix}) & (word < {2 * samples}), 0.)",
         f"    row = tl.arange(0, {stride})[:, None]",
@@ -4346,12 +4360,12 @@ def _emit_vector_dif_sample_major_head(spec, cfg, name, params):
         '    value = tl.dot(tl.trans(raw), tl.trans(basis), input_precision="ieee")',
     ]
     for plane, offset, real, imag in (("cos", 0, "cr", "ci"), ("sin", rows, "sr", "si")):
-        lines += [
+        body += [
             f"    {plane} = dsa.extract_slice(value, [0, {offset}], [{2 * lanes}, {rows}], [1, 1])",
             f"    {plane} = tl.permute(tl.reshape({plane}, ({lanes}, 2, {rows})), (0, 2, 1))",
             f"    {real}, {imag} = tl.split({plane})",
         ]
-    lines += [
+    body += [
         f"    sample = (start + tl.arange(0, {lanes}))[:, None]",
         f"    freq = tl.arange(0, {rows})[None, :]",
         f"    dst = 2 * batch * {pitch} + sample * {stride} + freq",
@@ -4362,11 +4376,12 @@ def _emit_vector_dif_sample_major_head(spec, cfg, name, params):
         f"    take = (lane // {rows}) * {rows} + tl.maximum(0, {radix - rows} - lane % {rows})",
     ]
     for part, expr, offset in (("re", "cr + si", rows), ("im", "ci - sr", rows + pitch)):
-        lines += [
+        body += [
             f"    {part} = tl.gather(tl.reshape({expr}, ({rows * lanes},)), take, 0)",
             f"    {part} = tl.where(lane % {rows} < {radix - rows}, {part}, 0.)",
             f"    tl.store(out_ptr + dst + {offset}, tl.reshape({part}, ({lanes}, {rows})), live)",
         ]
+    _emit_dif_batch_loop(lines, body, pack)
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -4385,7 +4400,9 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
         name += "_vector_phase"
     # Slice the dot accumulator before splitting and rotating complex
     # values. Only one slice and its twiddle occupy vector storage.
-    aligned_mirror = not fused_phase and tiles == 1 and rows * 2 == stride
+    # A single matrix digit can also write the full reflected tile with
+    # its zero padding. This avoids a separate narrow store for each row.
+    aligned_mirror = tiles == 1 and rows * 2 == stride and (not fused_phase or spec.batch_hint == 1)
     if aligned_mirror and spec.batch_hint > 1 and spec.vector_dif_wide:
         return _emit_vector_dif_sample_major_head(spec, cfg, name, params)
     single_padding = spec.vector_dif_aligned_io and fused_phase and radix + 1 == stride
@@ -4393,11 +4410,12 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
         f"    tile = tl.program_id(0) % {tiles}",
         f"    start = tl.program_id(0) // {tiles} * {lanes}",
         f"    digit = tl.arange(0, {stride})[:, None]",
         f"    word = 2 * start + tl.arange(0, {2 * lanes})[None, :]",
+    ]
+    setup, lines = lines, [
         f"    raw = tl.load(in_ptr + 2 * (batch * in_dist + digit * {samples}) + word,"
         f" (digit < {radix}) & (word < {2 * samples}), 0.)",
         f"    row = tl.arange(0, {2 * rows})[:, None]",
@@ -4410,13 +4428,13 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
         f"    lane = tl.arange(0, {strip * lanes})",
     ]
     if single_padding:
-        lines[2:4] = []
+        setup[2:4] = []
         lines = [line.replace("batch * in_dist", f"batch * {n}") for line in lines]
     if aligned_mirror:
         if spec.batch_hint > 1:
             # The public dense route and packed real interior both have
             # this pitch. Expose the alignment to the DMA pass.
-            lines[2:4] = []
+            setup[2:4] = []
             lines = [line.replace("batch * in_dist", f"batch * {n}") for line in lines]
         lines.append(f"    reverse = tl.maximum(0, {radix - rows} - lane // {lanes}) * {lanes} + lane % {lanes}")
     else:
@@ -4478,7 +4496,8 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
             "    tl.store(out_ptr + dst, 0., live)",
             f"    tl.store(out_ptr + dst + {pitch}, 0., live)",
         ]
-    return name, "\n".join(lines) + "\n", params, ()
+    _emit_dif_batch_loop(setup, lines, spec.vector_dif_batch_group)
+    return name, "\n".join(setup) + "\n", params, ()
 
 
 def _emit_vector_dif_mixed_group(spec, cfg, name, params):
@@ -6715,50 +6734,138 @@ def _emit_packed_forward_windows(spec: TransformSpec, cfg: OptimizationConfig):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_packed_forward_pairs(spec: TransformSpec, cfg: OptimizationConfig):
-    """Use each reflected pair to write both halves of a compact spectrum."""
-    half, block = spec.length // 2, cfg.block_size
+def _emit_interleaved_pair_tail(spec: TransformSpec, cfg: OptimizationConfig):
+    """Recombine partial windows without splitting or joining real and imaginary lanes."""
+    half, block, pack = spec.length // 2, cfg.block_size, cfg.batch_pack
+    inverse = spec.kind == "packed_c2r_preprocess"
     center = half // 2
-    direct_midpoint = center % block == 0
-    end = center if direct_midpoint else center + 1
-    name = f"v2_packed_r2c_postprocess_n{spec.length}_b{block}_row_pairs_f32"
+    extent = math.ceil(center / block) * block
+    name = f"v2_{spec.kind}_n{spec.length}_b{block}_interleaved_pairs_g{pack}"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
-        "    batch = tl.program_id(1).to(tl.int64)",
+        f"    start = tl.program_id(0) * {2 * block}",
+        f"    lane = tl.arange(0, {2 * block})",
+        "    pos = start + lane",
+        f"    peer = {2 * (half - block + 1)} - start + lane",
+        "    c = tl.load(roots_ptr + pos)",
+        f"    s = tl.load(roots_ptr + {2 * extent} + pos)",
+        f"    begin = tl.program_id(1).to(tl.int64) * {pack}",
+        f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+        "        batch = begin + step",
+        "        src = in_ptr + 2 * batch * in_dist",
+        "        dst = out_ptr + 2 * batch * out_dist",
+        "        a = tl.load(src + pos)",
+        "        b = tl.load(src + peer)" if inverse else
+        f"        b = tl.load(src + peer, peer < {2 * half}, 0.)",
+        f"        rev = lane ^ {2 * block - 2}",
+        "        conj = tl.where(lane % 2 == 0, 1., -1.)",
+        "        b = tl.gather(b, rev, axis=0) * conj",
+    ]
+    if inverse:
+        lines += ["        a = tl.where(pos == 1, 0., a)", "        b = tl.where(pos == 1, 0., b)"]
+    # Swapping the lanes of v and applying signed cosine weights gives
+    # the cross terms of the phase rotation. Both outputs use that rotation.
+    lines += [
+        "        u = a + b",
+        "        v = a - b",
+        "        t = v * s + tl.gather(v, lane ^ 1, axis=0) * c",
+        "        lo = u + t",
+        "        hi = (u - t) * conj",
+    ]
+    if not inverse:
+        lines += [
+            "        scale = tl.where(pos == 0, 1., tl.where(pos == 1, 0., 0.5))",
+            "        lo = lo * scale", "        hi = hi * scale",
+        ]
+    mask = f"peer >= {2 * (center + 1)}"
+    if inverse:
+        mask = f"({mask}) & (peer < {2 * half})"
+    lines += [
+        f"        tl.store(dst + pos, lo, pos < {2 * (center + 1)})",
+        f"        tl.store(dst + peer, tl.gather(hi, rev, axis=0), {mask})",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_packed_boundary_pairs(spec: TransformSpec, cfg: OptimizationConfig):
+    """Use one twiddle and one load of each input to produce both partners."""
+    inverse = spec.kind == "packed_c2r_preprocess"
+    half, block = spec.length // 2, cfg.block_size
+    center = half // 2
+    direct_midpoint = center % block == 0
+    end = center if direct_midpoint else center + 1
+    name = f"v2_{spec.kind}_n{spec.length}_b{block}_row_pairs_f32"
+    pack = cfg.batch_pack
+    if pack > 1:
+        name += f"_g{pack}"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
         f"    start = tl.program_id(0) * {block}",
         f"    lane = tl.arange(0, {2 * block})",
         f"    k = start + tl.arange(0, {block})",
         f"    peer = {half} - start - {block} + 1",
+        "    w = tl.load(roots_ptr + 2 * start + lane)",
+        f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
+    ]
+    if pack > 1:
+        lines += [
+            f"    begin = tl.program_id(1).to(tl.int64) * {pack}",
+            f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
+            "        batch = begin + step",
+        ]
+    else:
+        lines.append("    batch = tl.program_id(1).to(tl.int64)")
+    body = [
         "    src = in_ptr + 2 * batch * in_dist",
         "    dst = out_ptr + 2 * batch * out_dist",
         "    a = tl.load(src + 2 * start + lane)",
+        # The compact C2R input includes the Nyquist bin. The packed
+        # forward input stops just before it.
+        "    b = tl.load(src + 2 * peer + lane)" if inverse else
         f"    b = tl.load(src + 2 * peer + lane, 2 * peer + lane < {2 * half}, 0.0)",
-        "    w = tl.load(roots_ptr + 2 * start + lane)",
         f"    b = tl.gather(b, 2 * ({block - 1} - lane // 2) + lane % 2, axis=0)",
         f"    ar, ai = tl.split(tl.reshape(a, ({block}, 2)))",
         f"    br, bi = tl.split(tl.reshape(b, ({block}, 2)))",
-        f"    wr, wi = tl.split(tl.reshape(w, ({block}, 2)))",
         "    dr, di = _cmul(ar - br, ai + bi, wr, wi)",
         "    sr, si = ar + br, ai - bi",
-        "    real = tl.where(k == 0, ar + ai, 0.5 * (sr + di))",
-        "    imag = tl.where(k == 0, 0.0, 0.5 * (si - dr))",
+    ]
+    if inverse:
+        # Reconstruct twice the packed input of the half-length IFFT.
+        # Only the real parts of DC and Nyquist enter its zero bin.
+        body += [
+            "    real = tl.where(k == 0, sr, sr - di)",
+            "    imag = tl.where(k == 0, ar - br, si + dr)",
+            "    real_peer = sr + di",
+            "    imag_peer = dr - si",
+        ]
+    else:
+        body += [
+            "    real = tl.where(k == 0, ar + ai, 0.5 * (sr + di))",
+            "    imag = tl.where(k == 0, 0.0, 0.5 * (si - dr))",
+            "    real_peer = tl.where(k == 0, ar - ai, 0.5 * (sr - di))",
+            "    imag_peer = tl.where(k == 0, 0.0, -0.5 * (si + dr))",
+        ]
+    body += [
         f"    value = tl.reshape(tl.join(real, imag), ({2 * block},))",
         f"    tl.store(dst + 2 * start + lane, value, 2 * start + lane < {2 * end})",
-        "    real_peer = tl.where(k == 0, ar - ai, 0.5 * (sr - di))",
-        "    imag_peer = tl.where(k == 0, 0.0, -0.5 * (si + dr))",
     ]
-    _reverse_complex_tile(lines, "real_peer", "imag_peer", block, "reflected")
-    lines += [
-        f"    tl.store(dst + 2 * peer + lane, reflected, 2 * peer + lane >= {2 * (center + 1)})",
-    ]
+    _reverse_complex_tile(body, "real_peer", "imag_peer", block, "reflected")
+    mask = f"2 * peer + lane >= {2 * (center + 1)}"
+    if inverse:
+        mask = f"({mask}) & (2 * peer + lane < {2 * half})"
+    body.append(f"    tl.store(dst + 2 * peer + lane, reflected, {mask})")
     if direct_midpoint:
-        lines += [
+        scale = "2.0 * " if inverse else ""
+        body += [
             "    if tl.program_id(0) == 0:",
-            f"        tl.store(dst + {half}, tl.load(src + {half}))",
-            f"        tl.store(dst + {half + 1}, -tl.load(src + {half + 1}))",
+            f"        tl.store(dst + {half}, {scale}tl.load(src + {half}))",
+            f"        tl.store(dst + {half + 1}, -{scale}tl.load(src + {half + 1}))",
         ]
+    lines.extend("    " + line if pack > 1 else line for line in body)
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -6768,7 +6875,9 @@ def _emit_packed_fourstep_boundary(
     """Separate or reconstruct both partners of a packed half-length FFT."""
     inverse = spec.kind == "packed_c2r_preprocess"
     if spec.packed_vector_dif_boundary and spec.vector_real_boundary:
-        return _emit_packed_inverse_windows(spec, cfg) if inverse else _emit_packed_forward_pairs(spec, cfg)
+        if paired_vector_windows(spec):
+            return _emit_packed_boundary_pairs(spec, cfg)
+        return _emit_packed_inverse_windows(spec, cfg)
     if spec.packed_vector_dif_boundary and not spec.vector_real_boundary:
         half, block = spec.length // 2, cfg.block_size
         width = half + 1
@@ -7143,7 +7252,14 @@ def generate_kernel(
     elif spec.kind == "bluestein_finish":
         kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg, caps)
     elif spec.kind in PACKED_FOURSTEP_BOUNDARIES:
-        kernel_name, body, params, radices = _emit_packed_fourstep_boundary(spec, cfg)
+        # Partial tiles use a narrower vector allocation and can keep
+        # the interleaved rotation operands live across the row group.
+        if (paired_vector_windows(spec) and cfg.batch_pack > 1 and spec.length % (4 * cfg.block_size)
+                and 24 * cfg.block_size * spec.complex_bytes <= caps.max_shared_memory_bytes):
+            vector_expanded_roots = True
+            kernel_name, body, params, radices = _emit_interleaved_pair_tail(spec, cfg)
+        else:
+            kernel_name, body, params, radices = _emit_packed_fourstep_boundary(spec, cfg)
     elif spec.kind == "prime_pair_unpack":
         kernel_name, body, params, radices = emit_prime_pair_unpack(spec, cfg)
     elif spec.kind in ("real_to_complex", "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand"):
@@ -7253,7 +7369,8 @@ def generate_kernel(
     if spec.kind == "bluestein_finish" and cfg.io_mode == "vector_interleaved" and spec.output_axis:
         batch_per_block = cfg.batch_pack
     if spec.kind in PACKED_FOURSTEP_BOUNDARIES:
-        batch_per_block = cfg.block_size
+        batch_per_block = (cfg.batch_pack if spec.packed_vector_dif_boundary and spec.vector_real_boundary
+                           else cfg.block_size)
 
     return GeneratedKernelV2(
         kernel_name=kernel_name,
@@ -7266,8 +7383,9 @@ def generate_kernel(
         batch_per_block=batch_per_block,
         auto_schedule_grid=bool(
             spec.vector_dif_plane_pitch and spec.vector_dif_layout == "power_axis"
+            or spec.packed_vector_dif_boundary and spec.vector_real_boundary and cfg.batch_pack > 1
             or spec.matrix_fourstep_tiled_mix
-            or spec.vector_dif_layout == "matrix_chain"
+            or spec.vector_dif_layout in ("matrix_chain", "matrix_suffix")
             or spec.vector_dif_layout == "mixed_chain"
         ),
         single_buffer=(spec.vector_dif_layout in ("matrix_suffix", "matrix_chain")

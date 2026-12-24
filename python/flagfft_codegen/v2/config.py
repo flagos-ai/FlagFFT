@@ -111,6 +111,11 @@ def vector_local_elements(caps: HardwareCapabilities, spec: TransformSpec) -> in
     return caps.max_shared_memory_bytes // (live_tiles * spec.complex_bytes)
 
 
+def paired_vector_windows(spec: TransformSpec) -> bool:
+    return (spec.packed_vector_dif_boundary and spec.vector_real_boundary
+            and (spec.kind == "packed_r2c_postprocess" or spec.batch_hint > 1))
+
+
 def vector_io_supported(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
     return not caps.is_simt and not caps.supports_packed_u64_io and spec.dtype == "complex64"
 
@@ -1201,6 +1206,8 @@ def validate_config(
         direction = "inverse" if spec.kind == "packed_c2r_preprocess" else "forward"
         if spec.direction != direction or spec.length % 2:
             raise ValueError("packed FourStep boundaries require an even length and matching direction")
+        if paired_vector_windows(spec) and (spec.length % 4 or cfg.block_size > spec.length // 4):
+            raise ValueError("paired packed windows require two disjoint input tiles")
         if cfg.twiddle_mode not in ("fast_trig", "table"):
             raise ValueError("packed FourStep boundaries require fast_trig or table phases")
 
@@ -2660,6 +2667,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         # reflected partner window in reverse. The half length has no tail.
         half = spec.length // 2
         elements = min(8 * cfg.block_size, vector_local_elements(caps, spec), half & -half)
+        if paired_vector_windows(spec):
+            elements = min(elements, half // 2)
         return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
                        block_size=1 << (elements.bit_length() - 1))
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
@@ -3741,7 +3750,7 @@ def select_config(
         elements = min(vector_local_elements(caps, spec) // 2,
                        max(cfg.block_size, math.ceil(spec.length * spec.batch_hint /
                                                      (8 * caps.multiprocessor_count))))
-        if spec.vector_real_boundary and spec.kind == "packed_r2c_postprocess":
+        if paired_vector_windows(spec):
             elements = min(elements, spec.length // 4)
             if elements < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("packed vector DIF recombination requires a full vector sector")
@@ -3992,6 +4001,12 @@ def select_config(
     if mode != "fallback":
         cfg = _select_register_exchange_tile(caps, spec, cfg)
         cfg = _select_vector_config(caps, spec, cfg)
+        if spec.packed_vector_dif_boundary and spec.vector_real_boundary and spec.batch_hint > 1:
+            # Reuse a pair of reflected windows' phase vector across rows
+            # only when the grouped grid still fills the vector cores.
+            tiles = math.ceil(spec.length / (4 * cfg.block_size))
+            if spec.batch_hint >= 8 and tiles * (spec.batch_hint // 8) >= caps.multiprocessor_count:
+                cfg = replace(cfg, batch_pack=8)
         if spec.kind == "leaf_c2c":
             cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
             cfg = _select_paired_real_tail(caps, spec, cfg)

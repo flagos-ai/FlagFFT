@@ -83,6 +83,48 @@ def test_vector_natural_order_padded_batches(algorithm, direction):
     np.testing.assert_array_equal(actual[:, n:], src[:, n:])
 
 
+@pytest.mark.parametrize("n", [1024, 1112])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_packed_fourstep_vector_pairs(n, direction):
+    # A partial batch group and a partial frequency tile are independent.
+    caps = replace(VECTOR, multiprocessor_count=2, max_shared_memory_bytes=12 * 1024)
+    inverse = direction == "inverse"
+    half, batch = n // 2, 9
+    spec = TransformSpec("packed_c2r_preprocess" if inverse else "packed_r2c_postprocess",
+                         n, direction, batch_hint=batch, packed_vector_dif_boundary=True,
+                         vector_real_boundary=True, preflight_launch=True)
+    cfg = select_config(caps, spec)
+    kernel = generate_kernel(spec, cfg, caps)
+    assert 1 < kernel.batch_per_block < batch
+    rng = np.random.default_rng(1234)
+    if inverse:
+        # Nonzero imaginary endpoints must be ignored.
+        src = rng.normal(size=(batch, half + 1)) + 1j * rng.normal(size=(batch, half + 1))
+        expected = np.fft.irfft(src) * n
+    else:
+        signal = rng.normal(size=(batch, n))
+        src = np.fft.fft(signal.view(np.complex128))
+        expected = np.fft.rfft(signal)
+    roots = np.exp((1 if inverse else -1) * 2j * np.pi * np.arange(half) / n)
+    if kernel.vector_expanded_roots:
+        extent = math.ceil((half // 2) / cfg.block_size) * cfg.block_size
+        wr = np.repeat(roots.real[:extent], 2) * np.tile([-1, 1] if inverse else [1, -1], extent)
+        wi = -np.repeat(np.sin(2 * np.pi * np.arange(extent) / n), 2)
+        roots = np.concatenate([wr, wi])
+    width = half if inverse else half + 1
+    output = [math.nan] * (2 * batch * width)
+    grid = (math.ceil((half // 2) / cfg.block_size), math.ceil(batch / kernel.batch_per_block), 1)
+    _run_simulated_kernel(
+        kernel.source, kernel.kernel_name, grid,
+        _SimPointer(src.ravel().view(np.float64)), _SimPointer(output),
+        _SimPointer(roots.view(np.float64)), batch, src.shape[1], width,
+    )
+    actual = np.asarray(output).view(np.complex128).reshape(batch, width)
+    if inverse:
+        actual = (np.fft.ifft(actual) * half).view(np.float64)
+    np.testing.assert_allclose(actual, expected, rtol=1e-12, atol=1e-11)
+
+
 @pytest.mark.parametrize("radix", [13, 17, 19])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_resident_dif_butterfly_matches_natural_order(radix, direction):

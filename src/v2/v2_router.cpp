@@ -778,7 +778,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
                          meta.contains("unaligned") ? &meta.at("unaligned") : nullptr);
   }
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
-    warmup_v2_kernel(result, meta, spec_json.contains("matrix_fourstep_stage"));
+    warmup_v2_kernel(result, meta, spec_json.contains("matrix_fourstep_stage") ||
+                     spec_json.contains("vector_dif_plane_pitch"));
   }
   if (!analytic) {
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
@@ -5627,9 +5628,10 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   V2PackedVectorDIF(int64_t half, int64_t chunk, bool inverse, V2CompiledKernel edge,
                     ConstantTable roots, std::shared_ptr<CompiledRawNode> fft,
                     std::function<std::shared_ptr<CompiledRawNode>()> fallback,
-                    bool allow_fixed_submission, int64_t submission_budget)
+                    bool allow_fixed_submission, int64_t submission_budget, int64_t edge_blocks)
       : half_(half), chunk_(chunk), inverse_(inverse), edge_(std::move(edge)), roots_(std::move(roots)),
-        fft_(std::move(fft)), make_fallback_(std::move(fallback)), workspace_(true, !roots_.owns_uncached_buffer()) {
+        edge_blocks_(edge_blocks), fft_(std::move(fft)), make_fallback_(std::move(fallback)),
+        workspace_(true, !roots_.owns_uncached_buffer()) {
     if (!allow_fixed_submission || !edge_.kernel->compiled || edge_.kernel->device_workspace_per_program()) return;
     const auto packed_bytes = half_ * 2 * int64_t{sizeof(float)};
     if (const auto *dif = dynamic_cast<const V2StockhamNode *>(fft_.get())) {
@@ -5662,11 +5664,11 @@ class V2PackedVectorDIF final : public CompiledRawNode {
         return fallback_ ? fallback_->execute(input, output, ctx) : FLAGFFT_NOT_SUPPORTED;
       }
       const auto launch_edge = [&](auto stream, auto src, auto dst, auto count) {
-        const auto work = inverse_ ? half_ : half_ / 2;
         edge_.kernel->launch(stream, {JitKernelArg::device(src), JitKernelArg::device(dst),
             JitKernelArg::device(roots_.get()), JitKernelArg::i32(static_cast<int32_t>(count)),
             JitKernelArg::i64(inverse_ ? in_dist : half_),
-            JitKernelArg::i64(inverse_ ? half_ : out_dist)}, ceil_div(work, edge_.block_size), count, 1);
+            JitKernelArg::i64(inverse_ ? half_ : out_dist)}, edge_blocks_,
+            ceil_div(count, edge_.kernel->batch_per_block), 1);
       };
       if (submission_ && ctx.batch == 1 &&
           submission_->submit(input, output, ctx.stream, fixed_bytes_, [&](auto packed) {
@@ -5705,6 +5707,7 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   bool inverse_;
   V2CompiledKernel edge_;
   ConstantTable roots_;
+  int64_t edge_blocks_;
   std::shared_ptr<CompiledRawNode> fft_;
   std::function<std::shared_ptr<CompiledRawNode>()> make_fallback_;
   mutable std::once_flag fallback_once_;
@@ -5715,7 +5718,7 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   std::unique_ptr<FourStepSubmission> submission_;
 };
 
-std::vector<int64_t> mixed_dif_axes(int64_t length) {
+std::vector<int64_t> mixed_dif_axes(int64_t length, bool packed_batch) {
   std::vector<int64_t> best;
   int64_t best_cost = std::numeric_limits<int64_t>::max();
   const auto largest_prime = [](int64_t n) {
@@ -5764,8 +5767,12 @@ std::vector<int64_t> mixed_dif_axes(int64_t length) {
       if (tail < 2 || (tail > 10 && tail <= 16) || tail > 128) continue;
       // A vector terminal avoids the expanded phase banks of a shifted
       // matrix. For a matrix terminal, penalize banks by the middle radix.
+      // A dense packed batch can finish several rows in one compact
+      // binary butterfly. Budget one extra matrix tile for the middle
+      // digit when this saves an ungrouped vector finish.
+      const auto irregular_tail_cost = packed_batch && head * 100 >= padded * 99 ? 128 : 32;
       const auto cost = 2 * padded + (tail <= 16
-          ? ceil_power_of_two(middle) + 4 * tail + (is_pow2(tail) ? 0 : 32)
+          ? ceil_power_of_two(middle) + 4 * tail + (is_pow2(tail) ? 0 : irregular_tail_cost)
           : 256 + 4 * ceil_power_of_two(middle) + 2 * ceil_power_of_two(tail) + 4 * middle);
       consider({head, middle, tail}, cost);
     }
@@ -5782,8 +5789,16 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       !caps.value("supports_matrix_unit", false) || caps.value("supports_packed_u64_io", true) ||
       is_pow2(length) || length <= 2 * local / complex_bytes_for(dtype) ||
       factorize_v2(length).size() < 4) return {};
-  const auto axes = mixed_dif_axes(length);
+  auto axes = mixed_dif_axes(length, packed && batch >= cores);
   if (axes.empty()) return {};
+  // A single transform can save a launch and a plane traversal by
+  // replacing two short vector digits with one matrix. Share one factor
+  // of two with the terminal so both products fit a single row tile.
+  if (batch == 1 && !packed && axes.size() == 4 && axes.front() <= 128) {
+    const auto product = axes[1] * axes[2];
+    if (product % 2 == 0 && product / 2 > 16 && product / 2 <= 64 && 2 * axes.back() <= 64)
+      axes = {axes.front(), product / 2, 2 * axes.back()};
+  }
   const auto first = axes.front();
   const bool vector_middle = axes[1] <= 16;
   // A single dense row has enough sample tiles for an unpacked vector
@@ -5846,6 +5861,12 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
                {"vector_dif_tile_hint", rows}, {"vector_dif_wide", wide},
                {"vector_dif_previous_radix", previous}, {"vector_dif_batch_group", pack},
                {"batch_hint", batch}, {"preflight_launch", true}};
+          // A sample-major tile amortizes the matrix basis over rows.
+          // Grouping a double-buffered producer also reduces its scratch
+          // per batch, keeping more rows in the same submission.
+          if (head && batch >= cores && ((compact_middle && !packed) ||
+              (vector_middle && wide && 2 * rows == stride && rows >= half)))
+            spec["vector_dif_batch_group"] = 8;
           if (compact_middle && index == 1) {
             spec["vector_dif_out_of_place_half"] = true;
             spec["vector_dif_aligned_io"] = true;
@@ -5874,7 +5895,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
                                       : remaining * (physical_prefix / lanes))
           : head ? tiles * ceil_div(remaining, lanes)
                  : tiles * (tail ? prefix / first : remaining) * (stride / lanes);
-      const auto programs = grid * ceil_div(batch, pack);
+      const auto programs = grid * ceil_div(batch, axis->kernel->batch_per_block);
       if (programs > max_grid_blocks() || programs < ceil_div(cores, 4)) return {};
       auto workspace = static_cast<int64_t>(axis->kernel->device_workspace_per_program());
       if (aligned) workspace = std::max(workspace, static_cast<int64_t>(aligned->kernel->device_workspace_per_program()));
@@ -6318,19 +6339,39 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
          {"packed_vector_dif_boundary", true}, {"vector_real_boundary", true}, {"preflight_launch", true}},
         desc.device_arch, V2Mode::Slice2);
     if (!edge.vector_io) return {};
-    const auto edge_extent = inverse ? half : half / 2;
+    // The batched inverse reconstructs both partners in one program,
+    // even when workspace limits reduce the last chunk to a single row.
+    const auto edge_extent = inverse && desc.batch == 1 ? half : half / 2;
     const auto edge_blocks = ceil_div(edge_extent, edge.block_size);
     const auto bytes = half * elem_bytes + scratch;
     const auto chunk = std::min({desc.batch, fft_limit, workspace_budget(kFusedFourStepWorkspaceBytes) / bytes,
                                  max_grid_blocks() / edge_blocks, kV2MaxGridYZ});
     if (chunk < 1) return {};
     auto fallback = [desc, inverse, dtype] { return compile_large_real_fourstep(desc, inverse, dtype, false); };
-    auto roots = build_root_table(n, direction, dtype, half);
+    auto roots = [&] {
+      // Match V2PackedVectorDIF's ordered retirement even on a cache miss.
+      std::optional<adaptor::Stream> init;
+      if (adaptor::supports_ordered_memory()) init.emplace();
+      auto *stream = init ? &*init : nullptr;
+      if (!edge.vector_expanded_roots) return build_root_table(n, direction, dtype, half, stream);
+      // Store signed cross terms and diagonal terms in separate vectors.
+      // Round up the last window so both phase loads are contiguous.
+      const auto extent = edge_blocks * edge.block_size;
+      std::vector<float> phase(4 * extent);
+      for (int64_t k = 0; k < extent; ++k) {
+        const double theta = 2.0 * kPi * k / n;
+        phase[2 * k] = static_cast<float>((inverse ? -1.0 : 1.0) * std::cos(theta));
+        phase[2 * k + 1] = -phase[2 * k];
+        phase[2 * extent + 2 * k] = phase[2 * extent + 2 * k + 1] = static_cast<float>(-std::sin(theta));
+      }
+      return upload_table(phase, stream);
+    }();
     const bool allow_fixed_submission = !inverse && is_pow2(half) && desc.batch == 1 &&
                                         half > local / (2 * elem_bytes);
     return std::make_shared<V2PackedVectorDIF>(half, chunk, inverse, std::move(edge), std::move(roots),
                                               std::move(fft), std::move(fallback), allow_fixed_submission,
-                                              std::min(64 * local, workspace_budget(kFusedFourStepWorkspaceBytes)));
+                                              std::min(64 * local, workspace_budget(kFusedFourStepWorkspaceBytes)),
+                                              edge_blocks);
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("packed vector DIF unavailable: %s", error.what());
     return {};

@@ -503,6 +503,9 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
     tl_mod.split = _split
     tl_mod.join = _join
     tl_mod.gather = _gather
+    tl_mod.minimum = lambda a, b: (
+        _to_tensor(a)._binop(b, min) if isinstance(a, _SimTensor) or isinstance(b, _SimTensor) else min(a, b)
+    )
     tl_mod.where = _where
     tl_mod.cast = _cast
     tl_mod.load = _load
