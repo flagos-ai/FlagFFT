@@ -530,6 +530,45 @@ def test_fourstep_row_carries_contiguous_twiddles(pack):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_fourstep_padded_power_bands(direction):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    band = 64
+    n = 2 * band ** 3
+    head = TransformSpec(
+        "stockham_stage", n, direction, stage_span=1, stage_radix=band,
+        vector_dif_layout="power_axis", vector_dif_plane_pitch=n + band * (2 * band + 8),
+        vector_dif_row_padding=band, vector_dif_batch_group=16,
+    )
+    middle = replace(head, stage_span=band, vector_dif_batch_group=1)
+    suffix = replace(head, stage_span=band ** 2, stage_radix=2 * band,
+                     vector_dif_layout="matrix_suffix", vector_dif_previous_radix=band,
+                     vector_dif_tile_hint=2 * band, vector_dif_batch_group=8)
+
+    def source(spec):
+        kernel = generate_kernel(spec, select_config(caps, spec), caps)
+        compile(kernel.source, "<padded digit>", "exec")
+        return kernel.source
+
+    assert f"dst += tile // 2 * {band}" in source(head)
+    assert f"digit * {2 * band ** 2 + band}" in source(middle)
+    assert f"dst += group * {band}" in source(middle)
+    split = source(suffix)
+    assert split.count("tl.dot(") == 4
+    assert f"strides=({2 * (band ** 2 + band)}, 1)" in split
+    assert f"dst + {n}, tl.reshape(even - odd" in split
+    # A smaller output tile uses the full basis with the same padded input.
+    tiled = source(replace(suffix, vector_dif_tile_hint=band))
+    assert f"index = k * {band ** 2 + band} + col" in tiled
+    assert "even - odd" not in tiled
+    assert "even - odd" not in source(replace(suffix, vector_dif_row_padding=0))
+    for invalid in (replace(head, vector_dif_plane_pitch=n),
+                    replace(middle, stage_span=band // 2),
+                    replace(suffix, vector_dif_previous_radix=band // 2)):
+        with pytest.raises(ValueError, match="padd|split matrix"):
+            select_config(caps, invalid)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("group", [8, 16])
 def test_fourstep_grouped_complex_bands(direction, group):
     caps = replace(VECTOR, supports_matrix_unit=True)

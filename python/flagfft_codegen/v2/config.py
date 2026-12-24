@@ -649,6 +649,7 @@ class TransformSpec:
     vector_dif_flat_output: bool = field(default=False, repr=False)
     vector_dif_i32_compact: bool = field(default=False, repr=False)
     vector_dif_aligned_io: bool = field(default=False, repr=False)
+    vector_dif_row_padding: int = field(default=0, repr=False)
     vector_dif_stacked: bool = field(default=False, repr=False)
     vector_dif_out_of_place_half: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
@@ -763,6 +764,7 @@ class TransformSpec:
             raise ValueError("vector DIF requires continuous lines and supports forward real edges")
         if (self.vector_dif_plane_pitch < 0 or not 1 <= self.vector_dif_batch_group <= 16
                 or (self.vector_dif_plane_pitch and self.vector_dif_layout not in ("power_axis", "matrix_suffix", "matrix_chain", "mixed_chain"))
+                or (self.vector_dif_row_padding and self.vector_dif_layout not in ("power_axis", "matrix_suffix"))
                 or (self.vector_dif_previous_radix and self.vector_dif_layout not in ("matrix_suffix", "mixed_chain"))
                 or (self.vector_dif_batch_group != 1 and not self.vector_dif_plane_pitch)):
             raise ValueError("invalid padded DIF workspace")
@@ -3825,12 +3827,18 @@ def select_config(
         if not vector_io_supported(caps, spec):
             raise ValueError("vector DIF requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
+        pad = spec.vector_dif_row_padding
+        if pad and (pad < 16 or not is_power_of_two(pad) or spec.length != 2 * pad ** 3
+                    or spec.vector_dif_plane_pitch < spec.length + 2 * pad ** 2):
+            raise ValueError("invalid row padding for vector DIF")
         if spec.vector_dif_layout == "power_axis":
             radix = spec.stage_radix
             local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
             lanes = min(spec.length // radix, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
+            if pad and (radix != pad or spec.stage_span not in (1, pad) or cfg.block_size > pad):
+                raise ValueError("invalid padded vector digit")
             if spec.vector_dif_plane_pitch and spec.stage_span == 1 and spec.vector_dif_batch_group > 1:
                 cfg = replace(cfg, num_stages=2)
         elif spec.vector_dif_layout == "mixed_chain":
@@ -3891,6 +3899,8 @@ def select_config(
             # The coefficient matrices reside in matrix-engine storage.
             # Reserve vector storage for input planes and output slices.
             columns = min(previous, 64, caps.max_shared_memory_bytes // (4 * (4 * radix + 2 * rows)))
+            if pad and (columns != pad or previous != pad or spec.vector_dif_previous_radix != pad):
+                raise ValueError("split matrix suffix requires one complete digit tile")
             if columns < 16:
                 raise ValueError("matrix DIF suffix exceeds the local tile budget")
             cfg = replace(cfg, block_size=1 << (columns.bit_length() - 1), tile_size=rows,

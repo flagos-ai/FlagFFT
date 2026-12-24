@@ -6201,7 +6201,8 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
 
 std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, const json &caps, bool allow_single = false) {
+    const std::string &device_arch, int64_t batch, const json &caps, bool allow_single,
+    bool dense_complex = false) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto bytes = complex_bytes_for(dtype);
@@ -6210,7 +6211,13 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   const int64_t first = int64_t{1} << (bits / 3);
   const int64_t middle = int64_t{1} << ((bits + 1) / 3);
   const auto last = length / (first * middle);
-  const auto pitch = length + first * sector_words;
+  // Equal vector digits let the two producers pad each row by a
+  // complete frequency band, avoiding identical power-of-two strides.
+  // The terminal then owns every column of its middle digit.
+  const auto padding = dense_complex && batch > 1 && batch >= cores &&
+      first == middle && last == 2 * first && first >= 8 * sector_words &&
+      local >= 3 * last * last * static_cast<int64_t>(sizeof(float)) ? first : 0;
+  const auto pitch = length + first * sector_words + last * padding;
   if (!caps.value("supports_matrix_unit", false) ||
       (batch < ceil_div(cores, 2) && !(allow_single && batch == 1)) || length <= 4 * local / bytes ||
       first < 2 * sector_words || last > 128 || middle > local / (6 * bytes * sector_words) ||
@@ -6232,7 +6239,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
            {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
-           {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
+           {"vector_dif_row_padding", padding}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       const auto grid = length / (radix * axis.block_size);
       if (grid > max_grid_blocks() || axis.block_size < sector_words) return {};
       if (head) {
@@ -6260,6 +6267,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
             {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
              {"stage_radix", last}, {"stage_span", prefix}, {"vector_dif_layout", "matrix_suffix"},
              {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
+             {"vector_dif_row_padding", padding},
              {"vector_dif_previous_radix", middle}, {"vector_dif_tile_hint", tile},
              {"preflight_launch", true}}, device_arch, V2Mode::Slice2));
         break;
@@ -6275,16 +6283,20 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     const auto grid = prefix / terminal->block_size * tiles;
     if (grid > max_grid_blocks()) return {};
     const auto offset = roots.size();
-    roots.resize(offset + middle * tiles * 4 * rows * last);
-    for (int64_t digit = 0; digit < middle; ++digit) {
-      for (int64_t k = 0; k < last; ++k) {
-        auto *basis = roots.data() + offset + ((digit * tiles + k / rows) * 2 * rows + k % rows) * 2 * last;
-        for (int64_t j = 0; j < last; ++j) {
-          const auto w = prime_phase(2 * (k * middle + digit) * j, middle * last, sign);
-          basis[j] = static_cast<float>(w.real());
-          basis[last + j] = static_cast<float>(-w.imag());
-          basis[2 * rows * last + j] = static_cast<float>(w.imag());
-          basis[(2 * rows + 1) * last + j] = static_cast<float>(w.real());
+    if (padding && rows == last) {
+      append_split_terminal_roots(roots, last, middle, sign);
+    } else {
+      roots.resize(offset + middle * tiles * 4 * rows * last);
+      for (int64_t digit = 0; digit < middle; ++digit) {
+        for (int64_t k = 0; k < last; ++k) {
+          auto *basis = roots.data() + offset + ((digit * tiles + k / rows) * 2 * rows + k % rows) * 2 * last;
+          for (int64_t j = 0; j < last; ++j) {
+            const auto w = prime_phase(2 * (k * middle + digit) * j, middle * last, sign);
+            basis[j] = static_cast<float>(w.real());
+            basis[last + j] = static_cast<float>(-w.imag());
+            basis[2 * rows * last + j] = static_cast<float>(w.imag());
+            basis[(2 * rows + 1) * last + j] = static_cast<float>(w.real());
+          }
         }
       }
     }
@@ -11350,9 +11362,9 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           n > local / (2 * elem_bytes)) {
         if (desc.idist == n && desc.odist == n) {
           if (auto forward = try_padded_power_axes(n, "forward", dtype, desc.device_arch,
-                                                   desc.batch, caps, true)) {
+                                                   desc.batch, caps, true, true)) {
             if (auto inverse = try_padded_power_axes(n, "inverse", dtype, desc.device_arch,
-                                                     desc.batch, caps, true)) {
+                                                     desc.batch, caps, true, true)) {
               out.forward = std::move(forward);
               out.inverse = std::move(inverse);
               return out;
