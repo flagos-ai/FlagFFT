@@ -390,6 +390,9 @@ class _LeafIO:
 
     def load(self, index: str, mask: str, r: str, i: str, tmp: str) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
+        axis = spec.input_axis
+        if axis and axis.valid_inner_lines:
+            mask = f"({mask}) & ({self.row} % {axis.inner_lines or axis.lines} < {axis.valid_inner_lines})"
         idx = self.input_index(index)
         kwargs = dict(io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask)
         if cfg.io_layout == "fourstep_real_row" or cfg.real_boundary == "packed_r2c_direct":

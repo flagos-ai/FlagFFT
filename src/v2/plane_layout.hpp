@@ -145,6 +145,7 @@ struct AxisPitch {
   bool transposed;
   int64_t inner_lines = 0;
   int64_t group_pitch = 0;
+  int64_t valid_inner_lines = 0;
 };
 
 struct AxisEndpoints {
@@ -221,7 +222,7 @@ enum class PlaneLocalOrder {
 
 inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
     const VolumeLayout &layout, int64_t n0, int64_t n1, int64_t n2, int64_t w2,
-    PlaneLocalOrder order, bool via_output) {
+    PlaneLocalOrder order, bool via_output, int64_t scratch_width = 0) {
   const auto plane_01 = PlaneSide::checked_product(n0, n1);
   const auto plane_12 = PlaneSide::checked_product(n1, w2);
   const auto plane_20 = PlaneSide::checked_product(w2, n0);
@@ -231,6 +232,28 @@ inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
   const AxisPitch outer_rows{plane_12, n0, vol, false};
   const AxisPitch outer_columns{plane_12, plane_12, vol, true};
   const AxisPitch middle_columns{plane_20, plane_20, vol, true};
+  if (scratch_width > w2) {
+    const auto slice = PlaneSide::checked_product(n1, scratch_width);
+    const auto volume = PlaneSide::checked_product(n0, slice);
+    const auto middle_lines = PlaneSide::checked_product(n0, scratch_width);
+    const AxisPitch rows{plane_01, scratch_width, volume, false};
+    const AxisPitch columns{scratch_width, scratch_width, slice, true};
+    const AxisPitch slices{slice, slice, volume, true};
+    if (order == PlaneLocalOrder::SlicesFirst) {
+      const AxisPitch input_slices{slice, in.slice_pitch, in.batch_pitch, true, scratch_width, in.row_pitch, w2};
+      return {{{n0, slice, {input_slices, slices}},
+               {n1, middle_lines, {columns, columns}},
+               {n2, plane_01, {rows, volume_inner_axis(out, n0, n1)}}}};
+    }
+    // The row FFT writes only the Hermitian bins. Mask the padding on
+    // the next load, then enumerate the terminal stores in compact order.
+    auto spectrum_columns = columns;
+    spectrum_columns.valid_inner_lines = w2;
+    const AxisPitch padded_slices{plane_12, slice, volume, true, w2, scratch_width};
+    return {{{n2, plane_01, {volume_inner_axis(in, n0, n1), rows}},
+             {n1, middle_lines, {spectrum_columns, columns}},
+             {n0, plane_12, {padded_slices, volume_outer_axis(out, n1, w2)}}}};
+  }
   if (order == PlaneLocalOrder::RowsFirst || order == PlaneLocalOrder::SlicesFirst ||
       order == PlaneLocalOrder::RotateBins) {
     // A compact row-major scratch volume allows the column FFT to

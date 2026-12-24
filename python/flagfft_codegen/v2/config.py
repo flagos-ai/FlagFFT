@@ -586,6 +586,7 @@ class AxisLayout:
     transposed: bool = False
     inner_lines: int = 0
     group_pitch: int = 0
+    valid_inner_lines: int = 0
 
     def __post_init__(self) -> None:
         if min(self.lines, self.row_pitch, self.plane_pitch) < 1:
@@ -595,6 +596,8 @@ class AxisLayout:
         if self.inner_lines > 0:
             if self.lines % self.inner_lines != 0 or self.group_pitch < 1:
                 raise ValueError("axis group pitch requires inner_lines dividing lines")
+        if not 0 <= self.valid_inner_lines <= (self.inner_lines or self.lines):
+            raise ValueError("valid lines must fit within an axis group")
 
     def base(self, line: str) -> str:
         if self.inner_lines > 0:
@@ -699,6 +702,7 @@ class TransformSpec:
     preflight_launch: bool = False
     tiled_transpose: bool = False
     volume_rotation: bool = False
+    dense_volume_axis: bool = False
     real_plane_edge: bool = False
     vector_split_rotation: bool = field(default=False, repr=False)
     vector_table_rotation: bool = field(default=False, repr=False)
@@ -1089,6 +1093,7 @@ def validate_config(
         raise ValueError(f"batch_pack must be a positive power of two, got {cfg.batch_pack}")
     if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
             and not _short_pitched_stockham_real(caps, spec, cfg)
+            and not (_compact_volume_store(spec) and cfg.algorithm in ("stockham_reg", "coop_smem"))
             and any(axis and axis.inner_lines % cfg.leaf_pack for axis in (spec.input_axis, spec.output_axis))):
         raise ValueError("leaf pack must divide the number of lines in each axis group")
     if cfg.block_size < 1 or not is_power_of_two(cfg.block_size):
@@ -3295,6 +3300,53 @@ def _select_sector_stockham(
     )
 
 
+def _compact_volume_store(spec: TransformSpec) -> bool:
+    src, dst = spec.input_axis, spec.output_axis
+    return (spec.dense_volume_axis and spec.real_boundary == "none"
+            and src is not None and dst is not None and src.transposed and dst.transposed
+            and src.inner_lines > 0 and not dst.inner_lines)
+
+
+def _dense_volume_axis_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    """Keep neighboring FFTs together through a dense volume pass."""
+    src, dst = spec.input_axis, spec.output_axis
+    if (not caps.supports_tle_smem or not caps.supports_smem_swizzle or not caps.supports_packed_u64_io
+            or spec.kind != "leaf_c2c" or spec.io_layout != "contiguous" or spec.completion_signal
+            or src is None or dst is None or not is_power_of_two(spec.length)
+            or spec.real_boundary not in ("none", "packed_c2r", "packed_r2c")):
+        raise ValueError("dense volume pass requires a pitched binary shared-memory leaf")
+
+    wave, n, size = caps.warp_size, spec.length, spec.complex_bytes
+    strided = src.transposed or dst.transposed
+    packed_rows = spec.real_boundary == "packed_r2c" or (size == 16 and spec.real_boundary == "packed_c2r")
+    register_exchange = packed_rows or (size == 16 and spec.real_boundary == "none")
+    pack = 2 if register_exchange else 4
+    if packed_rows:
+        pack = 8
+    if strided:
+        pack = 64 // size
+    # Each lane maps its own source bin when a padded row ends inside
+    # the pack. Consecutive lanes still share a full output sector.
+    if not _compact_volume_store(spec):
+        pack = math.gcd(pack, src.inner_lines, dst.inner_lines)
+    # Smaller codelets keep the live FP64 banks within the register file
+    # while still preserving a sector of neighboring columns.
+    factors = cooperative_radices(n, 8 if register_exchange else 16)
+    if spec.real_boundary == "packed_c2r" and not register_exchange:
+        factors = factors[::-1]
+    work = pack * n // min(factors)
+    lanes = pack * n // 8 if register_exchange else work
+    warps = _clamp_warps(caps, math.ceil(lanes / wave))
+    io_mode = "interleaved_pair" if size == 16 else "packed_u64"
+    return OptimizationConfig(
+        algorithm="stockham_reg" if register_exchange else "coop_smem",
+        exchange="register_permute" if register_exchange else "tle_smem", io_mode=io_mode,
+        real_boundary=spec.real_boundary, batch_pack=pack, num_warps=warps,
+        stage_radices=factors, block_size=work, smem_buffers=1,
+        swizzle_smem=not register_exchange, twiddle_mode="table_recurrence",
+    )
+
+
 def _select_dense_standalone_cooperative(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -3995,8 +4047,10 @@ def select_config(
         if spec.kind == "leaf_c2c":
             cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
             cfg = _select_paired_real_tail(caps, spec, cfg)
-            cfg = _select_sector_stockham(caps, spec, cfg)
+            cfg = (_dense_volume_axis_config(caps, spec) if spec.dense_volume_axis
+                   else _select_sector_stockham(caps, spec, cfg))
     if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
+            and not (_compact_volume_store(spec) and cfg.algorithm in ("stockham_reg", "coop_smem"))
             and not _short_pitched_stockham_real(caps, spec, cfg)):
         pack = cfg.leaf_pack
         for axis in (spec.input_axis, spec.output_axis):
