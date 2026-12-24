@@ -4277,6 +4277,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         swizzle_smem=not mixed and caps.supports_smem_swizzle,
                         num_warps=num_warps,
                         num_stages=caps.preferred_num_stages,
+                        stage_radices=factors if sparse_mixed_wave else (),
                     )
 
         # 1. Wave-local DIF (unifies warp32 and warp64 wave-level register FFTs)

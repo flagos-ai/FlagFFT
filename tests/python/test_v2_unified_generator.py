@@ -1087,6 +1087,17 @@ class TestV2Slice1Numerical(unittest.TestCase):
                 self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=3, in_place=inplace,
                                   in_dist=n + 2, out_dist=n + (2 if inplace else 3))
 
+    def test_sparse_mixed_leaf_uses_selected_phase_recurrence_order(self):
+        caps = capabilities_from_device(device_fixture("ix"))
+        for direction in ("forward", "inverse"):
+            with self.subTest(direction=direction):
+                spec = TransformSpec("leaf_c2c", 210, direction)
+                cfg = select_config(caps, spec)
+                self.assertEqual(cfg.stage_radices, (7, 5, 6))
+                self.assertEqual(cfg.twiddle_mode, "table_recurrence")
+                self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=1, in_place=False,
+                                  in_dist=210, out_dist=210)
+
     def test_ct2d_register_transforms_and_tail_pack(self) -> None:
         caps = HardwareCapabilities()
         for n in (60, 100, 120, 210, 360):
