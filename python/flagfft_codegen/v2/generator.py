@@ -4661,6 +4661,12 @@ def _emit_vector_dif_mixed_finish(spec, cfg, name, params):
     return name, "\n".join(lines) + "\n", params, (radix,)
 
 
+def _matrix_block(base, rows, cols, pitch):
+    """Load or store an exact matrix rectangle inside a padded row pitch."""
+    return (f"tl.make_block_ptr(base={base}, shape=({rows}, {cols}), strides=({pitch}, 1), "
+            f"offsets=(0, 0), block_shape=({rows}, {cols}), order=(1, 0))")
+
+
 def _emit_vector_dif_mixed_chain(spec, cfg):
     """Apply successive DIF digits down planar, power-of-two pitched bands."""
     n, first, radix, prefix = spec.length, spec.n1, spec.stage_radix, spec.stage_span
@@ -4680,38 +4686,32 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
             return _emit_vector_dif_sample_major_head(spec, cfg, name, params)
         if not tail:
             extent = next_power_of_two(radix)
+            # The basis has padded rows, but its live rectangle and the
+            # sample planes need no padding. Block pointers allow a single
+            # reduction per plane even for non-power-of-two matrix digits.
             lines = [
                 "@triton.jit", f"def {name}({', '.join(params)}):",
                 "    group = tl.program_id(0)",
-                f"    row = tl.arange(0, {2 * extent})[:, None]",
-                f"    col = tl.arange(0, {stride})[None, :]",
-                f"    dst = (group * {2 * radix} + row) * {stride} + col",
             ]
             body = [f"    base = 2 * batch * {pitch}"]
-            # Skip a padded quarter by loading two native reduction tiles.
-            # Keep the larger product intact when extra loads cost more.
-            split = extent <= 64 and radix <= 3 * extent // 4
-            start = 0
-            for width in ((extent // 2, extent // 4) if split else (extent,)):
+            for plane in range(2):
+                weight = _matrix_block(f"roots_ptr + {plane * extent}", 2 * radix, radix, 2 * extent)
+                source = _matrix_block("source", radix, stride, remaining * 2 * stride)
                 lines += [
-                    f"    digit = {start} + tl.arange(0, {width})",
-                    f"    coeff = roots_ptr + row * {2 * extent} + digit[None, :]",
-                    f"    src{start} = (digit[:, None] * {remaining} + group) * {2 * stride} + col",
+                    f"    weight = {weight}",
+                    f"    lhs{plane} = tl.load(weight)",
                 ]
-                mask = ""
-                if start + width > radix:
-                    lines.append(f"    live = digit[:, None] < {radix}")
-                    mask = ", live, 0."
-                for plane in range(2):
-                    acc = "" if not plane and not start else "acc=value, "
-                    lhs = f"lhs_{plane}_{start}"
-                    lines.append(f"    {lhs} = tl.load(coeff + {plane * extent})")
-                    body += [
-                        f"    x = tl.load(in_ptr + base + src{start} + {plane * stride}{mask})",
-                        f'    value = tl.dot({lhs}, x, {acc}input_precision="ieee")',
-                    ]
-                start += width
-            body.append(f"    tl.store(out_ptr + base + dst, value, row < {2 * radix})")
+                acc = "acc=value, " if plane else ""
+                body += [
+                    f"    source = in_ptr + base + group * {2 * stride} + {plane * stride}",
+                    f"    x = tl.load({source})",
+                    f'    value = tl.dot(lhs{plane}, x, {acc}input_precision="ieee")',
+                ]
+            target = _matrix_block("target", 2 * radix, stride, stride)
+            body += [
+                f"    target = out_ptr + base + group * {2 * radix * stride}",
+                f"    tl.store({target}, value)",
+            ]
             _emit_dif_batch_loop(lines, body, pack)
             return name, "\n".join(lines) + "\n", params, ()
     if prefix == 1:
