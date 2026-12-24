@@ -5245,6 +5245,7 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto compute_units = caps.value("multiprocessor_count", int64_t{64});
   const bool wide_wave = wave > 32 && dtype == "complex64" &&
       caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
       caps.value("supports_packed_u64_io", false);
@@ -5281,16 +5282,22 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   if (compiled.requires_root_table) roots = build_standalone_leaf_roots(compiled, n, direction, dtype);
   std::optional<V2CompiledKernel> disjoint;
   const bool sparse_binary = is_pow2(n) && n >= 2 * wave && n <= wave * wave / 2 &&
-      batch <= caps.value("multiprocessor_count", int64_t{64}) / 2;
-  // A full-wave tail gives each inverse band a compact Hermitian tile.
-  const bool sparse_inverse = sparse_binary && n <= wave * (wave / 4);
-  const bool mixed_bands = mixed_real &&
-      (!inverse || batch < caps.value("multiprocessor_count", int64_t{64}));
+      batch <= compute_units / 2;
+  // Pack the Hermitian pairs before partitioning a register-heavy inverse.
+  // Keep the uniform full-wave tails within half the device's compute units.
+  const bool packed_inverse_bands = sparse_binary && batch == 1 && inverse && !direct &&
+      4 * length * complex_bytes_for(dtype) >= wave * registers &&
+      length / wave <= std::min(wave / 4, compute_units / 2);
+  const bool sparse_inverse = sparse_binary && (packed_inverse_bands || n <= wave * (wave / 4));
+  const bool mixed_bands = mixed_real && (!inverse || batch < compute_units);
   if (wide_wave && (mixed_bands || (inverse ? sparse_inverse : sparse_binary))) {
     try {
+      const auto band_length = packed_inverse_bands ? length : n;
+      const auto band_boundary = packed_inverse_bands ? "packed_c2r" :
+          inverse ? "c2r_direct" : "packed_r2c_direct";
       auto bands = compile_v2_kernel(
-          {{"kind", "leaf_c2c"}, {"length", n}, {"direction", direction}, {"dtype", dtype},
-           {"batch_hint", batch}, {"real_boundary", inverse ? "c2r_direct" : "packed_r2c_direct"},
+          {{"kind", "leaf_c2c"}, {"length", band_length}, {"direction", direction}, {"dtype", dtype},
+           {"batch_hint", batch}, {"real_boundary", band_boundary},
            {"disjoint_real_bands", true}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       if (bands.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(bands);
     } catch (const std::exception &error) {

@@ -2091,7 +2091,7 @@ class TestV2Slice2Numerical(unittest.TestCase):
             with self.subTest(n=n, direction=direction):
                 spec = TransformSpec("leaf_c2c", n, direction, disjoint_complex_bands=True)
                 kernel = generate_kernel(spec, select_config(caps, spec), caps)
-                self.assertEqual(kernel.blocks_per_transform, 8)
+                self.assertEqual(kernel.blocks_per_transform, n // (2 * caps.warp_size))
                 src = _pack_complex_flat([[0j, 1 + 2j] + [0j] * (n - 2)], n) + [sentinel] * 4
                 dst = [sentinel] * (2 * n + 6)
                 self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, n + 2, n + 3)
@@ -2101,6 +2101,28 @@ class TestV2Slice2Numerical(unittest.TestCase):
                 self.assertLess(_max_rel_error(actual, expected), 4e-6)
                 self.assertEqual(src[-4:], [sentinel] * 4)
                 self.assertEqual(dst[-6:], [sentinel] * 6)
+
+    def test_packed_inverse_bands_store_interleaved_real_samples(self):
+        caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,
+                                    supports_fast_trig=True, supports_wave_gather=True,
+                                    register_file_bytes_per_thread=256)
+        half, sentinel = 512, 46.5
+        spec = TransformSpec("leaf_c2c", half, "inverse", "complex64",
+                             real_boundary="packed_c2r", disjoint_real_bands=True)
+        cfg = select_config(caps, spec)
+        kernel = generate_kernel(spec, cfg, caps)
+        self.assertEqual(cfg.algorithm, "real_band")
+        self.assertEqual(kernel.blocks_per_transform, half // caps.warp_size)
+        spectrum = _random_complex_batch(1, half + 1, seed=851)[0]
+        spectrum[0], spectrum[-1] = spectrum[0].real, spectrum[-1].real
+        full = spectrum + [sample.conjugate() for sample in spectrum[1:-1][::-1]]
+        expected = _naive_dft_1d(full, "inverse")
+        src = _pack_complex_flat([spectrum], half + 1) + [sentinel] * 4
+        dst = [sentinel] * (2 * half + 4)
+        self._launch(kernel, spec, src, dst, (kernel.blocks_per_transform, 1, 1), 1, half + 3, 2 * half + 4)
+        self.assertLess(_max_rel_error([dst[:2 * half]], [expected]), 4e-6)
+        self.assertEqual(src[-4:], [sentinel] * 4)
+        self.assertEqual(dst[-4:], [sentinel] * 4)
 
     def test_shared_radix_two_finish_preserves_self_paired_bins_and_padding(self):
         caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16,

@@ -501,10 +501,11 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
         units = 1 << (caps.multiprocessor_count.bit_length() - 1)
         bands = min(wave // 4, units, n // wave)
         if bands >= 2 and 2 * spec.batch_hint <= caps.multiprocessor_count and n // bands in (wave, 2 * wave):
-            # For a wider tile, trade redundant input reads for a larger
-            # local codelet when its live complex registers still fit.
+            # Pair bands to reduce redundant reads while the tail only
+            # needs two register values per lane. Wider tails use the
+            # available compute units to bound the work in each wave.
             paired_radix = 2 * (n // (bands * wave))
-            if (bands >= 4 and bands == wave // 4 and paired_radix <= 4
+            if (bands >= 4 and bands == wave // 4 and paired_radix <= 2
                     and 4 * paired_radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
                 bands //= 2
             return bands, n // bands
@@ -3985,7 +3986,7 @@ def select_config(
                   else spec.real_boundary)
     if mode != "fallback" and spec.io_layout != "contiguous":
         cfg = _select_fourstep_config(caps, spec, cfg)
-    if mode != "fallback" and cfg.real_boundary != "none":
+    if mode != "fallback" and cfg.real_boundary != "none" and cfg.algorithm != "real_band":
         cfg = _select_packed_real_config(caps, spec, cfg)
     if spec.kind == "leaf_c2c" and (spec.input_axis or spec.output_axis):
         cfg = _select_plane_axis_config(caps, spec, cfg)
