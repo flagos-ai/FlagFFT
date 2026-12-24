@@ -758,7 +758,9 @@ class TransformSpec:
                 or self.matrix_fourstep_stage == "finish" and self.matrix_fourstep_plane_accumulator)
             dif = self.kind == "stockham_stage" and self.vector_dif_layout == "mixed_chain"
             if (self.batch_hint != 1 or self.real_boundary != "none" or self.packed_fourstep_axis
-                    or not (matrix or dif) or self.vector_dif_batch_group != 1):
+                    or not (matrix or dif) or self.vector_dif_batch_group != 1
+                    or self.stockham_real or self.input_axis
+                    or self.output_axis and (self.output_axis.lines != 1 or self.output_axis.transposed)):
                 raise ValueError("single complex FourStep requires one dense complex transform")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
@@ -1398,7 +1400,8 @@ def validate_config(
             if spec.single_complex_fourstep:
                 stride = next_power_of_two(first)
                 rows = stride // 2 if prefix == 1 else next_power_of_two(radix)
-                if (not 64 < first < stride or spec.n2 or cfg.tile_size != rows
+                if (spec.n2 or cfg.tile_size != rows or prefix < 1
+                        or prefix == 1 and not 64 < first < stride
                         or prefix > 1 and not 16 < radix <= 64
                         or prefix > 1 and stride % cfg.block_size
                         or previous and previous * first != prefix):
@@ -3849,6 +3852,8 @@ def select_config(
             if spec.single_complex_fourstep:
                 # The first dot keeps a half basis and both rotated bands.
                 # Only the terminal needs vector space to interleave output.
+                if rows <= 0:
+                    raise ValueError("single complex DIF requires a positive row tile")
                 lanes = 32 if prefix == 1 else min(stride, (4096 if tail else 8192) // rows)
                 cfg = replace(cfg, num_warps=_clamp_warps(caps, 4))
             dense_head = prefix == 1 and spec.n2 and spec.batch_hint > 1

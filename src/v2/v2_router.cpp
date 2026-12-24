@@ -5796,6 +5796,15 @@ std::vector<int64_t> mixed_dif_axes(int64_t length, bool packed_batch) {
 // the first half spectrum in one tile and use full complex matrices for
 // both remaining digits. The terminal reads one basis per middle band.
 std::vector<int64_t> single_dif_axes(int64_t length, int64_t vector_cores) {
+  if (is_pow2(length)) {
+    const auto bits = std::bit_width(static_cast<uint64_t>(length)) - 1;
+    const int64_t first = int64_t{1} << ((bits + 2) / 3);
+    const int64_t middle = int64_t{1} << ((bits + 1) / 3);
+    const auto last = length / (first * middle);
+    if (first >= 64 && first <= 128 && middle <= 64 && last >= 32)
+      return {first, middle, last};
+    return {};
+  }
   const auto cores = std::max<int64_t>(1, vector_cores / 2);
   const auto idle = [cores](int64_t count) { return ceil_div(count, cores) * cores - count; };
   std::optional<std::tuple<int64_t, int64_t, int64_t>> best;
@@ -5830,12 +5839,14 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
     const std::string &arch, int64_t batch, const json &caps, bool packed = false) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
+  const bool single_complex = batch == 1 && !packed && local >= 192 * 1024;
+  const bool binary = is_pow2(length);
   if (dtype != "complex64" || caps.value("warp_size", 32) != 1 ||
       !caps.value("supports_matrix_unit", false) || caps.value("supports_packed_u64_io", true) ||
-      is_pow2(length) || length <= 2 * local / complex_bytes_for(dtype) ||
+      (binary && !single_complex) || length <= 2 * local / complex_bytes_for(dtype) ||
       factorize_v2(length).size() < 4) return {};
-  auto axes = mixed_dif_axes(length, packed && batch >= cores);
-  if (axes.empty()) return {};
+  auto axes = binary ? std::vector<int64_t>{} : mixed_dif_axes(length, packed && batch >= cores);
+  if (!binary && axes.empty()) return {};
   // A single transform can save a launch and a plane traversal by
   // replacing two short vector digits with one matrix. Share one factor
   // of two with the terminal so both products fit a single row tile.
@@ -5844,10 +5855,10 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
     if (product % 2 == 0 && product / 2 > 16 && product / 2 <= 64 && 2 * axes.back() <= 64)
       axes = {axes.front(), product / 2, 2 * axes.back()};
   }
-  const auto single = batch == 1 && !packed && local >= 192 * 1024
-      ? single_dif_axes(length, cores) : std::vector<int64_t>{};
+  auto single = single_complex ? single_dif_axes(length, cores) : std::vector<int64_t>{};
   const bool stacked = !single.empty();
-  if (stacked) axes = single;
+  if (stacked) axes = std::move(single);
+  if (axes.empty()) return {};
   const auto first = axes.front();
   const bool vector_middle = axes[1] <= 16;
   // A single dense row has enough sample tiles for an unpacked vector
@@ -5887,14 +5898,37 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       const auto radix = axes[index];
       const auto remaining = length / (prefix * radix);
       const bool head = index == 0;
+      if (head && binary) {
+        // A register FFT already emits both rotated planes in sample order.
+        auto axis = compile_v2_kernel(
+            {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
+             {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
+             {"vector_dif_plane_pitch", pitch}, {"preflight_launch", true}}, arch, V2Mode::Slice2);
+        constexpr int64_t sector_words = 32 / sizeof(float);
+        if (axis.block_size < sector_words || remaining % axis.block_size) return {};
+        const auto grid = remaining / axis.block_size;
+        if (grid > max_grid_blocks()) return {};
+        roots.resize(2 * length);
+        for (int64_t q = 0; q < remaining; ++q) {
+          for (int64_t k = 0; k < radix; ++k) {
+            const auto w = prime_phase(2 * k * q, length, sign);
+            roots[q * radix + k] = static_cast<float>(w.real());
+            roots[length + q * radix + k] = static_cast<float>(w.imag());
+          }
+        }
+        append_expanded_axis_roots(roots, radix, axis.block_size, sign * 2.0 * kPi);
+        stages.push_back({radix, prefix, std::move(axis), grid, 0, false, 0, 0, 0});
+        prefix *= radix;
+        continue;
+      }
       const bool tail = remaining == 1;
       const bool vector = radix <= 16;
       const auto previous = index >= 2 || (index == 1 && vector_middle) ? axes[index - 1] : 0;
       const auto physical_prefix = prefix / first * stride;
       const auto half = radix / 2 + 1;
       const auto reduction = ceil_power_of_two(radix);
-      const auto row_hint = stacked ? (head ? stride / 2 : reduction) : vector ? 1 : std::max<int64_t>(16, std::min<int64_t>(64,
-          ceil_power_of_two(tail ? radix : half)));
+      const auto row_hint = stacked ? (head ? stride / 2 : reduction)
+          : vector ? 1 : std::max<int64_t>(16, std::min<int64_t>(64, ceil_power_of_two(tail ? radix : half)));
       const bool compact_finish = tail && vector && is_pow2(radix) && first * 100 >= stride * 99;
       const auto pack = head || batch < cores ? 1 : vector ? (!tail || compact_finish ? 4 : 1) : 8;
       std::optional<V2CompiledKernel> axis, aligned;
@@ -11329,14 +11363,21 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           !caps.value("supports_packed_u64_io", true) &&
           n > local / (2 * elem_bytes)) {
         if (desc.idist == n && desc.odist == n) {
+          if (desc.batch == 1 && n > 4 * local / elem_bytes) {
+            if (auto forward = try_mixed_dif_chain(n, "forward", dtype, desc.device_arch, desc.batch, caps)) {
+              if (auto inverse = try_mixed_dif_chain(n, "inverse", dtype, desc.device_arch, desc.batch, caps)) {
+                forward->enable_single_submission();
+                inverse->enable_single_submission();
+                out.forward = std::move(forward);
+                out.inverse = std::move(inverse);
+                return out;
+              }
+            }
+          }
           if (auto forward = try_padded_power_axes(n, "forward", dtype, desc.device_arch,
                                                    desc.batch, caps, true)) {
             if (auto inverse = try_padded_power_axes(n, "inverse", dtype, desc.device_arch,
                                                      desc.batch, caps, true)) {
-              if (desc.batch == 1) {
-                forward->enable_single_submission();
-                inverse->enable_single_submission();
-              }
               out.forward = std::move(forward);
               out.inverse = std::move(inverse);
               return out;
