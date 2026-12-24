@@ -5807,6 +5807,30 @@ std::vector<int64_t> stacked_dif_axes(int64_t length) {
   return best;
 }
 
+// The upper and lower frequency halves have the same even-index
+// projection and opposite odd-index projections. Include the preceding
+// digit in each projection so the kernel only has to add or subtract.
+void append_split_terminal_roots(std::vector<float> &roots, int64_t radix, int64_t previous, int sign) {
+  const auto width = ceil_power_of_two(radix);
+  const auto half = radix / 2;
+  const auto offset = roots.size();
+  roots.resize(offset + previous * 2 * width * width);
+  for (int64_t band = 0; band < previous; ++band) {
+    for (int64_t part = 0; part < 2; ++part) {
+      for (int64_t k = 0; k < half; ++k) {
+        auto *re = roots.data() + offset + ((2 * band + part) * width + k) * width;
+        auto *im = re + width / 2 * width;
+        for (int64_t j = 0; j < half; ++j) {
+          const auto w = prime_phase(2 * (k * previous + band) * (2 * j + part), previous * radix, sign);
+          re[j] = im[width / 2 + j] = static_cast<float>(w.real());
+          re[width / 2 + j] = static_cast<float>(-w.imag());
+          im[j] = static_cast<float>(w.imag());
+        }
+      }
+    }
+  }
+}
+
 std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
     int64_t length, const std::string &direction, const std::string &dtype,
     const std::string &arch, int64_t batch, const json &caps, bool packed = false) {
@@ -5976,6 +6000,8 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
             im[d] = static_cast<float>(w.imag());
           }
         }
+      } else if (stacked && tail && radix > 32 && radix % 2 == 0) {
+        append_split_terminal_roots(roots, radix, previous, sign);
       } else if (vector) {
         roots.resize(offset + (previous ? 2 * pitch : 1));
         if (previous && prefix == first) {
@@ -7267,7 +7293,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       if (try_direct_half_mix && io == FourStepIO::Complex && b % 2 &&
           std::min(a, b) > 128 && local >= 3 * 128 * 128 * scalar_bytes) {
         try {
-          matrix_group = sector_words;
+          // Reuse both projection tables longer when the batch can fill two waves.
+          matrix_group = lines >= 2 * cores ? 2 * sector_words : sector_words;
           auto direct = compile("mix", false, false, 0, true);
           grouped_finish.emplace(compile("finish"));
           direct_half_mix = true;
@@ -7337,8 +7364,11 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const std::array pack_grid{pack ? ceil_div(pa, pack->block_size) : 0,
                                pack ? ceil_div(mix_rows, pack->tile_size) : 0};
     const auto mix_frequencies = direct_half_mix ? a / 2 + 1 : a;
+    // The grouped finish bounds its reduction by the true row count.
+    // Skip tiles that would write only zeros beyond this interval.
+    const auto produced_rows = matrix_group > 1 ? mix_rows : padded_mix_rows;
     const std::array mix_grid{ceil_div(2 * mix_frequencies, mix.tile_size),
-                              ceil_div(padded_mix_rows, mix.block_size)};
+                              ceil_div(produced_rows, mix.block_size)};
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};

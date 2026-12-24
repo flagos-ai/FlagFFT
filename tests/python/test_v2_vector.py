@@ -530,13 +530,14 @@ def test_fourstep_row_carries_contiguous_twiddles(pack):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-def test_fourstep_grouped_complex_bands(direction):
+@pytest.mark.parametrize("group", [8, 16])
+def test_fourstep_grouped_complex_bands(direction, group):
     caps = replace(VECTOR, supports_matrix_unit=True)
     a, b = 153, 211
     mix = TransformSpec(
         "direct_dft", a * b, direction, n1=a, n2=b,
         matrix_fourstep_stage="mix", matrix_fourstep_tiled_mix=True,
-        matrix_fourstep_direct_half_mix=True, matrix_fourstep_batch_group=8,
+        matrix_fourstep_direct_half_mix=True, matrix_fourstep_batch_group=group,
     )
     finish = replace(mix, matrix_fourstep_stage="finish", matrix_fourstep_direct_half_mix=False,
                      output_axis=AxisLayout(1, a * b, a * b, False))
@@ -545,10 +546,12 @@ def test_fourstep_grouped_complex_bands(direction):
         assert (cfg.block_size, cfg.tile_size) == (samples, 256)
         kernel = generate_kernel(spec, cfg, caps)
         compile(kernel.source, "<matrix bands>", "exec")
-        assert kernel.batch_per_block == 8
-        assert "range(tl.minimum(8, nbatch - begin))" in kernel.source
+        assert kernel.batch_per_block == group
+        assert f"range(tl.minimum({group}, nbatch - begin))" in kernel.source
         assert kernel.source.index("basis = tl.load") < kernel.source.index("for step in range")
         assert "reflected" in kernel.source
+        if spec is finish:
+            assert f"digit[None, :] < {b}" in kernel.source
     for invalid in (
         replace(mix, n1=a + 1, length=(a + 1) * b),
         replace(finish, output_axis=None),
@@ -564,7 +567,7 @@ def test_fourstep_grouped_complex_bands(direction):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64)])
+@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64), (123, 97, 43, 64)])
 def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
     caps = replace(VECTOR, supports_matrix_unit=True)
     n = a * b * c
@@ -606,6 +609,13 @@ def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
     ordinary = replace(tail, vector_dif_stacked=False)
     stacked_source = generate_kernel(tail, select_config(caps, tail), caps).source
     ordinary_source = generate_kernel(ordinary, select_config(caps, ordinary), caps).source
-    assert "tl.gather(plane, interleave" in stacked_source
+    if c > 32 and c % 2 == 0:
+        assert stacked_source.count("tl.dot(") == 4
+        assert "tl.gather(f0, pick" in stacked_source
+        assert "tl.gather(f1, pick" in stacked_source
+        assert "tl.reshape(even + odd" in stacked_source
+        assert f"dst + {n}, tl.reshape(even - odd" in stacked_source
+    else:
+        assert "tl.gather(plane, interleave" in stacked_source
     assert "tl.join(re, im)" in ordinary_source
     assert "interleave" not in ordinary_source

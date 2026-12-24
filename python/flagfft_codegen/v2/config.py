@@ -3706,7 +3706,7 @@ def select_config(
             block, tile = 32, 64
         if spec.matrix_fourstep_batch_group != 1:
             # Keep the live rotated complex bands within vector storage.
-            if (spec.matrix_fourstep_batch_group != VECTOR_DIF_SECTOR_WORDS
+            if (spec.matrix_fourstep_batch_group not in (VECTOR_DIF_SECTOR_WORDS, 2 * VECTOR_DIF_SECTOR_WORDS)
                     or spec.real_boundary != "none" or not spec.matrix_fourstep_tiled_mix
                     or min(spec.n1, spec.n2) <= 128 or spec.n1 % 2 == 0 or spec.n2 % 2 == 0
                     or 3 * 128 ** 2 * 4 > caps.max_shared_memory_bytes

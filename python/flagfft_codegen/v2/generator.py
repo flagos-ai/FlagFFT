@@ -4683,6 +4683,51 @@ def _matrix_block(base, rows, cols, pitch):
             f"offsets=(0, 0), block_shape=({rows}, {cols}), order=(1, 0))")
 
 
+def _emit_split_terminal(spec, cfg, name, params):
+    """Project even and odd samples separately and combine both output bands."""
+    radix, prefix = spec.stage_radix, spec.stage_span
+    pitch, pack = spec.vector_dif_plane_pitch, spec.vector_dif_batch_group
+    first, lanes = spec.n1, cfg.block_size
+    half, width = radix // 2, next_power_of_two(radix)
+    strip = 16
+    step = spec.vector_dif_previous_radix * lanes
+    name += "_split"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    group = tl.program_id(0)",
+        f"    slot = tl.arange(0, {2 * lanes * strip})",
+        f"    pick = (slot & 1) * {width // 2 * lanes} + slot // 2",
+        f"    word = tl.arange(0, {2 * lanes})[None, :]",
+    ]
+    body = [f"    src = in_ptr + 2 * batch * {pitch} + group * {lanes}"]
+    for part in range(2):
+        for plane in range(2):
+            offset = part * width * width + plane * (width // 2)
+            ptr = f"roots_ptr + group * {2 * width * width} + {offset}"
+            weight = _matrix_block(ptr, width, half, width)
+            source = _matrix_block(f"src + {(2 * part + plane) * step}", half, lanes, 4 * step)
+            lines.append(f"    lhs{part}{plane} = tl.load({weight})")
+            acc = f"acc=y{part}, " if plane else ""
+            body += [
+                f"    x = tl.load({source})",
+                f'    y{part} = tl.dot(lhs{part}{plane}, x, {acc}input_precision="ieee")',
+            ]
+        body.append(f"    f{part} = tl.reshape(y{part}, ({width * lanes},))")
+    for start in range(0, half, strip):
+        body += [
+            f"    even = tl.gather(f0, pick + {start * lanes}, 0)",
+            f"    odd = tl.gather(f1, pick + {start * lanes}, 0)",
+            f"    freq = {start} + tl.arange(0, {strip})[:, None]",
+            f"    dst = 2 * (batch * {spec.length} + freq * {prefix} + group * {first}) + word",
+            f"    live = (freq < {half}) & (word < {2 * first})",
+            f"    tl.store(out_ptr + dst, tl.reshape(even + odd, ({strip}, {2 * lanes})), live)",
+            f"    tl.store(out_ptr + dst + {spec.length}, tl.reshape(even - odd, ({strip}, {2 * lanes})), live)",
+        ]
+    _emit_dif_batch_loop(lines, body, pack)
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_mixed_chain(spec, cfg):
     """Apply successive DIF digits down planar, power-of-two pitched bands."""
     n, first, radix, prefix = spec.length, spec.n1, spec.stage_radix, spec.stage_span
@@ -4700,6 +4745,9 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
         name += "_stacked"
         if prefix == 1:
             return _emit_vector_dif_sample_major_head(spec, cfg, name, params)
+        # A small terminal already fits one efficient matrix tile.
+        if tail and radix > 32 and radix % 2 == 0:
+            return _emit_split_terminal(spec, cfg, name, params)
         if not tail:
             extent = next_power_of_two(radix)
             # The basis has padded rows, but its live rectangle and the
@@ -5529,8 +5577,9 @@ def _emit_matrix_half_finish(spec, cfg, name, params):
         f"    for step in range(tl.minimum({pack}, nbatch - begin)):",
         "        batch = (begin + step).to(tl.int64)",
         f"        src = (batch * {a} + col[:, None]) * {2 * pitch} + digit[None, :]",
-        f"        xr = tl.load(in_ptr + src, col[:, None] < {a}, 0.)",
-        f"        xi = tl.load(in_ptr + src + {pitch}, col[:, None] < {a}, 0.)",
+        f"        live = (col[:, None] < {a}) & (digit[None, :] < {b})",
+        "        xr = tl.load(in_ptr + src, live, 0.)",
+        f"        xi = tl.load(in_ptr + src + {pitch}, live, 0.)",
         '        vr = tl.dot(tl.trans(basis), tl.trans(xr), input_precision="ieee")',
         '        vi = tl.dot(tl.trans(basis), tl.trans(xi), input_precision="ieee")',
         f"        cr, sr = tl.split(tl.permute(tl.reshape(vr, ({rows}, 2, {lanes})), (0, 2, 1)))",
