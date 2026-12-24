@@ -2748,6 +2748,25 @@ class FourStepSubmission {
   bool failed_ = false;
 };
 
+// Only a dense, out-of-place complex transform can reuse this binding.
+// FourStepSubmission serializes capture and replay and retains the scratch
+// allocation until the last use of the captured stream has completed.
+class SingleComplexSubmission {
+ public:
+  template <typename Launch>
+  bool submit(adaptor::DevicePtr src, adaptor::DevicePtr dst, adaptor::StreamHandle stream,
+              std::size_t bytes, Launch &&launch) {
+    return binding_.submit(src, dst, stream, bytes, [&](auto scratch) {
+      const auto run = [&] { launch(scratch); };
+      if (!replay_.try_replay(stream, stream, nullptr, run)) run();
+    });
+  }
+
+ private:
+  PlanGraphReplay<adaptor::StreamHandle> replay_;
+  FourStepSubmission binding_;  // Retire work before destroying the graph.
+};
+
 class V2FusedFourStepNode final : public CompiledRawNode {
  public:
   struct PackedBoundary {
@@ -2781,7 +2800,13 @@ class V2FusedFourStepNode final : public CompiledRawNode {
     if (chunk_ < 1) throw std::runtime_error("FourStep transform exceeds workspace or grid limit");
   }
 
+  void enable_single_submission() {
+    if (!needs_auxiliary_buffer() && split_column_.empty())
+      submission_ = std::make_unique<SingleComplexSubmission>();
+  }
+
   ~V2FusedFourStepNode() override {
+    submission_.reset();
     workspace_.retire([this](auto stream) { release_tables(stream); });
   }
 
@@ -2933,6 +2958,10 @@ class V2FusedFourStepNode final : public CompiledRawNode {
       const auto chunk = vector_finish ? chunk_ : std::min(chunk_, line_limit(false));
       if (chunk < 1) return FLAGFFT_NOT_SUPPORTED;
       const auto bytes = static_cast<std::size_t>(std::min(chunk, ctx.batch) * scratch_length() * elem_bytes_);
+      if (submission_ && ctx.batch == 1 &&
+          submission_->submit(input, output, ctx.stream, bytes, [&](auto scratch) {
+            launch_axes(ctx.stream, input, scratch, output, in_dist, out_dist, 1);
+          })) return FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes, needs_auxiliary_buffer() ? bytes : 0}, [&](const auto &buffers) {
         const auto scratch = buffers[0];
         const auto auxiliary = buffers[1];
@@ -3056,6 +3085,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   bool fused_packed_inverse_;
   int64_t chunk_ = 0;
   NodeWorkspace<2> workspace_;
+  std::unique_ptr<SingleComplexSubmission> submission_;
 };
 
 class V2PackedRealLeaf : public CompiledRawNode {
@@ -3209,7 +3239,7 @@ class V2StockhamNode final : public CompiledRawNode {
   void enable_single_submission() {
     const auto bytes = fixed_scratch_bytes();
     if (bytes > 0 && bytes <= workspace_budget(workspace_default_))
-      submission_ = std::make_unique<FourStepSubmission>();
+      submission_ = std::make_unique<SingleComplexSubmission>();
   }
 
   ~V2StockhamNode() override {
@@ -3444,7 +3474,7 @@ class V2StockhamNode final : public CompiledRawNode {
 
   int64_t length_;
   int64_t scratch_length_;
-  std::unique_ptr<FourStepSubmission> submission_;
+  std::unique_ptr<SingleComplexSubmission> submission_;
   bool padded_vector_axes_;
   bool fit_matrix_workspace_;
   int64_t workspace_default_;
@@ -7557,7 +7587,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
 
 class V2MatrixFourStepNode final : public CompiledRawNode {
  public:
-  void enable_single_submission() { submission_ = std::make_unique<FourStepSubmission>(); }
+  void enable_single_submission() { submission_ = std::make_unique<SingleComplexSubmission>(); }
 
   V2MatrixFourStepNode(int64_t input_pitch, int64_t output_pitch, Slice4Axis axis,
                        std::shared_ptr<Slice4Storage> storage, int64_t lines_per_batch = 1,
@@ -7614,7 +7644,7 @@ class V2MatrixFourStepNode final : public CompiledRawNode {
   Slice4Axis axis_;
   std::shared_ptr<Slice4Storage> storage_;
   std::shared_ptr<CompiledRawNode> aliased_;
-  std::unique_ptr<FourStepSubmission> submission_;
+  std::unique_ptr<SingleComplexSubmission> submission_;
 };
 
 std::shared_ptr<CompiledRawNode> try_dense_matrix_fourstep(
@@ -11346,7 +11376,11 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           auto forward = compile_fused_four_step(resident, "forward", dtype, desc.device_arch,
               desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true, false, false, desc.batch == 1);
           auto inverse = compile_fused_four_step(resident, "inverse", dtype, desc.device_arch,
-              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true);
+              desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true, false, false, desc.batch == 1);
+          if (desc.batch == 1) {
+            forward->enable_single_submission();
+            inverse->enable_single_submission();
+          }
           out.forward = std::move(forward);
           out.inverse = std::move(inverse);
           return out;
