@@ -1235,6 +1235,59 @@ def test_sector_columns_use_paired_banks_and_guard_scalar_preflight(dtype):
             assert "_offset = dst[:, None]" in artifact.source
 
 
+@pytest.mark.parametrize("dtype, io_mode", [("complex64", "packed_u64"), ("complex128", "interleaved_pair")])
+def test_dense_volume_columns_use_preflight_shared_exchange(dtype, io_mode):
+    caps = HardwareCapabilities(supports_wave_gather=False, supports_tle_smem=True)
+    n = 8 * caps.warp_size
+    axis = AxisLayout(n, n, n * n, True)
+    spec = TransformSpec("leaf_c2c", n, dtype=dtype, batch_hint=n * n,
+                         input_axis=axis, output_axis=axis,
+                         dense_volume_axis=True, preflight_launch=True)
+
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.exchange == ("register_permute" if dtype == "complex128" else "tle_smem")
+    assert cfg.batch_pack * spec.complex_bytes == 64
+    assert cfg.io_mode == io_mode
+    assert math.prod(cfg.stage_radices) == n
+    assert "if nbatch == 0:" in generate_kernel(spec, cfg, caps).source
+    if dtype == "complex128":
+        scalar = select_config(caps, spec, mode="slice4", overrides={"io_mode": "scalar"})
+        assert scalar == replace(cfg, io_mode="scalar")
+        assert generate_kernel(spec, scalar, caps).signature.split(",")[:2] == ["*fp64", "*fp64"]
+    with pytest.raises(ValueError, match="shared-memory leaf"):
+        select_config(replace(caps, supports_tle_smem=False), spec, mode="slice4")
+
+
+@pytest.mark.parametrize("writing_compact", [False, True])
+@pytest.mark.parametrize("groups", [3, 4])
+def test_dense_volume_padded_axis_preserves_compact_bins(writing_compact, groups):
+    n, width, pitch = 32, 5, 8
+    if writing_compact:
+        source = AxisLayout(groups * width, groups * pitch, n * groups * pitch, True, width, pitch)
+        output = AxisLayout(groups * width, groups * width, n * groups * width, True)
+    else:
+        source = AxisLayout(groups * pitch, groups * width, n * groups * width, True, pitch, width, width)
+        output = AxisLayout(groups * pitch, groups * pitch, n * groups * pitch, True)
+    data = np.asarray(_random_complex_batch(n, source.row_pitch))
+    expected_input = data if writing_compact else np.pad(
+        data.reshape(n, groups, width), ((0, 0), (0, 0), (0, pitch - width)),
+    ).reshape(n, groups * pitch)
+    expected = np.fft.fft(expected_input, axis=0)
+    if writing_compact:
+        expected = expected.reshape(n, groups, pitch)[:, :, :width].reshape(n, groups * width)
+    marker = 787.0
+    result = [marker] * (2 * output.plane_pitch + 2)
+    caps = HardwareCapabilities(supports_wave_gather=False, supports_tle_smem=True)
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", batch_hint=source.lines,
+                         input_axis=source, output_axis=output,
+                         dense_volume_axis=True, preflight_launch=True)
+    cfg = launch(spec, data.ravel().view(np.float64).tolist(), result, source.lines, caps)
+    assert cfg.leaf_pack == 4
+    np.testing.assert_allclose(np.asarray(result[:-2]).view(np.complex128).reshape(expected.shape),
+                               expected, rtol=1e-12, atol=1e-12)
+    assert result[-2:] == [marker, marker]
+
+
 def test_sector_real_boundary_requires_register_and_exchange_capabilities():
     from flagfft_codegen.v2.config import supports_sector_stockham
 

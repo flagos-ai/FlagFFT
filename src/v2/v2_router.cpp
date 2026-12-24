@@ -661,19 +661,21 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    bool probe_fourstep_smem = false) {
   const bool coalesced_fourstep = spec_json.value("coalesced_fourstep", false);
   const bool resident_stockham = spec_json.value("resident_stockham_pack", int64_t{0}) > 0;
+  const bool probe_volume_smem = spec_json.value("dense_volume_axis", false);
+  const bool probe_smem = probe_fourstep_smem || probe_volume_smem;
   const auto autotune = coalesced_fourstep || resident_stockham ? std::string_view{"off"} : autotune_mode_v2();
   const bool analytic = autotune == "off" || spec_json.at("kind") == "stockham_stage" ||
-                        probe_fourstep_smem;
+                        probe_smem;
   const std::string mode_str =
       mode == V2Mode::Fallback || mode == V2Mode::Slice2 || mode == V2Mode::Slice3 ||
       mode == V2Mode::Slice4
           ? v2_mode_name(mode) : "auto";
   std::string device_json = build_device_json(device_arch);
-  if (probe_fourstep_smem) {
+  if (probe_smem) {
     const auto layout = spec_json.value("io_layout", std::string{});
-    if (spec_json.at("kind") != "leaf_c2c" || !layout.starts_with("fourstep_") ||
+    if (spec_json.at("kind") != "leaf_c2c" || (probe_fourstep_smem && !layout.starts_with("fourstep_")) ||
         !spec_json.value("preflight_launch", false)) {
-      throw std::runtime_error("shared-memory probe requires a FourStep axis with launch preflight");
+      throw std::runtime_error("shared-memory probe requires an eligible FFT axis with launch preflight");
     }
     auto device = json::parse(device_json);
     device["supports_tle_smem"] = true;
@@ -752,8 +754,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   if (trace) plan_event("codegen.begin id=%s", lock_id.c_str());
   const auto started = TuneClock::now();
   const auto meta = json::parse(run_capture_stdout(
-      autotune == "online" && !probe_fourstep_smem ? command + " --prepare-autotune"
-                                                   : command + " --emit-unaligned"));
+      autotune == "online" && !probe_smem ? command + " --prepare-autotune"
+                                         : command + " --emit-unaligned"));
   if (trace) plan_event("codegen.end id=%s search=%d hit=%d", lock_id.c_str(),
                         int(meta.contains("autotune_search")), int(meta.value("autotune_cache_hit", false)));
   if (meta.contains("autotune_search")) {
@@ -766,7 +768,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
 #endif
   }
   if (probe_fourstep_smem && meta.at("config").at("algorithm") != "coop_smem") {
-    throw std::runtime_error("FourStep axis has no cooperative shared-memory configuration");
+    throw std::runtime_error("FFT axis has no cooperative shared-memory configuration");
   }
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   auto result = load_v2_kernel(meta, request);
@@ -2449,6 +2451,7 @@ json axis_spec(const AxisPitch &axis) {
     out["inner_lines"] = axis.inner_lines;
     out["group_pitch"] = axis.group_pitch;
   }
+  if (axis.valid_inner_lines > 0) out["valid_inner_lines"] = axis.valid_inner_lines;
   return out;
 }
 
@@ -4621,7 +4624,7 @@ FourStepSplit vector_resident_fourstep_split(int64_t length, const std::string &
   return {rows, length / rows, 0, 0};
 }
 
-bool can_probe_fourstep_smem(const json &caps) {
+bool can_probe_native_smem(const json &caps) {
   const auto wave = caps.value("warp_size", int64_t{1});
   // Standalone compilation can run before the generated configuration is
   // inspected. Admit only the native JIT on devices without wave exchange.
@@ -4638,7 +4641,7 @@ FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch,
   if (factorize_v2(n).empty()) return {};
   auto caps = json::parse(adaptor::device_capabilities_json());
   if (probe_fourstep_smem) {
-    if (!can_probe_fourstep_smem(caps)) return {};
+    if (!can_probe_native_smem(caps)) return {};
     caps["supports_tle_smem"] = true;
   }
   auto [row, col] = choose_balanced_four_step_split(n, true, elem_bytes, 32, false, &caps);
@@ -4698,7 +4701,7 @@ FourStepSplit fused_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch,
 
 FourStepSplit probe_fourstep_split(int64_t n, int64_t bytes, int64_t batch,
                                       FourStepSplit fallback, const json &caps) {
-  if (!can_probe_fourstep_smem(caps) || n <= kMaxPower2LeafLength ||
+  if (!can_probe_native_smem(caps) || n <= kMaxPower2LeafLength ||
       n > workspace_budget() / bytes) return {};
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto units = caps.value("multiprocessor_count", int64_t{1});
@@ -7723,7 +7726,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
                               adaptor::Stream &init, bool signal, bool full_real_forward = false,
                               int64_t batch_lines_override = 0, bool cyclic_store = false,
                               bool expanded_column_roots = false,
-                              bool volume_rotation = false) {
+                              bool volume_rotation = false, bool dense_volume_axis = false) {
   const auto lines = batch_lines_override > 0
       ? batch_lines_override
       : PlaneSide::checked_product(endpoints.input.lines, desc.batch);
@@ -7766,7 +7769,8 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   const char *boundary = "none";
   int64_t leaf_length = length;
   if (io != FourStepIO::Complex && length % 2 == 0 && has_single_cta_leaf(length / 2)) {
-    const bool direct = !dir && (full_real_forward || dense_real_wave || use_full_real_forward(length, dtype));
+    const bool direct = !dir && !dense_volume_axis &&
+        (full_real_forward || dense_real_wave || use_full_real_forward(length, dtype));
     leaf_length = direct ? length : length / 2;
     boundary = dir ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
   }
@@ -7816,6 +7820,10 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
          {"input_axis", axis_spec(endpoints.input)}, {"output_axis", axis_spec(endpoints.output)},
          {"completion_signal", signal}, {"volume_rotation", volume_rotation}};
     if (desc.rank == 2 && io == FourStepIO::RealInverse) spec["real_plane_edge"] = true;
+    if (dense_volume_axis) {
+      spec["dense_volume_axis"] = true;
+      spec["preflight_launch"] = true;
+    }
     if (cyclic_store) {
       spec["vector_structured_axis"] = true;
       if (io == FourStepIO::Complex) spec["vector_expanded_roots"] = true;
@@ -9949,19 +9957,33 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       is_pow2(n0) && is_pow2(n1) && is_pow2(n2) &&
       std::max({n0, n1, n2}) <= smem / (2 * 32);
   const bool rotate_bins = sector_axes && real && elem_bytes == sizeof(uint64_t) && n1 > 16 * wave;
+  // Use a native compilation and launch preflight when the general
+  // capability table does not advertise explicit shared-memory exchange.
+  // Large compact volumes amortize the tiled exchange over full sectors.
+  const bool probe_volume_axes = mode == "off" && !signal && wave == 32 && can_probe_native_smem(caps) &&
+      caps.value("supports_smem_swizzle", false) && caps.value("supports_packed_u64_io", false) &&
+      (elem_bytes == int64_t{sizeof(uint64_t)} || caps.value("supports_fp64", false)) &&
+      std::min({n0, n1, n2}) >= 4 * wave && is_pow2(n0) && is_pow2(n1) && is_pow2(n2) &&
+      std::max({n0, n1, n2}) <= smem / (2 * sector_bytes) &&
+      vol_bytes / smem >= 4 * volume_units;
 
   const auto build_plane_local = [&](const VolumeLayout &sides, const std::string &direction,
-                                     bool for_inplace, int64_t buffers, Slice4ThreeDimMode decomposition) {
+                                     bool for_inplace, int64_t buffers, Slice4ThreeDimMode decomposition,
+                                     bool probe_axes = false, int64_t scratch_width = 0) {
     const auto &in = sides.input;
     const auto &out = sides.output;
+    const auto scratch_volume_bytes = scratch_width
+        ? PlaneSide::checked_product(PlaneSide::checked_product(plane_01, scratch_width), elem_bytes)
+        : vol_bytes;
     const auto chunk = balanced_volume_chunk(desc.batch,
-        std::min(kV2MaxGridYZ, slot_budget / (buffers * vol_bytes)));
+        std::min(kV2MaxGridYZ, slot_budget / buffers / scratch_volume_bytes));
     const AxisPitch outer_contiguous{plane_12, n0, vol, false};
     const AxisPitch outer_grouped{plane_12, plane_01, vol, false, w2, n0};
     const AxisPitch middle_transposed{plane_20, n0, vol, true, n0, plane_01};
     const auto compile = [&](int64_t length, int64_t lines, AxisEndpoints ends, FourStepIO io, bool signal_leaf) {
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
-                                 signal_leaf, false, PlaneSide::checked_product(lines, chunk));
+                                 signal_leaf, false, PlaneSide::checked_product(lines, chunk),
+                                 false, false, false, probe_axes);
     };
     if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclic ||
         decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse ||
@@ -9973,14 +9995,14 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst) {
         order = PlaneLocalOrder::CompactOuterFirst;
       }
-      if (sector_axes && (buffers != 1 || out.batch_pitch == vol)) {
+      if ((sector_axes || probe_axes) && (buffers != 1 || out.batch_pitch == vol)) {
         if (order == PlaneLocalOrder::Forward) {
           order = rotate_bins ? PlaneLocalOrder::RotateBins : PlaneLocalOrder::RowsFirst;
         } else if (order == PlaneLocalOrder::CompactOuterFirst) {
           order = PlaneLocalOrder::SlicesFirst;
         }
       }
-      const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1);
+      const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1, scratch_width);
       const auto inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
       return Slice4ThreeDimPasses(sides,
           {axes[0].lines, compile(axes[0].length, axes[0].lines, axes[0].endpoints,
@@ -9989,7 +10011,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
               FourStepIO::Complex, false)},
           {axes[2].lines, compile(axes[2].length, axes[2].lines, axes[2].endpoints,
               desc.real_output ? FourStepIO::RealInverse : FourStepIO::Complex, signal && !for_inplace)},
-          decomposition, buffers, vol_bytes, desc.batch, slot_budget, chunk);
+          decomposition, buffers, scratch_volume_bytes, desc.batch, slot_budget, chunk);
     }
     std::array<std::optional<CyclicTranspose>, 3> transposes;
     if (desc.real_output) {
@@ -10092,6 +10114,26 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
 
   const auto select_plane_local = [&](const VolumeLayout &sides, const std::string &direction,
                                       bool for_inplace, int64_t buffers) {
+    const auto compact_spectrum = [&](const VolumeSide &side) {
+      return side.row_pitch == w2 && side.slice_pitch == plane_12;
+    };
+    if (probe_volume_axes && (desc.real_input || compact_spectrum(sides.input)) &&
+        (desc.real_output || compact_spectrum(sides.output)) &&
+        (buffers != 1 || sides.output.batch_pitch == vol)) {
+      const auto decomposition = analytic_plane_local_mode(desc.real_input, desc.real_output, true);
+      try {
+        const auto sector = sector_bytes / elem_bytes;
+        const auto padded_width = ceil_div(w2, sector) * sector;
+        if (real && padded_width > w2 && plane_01 <= slot_budget / 2 / elem_bytes / padded_width) {
+          return build_plane_local(sides, direction, for_inplace, 2, decomposition, true, padded_width);
+        }
+        return build_plane_local(sides, direction, for_inplace, buffers, decomposition, true);
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &error) {
+        if (trace_planning()) plan_event("dense volume kernel unavailable: %s", error.what());
+      }
+    }
     const auto hybrid = desc.real_output ? Slice4ThreeDimMode::PlaneLocalHybridInverse
                                          : Slice4ThreeDimMode::PlaneLocalHybrid;
     // Three coalesced axis passes save a full-volume materialization.
