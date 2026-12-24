@@ -930,6 +930,8 @@ def _emit_wave_dif_leaf(
         name += f"_groups{groups}"
     if bands > 1:
         name += f"_bands{bands}"
+        if spec.single_band_row:
+            name += "_single_row"
         if cfg.real_boundary == "packed_r2c_direct":
             name += "_band_phase_ladder"
 
@@ -941,7 +943,18 @@ def _emit_wave_dif_leaf(
         "    valid = row < nbatch",
     ]
     fold_bands = _folds_binary_real_bands(spec, caps, bands)
-    if bands > 1:
+    if spec.single_band_row:
+        # One CTA per band and one transform. Keep pointer arithmetic
+        # independent of the row pitches and retain the zero-work preflight.
+        lines[2:] = [
+            "    if nbatch == 0:",
+            "        return",
+            "    band = tl.program_id(0)",
+            "    row = tl.full((1, 1), 0, tl.int64)",
+            f"    lane = tl.arange(0, {w})[{lane_dims}]",
+            "    valid = True",
+        ]
+    elif bands > 1:
         blocks = bands // 2 + 1 if fold_bands else bands
         lines[2:3] = [
             f"    band = tl.program_id(0) % {blocks}",

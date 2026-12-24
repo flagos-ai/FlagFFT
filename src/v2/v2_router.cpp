@@ -6576,6 +6576,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
           && caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false)
           && caps.value("supports_packed_u64_io", false)) {
         spec["disjoint_complex_bands"] = true;
+        spec["single_band_row"] = true;
         spec["preflight_launch"] = true;
         try {
           auto kernel = compile_v2_kernel(spec, device_arch, mode);

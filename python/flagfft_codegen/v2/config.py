@@ -501,11 +501,12 @@ def real_band_factors(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[
         units = 1 << (caps.multiprocessor_count.bit_length() - 1)
         bands = min(wave // 4, units, n // wave)
         if bands >= 2 and 2 * spec.batch_hint <= caps.multiprocessor_count and n // bands in (wave, 2 * wave):
-            # Pair bands to reduce redundant reads while the tail only
-            # needs two register values per lane. Wider tails use the
-            # available compute units to bound the work in each wave.
+            # Forward tails spread their work across the device once
+            # pairing needs more than two values per lane. The inverse
+            # keeps a larger tile to limit redundant input traffic.
             paired_radix = 2 * (n // (bands * wave))
-            if (bands >= 4 and bands == wave // 4 and paired_radix <= 2
+            tail_radix = 2 if spec.direction == "forward" else 4
+            if (bands >= 4 and bands == wave // 4 and paired_radix <= tail_radix
                     and 4 * paired_radix * spec.complex_bytes <= caps.register_file_bytes_per_thread):
                 bands //= 2
             return bands, n // bands
@@ -709,6 +710,7 @@ class TransformSpec:
     tensor_padded_real: bool = False
     disjoint_real_bands: bool = False
     disjoint_complex_bands: bool = False
+    single_band_row: bool = False
     tensor_real_inverse: bool = field(default=False, repr=False)
     tensor_plane_columns: int = 0
 
@@ -813,6 +815,8 @@ class TransformSpec:
             raise ValueError(f"invalid dtype: {self.dtype}")
         if self.length <= 0:
             raise ValueError(f"invalid length: {self.length}")
+        if self.single_band_row and (not self.disjoint_complex_bands or self.batch_hint != 1):
+            raise ValueError("a single band row requires a disjoint complex transform with batch one")
         if self.single_outer_batch and (
             self.io_layout == "contiguous" or not 0 < 2 * self.n1 * self.n2 < (1 << 31)
         ):
@@ -1318,7 +1322,8 @@ def validate_config(
             subwave_tile = (
                 ((spec.input_axis and spec.output_axis) or independent_rows)
                 and caps.warp_size // 4 <= lanes < caps.warp_size
-                and lanes * cfg.leaf_pack == caps.warp_size * cfg.num_warps
+                and (lanes * cfg.leaf_pack == caps.warp_size * cfg.num_warps
+                     or (independent_rows and cfg.leaf_pack == cfg.num_warps == 1))
             )
             if lanes != caps.warp_size and not subwave_tile:
                 raise ValueError("wave_dif requires a full wave or a wave-filling subwave tile")
@@ -4136,6 +4141,11 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 and (spec.batch_hint == 1 or spec.batch_hint >= caps.multiprocessor_count)):
             lanes = spec.length
             if lanes >= caps.warp_size // 4:
+                if spec.batch_hint == 1 and spec.real_boundary == "none":
+                    return OptimizationConfig(
+                        algorithm="wave_dif", exchange="wave_gather", io_mode=io_mode,
+                        twiddle_mode="fast_trig", block_size=lanes, num_warps=1, wave_radix=1,
+                    )
                 # Map each independent FFT to a subwave and keep its
                 # permutation local even when the CTA owns several waves.
                 warps = _clamp_warps(caps, min(8, max(1, spec.batch_hint * lanes // (2 * caps.warp_size))))
@@ -4213,6 +4223,18 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         if caps.is_simt and caps.supports_tle_smem and (mixed or register_pressure):
             factors = cooperative_radices(spec.length)
             if factors:
+                sparse_mixed_wave = (
+                    mixed and standalone and spec.batch_hint == 1 and spec.real_boundary == "none"
+                    and io_mode == "packed_u64" and caps.warp_size >= 64
+                    and caps.supports_fast_trig and caps.supports_wave_gather and len(factors) == 3
+                    and next_power_of_two(spec.length // min(factors)) == caps.warp_size
+                    and next_power_of_two(spec.length // max(factors)) <= caps.warp_size // 2
+                )
+                if sparse_mixed_wave:
+                    # Put the widest butterfly group in the middle, where
+                    # the lane exchange benefits from a full wave. Reuse its
+                    # base phase instead of loading the entire root bank.
+                    factors = (factors[0], factors[2], factors[1])
                 buffers = 2 if mixed else 1
                 per_batch = cooperative_smem_bytes(spec, 1, len(factors), buffers)
                 if per_batch <= caps.max_shared_memory_bytes:
@@ -4236,7 +4258,7 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                         algorithm="coop_smem",
                         exchange="tle_smem",
                         io_mode=io_mode,
-                        twiddle_mode="table" if mixed else "table_recurrence",
+                        twiddle_mode="table" if mixed and not sparse_mixed_wave else "table_recurrence",
                         batch_pack=batch_pack,
                         block_size=work,
                         smem_buffers=buffers,
