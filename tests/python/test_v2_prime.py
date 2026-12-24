@@ -681,3 +681,50 @@ def test_split_bluestein_leaf_keeps_chirp_edges(direction):
     expected = np.fft.fft(samples) if sign == -1 else n * np.fft.ifft(samples)
     actual = np.asarray(dst.buf).view(np.complex128).reshape(expected.shape)
     np.testing.assert_allclose(actual, expected, atol=5e-13)
+
+
+@pytest.mark.parametrize("dtype, scalar", [("complex64", "f32"), ("complex128", "f64")])
+def test_pair_unpack_zero_batch_preflight(dtype, scalar):
+    kernel = artifact(TransformSpec("prime_pair_unpack", 31, dtype=dtype))
+    empty = _SimPointer([], scalar)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), empty, empty, 0, 0, 0)
+
+
+@pytest.mark.parametrize("axis", (128, 256, 1024))
+def test_cooperative_paired_column_reuses_spectral_registers(axis):
+    caps = HardwareCapabilities(warp_size=32, supports_tle_smem=True,
+                                max_shared_memory_bytes=160 * 1024, register_file_bytes_per_thread=256)
+    spec = TransformSpec("bluestein_pointwise_col", axis - 1, dtype="complex128",
+                         conv_length=2 * axis, n1=2, n2=axis, batch_hint=5)
+    kernel = artifact(spec, caps)
+    assert kernel.config.io_mode == "interleaved_pair"
+    assert kernel.signature.startswith("*fp64:16,*fp64:16,")
+    rng = np.random.default_rng(83)
+    shape = (3, 2, axis)
+    data = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+    spectrum = rng.normal(size=shape[1:]) + 1j * rng.normal(size=shape[1:])
+    phase = np.exp(-2j * np.pi * np.outer(np.arange(2), np.arange(axis)) / (2 * axis))
+    expected = np.fft.ifft(np.fft.fft(data) * spectrum) * axis * phase.conj()
+    for io in ("interleaved_pair", "scalar"):
+        variant = artifact(spec, caps, io_mode=io)
+        work = fp64(data)
+        _run_simulated_kernel(variant.source, variant.kernel_name, (2, 3, 1),
+                              work, work, roots(axis), fp64([]), fp64(spectrum), fp64(phase),
+                              5, 2 * axis, 2 * axis)
+        actual = np.asarray(work.buf).view(np.complex128).reshape(shape)
+        np.testing.assert_allclose(actual, expected, rtol=1e-11, atol=1e-10)
+    small = replace(caps, max_shared_memory_bytes=48 * 1024)
+    assert artifact(spec, small).config.io_mode == "scalar"
+
+
+def test_mixed_rader_alignment_siblings():
+    caps = HardwareCapabilities(warp_size=32, supports_tle_smem=True,
+                                max_shared_memory_bytes=160 * 1024, register_file_bytes_per_thread=256)
+    spec = TransformSpec("prime_rader", 1009, dtype="complex128", conv_length=1008)
+    paired = artifact(spec, caps)
+    scalar = artifact(spec, caps, io_mode="scalar")
+    assert paired.config == replace(scalar.config, io_mode="interleaved_pair")
+    assert paired.signature.startswith("*fp64:16,*fp64:16,")
+    assert ":16" not in scalar.signature
+    factors = prime_cooperative_radices(caps, spec)
+    assert math.prod(factors) == spec.conv_length and factors[-1] % 2 == 1

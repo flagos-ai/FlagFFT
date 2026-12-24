@@ -322,3 +322,71 @@ def test_staged_fourstep_planes(direction, dims):
     actual = np.array(dst[:-6]).view(np.complex128).reshape(batch, n)
     expected = np.fft.fft(data) if direction == "forward" else np.fft.ifft(data) * n
     np.testing.assert_allclose(actual, expected, rtol=2e-6, atol=2e-6)
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+@pytest.mark.parametrize("layout", ["fourstep_row", "fourstep_col"])
+@pytest.mark.parametrize("axes", [(64, 128), (512, 512), (512, 1024)])
+def test_binary_exchange_tiles_respect_shared_and_register_limits(dtype, layout, axes):
+    caps = HardwareCapabilities(warp_size=32, supports_tle_smem=True, supports_fast_trig=True,
+                                register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024)
+    n1, n2 = axes
+    length, other = axes if layout == "fourstep_row" else axes[::-1]
+    spec = TransformSpec("leaf_c2c", length, dtype=dtype, n1=n1, n2=n2,
+                         io_layout=layout, batch_hint=64 * other, packed_fourstep_axis=n1 == n2)
+    cfg = select_config(caps, spec, mode="slice4")
+    kernel = generate_kernel(spec, cfg, caps)
+    assert math.prod(cfg.stage_radices) == length
+    assert kernel.batch_per_block == cfg.inner_pack
+    assert other % cfg.inner_pack == 0
+    assert length * cfg.inner_pack * spec.complex_bytes <= caps.max_shared_memory_bytes
+    assert cfg.num_warps in caps.legal_num_warps()
+    assert cfg.io_mode == ("interleaved_pair" if dtype == "complex128" else "packed_u64")
+    if dtype == "complex128":
+        scalar = select_config(caps, spec, mode="slice4", prefer_paired_io=False)
+        assert scalar == replace(cfg, io_mode="scalar")
+    small = replace(caps, max_shared_memory_bytes=48 * 1024)
+    assert select_config(small, spec, mode="slice4").io_mode != "interleaved_pair"
+
+
+@pytest.mark.parametrize("layout", ["fourstep_row", "fourstep_col"])
+@pytest.mark.parametrize("packed", [False, True])
+def test_static_outer_axis_preflight_uses_no_buffers(layout, packed):
+    caps = HardwareCapabilities(warp_size=32, supports_tle_smem=True, supports_fast_trig=True,
+                                register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024)
+    n1, n2 = 512, 512 if packed else 1024
+    row = layout == "fourstep_row"
+    spec = TransformSpec("leaf_c2c", n1 if row else n2, dtype="complex128", n1=n1, n2=n2,
+                         io_layout=layout, batch_hint=n2 if row else n1,
+                         packed_fourstep_axis=packed, single_outer_batch=True)
+    cfg = select_config(caps, spec, mode="slice2")
+    for variant in (cfg, replace(cfg, io_mode="scalar")):
+        kernel = generate_kernel(spec, variant, caps)
+        args = [simulator._SimPointer([], "f64") for name in kernel.arg_names if name.endswith("_ptr")]
+        simulator._run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), *args, 0, 0, 0)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_resident_real_exchange_padded_rows(direction):
+    caps = HardwareCapabilities(warp_size=32, supports_tle_smem=True, supports_fast_trig=True,
+                                max_shared_memory_bytes=160 * 1024, register_file_bytes_per_thread=256)
+    half = 8 * caps.warp_size**2
+    inverse = direction == "inverse"
+    spec = TransformSpec("leaf_c2c", half, direction=direction, batch_hint=caps.multiprocessor_count,
+                         n1=half // 8, n2=8, resident_real_fourstep=True,
+                         real_boundary="packed_c2r" if inverse else "packed_r2c")
+    cfg = select_config(caps, spec, mode="slice2")
+    assert cfg.algorithm == "coop_smem" and cfg.smem_buffers == 2
+    assert math.prod(cfg.stage_radices[:-1]) == spec.n1 and cfg.stage_radices[-1] == spec.n2
+    with pytest.raises(ValueError, match="resident real FourStep"):
+        select_config(caps, replace(spec, n1=spec.n1 // 2, n2=spec.n2 * 2), mode="slice2")
+    kernel = generate_kernel(spec, cfg, caps)
+    data = np.random.default_rng(473).normal(size=(1, 2 * half))
+    spectrum = np.fft.rfft(data)
+    src = spectrum.view(np.float64).ravel().tolist() if inverse else data.ravel().tolist()
+    expected = data * (2 * half) if inverse else spectrum.view(np.float64)
+    dst = [999.0] * (expected.size + 6)
+    pitches = (half + 3, 2 * half + 6) if inverse else (2 * half + 6, half + 3)
+    simulator.TestV2Slice2Numerical._launch(kernel, spec, src, dst, (2, 1, 1), 1, *pitches)
+    np.testing.assert_allclose(dst[:-6], expected.ravel(), rtol=2e-5, atol=0.03 if inverse else 0.0003)
+    np.testing.assert_array_equal(dst[-6:], 999.0)

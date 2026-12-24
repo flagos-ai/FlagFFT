@@ -2056,6 +2056,14 @@ class V2LeafNode final : public CompiledRawNode {
 
 enum class FourStepIO { Complex, RealForward, RealInverse };
 
+bool has_large_exchange_tiles(const json &caps) {
+  const auto wave = caps.value("warp_size", int64_t{1});
+  // Budget eight square wave tiles of complex doubles in shared memory.
+  return wave == 32 && caps.value("supports_tle_smem", false) &&
+         caps.value("supports_smem_swizzle", false) && caps.value("supports_packed_u64_io", false) &&
+         caps.value("max_dynamic_shared_memory", int64_t{0}) >= 8 * wave * wave * 16;
+}
+
 constexpr int64_t kPrimeDirectLimit = 64;
 
 std::complex<double> prime_phase(int64_t index, int64_t length, int64_t sign) {
@@ -2589,17 +2597,24 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     }
   }
   bool real_pair = false;
+  bool paired_axes = false;
   std::optional<V2CompiledKernel> unpack;
-  if (stages.empty() && !endpoints && io != FourStepIO::Complex && dtype == "complex64") {
+  if (stages.empty() && !endpoints && io != FourStepIO::Complex) {
     const auto caps = json::parse(adaptor::device_capabilities_json());
     const auto wave = caps.value("warp_size", int64_t{32});
     const auto cores = caps.value("multiprocessor_count", int64_t{64});
     // Pair rows only when a compact convolution still leaves several
     // independent column tiles per core after halving the FFT count.
-    real_pair = wave > 32 && caps.value("supports_fast_trig", false) &&
+    real_pair = dtype == "complex64" && wave > 32 && caps.value("supports_fast_trig", false) &&
         caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
         caps.value("supports_packed_u64_io", false) &&
         m * elem_bytes <= caps.value("max_dynamic_shared_memory", int64_t{0}) && desc.batch >= 2 * cores;
+    // On a large shared-memory SIMT core, pair full convolutions once the
+    // half grid still covers the cores with independent row tiles.
+    const auto columns = int64_t{1} << (std::bit_width(static_cast<uint64_t>(m)) / 2);
+    paired_axes = has_large_exchange_tiles(caps) && autotune_mode_v2() == "off" &&
+        m >= 16 * wave * wave && desc.batch / 2 >= ceil_div(8 * cores, columns);
+    real_pair = real_pair || paired_axes;
     if (io == FourStepIO::RealForward && real_pair) {
       real_pair = autotune_mode_v2() == "off";
       const auto pair_capacity = budget / ((m + n) * elem_bytes);
@@ -2617,7 +2632,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       const auto tile_bytes = (m + (unpack ? n : 0)) * elem_bytes;
       const auto unpack_blocks = unpack ? ceil_div(n / 2 + 1, unpack->block_size) : int64_t{1};
       const auto pairs = std::min({budget / tile_bytes, max_grid_blocks() / unpack_blocks, kV2MaxGridYZ});
-      if (pairs > 0 && autotune_mode_v2() == "off" &&
+      if (!paired_axes && pairs > 0 && autotune_mode_v2() == "off" &&
           m * elem_bytes <= threads * registers / 2) {
         try {
           spec["preflight_launch"] = true;
@@ -2643,10 +2658,10 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       throw std::invalid_argument("prime convolution exceeds FourStep axis bounds");
     }
     const auto grid_tiles = std::min(kV2MaxGridYZ, max_grid_blocks() / std::max(n1, n2));
-    if (unpack) {
-      const auto unzip_blocks = ceil_div(n / 2 + 1, unpack->block_size);
+    if (unpack || (paired_axes && real_pair)) {
+      const auto unzip_blocks = unpack ? ceil_div(n / 2 + 1, unpack->block_size) : int64_t{1};
       const auto pairs = std::min({grid_tiles, max_grid_blocks() / unzip_blocks,
-                                  budget / ((m + n) * elem_bytes)});
+                                  budget / ((m + (unpack ? n : 0)) * elem_bytes)});
       // Chunk boundaries stay even, except for the unpaired final input.
       chunk = std::min(desc.batch, 2 * pairs);
     } else {
@@ -3042,7 +3057,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   NodeWorkspace<2> workspace_;
 };
 
-class V2PackedRealLeaf final : public CompiledRawNode {
+class V2PackedRealLeaf : public CompiledRawNode {
  public:
   V2PackedRealLeaf(int64_t length, int64_t batch, int64_t scalar_bytes, bool inverse,
                    V2CompiledKernel compiled, ConstantTable roots,
@@ -3129,6 +3144,27 @@ class V2PackedRealLeaf final : public CompiledRawNode {
   NodeWorkspace<0> workspace_;
   int64_t chunk_;
 };
+
+// The row transform, matrix rotation, column codelet and real boundary
+// share one block. The packed leaf launcher owns the roots and row pitches.
+class V2ResidentRealFourStep final : public V2PackedRealLeaf {
+ public:
+  V2ResidentRealFourStep(int64_t rows, int64_t columns, int64_t batch, bool inverse,
+                         V2CompiledKernel kernel, ConstantTable roots)
+      : V2PackedRealLeaf(2 * rows * columns, batch, sizeof(float), inverse,
+                         std::move(kernel), std::move(roots)), rows_(rows), columns_(columns) {}
+
+  std::string describe() const override {
+    std::ostringstream oss;
+    oss << "V2ResidentRealFourStep(n=" << 2 * rows_ * columns_ << ", factors=" << rows_ << "x" << columns_
+        << ", scratch=shared, kernel_plan=" << V2PackedRealLeaf::describe() << ")";
+    return oss.str();
+  }
+
+ private:
+  int64_t rows_, columns_;
+};
+
 
 class V2StockhamNode final : public CompiledRawNode {
  public:
@@ -4947,6 +4983,35 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       8 * device.value("warp_size", int64_t{32}) *
       device.value("multiprocessor_count", int64_t{1});
   const bool launch_bound = desc.batch <= launch_latency_elements / n;
+  // A complete packed row can stay in one block when two banks fit in
+  // shared memory and the register file, with enough blocks to fill the device.
+  const int64_t threads = std::min(16 * device.value("warp_size", int64_t{1}),
+                                   device.value("max_threads_per_block", int64_t{1}));
+  const bool resident_real = has_large_exchange_tiles(device) && device.value("supports_wave_gather", false) &&
+      elem_bytes == sizeof(uint64_t) && is_pow2(n) && n / 2 > kMaxPower2LeafLength &&
+      desc.batch >= ceil_div(device.value("multiprocessor_count", int64_t{1}), 2) &&
+      n <= std::min(device.value("max_dynamic_shared_memory", int64_t{0}),
+                    threads * device.value("register_file_bytes_per_thread", int64_t{0})) / elem_bytes;
+  if (resident_real && real_dist % 2 == 0 && device.value("supports_fast_trig", false) &&
+      autotune_mode_v2() == "off") {
+    // A quarter-wave column fits the butterfly and the conjugate pair
+    // in registers. Keep the other dimension in shared memory.
+    const auto columns = device.value("warp_size", int64_t{1}) / 4;
+    const auto rows = (n / 2) / columns;
+    try {
+      auto kernel = compile_v2_kernel(
+          {{"kind", "leaf_c2c"}, {"length", n / 2}, {"direction", direction}, {"dtype", dtype},
+           {"n1", rows}, {"n2", columns}, {"resident_real_fourstep", true},
+           {"real_boundary", inverse ? "packed_c2r" : "packed_r2c"},
+           {"batch_hint", desc.batch}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice2);
+      ConstantTable roots;
+      if (kernel.requires_root_table) roots = build_standalone_leaf_roots(kernel, n, direction, dtype);
+      return std::make_shared<V2ResidentRealFourStep>(rows, columns, desc.batch, inverse,
+                                                      std::move(kernel), std::move(roots));
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("resident real FourStep unavailable: %s", error.what());
+    }
+  }
   if (n % 2 == 0 && real_dist % 2 == 0 && prefer_wide_wave_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
     try {
       return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
@@ -4993,6 +5058,10 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   }
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
+    if (is_pow2(n) && desc.batch > 1 && has_large_exchange_tiles(device) &&
+        packed.row && packed.row <= device.value("warp_size", int64_t{1}) && packed.col >= 4 * packed.row) {
+      if (auto node = compile({packed.row * 2, packed.col / 2, 0, 0}, true)) return node;
+    }
     if (inverse && is_pow2(n) && packed.row > 0 && desc.batch > 1 &&
         packed.row >= device.value("warp_size", int64_t{1}) &&
         packed.col >= device.value("warp_size", int64_t{1}) &&

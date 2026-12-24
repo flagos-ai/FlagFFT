@@ -18,7 +18,12 @@ from dataclasses import replace
 import math
 
 from .config import (
-    OptimizationConfig, TransformSpec, next_power_of_two, prime_cooperative_radices, supports_sector_stockham,
+    OptimizationConfig,
+    TransformSpec,
+    has_large_exchange_tiles,
+    next_power_of_two,
+    prime_cooperative_radices,
+    supports_sector_stockham,
 )
 from .primitives import (
     emit_codelet_call,
@@ -133,6 +138,8 @@ def emit_prime_pair_unpack(spec, cfg):
     lines = [
         "@triton.jit",
         f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
         "    batch = tl.program_id(1).to(tl.int64)",
         f"    k = tl.program_id(0) * {block} + tl.arange(0, {block})",
         f"    valid = k < {n // 2 + 1}",
@@ -824,7 +831,9 @@ def _emit_cooperative(spec, cfg, caps, name):
         ])
         if pointwise:
             lines.append(f"    base = tl.program_id(0) * {spec.n2}")
-            if cfg.smem_buffers == 1 and caps.warp_size >= 64 and cfg.swizzle_smem:
+            # Keep the last butterfly in registers across the spectral product.
+            if (cfg.smem_buffers == 1 and cfg.swizzle_smem
+                    and (caps.warp_size >= 64 or has_large_exchange_tiles(caps))):
                 _emit_reversed_cooperative_column(lines, spec, cfg, radices)
                 return name, "\n".join(lines) + "\n", params, radices
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
