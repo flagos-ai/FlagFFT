@@ -56,6 +56,7 @@ from .config import (
     cooperative_radix_limit,
     cooperative_radices,
     cooperative_smem_pitch,
+    has_large_exchange_tiles,
     resident_stockham_digit_major,
     dense_vector_real_rows,
     factorize_radices,
@@ -3338,6 +3339,21 @@ def _emit_indexed_stockham_exchange(lines, length, pack, radix, span, previous_i
         lines.append(f"    _gather_{component} = tl.gather(_stockham_{component}, _exchange_idx, 0)")
 
 
+def _rotate_resident_column(io, digit):
+    """Apply W_(rows*columns)^(k1*j2) to the transposed row tile."""
+    spec, cfg, lines = io.spec, io.cfg, io.lines
+    if digit == 1:
+        if cfg.twiddle_mode == "table_recurrence":
+            io._load_phase("roots_ptr", _root_index(spec, cfg, "k"), "mask", "wr1", "wi1")
+        else:
+            io._compute_phase("k", _sign(spec.direction) * math.tau / (spec.n1 * spec.n2), "fast_trig")
+            lines.append("    wr1, wi1 = _wr, _wi")
+    else:
+        a = digit // 2
+        lines.append(f"    wr{digit}, wi{digit} = _cmul(wr{a}, wi{a}, wr{digit-a}, wi{digit-a})")
+    lines.append(f"    r{digit}, i{digit} = _cmul(r{digit}, i{digit}, wr{digit}, wi{digit})")
+
+
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -3402,6 +3418,8 @@ def _emit_coop_smem_leaf(
         and (cfg.real_boundary == "packed_r2c"
              or (cfg.real_boundary == "none" and n > MAX_POWER2_LEAF_LENGTH and is_power_of_two(n)))
     )
+    resident_real = spec.resident_real_fourstep
+    uniform_batch = uniform_batch or resident_real
     if uniform_batch:
         layout += "_uniform_batch"
     if paired_forward:
@@ -3411,6 +3429,7 @@ def _emit_coop_smem_leaf(
         and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
         and cfg.io_mode == "packed_u64" and cfg.twiddle_mode == "fast_trig" and caps.warp_size > 32
     )
+    phase_ladder = phase_ladder or (resident_real and cfg.twiddle_mode == "fast_trig")
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
     paired_inverse = wide_real_stripes and factors[0] == 2 and cfg.leaf_pack == 1
@@ -3431,8 +3450,13 @@ def _emit_coop_smem_leaf(
         phase_ladder and cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem"
         and spec.batch_hint >= 2 * caps.multiprocessor_count
     )
+    if resident_real and cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem":
+        reflected_pair = True
     if reflected_pair:
         layout += "_paired_output"
+    if resident_real:
+        # The real boundary and both dimensions are appended to the ABI name.
+        layout = "_resident_fourstep"
     if reuse_table:
         layout += "_reuse"
     if phase_recurrence:
@@ -3472,7 +3496,11 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     def shared_index(index: str, span: int, radix: int) -> str:
-        if paired_forward or paired_inverse:
+        if resident_real:
+            # Fold the next bank row into the low lane bits. Both sides of
+            # every Stockham exchange use this same bijective permutation.
+            index = f"(({index}) ^ (({index}) // {caps.warp_size}))"
+        elif paired_forward or paired_inverse:
             index = f"(({index}) ^ (({index}) // {caps.warp_size // 4}))"
         elif fold_banks or mixed_inverse_banks:
             # Fold the bank-line number into the lane index on every edge.
@@ -3619,7 +3647,11 @@ def _emit_coop_smem_leaf(
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
                     lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
-            if not (pfa or indexed_crt) and d > 0 and span > 1:
+            if resident_real and last and d > 0:
+                # Row FFTs produced scratch[j2, k1]. Each lane owns k1
+                # and finishes the column FFT in registers after rotation.
+                _rotate_resident_column(io, d)
+            elif not (pfa or indexed_crt) and d > 0 and span > 1:
                 if phase_ladder or short_phase_ladder:
                     if d == 1:
                         _emit_stockham_twiddle(lines, spec, cfg, radix, span, d)
@@ -7093,7 +7125,10 @@ def generate_kernel(
         body = body.replace(entry, f"def {axis_name}({', '.join(params)}):\n"
                             "    if nbatch == 0:\n        return\n", 1)
         kernel_name = axis_name
-    if spec.preflight_launch:
+    # Single outer axes use a static line bound. The alignment sibling is
+    # preflighted with no buffers even when the main kernel is loaded lazily.
+    if spec.preflight_launch or (spec.single_outer_batch and has_large_exchange_tiles(caps)
+                                 and cfg.algorithm == "coop_smem" and spec.packed_fourstep_axis):
         entry = f"def {kernel_name}({', '.join(params)}):\n"
         guard = "    if nbatch == 0:\n        return\n"
         if entry + guard not in body:
@@ -7146,7 +7181,7 @@ def generate_kernel(
         )) else arg_signature(p, spec)
         for p in params
     )
-    if spec.kind in PRIME_KERNELS or spec.kind == "prime_pair_unpack":
+    if (spec.kind in PRIME_KERNELS or spec.kind == "prime_pair_unpack") and cfg.io_mode != "interleaved_pair":
         signature = signature.replace(":16", "")
     requires_root_table = "roots_ptr" in params
     recurrence_stride = _fourstep_recurrence_stride(spec, cfg, radices)

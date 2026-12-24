@@ -683,6 +683,7 @@ class TransformSpec:
     single_outer_batch: bool = False
     packed_fourstep_axis: bool = False
     fused_packed_inverse_row: bool = False
+    resident_real_fourstep: bool = False
     aligned_complex_edge: bool = False
     fold_hermitian_rows: bool = False
     cooperative_register_budget: int = 0
@@ -1056,6 +1057,17 @@ def validate_config(
             raise ValueError("Hermitian input and real-output layouts require an inverse FFT")
     elif cfg.inner_pack != 1:
         raise ValueError("inner packing requires a FourStep axis")
+    if spec.resident_real_fourstep and (
+        spec.kind != "leaf_c2c" or cfg.io_layout != "contiguous" or spec.input_axis or spec.output_axis
+        or spec.n1 * spec.n2 != spec.length or not is_power_of_two(spec.length)
+        or spec.n2 != caps.warp_size // 4 or spec.n1 < 2 or not has_large_exchange_tiles(caps)
+        or cfg.real_boundary != ("packed_r2c" if spec.direction == "forward" else "packed_c2r")
+        or cfg.algorithm != "coop_smem" or cfg.smem_buffers != 2 or cfg.leaf_pack != 1
+        or not cfg.stage_radices or cfg.stage_radices[-1] != spec.n2
+        or math.prod(cfg.stage_radices[:-1]) != spec.n1 or cfg.io_mode != "packed_u64"
+        or cfg.twiddle_mode not in ("table_recurrence", "fast_trig") or not cfg.swizzle_smem
+    ):
+        raise ValueError("resident real FourStep needs a packed shared row tile and one column codelet")
     if spec.fused_packed_inverse_row and (
         cfg.io_layout != "fourstep_row" or not spec.packed_fourstep_axis or spec.direction != "inverse"
         or spec.input_axis or spec.output_axis or not caps.supports_fast_trig or cfg.io_mode != "packed_u64"
@@ -1441,9 +1453,31 @@ def validate_config(
                 raise ValueError("fused DIF tail requires two short codelets and aligned planar input")
 
 
+def has_large_exchange_tiles(caps: HardwareCapabilities) -> bool:
+    return (caps.warp_size == 32 and caps.supports_tle_smem and caps.supports_smem_swizzle
+            and caps.supports_packed_u64_io and caps.max_shared_memory_bytes >= 8 * caps.warp_size**2 * 16)
+
+
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
     limit = max(2, min(16, caps.register_file_bytes_per_thread // spec.complex_bytes))
-    return cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
+    if spec.kind in PRIME_AXES and has_large_exchange_tiles(caps):
+        # A full radix-16 butterfly leaves little room for the chirp and
+        # mirrored inputs. Short axes can trade one exchange for occupancy.
+        if spec.prime_axis <= 8 * caps.warp_size:
+            limit = min(limit, 8)
+        factors = cooperative_radices(spec.prime_axis, limit)
+        # Put the widest butterfly next to the pointwise product, where
+        # forward and inverse stages use the same lanes and roots.
+        if spec.kind == "bluestein_pointwise_col" and spec.prime_axis > 8 * caps.warp_size:
+            return factors[::-1]
+        return factors
+    factors = cooperative_radices(spec.prime_axis, limit, fused=spec.kind == "prime_rader")
+    if (spec.kind == "prime_rader" and spec.dtype == "complex128" and spec.prime_io == "complex"
+            and has_large_exchange_tiles(caps) and len(factors) >= 3):
+        # Keep the largest codelet first and put binary exchanges ahead
+        # of the remaining odd radices, shortening the strided stores.
+        return (factors[0], *sorted(factors[1:], key=lambda r: not is_power_of_two(r)))
+    return factors
 
 
 def _vector_real_direct_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
@@ -1818,6 +1852,8 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
                 wanted = max(2, min(4, next_power_of_two(max(1, math.ceil(min_threads / caps.warp_size)))))
             else:
                 wanted = min(max(8, pack), next_power_of_two(max(1, lanes // caps.warp_size)))
+            if has_large_exchange_tiles(caps) and spec.kind in PRIME_AXES:
+                wanted = min(wanted, max(1, pack * spec.prime_axis // (max(radices) * caps.warp_size)))
             warps = tuple(sorted(warps, key=lambda w: (abs(w - wanted), w)))
         elif computed_direct or parallel_table_direct:
             # Share the paired reductions across waves. For an exact complex
@@ -2058,6 +2094,33 @@ def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) 
         fourstep_twiddle="table" if spec.io_layout in FOURSTEP_ROW_LAYOUTS else "compute",
         inner_pack=pack, num_warps=warps, block_size=pack * lanes,
     )
+
+
+def _select_binary_exchange(caps, spec, cfg):
+    """Size cooperative FourStep tiles by the butterfly's live register bank."""
+    wave = caps.warp_size
+    row = cfg.io_layout == "fourstep_row"
+    other = spec.n2 if row else spec.n1
+    compact = max(spec.n1, spec.n2) <= 4 * wave and spec.batch_hint >= 8 * caps.multiprocessor_count
+    large = min(spec.n1, spec.n2) >= 16 * wave and max(spec.n1, spec.n2) <= wave**2
+    if compact and min(spec.n1, spec.n2) >= 2 * wave:
+        radices = cooperative_radices(spec.length, 16)
+        if not row:
+            radices = radices[::-1]
+        pack = 128 // spec.complex_bytes if row else 4
+        warps = spec.length * pack // (max(radices) * wave)
+    elif large and (spec.packed_fourstep_axis or spec.batch_hint > other):
+        radices = cooperative_radices(spec.length, 16)[::-1]
+        pack = 4 if row or spec.dtype == "complex64" else 2
+        warps = spec.length * pack // (max(radices) * wave)
+    else:
+        return cfg
+    if (warps not in caps.legal_num_warps() or pack > other
+            or spec.length * pack * spec.complex_bytes > caps.max_shared_memory_bytes):
+        return cfg
+    return replace(cfg, stage_radices=radices, inner_pack=pack, num_warps=warps,
+                   block_size=pack * spec.length // min(radices),
+                   io_mode="interleaved_pair" if spec.dtype == "complex128" else cfg.io_mode)
 
 
 def _select_fourstep_config(
@@ -3804,6 +3867,16 @@ def select_config(
             elif cfg.algorithm in ("thread_local", "coop_smem", "stockham_reg"):
                 cfg = replace(cfg, block_size=cfg.block_size // cfg.leaf_pack * pack)
             cfg = replace(cfg, batch_pack=pack)
+    if (mode != "fallback" and has_large_exchange_tiles(caps) and cfg.algorithm == "coop_smem"
+            and not (spec.input_axis or spec.output_axis)):
+        rader = spec.kind == "prime_rader" and spec.prime_io == "complex"
+        if (spec.kind in PRIME_AXES or rader) and spec.dtype == "complex128":
+            cfg = replace(cfg, io_mode="interleaved_pair")
+        elif (cfg.io_layout in ("fourstep_row", "fourstep_col") and is_power_of_two(spec.n1)
+              and is_power_of_two(spec.n2)):
+            cfg = _select_binary_exchange(caps, spec, cfg)
+    if not prefer_paired_io and has_large_exchange_tiles(caps) and cfg.io_mode == "interleaved_pair":
+        cfg = replace(cfg, io_mode="scalar")
     if (prefer_paired_io and mode != "fallback" and spec.kind == "leaf_c2c"
             and _interleaved_pair_supported(caps, spec, cfg)):
         dense_plane = any(axis and axis.lines >= 4 * caps.warp_size
@@ -3841,6 +3914,17 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             and not spec.completion_signal
         )
         if spec.length > MAX_POWER2_LEAF_LENGTH and _wide_leaf_fits(caps, spec):
+            if (standalone and spec.resident_real_fourstep and has_large_exchange_tiles(caps)
+                    and is_power_of_two(spec.length) and spec.n1 * spec.n2 == spec.length
+                    and spec.real_boundary in ("packed_r2c", "packed_c2r") and io_mode == "packed_u64"
+                    and 2 * spec.length * spec.complex_bytes <= caps.max_shared_memory_bytes):
+                factors = (*cooperative_radices(spec.n1, 16), spec.n2)
+                return OptimizationConfig(
+                    algorithm="coop_smem", exchange="tle_smem", io_mode=io_mode,
+                    twiddle_mode="fast_trig" if spec.direction == "inverse" else "table_recurrence",
+                    real_boundary=spec.real_boundary, stage_radices=factors, block_size=spec.length // min(factors),
+                    num_warps=max(caps.legal_num_warps()), smem_buffers=2, swizzle_smem=True,
+                )
             if (standalone and caps.warp_size >= 64 and caps.supports_tle_smem
                     and caps.supports_fast_trig and io_mode == "packed_u64"
                     and (2 if spec.real_boundary != "none" else 1)
@@ -4142,6 +4226,8 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
         # populated grid, retain the wider block for coalesced bandwidth.
         pairs = spec.length // 4 + 1
         pairs_per_unit = math.ceil(pairs * spec.batch_hint / caps.multiprocessor_count)
+        if has_large_exchange_tiles(caps) and spec.dtype == "complex128":
+            io_mode = "interleaved_pair"
         block = min(base.block_size, max(caps.warp_size, next_power_of_two(pairs_per_unit)))
         if spec.dtype == "complex128" and pairs_per_unit < 4 * block:
             # Assign one pair per lane while the grid is small. Each pair
@@ -4186,6 +4272,15 @@ def _interleaved_pair_supported(caps, spec, cfg):
         return caps.is_simt and (spec.dtype == "complex64" or caps.supports_fp64)
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
+    if has_large_exchange_tiles(caps) and spec.kind in PACKED_FOURSTEP_BOUNDARIES:
+        return True
+    if (has_large_exchange_tiles(caps) and cfg.algorithm == "coop_smem"
+            and not (spec.input_axis or spec.output_axis)):
+        if spec.kind in PRIME_AXES or (spec.kind == "prime_rader" and spec.prime_io == "complex"):
+            return True
+        if (cfg.io_layout in ("fourstep_row", "fourstep_col") and is_power_of_two(spec.n1)
+                and is_power_of_two(spec.n2)):
+            return True
     if spec.resident_stockham_pack:
         return True
     if spec.tiled_transpose or spec.kind == "fused_tensor":
