@@ -1608,6 +1608,14 @@ def _prime_prefers_cooperative(caps: HardwareCapabilities, length: int, complex_
     )
 
 
+def supports_sector_stockham(caps: HardwareCapabilities) -> bool:
+    """Match the paired sector layout and radix-16 register budget in the router."""
+    return (caps.warp_size == 32 and caps.supports_fp64 and caps.supports_fast_trig
+            and caps.supports_wave_gather and caps.supports_tle_smem
+            and caps.supports_smem_swizzle and caps.supports_packed_u64_io
+            and caps.register_file_bytes_per_thread >= 16 * 16)
+
+
 def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
     if spec.prime_phase != "both":
         factors = stockham_factor_orders(caps, spec)
@@ -1758,6 +1766,20 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             )
             _validate_prime_config(caps, spec, cfg)
             return cfg
+    if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
+            and supports_sector_stockham(caps) and spec.dtype == "complex64"
+            and spec.prime_io == "complex"
+            and spec.prime_axis > 16 * caps.warp_size
+            and axis_bytes <= caps.max_shared_memory_bytes):
+        factors = cooperative_radices(spec.prime_axis, 8)
+        factors = (*factors[:-2], factors[-1], factors[-2])
+        warps = _clamp_warps(caps, math.ceil(spec.prime_axis / (8 * caps.warp_size)))
+        if 3 * axis_bytes <= warps * caps.warp_size * caps.register_file_bytes_per_thread:
+            return OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", num_warps=warps, stage_radices=factors,
+                block_size=spec.prime_axis // min(factors),
+            )
     pitched_leaf = (
         spec.kind == "prime_leaf" and (spec.input_axis or spec.output_axis)
         and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
@@ -3085,6 +3107,127 @@ def _select_plane_axis_config(
     return cfg
 
 
+def _select_sector_stockham(
+    caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
+) -> OptimizationConfig:
+    """Balance a sector of neighboring transforms against live butterfly values."""
+    n, wave, size = spec.length, caps.warp_size, spec.complex_bytes
+    if (not supports_sector_stockham(caps)
+            or cfg.io_layout != "contiguous" or spec.completion_signal
+            or n < wave // 2 or n > MAX_POWER2_LEAF_LENGTH
+            or cfg.real_boundary not in ("none", "packed_c2r", "packed_r2c")):
+        return cfg
+    if not is_power_of_two(n):
+        # On a small odd inverse tile, keep the widest odd butterfly
+        # away from the two Hermitian input loads per output.
+        if (spec.input_axis or spec.output_axis or cfg.real_boundary != "packed_c2r"
+                or n % 2 == 0 or size != 16 or n > 4 * wave
+                or 2 * next_power_of_two(n) * size > caps.max_shared_memory_bytes):
+            return cfg
+        factors = cooperative_radices(n, caps.register_file_bytes_per_thread // (2 * size))
+        if len(factors) != 3:
+            return cfg
+        return OptimizationConfig(
+            algorithm="coop_smem", exchange="tle_smem", io_mode=cfg.io_mode,
+            real_boundary=cfg.real_boundary, num_warps=1, smem_buffers=2,
+            stage_radices=(factors[1], factors[0], factors[2]), twiddle_mode="table_recurrence",
+            block_size=next_power_of_two(n // min(factors)),
+        )
+    pitched = bool(spec.input_axis and spec.output_axis)
+    if pitched:
+        if spec.batch_hint < 8 * caps.multiprocessor_count:
+            return cfg
+        strided = spec.input_axis.transposed or spec.output_axis.transposed
+    else:
+        if (spec.input_axis or spec.output_axis
+                or (size == 8 and (cfg.real_boundary != "packed_r2c" or n <= 16 * wave))
+                or n <= (8 if cfg.real_boundary != "none" else 16) * wave):
+            return cfg
+        strided = False
+    if n < wave:
+        if not strided or size != 16 or cfg.real_boundary != "none":
+            return cfg
+        # A short outer axis can rotate one cache line per codelet bank.
+        radix = math.isqrt(n)
+        pack = min(wave * radix // n, 128 // size)
+        return OptimizationConfig(
+            algorithm="coop_smem", exchange="tle_smem", io_mode=cfg.io_mode,
+            batch_pack=pack, block_size=pack * n // radix, num_warps=1,
+            stage_radices=cooperative_radices(n, radix), smem_buffers=1,
+            swizzle_smem=True, twiddle_mode="table_recurrence",
+        )
+    pack = 1
+    if strided:
+        # Long columns span one sector, short ones up to two cache lines.
+        tile = 8 * wave * max(caps.legal_num_warps())
+        pack = 32 // size if n > 16 * wave else min(wave, tile // n, 256 // size)
+    elif pitched and n <= 16 * wave:
+        if cfg.real_boundary == "none" and n >= 2 * wave:
+            pack = 8 if n <= 2 * wave else 2
+        elif spec.dtype == "complex128" and cfg.real_boundary != "none" and n <= 4 * wave:
+            pack = 4 if n <= wave or cfg.real_boundary == "packed_c2r" else 2
+        elif cfg.real_boundary == "packed_r2c" and n <= wave:
+            pack = 8
+        else:
+            return cfg
+    # Leave room for a second resident tile, or for the ping-pong buffer
+    # of a standalone real transform.
+    if not pack or pack * n * size > caps.max_shared_memory_bytes // 2:
+        return cfg
+    # A wide dense plane can amortize a full register tile. With a
+    # sector per lane group the register permutation needs only one
+    # component's worth of scratch, and no explicit shared barriers.
+    reg_columns = (strided and n > 16 * wave and size == 8 and cfg.real_boundary == "none"
+                   and spec.input_axis.transposed and spec.output_axis.transposed
+                   and min(spec.input_axis.lines, spec.output_axis.lines) > 16 * wave)
+    reg = reg_columns or (not strided and cfg.real_boundary != "packed_r2c"
+                          and (not pitched or n > 16 * wave))
+    wave_pair = (pitched and not strided and cfg.real_boundary == "packed_r2c"
+                 and size == 8 and n <= wave)
+    wide_row = pitched and not strided and size == 8 and n > 32 * wave
+    ept = 16 if (strided and n > 2 * wave) or wide_row else 8
+    if not strided and (size == 8 or not pitched) and n > 16 * wave and cfg.real_boundary == "packed_r2c":
+        # A radix-two tail can consume both conjugate butterflies with
+        # one root, avoiding a separate shared-memory unpack pass.
+        factors = (*cooperative_radices(n // 2, 8), 2)
+        ept = 8
+    elif reg_columns:
+        factors = cooperative_radices(n, 16)
+        if spec.output_axis.row_pitch % pack == 0:
+            factors = factors[::-1]
+        ept = caps.register_file_bytes_per_thread // size
+    elif not pitched and n <= 16 * wave:
+        factors = (*cooperative_radices(n // 8, 4), 8)
+        ept = 4
+    elif strided or (pitched and n <= 8 * wave) or (wide_row and cfg.real_boundary == "none"):
+        factors = cooperative_radices(n, 16)
+        if wave_pair or (not strided and cfg.real_boundary == "packed_c2r"):
+            factors = factors[::-1]
+    elif cfg.real_boundary == "packed_r2c" and n >= 32 * wave:
+        # Keep the wide butterfly away from the Hermitian edges.
+        factors = cooperative_radices(n, 16)
+        factors = (*factors[1:-1], factors[0], factors[-1])
+    else:
+        factors = cooperative_radices(n, 8)
+        if len(factors) > 2 and factors[-2] > factors[-1]:
+            factors = (*factors[:-2], factors[-1], factors[-2])
+    threads = min(n * pack // min(factors), n * pack // ept)
+    warps = _clamp_warps(caps, math.ceil(threads / wave))
+    if reg and n * pack * size > warps * wave * caps.register_file_bytes_per_thread:
+        return cfg
+    double_buffer = (not pitched and not reg
+                     and (n <= 16 * wave or 2 * spec.batch_hint < caps.multiprocessor_count))
+    return OptimizationConfig(
+        algorithm="stockham_reg" if reg else "coop_smem",
+        exchange="register_permute" if reg else "tle_smem",
+        batch_pack=pack, num_warps=warps, stage_radices=factors,
+        io_mode=cfg.io_mode, real_boundary=cfg.real_boundary,
+        real_pair_exchange="wave" if wave_pair else "smem",
+        block_size=n * pack // min(factors), smem_buffers=2 if double_buffer else 1,
+        swizzle_smem=not reg, twiddle_mode="table_recurrence",
+    )
+
+
 def _select_dense_standalone_cooperative(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -3785,6 +3928,7 @@ def select_config(
         if spec.kind == "leaf_c2c":
             cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
             cfg = _select_paired_real_tail(caps, spec, cfg)
+            cfg = _select_sector_stockham(caps, spec, cfg)
     if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
             and not _short_pitched_stockham_real(caps, spec, cfg)):
         pack = cfg.leaf_pack
@@ -3804,6 +3948,9 @@ def select_config(
             elif cfg.algorithm in ("thread_local", "coop_smem", "stockham_reg"):
                 cfg = replace(cfg, block_size=cfg.block_size // cfg.leaf_pack * pack)
             cfg = replace(cfg, batch_pack=pack)
+    if (prefer_paired_io and mode != "fallback" and spec.kind == "prime_leaf"
+            and _interleaved_pair_supported(caps, spec, cfg)):
+        cfg = replace(cfg, io_mode="interleaved_pair")
     if (prefer_paired_io and mode != "fallback" and spec.kind == "leaf_c2c"
             and _interleaved_pair_supported(caps, spec, cfg)):
         dense_plane = any(axis and axis.lines >= 4 * caps.warp_size
@@ -3812,7 +3959,9 @@ def select_config(
         packed_columns = cfg.io_layout in ("fourstep_row", "fourstep_col") and (
             cfg.inner_pack * spec.complex_bytes >= 64
         )
-        if dense_plane or packed_columns:
+        sector_leaf = (cfg.io_layout == "contiguous" and cfg.stage_radices
+                       and supports_sector_stockham(caps))
+        if dense_plane or packed_columns or sector_leaf:
             cfg = replace(cfg, io_mode="interleaved_pair")
     if mode != "fallback" and spec.kind != "completion_wait" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
@@ -4186,6 +4335,16 @@ def _interleaved_pair_supported(caps, spec, cfg):
         return caps.is_simt and (spec.dtype == "complex64" or caps.supports_fp64)
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
+    if (supports_sector_stockham(caps)
+            and spec.kind == "prime_leaf" and cfg.algorithm == "coop_smem"
+            and spec.input_axis and spec.output_axis and spec.prime_io == "complex"
+            and spec.prime_axis >= 16 * caps.warp_size):
+        return True
+    if (supports_sector_stockham(caps)
+            and spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
+            and (cfg.stage_radices or (cfg.algorithm == "ct2d_register" and spec.input_axis
+                                       and cfg.real_boundary == "packed_c2r"))):
+        return True
     if spec.resident_stockham_pack:
         return True
     if spec.tiled_transpose or spec.kind == "fused_tensor":

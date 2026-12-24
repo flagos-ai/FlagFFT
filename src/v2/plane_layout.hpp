@@ -215,7 +215,9 @@ constexpr bool analytic_cyclic_uses_tiled_transpose(bool plane_local, int64_t le
   return plane_local || legal_pack_bytes < 64;
 }
 
-enum class PlaneLocalOrder { Forward, MiddleFirst, OuterFirst, CompactOuterFirst };
+enum class PlaneLocalOrder {
+  Forward, MiddleFirst, OuterFirst, CompactOuterFirst, RowsFirst, SlicesFirst, RotateBins
+};
 
 inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
     const VolumeLayout &layout, int64_t n0, int64_t n1, int64_t n2, int64_t w2,
@@ -229,6 +231,25 @@ inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
   const AxisPitch outer_rows{plane_12, n0, vol, false};
   const AxisPitch outer_columns{plane_12, plane_12, vol, true};
   const AxisPitch middle_columns{plane_20, plane_20, vol, true};
+  if (order == PlaneLocalOrder::RowsFirst || order == PlaneLocalOrder::SlicesFirst ||
+      order == PlaneLocalOrder::RotateBins) {
+    // A compact row-major scratch volume allows the column FFT to
+    // process adjacent bins from one slice, even across odd row pitches.
+    const AxisPitch rows{plane_01, w2, vol, false};
+    const AxisPitch columns{w2, w2, plane_12, true};
+    if (order == PlaneLocalOrder::SlicesFirst) {
+      return {{{n0, plane_12, {volume_outer_axis(in, n1, w2), outer_columns}},
+               {n1, plane_20, {columns, columns}},
+               {n2, plane_01, {rows, volume_inner_axis(out, n0, n1)}}}};
+    }
+    // Optionally swap the slice and row dimensions while writing the
+    // middle result. The frequency bins stay adjacent in both layouts.
+    const bool rotate = order == PlaneLocalOrder::RotateBins;
+    const AxisPitch outer_bins{w2, w2, plane_20, true};
+    return {{{n2, plane_01, {volume_inner_axis(in, n0, n1), rows}},
+             {n1, plane_20, {columns, rotate ? middle_columns : columns}},
+             {n0, plane_12, {rotate ? outer_bins : outer_columns, volume_outer_axis(out, n1, w2)}}}};
+  }
   if (order == PlaneLocalOrder::CompactOuterFirst) {
     // Keep the adjacent frequency bins together through both inverse
     // complex passes, so the last pass reads normal contiguous spectra.

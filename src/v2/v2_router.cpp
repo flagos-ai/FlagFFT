@@ -179,6 +179,16 @@ AxisCost cooperative_axis_cost(int64_t axis, int64_t remaining, int64_t max_radi
   return best;
 }
 
+// Sector-wide register butterflies need conflict-free shared exchange
+// and native paired loads for both supported complex precisions.
+bool supports_sector_stockham(const json &caps) {
+  return caps.value("warp_size", 0) == 32 && caps.value("supports_fp64", false) &&
+      caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
+      caps.value("supports_tle_smem", false) && caps.value("supports_smem_swizzle", false) &&
+      caps.value("supports_packed_u64_io", false) &&
+      caps.value("register_file_bytes_per_thread", 0) >= 16 * static_cast<int>(sizeof(double) * 2);
+}
+
 bool wide_register_only_exchange(const json &caps) {
   return caps.value("warp_size", int64_t{32}) > 32 &&
       !caps.value("supports_tle_smem", false) && !caps.value("supports_wave_gather", false);
@@ -2226,7 +2236,7 @@ void launch_prime_stage(const V2CompiledKernel &compiled, const PrimeTables &tab
                         std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
                         adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
                         int64_t in_dist, int64_t out_dist, bool non_aliasing = false) {
-  auto &kernel = *compiled.kernel;
+  auto &kernel = compiled.for_buffers(input, output);
   const auto src = JitKernelArg::device(input);
   const auto dst = JitKernelArg::device(output);
   const auto batch = JitKernelArg::i32(static_cast<int32_t>(count));
@@ -8378,9 +8388,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         n0 >= padding * cores && (real || n1 >= padding * cores) &&
         PlaneSide::checked_product(n0 + padding, width) <= slot_budget / elem_bytes;
     const auto rotation_pitch = padded_rotation ? n0 + padding : n0;
-    const auto live_intermediate = padded_rotation
-        ? PlaneSide::checked_product(PlaneSide::checked_product(rotation_pitch, width), elem_bytes)
-        : intermediate;
     const auto &spectrum = outer_first ? sides.input : sides.output;
     constexpr int64_t transfer_tile = 32;
     const auto plane_rotation = [&](int64_t rows, int64_t cols, int64_t out_pitch, bool split) {
@@ -8781,11 +8788,22 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool vector_mixed_plane = dense_vector_complex &&
         is_pow2(n0) && n0 > 1 && n0 <= local_bytes / (12 * elem_bytes) &&
         n1 > local_bytes / elem_bytes && !factorize_v2(n1).empty();
-    const bool transposed = transpose_inverse || fuse_short_rotation || (!row_major_spectrum && !row_major_complex && !outer_first &&
-        (n1 == 1 || has_single_cta_leaf(n1) ||
-        (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2))));
-    const auto intermediate_pitch = transposed ? rotation_pitch : width;
-    const auto intermediate_elements = live_intermediate / elem_bytes;
+    // A sector-wide column tile lets both axes use a single pass. Keep
+    // the intermediate in natural row order, including the Nyquist bin.
+    const bool direct_columns = supports_sector_stockham(caps) &&
+        is_pow2(n0) && is_pow2(n1) && std::min(n0, n1) > 16 * wave &&
+        n0 <= local_bytes / 64 && !padded_rotation && !signal;
+    const bool transposed = !direct_columns && (transpose_inverse || fuse_short_rotation ||
+        (!row_major_spectrum && !row_major_complex && !outer_first &&
+         (n1 == 1 || has_single_cta_leaf(n1) ||
+          (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)))));
+    // Odd half-spectrum widths split most sector stores. Align the
+    // inverse scratch rows without changing the external FFT distances.
+    const bool sector_inverse = direct_columns && outer_first && elem_bytes == sizeof(uint64_t) &&
+        padded_width <= slot_budget / elem_bytes / n0;
+    const auto intermediate_pitch = transposed ? rotation_pitch : (sector_inverse ? padded_width : width);
+    const auto intermediate_elements = PlaneSide::checked_product(intermediate_pitch, transposed ? width : n0);
+    const auto live_intermediate = PlaneSide::checked_product(intermediate_elements, elem_bytes);
     AxisPitch inner_temp {n0, intermediate_pitch, intermediate_elements, transposed};
     AxisPitch outer_temp {width, intermediate_pitch, intermediate_elements, !transposed};
     const auto &in = sides.input;
@@ -9084,6 +9102,12 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     tile_plane_axis(inner, inner_ends, outer_first ? bytes : in.element_bytes,
                     outer_first ? out.element_bytes : bytes, slot_budget - live_intermediate);
     tile_plane_axis(outer, outer_ends, bytes, bytes, slot_budget - live_intermediate);
+    // When a plane supplies two sector tiles per core, consume the
+    // aligned spectrum immediately and reuse the same scratch for the
+    // next plane. Smaller grids still batch across planes.
+    if (sector_inverse && width >= 2 * sector_bins * cores && outer.launches == 1 && inner.launches == 1) {
+      outer.line_limit = std::min(outer.line_limit, width);
+    }
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
     return outer_first
@@ -9756,7 +9780,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         strided.row_pitch == strided.lines && !strided.inner_lines &&
         !has_single_cta_leaf(n1) && caps.value("supports_wave_gather", false) &&
         caps.value("supports_tle_smem", false) && caps.value("supports_fast_trig", false);
-    if (mode == "off" && short_terminal_real) return compile_fused();
+    const bool short_outer = !plane_local && supports_sector_stockham(caps) &&
+        io == FourStepIO::Complex && compact && length <= wave / 2 &&
+        is_pow2(length) && factorize_v2(n1).empty() && n1 > kPrimeDirectLimit &&
+        strided.row_pitch == strided.lines && !strided.inner_lines;
+    if (mode == "off" && (short_terminal_real || short_outer)) return compile_fused();
 
     if (!compact || wave < 16 || smem < 2 * 16 * 16 * elem_bytes ||
         !strided.transposed || (!plane_local && !tiled_inverse_axis &&
@@ -9845,6 +9873,14 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const bool split_grouped_middle = !caps.value("supports_tle_smem", false) && is_pow2(n1) &&
       group_bytes > 0 && group_bytes <= sector_bytes / 2;
 
+  // Keep two CTAs resident when one sector of lines fits in half the
+  // available shared memory. A narrow real spectrum can be rotated by
+  // the middle FFT so the next store covers complete sectors.
+  const bool sector_axes = mode == "off" && !signal && supports_sector_stockham(caps) &&
+      is_pow2(n0) && is_pow2(n1) && is_pow2(n2) &&
+      std::max({n0, n1, n2}) <= smem / (2 * 32);
+  const bool rotate_bins = sector_axes && real && elem_bytes == sizeof(uint64_t) && n1 > 16 * wave;
+
   const auto build_plane_local = [&](const VolumeLayout &sides, const std::string &direction,
                                      bool for_inplace, int64_t buffers, Slice4ThreeDimMode decomposition) {
     const auto &in = sides.input;
@@ -9867,6 +9903,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicOuterFirst) order = PlaneLocalOrder::OuterFirst;
       if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst) {
         order = PlaneLocalOrder::CompactOuterFirst;
+      }
+      if (sector_axes && (buffers != 1 || out.batch_pitch == vol)) {
+        if (order == PlaneLocalOrder::Forward) {
+          order = rotate_bins ? PlaneLocalOrder::RotateBins : PlaneLocalOrder::RowsFirst;
+        } else if (order == PlaneLocalOrder::CompactOuterFirst) {
+          order = PlaneLocalOrder::SlicesFirst;
+        }
       }
       const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1);
       const auto inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
@@ -9990,10 +10033,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     // terminal FFT and the tiled rotation own those costs separately.
     const bool terminal_fits = n0 <= wave_registers / (sector_pack * elem_bytes);
     const bool terminal_can_rotate = sides.output.row_pitch == w2 && sides.output.slice_pitch == plane_12;
-    const bool coalesced_complex = wave >= 64 && caps.value("supports_wave_gather", false) &&
-        std::gcd(n0, w2) % sector_pack == 0 && n1 <= registers / (2 * sector_pack * elem_bytes) &&
-        (terminal_fits || !terminal_can_rotate);
-    const auto analytic_default = analytic_plane_local_mode(desc.real_input, desc.real_output, coalesced_complex);
+    const bool coalesced_complex = (sector_axes && std::gcd(n0, w2) % sector_pack == 0) ||
+        (wave >= 64 && caps.value("supports_wave_gather", false) &&
+         std::gcd(n0, w2) % sector_pack == 0 && n1 <= registers / (2 * sector_pack * elem_bytes) &&
+         (terminal_fits || !terminal_can_rotate));
+    const auto analytic_default = rotate_bins && desc.real_output
+        ? Slice4ThreeDimMode::PlaneLocalCyclicInverse
+        : analytic_plane_local_mode(desc.real_input, desc.real_output, coalesced_complex);
     const auto build = [&](Slice4ThreeDimMode decomposition) {
       return build_plane_local(sides, direction, for_inplace, buffers, decomposition);
     };

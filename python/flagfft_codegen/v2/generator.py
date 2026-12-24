@@ -64,6 +64,7 @@ from .config import (
     next_power_of_two,
     real_band_factors,
     short_pitched_real_axis,
+    supports_sector_stockham,
     tensor_axes,
     validate_config,
     vector_ct_factors,
@@ -3201,7 +3202,10 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
                     io._compute_phase(f"({index}) * row", step, "fast_trig")
                 else:
                     lines.append("    _wr, _wi = _cmul(_wr, _wi, _step_r, _step_i)")
-            if io.coalesces_output():
+            # Matched column pitches already have neighboring bins in
+            # adjacent lanes. Reshaping again forces a layout conversion.
+            if io.coalesces_output() and not (supports_sector_stockham(caps)
+                                              and spec.input_axis == spec.output_axis):
                 io.store_pitched(index, "valid", r, i, block, interleaved=True)
             else:
                 io.store(index, "valid", r, i, f"_out_{digit}", phase_prepared=rolling_phase)
@@ -3393,6 +3397,13 @@ def _emit_coop_smem_leaf(
         and cfg.swizzle_smem and caps.warp_size >= 64 and factors[-1] == 2
         and cfg.real_pair_exchange == "smem" and spec.batch_hint >= 2 * caps.multiprocessor_count
     )
+    sector_pair = (supports_sector_stockham(caps) and cfg.real_boundary == "packed_r2c"
+                   and cfg.io_layout == "contiguous" and cfg.io_mode in ("packed_u64", "interleaved_pair")
+                   and cfg.twiddle_mode == "table_recurrence" and cfg.real_pair_exchange == "smem"
+                   and pack == 1 and cfg.swizzle_smem and factors[-1] == 2 and not indexed
+                   and is_power_of_two(n) and n > 16 * caps.warp_size
+                   and not any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)))
+    paired_forward = paired_forward or sector_pair
     # The CTA owns a complete row, so bounds on a wide binary leaf can be
     # enforced once before its shared-memory exchanges.
     uniform_batch = (
@@ -3402,10 +3413,14 @@ def _emit_coop_smem_leaf(
         and (cfg.real_boundary == "packed_r2c"
              or (cfg.real_boundary == "none" and n > MAX_POWER2_LEAF_LENGTH and is_power_of_two(n)))
     )
-    if uniform_batch:
-        layout += "_uniform_batch"
-    if paired_forward:
-        layout += "_paired_tail"
+    if sector_pair:
+        uniform_batch = True
+        layout += "_pair"
+    else:
+        if uniform_batch:
+            layout += "_uniform_batch"
+        if paired_forward:
+            layout += "_paired_tail"
     phase_ladder = (
         cfg.real_boundary in ("packed_r2c", "packed_c2r") and cfg.io_layout == "contiguous"
         and n > MAX_POWER2_LEAF_LENGTH and not (spec.input_axis or spec.output_axis)
@@ -3471,18 +3486,37 @@ def _emit_coop_smem_leaf(
         (spec.output_axis and spec.output_axis.transposed)
     ) and cfg.io_layout == "contiguous"
 
-    def shared_index(index: str, span: int, radix: int) -> str:
+    sector_layout = (
+        supports_sector_stockham(caps) and cfg.swizzle_smem and not indexed
+        and cfg.io_layout == "contiguous" and cfg.stage_radices and is_power_of_two(n)
+    )
+    columns = (sector_layout and cfg.real_boundary == "none" and spec.input_axis and spec.output_axis
+               and spec.input_axis.transposed and spec.output_axis.transposed)
+
+    # Group a complete digit bank into one shared operation. Separate
+    # stores through local pointers otherwise serialize between digits.
+    joint_bank = columns and n > 16 * caps.warp_size and buffer_count == 1
+
+    def shared_index(index: str, span: int, radix: int, slot="slot") -> str:
         if paired_forward or paired_inverse:
             index = f"(({index}) ^ (({index}) // {caps.warp_size // 4}))"
         elif fold_banks or mixed_inverse_banks:
             # Fold the bank-line number into the lane index on every edge.
             # This permutation is bijective over the power-of-two tile.
             index = f"(({index}) ^ (({index}) // {caps.warp_size // 2}))"
+        elif sector_layout:
+            banks = 256 // spec.complex_bytes // (pack if columns else 1)
+            # Fold the high lane bits into the holes left by the inserted
+            # radix digit. Contiguous span bits must stay unchanged.
+            groups = min(radix, banks // span)
+            if groups > 1:
+                stride = max(banks, span * radix)
+                index = f"(({index}) ^ (((({index}) // {stride}) % {groups}) * {span}))"
         elif cfg.swizzle_smem and not transpose_row:
             # Fold the butterfly group into the low bits to spread stride-radix writes.
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
-        if cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
-            return f"({index}) * {pack} + slot"
+        if columns or cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
+            return f"({index}) * {pack} + {slot}"
         if skew_columns or (strided_plane and pack > 1 and is_power_of_two(n)):
             # Neighboring FFTs occupy different banks when the output
             # interleaves their lanes after reading a slot-major tile.
@@ -3530,7 +3564,7 @@ def _emit_coop_smem_leaf(
         stripe_start = len(lines)
         strided_edge = ((first and spec.input_axis and spec.input_axis.transposed) or
                         (last and spec.output_axis and spec.output_axis.transposed))
-        inner_first = strided_edge or (
+        inner_first = columns or strided_edge or (
             not group_outer and (cfg.io_layout in FOURSTEP_ROW_LAYOUTS or
                                  (last and cfg.io_layout in FOURSTEP_COL_LAYOUTS))
         )
@@ -3598,6 +3632,15 @@ def _emit_coop_smem_leaf(
                 source = f"_gather_{component}"
                 lines.append(f"    {source} = tl.reshape({source}, {dims})")
                 _split_register_bank(lines, source, [f"{component}{d}" for d in range(digits)])
+        if joint_bank and not first:
+            prev = factors[stage - 1]
+            lines.append(f"    _offset = k[:, None] + tl.arange(0, {radix})[None, :] * {m}")
+            addr = shared_index("_offset", span // prev, prev, "slot[:, None]")
+            dims = (pack * lanes, *((2,) * (radix.bit_length() - 1)))
+            for c in "ri":
+                ptr = smem_ptr(f"smem_0_{c}", addr)
+                lines.append(f"    _bank = tl.reshape(tl.load({ptr}), {dims})")
+                _split_register_bank(lines, "_bank", [f"{c}{q}" for q in range(radix)])
         # Keep only the base root and the current power in large FP64
         # butterflies. Exact table entries bound the short dependency chains.
         short_recurrence = (spec.dtype == "complex128" and caps.warp_size >= 64
@@ -3612,7 +3655,7 @@ def _emit_coop_smem_leaf(
                 src = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if first:
                 io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
-            elif not indexed:
+            elif not indexed and not joint_bank:
                 prev_radix = factors[stage - 1]
                 src_index = (transposed_index("k", str(d)) if transpose_row else
                              shared_index(src, span // prev_radix, prev_radix))
@@ -3710,16 +3753,23 @@ def _emit_coop_smem_leaf(
                             f"tl.gather({c}{mirrored}, peer_lane, axis=0))"
                         )
                     peer = ("peer_r", "peer_i")
-                if io.coalesces_output():
+                if not columns and io.coalesces_output():
                     io.store_pitched(index, "mask", f"r{d}", f"i{d}", lanes, interleaved=inner_first)
                 else:
                     io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch",
                              peer=peer, may_store_dc=(d == 0), phase_prepared=phase_prepared)
-            elif not indexed:
+            elif not indexed and not joint_bank:
                 dst_index = transposed_index(str(d), "k") if transpose_row else shared_index(index, span, radix)
                 for component in ("r", "i"):
                     ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                     lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
+        if joint_bank and not last:
+            lines.append(f"    _offset = dst[:, None] + tl.arange(0, {radix})[None, :] * {span}")
+            addr = shared_index("_offset", span, radix, "slot[:, None]")
+            for c in "ri":
+                ptr = smem_ptr(f"smem_0_{c}", addr)
+                bank = _join_register_bank([f"{c}{q}" for q in range(radix)])
+                lines.append(f"    tl.store({ptr}, tl.reshape({bank}, ({pack * lanes}, {radix})))")
         if stripes > 1:
             lines[stripe_start:] = [f"    for stripe in tl.static_range({stripes}):",
                                     *("    " + line for line in lines[stripe_start:])]
@@ -7093,7 +7143,11 @@ def generate_kernel(
         body = body.replace(entry, f"def {axis_name}({', '.join(params)}):\n"
                             "    if nbatch == 0:\n        return\n", 1)
         kernel_name = axis_name
-    if spec.preflight_launch:
+    # Table loads in both aligned and scalar Stockham variants are
+    # unmasked. A zero-work preflight supplies null pointers.
+    sector_leaf = (spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
+                   and cfg.stage_radices and supports_sector_stockham(caps))
+    if spec.preflight_launch or sector_leaf:
         entry = f"def {kernel_name}({', '.join(params)}):\n"
         guard = "    if nbatch == 0:\n        return\n"
         if entry + guard not in body:
@@ -7116,7 +7170,8 @@ def generate_kernel(
     source = ("from triton.experimental.tle.language import dsa\n" if "dsa." in body else "") + header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
-        spec.input_axis or spec.output_axis or spec.stockham_real or (spec.kind == "stockham_stage" and not spec.vector_dif_aligned_io)
+        (sector_leaf and cfg.io_mode == "scalar")
+        or spec.input_axis or spec.output_axis or spec.stockham_real or (spec.kind == "stockham_stage" and not spec.vector_dif_aligned_io)
         # Staged transforms may start a chunk at an odd complex or real offset.
         or (spec.preflight_launch and spec.kind in (
             "bluestein_prepare", "bluestein_finish",
@@ -7146,7 +7201,7 @@ def generate_kernel(
         )) else arg_signature(p, spec)
         for p in params
     )
-    if spec.kind in PRIME_KERNELS or spec.kind == "prime_pair_unpack":
+    if (spec.kind in PRIME_KERNELS or spec.kind == "prime_pair_unpack") and cfg.io_mode != "interleaved_pair":
         signature = signature.replace(":16", "")
     requires_root_table = "roots_ptr" in params
     recurrence_stride = _fourstep_recurrence_stride(spec, cfg, radices)
