@@ -9949,7 +9949,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const auto align = std::gcd(n0, sector_bytes / elem_bytes);
   const auto resident_lines = registers / 8 / n1 / elem_bytes;
   const auto group_bytes = std::min(align, resident_lines) * elem_bytes;
-  const bool split_grouped_middle = !caps.value("supports_tle_smem", false) && is_pow2(n1) &&
+  const bool long_grouped_columns = !real && elem_bytes == sizeof(uint64_t) && wave > 32 &&
+      caps.value("supports_wave_gather", false) && !caps.value("supports_fast_trig", false) &&
+      smem > 0 && n1 >= smem / (4 * elem_bytes);
+  const bool split_grouped_middle =
+      (!caps.value("supports_tle_smem", false) || long_grouped_columns) && is_pow2(n1) &&
       group_bytes > 0 && group_bytes <= sector_bytes / 2;
 
   // Keep two CTAs resident when one sector of lines fits in half the

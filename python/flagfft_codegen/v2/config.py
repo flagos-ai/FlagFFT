@@ -4221,6 +4221,21 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
             and spec.length * spec.complex_bytes >= cta_register_budget
             and 4 * spec.batch_hint < caps.multiprocessor_count
         )
+        if (standalone and spec.batch_hint == 1 and spec.real_boundary == "none" and not mixed
+                and register_pressure and tile_bytes <= cta_register_budget
+                and caps.warp_size > 32 and caps.supports_tle_smem and caps.supports_wave_gather
+                and not caps.supports_fast_trig):
+            # Split the butterfly bank across the resident waves and read
+            # one root per butterfly, keeping full-row exchanges out of LDS.
+            radix_limit = min(8, caps.register_file_bytes_per_thread // spec.complex_bytes)
+            warps = min(256, caps.max_threads_per_block) // caps.warp_size
+            if radix_limit >= 2 and warps in caps.legal_num_warps():
+                factors = cooperative_radices(spec.length, radix_limit)
+                return OptimizationConfig(
+                    algorithm="stockham_reg", exchange="register_permute", io_mode=io_mode,
+                    twiddle_mode="table_recurrence", stage_radices=factors, num_warps=warps,
+                    block_size=spec.length // min(factors),
+                )
         if caps.is_simt and caps.supports_tle_smem and (mixed or register_pressure):
             factors = cooperative_radices(spec.length)
             if factors:
