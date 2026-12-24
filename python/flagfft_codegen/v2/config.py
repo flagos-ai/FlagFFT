@@ -4154,6 +4154,13 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
                 # Map each independent FFT to a subwave and keep its
                 # permutation local even when the CTA owns several waves.
                 warps = _clamp_warps(caps, min(8, max(1, spec.batch_hint * lanes // (2 * caps.warp_size))))
+                max_warps = max(caps.legal_num_warps())
+                tile_lanes = spec.batch_hint * lanes
+                wide_block_lanes = max_warps * caps.warp_size
+                if (spec.real_boundary == "none" and max_warps > 8
+                        and wide_block_lanes // 2 < tile_lanes <= wide_block_lanes):
+                    # A single wide block can own the short batch and reuse its roots.
+                    warps = max_warps
                 pack = warps * caps.warp_size // lanes
                 return OptimizationConfig(
                     algorithm="wave_dif", exchange="wave_gather", io_mode=io_mode,
