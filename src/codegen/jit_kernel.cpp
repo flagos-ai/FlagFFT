@@ -346,14 +346,16 @@ void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream,
   dispatched_function = reinterpret_cast<std::uintptr_t>(direct->kernel);
 #endif
 #if __has_include("triton_jit/backends/npu_arg_buffer.h")
-  if (workspace && direct->workspace_size) {
+  // Workspace-free launches can use the same packed arguments as launches
+  // with caller-owned storage. Only delegate allocation when it is needed.
+  if (!direct->workspace_size || workspace) {
     void *control = nullptr;
     uint32_t control_size = 0;
     if (rtGetC2cCtrlAddr(reinterpret_cast<uint64_t *>(&control), &control_size) != RT_ERROR_NONE) {
       throw std::runtime_error("failed to resolve the prepared launch control address");
     }
     triton_jit::NpuArgBuffer buffer(direct->layout.size() * sizeof(void *));
-    buffer.set_system_args(control, nullptr, reinterpret_cast<void *>(workspace));
+    buffer.set_system_args(control, nullptr, direct->workspace_size ? reinterpret_cast<void *>(workspace) : nullptr);
     buffer.push_args_from_layout(args, direct->layout);
     buffer.set_grid(static_cast<int32_t>(grid_x), static_cast<int32_t>(grid_y), static_cast<int32_t>(grid_z));
     auto blocks = static_cast<uint32_t>(grid_x * grid_y * grid_z);

@@ -513,11 +513,11 @@ def test_vector_real_direct_compact_rows(n, inverse, alias):
     inp = _SimPointer(src.ravel().tolist())
     dst = inp if alias else _SimPointer([173.] * (batch * dst_stride))
     before = dst.buf.copy()
-    width = 1 << (n - 1).bit_length()
-    phase = np.zeros((width, width), dtype=np.complex64)
-    j = np.arange(n)
-    phase[:n, :n] = np.exp((2j if inverse else -2j) * np.pi * (np.outer(j, j) % n) / n)
-    coeff = _SimPointer(np.stack((phase.real, phase.imag)).ravel().tolist())
+    basis = (np.fft.irfft(np.eye(2 * half).view(complex), n=n) * n if inverse
+             else np.fft.rfft(np.eye(n)).view(float))
+    padded = np.zeros(tuple(1 << (size - 1).bit_length() for size in basis.T.shape), np.float32)
+    padded[:basis.shape[1], :basis.shape[0]] = basis.T
+    coeff = _SimPointer(padded.ravel().tolist())
     _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch + 1, 1, 1),
                           inp, dst, coeff, batch, di, do, int(not alias))
     if not alias:
@@ -554,7 +554,7 @@ def test_vector_real_direct_capacity_and_controls():
         select_config(smaller, spec, mode="slice3")
     with pytest.raises(PrimeCapacityError):
         validate_config(caps, spec, replace(cfg, batch_pack=2))
-    assert select_config(caps, replace(spec, prime_io="complex"), mode="slice3").algorithm == "direct"
+    assert select_config(caps, replace(spec, prime_io="complex"), mode="slice3").algorithm == "dense_direct"
     assert select_config(HardwareCapabilities(), spec, mode="slice3").algorithm == "direct"
 
 

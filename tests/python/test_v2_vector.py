@@ -48,6 +48,8 @@ def _roots(artifact, direction, *, cross=False):
         while span >= 8:
             for power in range(1, 4):
                 tile = np.exp(sign * 2j * np.pi * power * np.arange(span // 4) / span)
+                if artifact.vector_expanded_roots:
+                    tile = np.tile(np.repeat(tile, artifact.batch_per_block), axis // span)
                 values.extend(tile.real)
                 values.extend(tile.imag)
             span //= 4
@@ -485,3 +487,88 @@ def test_fourstep_row_carries_contiguous_twiddles(pack):
     np.testing.assert_allclose(np.asarray(out[:-2]).view(np.complex128).reshape(a, b),
                                np.fft.fft(signal, axis=0) * phase, atol=1e-12)
     assert out[-2:] == [173., 173.]
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("batch", [1, 7])
+def test_dense_vector_prime_complex(direction, batch):
+    n, width, pitch = 29, 32, 33
+    spec = TransformSpec("prime_direct", n, direction, batch_hint=batch)
+    kernel = generate_kernel(spec, select_config(VECTOR, spec, mode="slice3"), VECTOR)
+    assert kernel.config.algorithm == "dense_direct" and kernel.requires_root_table
+    assert kernel.batch_per_block == 1 and "tl.gather(" not in kernel.source
+    rng = np.random.default_rng(703)
+    signal = rng.normal(size=(batch, pitch)) + 1j * rng.normal(size=(batch, pitch))
+    sign = 1 if direction == "inverse" else -1
+    j = np.arange(n)
+    roots = np.zeros((width, width), dtype=np.complex128)
+    roots[:n, :n] = np.exp(sign * 2j * np.pi * (np.outer(j, j) % n) / n)
+    matrix = np.zeros((2 * width, 2 * width))
+    matrix[::2, ::2] = matrix[1::2, 1::2] = roots.real
+    matrix[::2, 1::2], matrix[1::2, ::2] = -roots.imag, roots.imag
+    table = _SimPointer(matrix.ravel().tolist())
+    ptr = _SimPointer(signal.view(float).ravel().tolist())
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch + 1, 1, 1),
+                          ptr, ptr, table, batch, pitch, pitch, 0)
+    actual = np.array(ptr.buf).view(complex).reshape(signal.shape)
+    expected = np.fft.fft(signal[:, :n]) if sign < 0 else n * np.fft.ifft(signal[:, :n])
+    np.testing.assert_allclose(actual[:, :n], expected, atol=1e-12)
+    np.testing.assert_array_equal(actual[:, n:], signal[:, n:])
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+@pytest.mark.parametrize("real", [False, True])
+def test_vector_cyclic_volume_boundary(inverse, real):
+    n, lines = 32, 24
+    bins = n // 2 + 1 if real else n
+    rows = AxisLayout(lines, n, lines * n)
+    columns = AxisLayout(lines, lines, lines * bins, transposed=True)
+    direction = "inverse" if inverse else "forward"
+    boundary = ("packed_c2r" if inverse else "packed_r2c_direct") if real else "none"
+    spec = TransformSpec("leaf_c2c", n // 2 if real and inverse else n, direction,
+                         real_boundary=boundary, batch_hint=2 * lines,
+                         vector_structured_axis=True, vector_expanded_roots=True,
+                         input_axis=columns if inverse else rows, output_axis=rows if inverse else columns)
+    kernel = generate_kernel(spec, select_config(VECTOR, spec, mode="slice4"), VECTOR)
+    assert kernel.vector_expanded_roots and kernel.batch_per_block == 8
+    rng = np.random.default_rng(783)
+    signal = rng.normal(size=(2, lines, n))
+    if not real:
+        signal = signal + 1j * rng.normal(size=signal.shape)
+    spectrum = (np.fft.rfft if real else np.fft.fft)(signal).transpose(0, 2, 1).copy()
+    if real and inverse:
+        spectrum[:, (0, -1), :] += 3j
+    source, expected = (spectrum, n * signal) if inverse else (signal, spectrum)
+    result = _SimPointer([math.nan] * expected.view(float).size)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (2 * lines // kernel.batch_per_block + 1, 1, 1),
+                          _SimPointer(source.view(float).ravel().tolist()), result,
+                          _roots(kernel, direction), 2 * lines, 0, 0)
+    np.testing.assert_allclose(result.buf, expected.view(float).ravel(), atol=1e-11)
+
+
+def test_vector_volume_axis_requires_complete_tiles():
+    from flagfft_codegen.v2.config import vector_volume_axis
+
+    rows = AxisLayout(24, 32, 24 * 32)
+    cols = AxisLayout(24, 24, 24 * 17, transposed=True)
+    spec = TransformSpec("leaf_c2c", 32, "forward", input_axis=rows, output_axis=cols,
+                         real_boundary="packed_r2c_direct", vector_structured_axis=True, vector_expanded_roots=True)
+    assert vector_volume_axis(spec)
+    assert not vector_volume_axis(replace(spec, output_axis=replace(cols, row_pitch=32, plane_pitch=32 * 17)))
+    assert not vector_volume_axis(replace(spec, input_axis=replace(rows, row_pitch=34, plane_pitch=24 * 34)))
+    assert not vector_volume_axis(replace(spec, vector_expanded_roots=False))
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_short_real_matrix_tile_budget(direction):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    boundary = "packed_c2r" if direction == "inverse" else "packed_r2c_direct"
+    spec = TransformSpec("direct_dft", 40, direction, matrix_dft=True, matrix_dft_wide_rows=True,
+                         real_boundary=boundary)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.batch_pack == cfg.tile_size == 64
+    assert select_config(caps, replace(spec, length=72), mode="slice4").batch_pack < cfg.batch_pack
+    smaller = replace(caps, max_shared_memory_bytes=128 * 1024)
+    assert select_config(smaller, spec, mode="slice4").batch_pack < cfg.batch_pack
+    with pytest.raises(ValueError):
+        select_config(VECTOR, spec, mode="slice4")
