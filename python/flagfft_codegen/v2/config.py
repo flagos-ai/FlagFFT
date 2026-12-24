@@ -47,6 +47,7 @@ COMPOSITE_CODELET_AXES = {
     radix: axes for radix in range(2, 33)
     if radix not in SUPPORTED_CODELET_RADICES and (axes := _composite_codelet_axes(radix))
 }
+RESIDENT_STOCKHAM_RADICES = (2, 3, 4, 5, 6, 7, 8, 9, 10, 12, 13, 15, 17)
 COOPERATIVE_CODELET_RADICES = tuple(sorted((*SUPPORTED_CODELET_RADICES, *COMPOSITE_CODELET_AXES)))
 WAVE_LOCAL_RADICES: tuple[int, ...] = (1, 2, 4, 8, 16)
 MAX_AUTO_WAVE_RADIX = 4
@@ -93,7 +94,7 @@ AlgorithmMode = Literal[
     "thread_local", "coop_smem", "stockham_reg", "direct", "dense_direct",
     "vector_radix4", "vector_ct2d", "fused_tensor", "prefetched_direct", "real_band",
 ]
-ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem"]
+ExchangeMode = Literal["global_stage", "register_permute", "wave_gather", "thread_local", "tle_smem", "indexed_smem"]
 IoMode = Literal["scalar", "packed_u64", "vector_interleaved", "interleaved_pair"]
 TwiddleMode = Literal["compute", "fast_trig", "recurrence", "table", "table_recurrence"]
 FourStepTwiddle = Literal["compute", "fast_trig", "recurrence", "table"]
@@ -131,7 +132,7 @@ def tensor_partitions(caps: HardwareCapabilities, spec: TransformSpec) -> int:
 
 
 def _vector_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
-    if spec.tensor_real_forward:
+    if spec.tensor_real_forward or spec.tensor_real_inverse or spec.tensor_plane_columns:
         return
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
@@ -195,6 +196,8 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
 
 
 def _flat_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
+    if spec.tensor_real_inverse or spec.tensor_plane_columns:
+        return
     if not caps.is_simt or not caps.supports_wave_gather:
         return
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
@@ -409,6 +412,9 @@ def cooperative_smem_bytes(spec: TransformSpec, batch_pack: int, stage_count: in
     )
 
 def cooperative_pfa_active(factors: tuple[int, ...], cfg: OptimizationConfig) -> bool:
+    if cfg.exchange == "indexed_smem":
+        return (cfg.use_pfa and cfg.io_layout == "contiguous" and len(factors) > 1
+                and all(math.gcd(a, b) == 1 for i, a in enumerate(factors) for b in factors[i + 1:]))
     # The input residues would make lanes stride across an otherwise
     # contiguous column load.
     fused = cfg.io_layout in FOURSTEP_ROW_LAYOUTS or cfg.real_boundary != "none"
@@ -493,9 +499,11 @@ def choose_ct2d_split(length: int) -> tuple[int, int] | None:
 IoLayout = Literal[
     "contiguous", "fourstep_row", "fourstep_col", "fourstep_real_row",
     "fourstep_hermitian_row", "fourstep_r2c_col", "fourstep_c2r_col",
+    "fourstep_col_prepare", "fourstep_col_finish",
 ]
 FOURSTEP_ROW_LAYOUTS = ("fourstep_row", "fourstep_real_row", "fourstep_hermitian_row")
 FOURSTEP_COL_LAYOUTS = ("fourstep_col", "fourstep_r2c_col", "fourstep_c2r_col")
+FOURSTEP_COLUMN_SEGMENTS = ("fourstep_col_prepare", "fourstep_col_finish")
 PACKED_FOURSTEP_BOUNDARIES = ("packed_r2c_postprocess", "packed_c2r_preprocess")
 RealBoundary = Literal["none", "packed_r2c", "packed_c2r", "packed_r2c_direct", "c2r_direct"]
 
@@ -569,6 +577,10 @@ class TransformSpec:
     aligned_complex_edge: bool = False
     fold_hermitian_rows: bool = False
     cooperative_register_budget: int = 0
+    coalesced_fourstep: bool = False
+    compact_fourstep: bool = False
+    resident_stockham_pack: int = 0
+    segmented_fourstep_row: bool = False
     io_layout: IoLayout = "contiguous"
     real_boundary: RealBoundary = "none"
     input_axis: AxisLayout | None = None
@@ -576,20 +588,60 @@ class TransformSpec:
     completion_signal: bool = False
     preflight_launch: bool = False
     tiled_transpose: bool = False
+    volume_rotation: bool = False
+    real_plane_edge: bool = False
     tensor_real_forward: bool = False
     tensor_volume_plane: bool = False
     tensor_padded_real: bool = False
     disjoint_real_bands: bool = False
     disjoint_complex_bands: bool = False
+    tensor_real_inverse: bool = False
+    tensor_plane_columns: int = 0
 
     def __post_init__(self) -> None:
+        if self.coalesced_fourstep and (
+            self.kind != "leaf_c2c" or self.real_boundary != "none"
+            or self.io_layout not in (*FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS,
+                                      *FOURSTEP_COLUMN_SEGMENTS)
+        ):
+            raise ValueError("coalesced FourStep requires a FourStep leaf")
+        if self.compact_fourstep and (
+            not self.coalesced_fourstep or self.input_axis or self.output_axis
+            or self.io_layout not in (*FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS)
+        ):
+            raise ValueError("compact FourStep requires an unpitched coalesced leaf")
+        if self.segmented_fourstep_row and (
+            not self.coalesced_fourstep or self.io_layout != "fourstep_row"
+            or self.length != self.n1 or self.output_axis or self.input_axis
+        ):
+            raise ValueError("segmented FourStep requires a compact complex row")
+        if self.io_layout in FOURSTEP_COLUMN_SEGMENTS and (
+            not self.coalesced_fourstep or self.input_axis or self.output_axis
+            or self.single_outer_batch or self.n1 < 2 or not 1 < self.length < self.n2
+            or self.n2 % self.length
+        ):
+            raise ValueError("segmented column requires a proper divisor and compact complex endpoints")
         if self.stockham_real and self.kind != "stockham_stage":
             raise ValueError("a Stockham real edge requires a global stage")
+        if self.kind == "stockham_stage" and self.n1 and (
+            self.n1 < 2 or self.n2 < 2 or self.n1 * self.n2 != self.length
+            or self.stage_radix < 2 or self.stage_span < 1
+            or self.n2 % (self.stage_radix * self.stage_span) or self.stockham_real
+            or self.input_axis or self.output_axis
+        ):
+            raise ValueError("a split FourStep column requires a compatible Stockham stage")
         if self.tensor_real_forward and (self.kind != "fused_tensor" or self.direction != "forward"
                                          or self.n2 < 2):
             raise ValueError("compact real output requires a forward tensor")
         if self.tensor_padded_real and (not self.tensor_real_forward or self.n0):
             raise ValueError("padded real tensor input requires an independent plane")
+        if self.tensor_real_inverse and (self.kind != "fused_tensor" or self.direction != "inverse"
+                                         or self.n0 < 1 or self.n1 < 1 or self.n2 < 2):
+            raise ValueError("compact Hermitian input requires an inverse volume tensor")
+        if self.tensor_plane_columns and (self.kind != "fused_tensor" or self.n0
+                                          or self.tensor_plane_columns < 2
+                                          or self.tensor_real_forward or self.tensor_real_inverse):
+            raise ValueError("pitched tensor planes require a complex matrix and multiple columns")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")
         if self.dtype not in ("complex64", "complex128"):
@@ -658,6 +710,7 @@ class OptimizationConfig:
     tile_size: int = 16
     transpose_order: Literal["destination", "diagonal", "source"] = "destination"
     prime_natural_order: bool = False
+    prime_digit_order: bool = False
     num_warps: int = 4
     num_stages: int = 1
     reorder_output_in_wave: bool = False
@@ -708,6 +761,8 @@ class OptimizationConfig:
             result["stage_radices"] = list(self.stage_radices)
         else:
             del result["stage_radices"]
+        if not self.prime_digit_order:
+            del result["prime_digit_order"]
         return result
 
 
@@ -717,6 +772,15 @@ def _clamp_warps(caps: HardwareCapabilities, wanted: int) -> int:
         if candidate >= wanted:
             return candidate
     return legal[-1]
+
+
+def _short_pitched_stockham_real(caps, spec, cfg):
+    # Pitched Stockham IO computes the plane and line for each lane.
+    return (cfg.algorithm == "stockham_reg" and spec.input_axis and spec.output_axis
+            and not spec.input_axis.transposed and spec.output_axis.transposed
+            and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem
+            and spec.length <= 2 * caps.warp_size
+            and spec.real_boundary == "packed_r2c_direct")
 
 
 def fallback_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
@@ -801,7 +865,8 @@ def validate_config(
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
-    if cfg.io_layout not in ("contiguous", *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS):
+    if cfg.io_layout not in ("contiguous", *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS,
+                             *FOURSTEP_COLUMN_SEGMENTS):
         raise ValueError(f"invalid IO layout: {cfg.io_layout}")
     if (spec.disjoint_real_bands or spec.disjoint_complex_bands) and cfg.algorithm != "real_band":
         raise ValueError("disjoint real bands require their own launch grid")
@@ -816,7 +881,8 @@ def validate_config(
     if not is_power_of_two(cfg.inner_pack):
         raise ValueError(f"inner_pack must be a positive power of two, got {cfg.inner_pack}")
     if cfg.io_layout != "contiguous":
-        axis = spec.n1 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n2
+        axis = (spec.length if cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS else
+                spec.n1 if cfg.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n2)
         if spec.kind != "leaf_c2c" or axis != spec.length or min(spec.n1, spec.n2) < 2:
             raise ValueError("a FourStep layout requires both dimensions and a matching leaf axis")
         if cfg.real_boundary != "none" or cfg.batch_pack != 1:
@@ -846,9 +912,9 @@ def validate_config(
         )
     if cfg.batch_pack < 1 or not is_power_of_two(cfg.batch_pack):
         raise ValueError(f"batch_pack must be a positive power of two, got {cfg.batch_pack}")
-    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous" and any(
-        axis and axis.inner_lines % cfg.leaf_pack for axis in (spec.input_axis, spec.output_axis)
-    ):
+    if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
+            and not _short_pitched_stockham_real(caps, spec, cfg)
+            and any(axis and axis.inner_lines % cfg.leaf_pack for axis in (spec.input_axis, spec.output_axis))):
         raise ValueError("leaf pack must divide the number of lines in each axis group")
     if cfg.block_size < 1 or not is_power_of_two(cfg.block_size):
         raise ValueError(f"block_size must be a positive power of two, got {cfg.block_size}")
@@ -861,6 +927,11 @@ def validate_config(
         or spec.prime_axis > MAX_POWER2_LEAF_LENGTH
     ):
         raise ValueError("natural-order prime DIF requires a single register transform")
+    if cfg.prime_digit_order and (
+        spec.kind != "prime_leaf" or cfg.algorithm != "stockham_reg"
+        or cfg.twiddle_mode != "table_recurrence" or not (spec.input_axis and spec.output_axis)
+    ):
+        raise ValueError("digit-order convolution requires a pitched register prime leaf")
     if cfg.transpose_order not in ("destination", "diagonal", "source"):
         raise ValueError("invalid cyclic transpose traversal")
     if spec.tiled_transpose and (
@@ -873,7 +944,9 @@ def validate_config(
     if cfg.io_mode not in ("scalar", "packed_u64", "vector_interleaved", "interleaved_pair"):
         raise ValueError(f"invalid IO mode: {cfg.io_mode}")
     if cfg.io_mode == "interleaved_pair" and not _interleaved_pair_supported(caps, spec, cfg):
-        raise ValueError("interleaved_pair requires a supported SIMT FP64 kernel")
+        raise ValueError("interleaved_pair requires a supported SIMT kernel")
+    if spec.coalesced_fourstep and cfg != _coalesced_fourstep_config(caps, spec):
+        raise ValueError("coalesced FourStep requires the register-budgeted configuration")
     if cfg.io_mode == "vector_interleaved" and (
         not vector_io_supported(caps, spec)
         or not (
@@ -893,8 +966,14 @@ def validate_config(
     if cfg.stage_radices and (
         (cfg.algorithm == "coop_smem" and (
             spec.kind != "leaf_c2c"
-            or any(radix not in SUPPORTED_CODELET_RADICES or radix > cooperative_radix_limit(caps, spec)
-                   for radix in cfg.stage_radices)
+            or (cfg.exchange == "indexed_smem" and (
+                not 2 <= len(cfg.stage_radices) <= 5
+                or any(radix not in RESIDENT_STOCKHAM_RADICES for radix in cfg.stage_radices)
+            ))
+            or (cfg.exchange != "indexed_smem" and any(
+                radix not in SUPPORTED_CODELET_RADICES or radix > cooperative_radix_limit(caps, spec)
+                for radix in cfg.stage_radices
+            ))
             or math.prod(cfg.stage_radices) != spec.length
         ))
         or cfg.algorithm not in ("stockham_reg", "coop_smem")
@@ -995,15 +1074,18 @@ def validate_config(
             strided = (spec.input_axis and spec.output_axis and
                        spec.input_axis.transposed and spec.output_axis.transposed)
             if (spec.length > 16 or spec.length >= caps.warp_size) and not (
-                strided and spec.length <= caps.warp_size and
+                spec.coalesced_fourstep or (strided and spec.length <= caps.warp_size and
                 2 * spec.length * spec.complex_bytes <= 8 * caps.register_file_bytes_per_thread
+                )
             ):
                 raise ValueError("thread_local requires length <= 16 and shorter than a wave")
             if spec.length > 1 and not factorize_radices(spec.length):
                 raise ValueError(f"thread_local cannot factorize length={spec.length}")
         elif cfg.algorithm == "coop_smem":
-            if cfg.exchange != "tle_smem" or not caps.supports_tle_smem or not caps.is_simt:
-                raise ValueError("coop_smem requires SIMT hardware with tle_smem exchange")
+            explicit = cfg.exchange == "tle_smem" and caps.supports_tle_smem
+            indexed = cfg.exchange == "indexed_smem" and spec.resident_stockham_pack > 0
+            if not caps.is_simt or not (explicit or indexed):
+                raise ValueError("cooperative Stockham requires a supported shared-memory exchange")
             factors = cfg.stage_radices or cooperative_radices(
                 spec.length, cooperative_radix_limit(caps, spec),
                 fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
@@ -1367,6 +1449,40 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
         not direct and _prime_prefers_cooperative(caps, spec.prime_axis, spec.complex_bytes)
     )
     axis_bytes = spec.prime_axis * spec.complex_bytes
+    if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
+            and spec.dtype == "complex64" and caps.supports_packed_u64_io
+            and caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
+            and spec.batch_hint >= 4 * caps.multiprocessor_count):
+        orders = stockham_factor_orders(caps, spec)
+        wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+        pack = 1
+        # Group adjacent frequency bins. Keep an inverse block with two
+        # pitched endpoints within the smaller register budget.
+        packed_forward = (spec.direction == "forward" and spec.input_axis.inner_lines > 0
+                          and not spec.input_axis.transposed and spec.output_axis.transposed)
+        packed_inverse = (spec.direction == "inverse" and spec.input_axis.transposed
+                          and spec.output_axis.transposed)
+        if packed_forward or packed_inverse:
+            max_warps = max(caps.legal_num_warps())
+            if packed_inverse:
+                max_warps = min(8, max_warps)
+            limit = min(32 // spec.complex_bytes, max_warps * wave_bytes // (3 * axis_bytes),
+                        caps.max_shared_memory_bytes // axis_bytes,
+                        spec.batch_hint // (2 * caps.multiprocessor_count))
+            pack = 1 << (max(1, limit).bit_length() - 1)
+            if packed_forward:
+                pack = math.gcd(pack, spec.output_axis.inner_lines or spec.output_axis.lines)
+        live = 3 * axis_bytes * pack
+        warps = _clamp_warps(caps, math.ceil(live / wave_bytes))
+        if orders and live <= warps * wave_bytes:
+            order = orders[0]
+            cfg = OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", num_warps=warps, batch_pack=pack,
+                block_size=pack * spec.prime_axis // min(order), stage_radices=order, prime_digit_order=pack > 1,
+            )
+            _validate_prime_config(caps, spec, cfg)
+            return cfg
     pitched_leaf = (
         spec.kind == "prime_leaf" and (spec.input_axis or spec.output_axis)
         and caps.warp_size >= 64 and caps.supports_tle_smem and caps.supports_fast_trig
@@ -1614,6 +1730,61 @@ def _fit_fourstep_register_tile(caps, spec, cfg):
     return replace(cfg, inner_pack=pack, num_warps=max(cfg.num_warps, warps))
 
 
+def _coalesced_fourstep_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    # Put neighboring lines in the minor dimension of every codelet bank.
+    # Count two padded exchange banks or the live butterfly banks, whichever
+    # is larger. Nested codelets and CT phase loads need additional space.
+    if not caps.is_simt or caps.warp_size <= 32 or caps.supports_wave_gather or caps.supports_tle_smem:
+        raise ValueError("coalesced FourStep requires wide register exchange")
+    segment = spec.io_layout in FOURSTEP_COLUMN_SEGMENTS
+    split = choose_ct2d_split(spec.length)
+    direct = segment and spec.length in SUPPORTED_CODELET_RADICES
+    if direct:
+        lanes, live_per_line = 1, 4 * spec.length
+    elif split:
+        a, b = split
+        pa, pb = map(next_power_of_two, split)
+        nested = any(len(factorize_radices(axis)) > 1 for axis in split)
+        live_per_line = max(2 * pa * pb, (3 if nested else 2) * max(a * pb, b * pa))
+        if spec.compact_fourstep and a != b and all(_is_odd_prime(axis) for axis in split):
+            # Two single-codelet coprime axes do not carry phase values
+            # across the exchange. Count their populated complex values.
+            live_per_line = 2 * spec.length
+        if math.gcd(a, b) != 1:
+            live_per_line += max(pa, pb)
+        lanes = max(pa, pb)
+    else:
+        raise ValueError("coalesced FourStep leaf has no bounded local factorization")
+    wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+    warps = max(w for w in caps.legal_num_warps() if w <= 4)
+    lines_per_core = 1 if spec.compact_fourstep and spec.single_outer_batch else 2
+    line_limit = spec.batch_hint // (lines_per_core * caps.multiprocessor_count)
+    edge_limit = (spec.n1 if spec.io_layout in FOURSTEP_COL_LAYOUTS else spec.n2)
+    if segment:
+        edge_limit = max(1, 128 // lanes)
+    else:
+        edge_limit = min(edge_limit, 128 // spec.complex_bytes)
+        if spec.compact_fourstep:
+            edge_limit = min(edge_limit, 8)
+    max_pack = min(edge_limit, max(1, line_limit), warps * wave_bytes // (live_per_line * spec.complex_bytes))
+    if max_pack < 1:
+        raise ValueError("coalesced FourStep exceeds the register budget")
+    pack = 1 << (max_pack.bit_length() - 1)
+    # Round up to legal wave groups, leaving the small line-only segments
+    # enough lanes for their independent butterflies.
+    needed = max(pack * lanes * 2 // caps.warp_size,
+                 math.ceil(pack * live_per_line * spec.complex_bytes / wave_bytes))
+    warps = min(w for w in caps.legal_num_warps() if w >= min(warps, needed))
+    return OptimizationConfig(
+        algorithm="thread_local" if direct else "ct2d_register",
+        exchange="thread_local" if direct else "register_permute",
+        io_mode="packed_u64" if caps.supports_packed_u64_io and spec.dtype == "complex64" else "interleaved_pair",
+        twiddle_mode="compute" if direct else "table", io_layout=spec.io_layout,
+        fourstep_twiddle="table" if spec.io_layout in FOURSTEP_ROW_LAYOUTS else "compute",
+        inner_pack=pack, num_warps=warps, block_size=pack * lanes,
+    )
+
+
 def _select_fourstep_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -1677,7 +1848,25 @@ def _select_fourstep_config(
         pack = min(next_power_of_two(other), cfg.batch_pack)
         cfg = replace(cfg, batch_pack=1, inner_pack=pack)
         cfg = _fit_fourstep_register_tile(caps, spec, cfg)
-        if (cfg.algorithm == "ct2d_register" and cfg.io_mode == "packed_u64"
+        split = choose_ct2d_split(spec.length) if cfg.algorithm == "ct2d_register" else None
+        if (split and all(_is_odd_prime(axis) for axis in split) and caps.warp_size > 32
+                and not caps.supports_wave_gather and not caps.supports_tle_smem):
+            # Two prime codelets have no nested register expansion. Assign a
+            # sector of adjacent lines to the strided side of the exchange.
+            wave_bytes = caps.warp_size * caps.register_file_bytes_per_thread
+            cta_warps = min(4, max(caps.legal_num_warps()))
+            limit = min(64 // spec.complex_bytes, other, cta_warps * wave_bytes //
+                        _fourstep_register_tile_bytes(spec, cfg))
+            parallel = max(1, spec.batch_hint // (2 * caps.multiprocessor_count))
+            limit = max(cfg.inner_pack, min(limit, parallel))
+            cfg = replace(cfg, inner_pack=1 << (limit.bit_length() - 1), use_pfa=True)
+            if spec.dtype == "complex128":
+                cfg = replace(cfg, io_mode="interleaved_pair")
+            cfg = _fit_fourstep_register_tile(caps, spec, cfg)
+        elif (split and spec.packed_fourstep_axis and spec.dtype == "complex128"
+              and caps.warp_size > 32 and not caps.supports_wave_gather and not caps.supports_tle_smem):
+            cfg = replace(cfg, io_mode="interleaved_pair", use_pfa=True)
+        elif (cfg.algorithm == "ct2d_register" and cfg.io_mode == "packed_u64"
                 and not caps.supports_tle_smem and spec.io_layout in ("fourstep_row", "fourstep_col")
                 and not (spec.input_axis or spec.output_axis)):
             # Pack adjacent lines on the strided edge while keeping the
@@ -2541,6 +2730,249 @@ def _select_paired_real_tail(
                    block_size=max(lanes, warps * caps.warp_size), num_warps=warps)
 
 
+def short_pitched_real_axis(caps, spec, cfg):
+    src, dst = spec.input_axis, spec.output_axis
+    return (
+        spec.real_plane_edge and src is not None and dst is not None and src.transposed != dst.transposed
+        and not (src.inner_lines or dst.inner_lines) and src.lines == dst.lines
+        and src.lines >= caps.warp_size ** 2 and spec.length <= caps.warp_size
+        and caps.is_simt and caps.warp_size > 32 and not caps.supports_tle_smem
+        and not caps.supports_wave_gather and not spec.completion_signal
+        and cfg.algorithm == "ct2d_register" and spec.dtype == "complex128"
+        and spec.real_boundary == "packed_c2r"
+    )
+
+
+def _select_register_exchange_tile(caps, spec, cfg):
+    """Budget short codelets and adjacent lines when explicit exchanges are unavailable."""
+    if (not caps.is_simt or caps.warp_size <= 32 or caps.supports_tle_smem
+            or caps.supports_wave_gather or spec.kind != "leaf_c2c"
+            or spec.completion_signal):
+        return cfg
+
+    wave = caps.warp_size
+    wave_bytes = wave * caps.register_file_bytes_per_thread
+    cta_warps = min(8, max(caps.legal_num_warps()))
+    src, dst = spec.input_axis, spec.output_axis
+    fourstep = spec.io_layout in ("fourstep_row", "fourstep_col")
+    dense = spec.batch_hint >= 8 * caps.multiprocessor_count
+    line_bytes = spec.length * spec.complex_bytes
+    compact_spectrum = (src and dst and spec.length >= 8 * wave
+                        and min(src.lines, dst.lines) == spec.length // 2 + 1)
+    standalone = src is None and dst is None and spec.io_layout == "contiguous"
+    if short_pitched_real_axis(caps, spec, cfg):
+        # Neighboring rows share each sector at the transposed spectrum edge.
+        # Budget the padded PFA tile and the live boundary operands together.
+        tile_bytes = cfg.block_size * spec.complex_bytes
+        warps = _clamp_warps(caps, 2)
+        limit = min(128 // spec.complex_bytes, warps * wave_bytes // (3 * tile_bytes))
+        if limit > cfg.leaf_pack:
+            pack = 1 << (limit.bit_length() - 1)
+            return replace(cfg, batch_pack=pack, num_warps=warps, io_mode="interleaved_pair")
+    if not is_power_of_two(spec.length):
+        return cfg
+
+    contiguous_plane = (dense and src and dst and not src.transposed and not dst.transposed
+                        and not src.inner_lines and not dst.inner_lines)
+    packed_forward = (spec.dtype == "complex64" and spec.real_boundary == "packed_r2c"
+                      and (standalone or contiguous_plane) and wave_bytes <= 2 * line_bytes <= 4 * wave_bytes)
+    packed_single = (standalone and cfg.io_mode == "packed_u64" and cfg.algorithm == "dif_register"
+                     and caps.standalone_compile_backend and 2 * line_bytes == wave_bytes
+                     and (spec.real_boundary in ("packed_c2r", "packed_r2c_direct") or
+                          (spec.real_boundary == "none" and 2 * spec.batch_hint < caps.multiprocessor_count)))
+    radix_limit = min(16, cooperative_register_budget(caps, spec) // spec.complex_bytes)
+    if (packed_forward or packed_single) and radix_limit >= 2:
+        # Keep the FFT banks within the register budget of one resident CTA.
+        # A smaller codelet also leaves room for Hermitian separation.
+        order = tuple(sorted(cooperative_radices(spec.length, radix_limit), reverse=True))
+        work = spec.length // min(order)
+        warps = _clamp_warps(caps, max(2, math.ceil(work / wave)))
+        return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                       twiddle_mode="table_recurrence", stage_radices=order, batch_pack=1,
+                       num_warps=warps, block_size=work, wave_radix=0, reorder_output_in_wave=False)
+
+    if (standalone and cfg.io_mode == "packed_u64" and cfg.leaf_pack == 1
+            and spec.real_boundary == "packed_c2r"
+            and 4 * line_bytes == wave_bytes and 2 * spec.batch_hint >= caps.multiprocessor_count):
+        # Give the Hermitian loads and local butterfly banks separate space.
+        order = cooperative_radices(spec.length, 8)
+        return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                       twiddle_mode="table_recurrence", stage_radices=order,
+                       num_warps=_clamp_warps(caps, 2), block_size=spec.length // min(order))
+    if (standalone and spec.dtype == "complex128" and spec.real_boundary == "packed_c2r"
+            and spec.length >= 8 * wave and wave_bytes < 2 * line_bytes <= 4 * wave_bytes):
+        # Leave room for the conjugate loads by narrowing the local codelet
+        # and spreading its exchanges across more waves.
+        order = cooperative_radices(spec.length, 8)
+        return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                       twiddle_mode="table_recurrence", stage_radices=order,
+                       num_warps=_clamp_warps(caps, 4), block_size=spec.length // min(order))
+    if fourstep:
+        if (spec.single_outer_batch and not spec.packed_fourstep_axis and spec.dtype == "complex128"
+                and 8 * wave <= spec.length <= 16 * wave
+                and 8 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+            # Leave room for phase and address registers at the strided edge.
+            # Shorter later stages also spread the live values across more lanes.
+            pack = 2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else 1
+            order = (8, *cooperative_radices(spec.length // 8, 4))
+            work = spec.length * pack // min(order)
+            warps = _clamp_warps(caps, max(2, math.ceil(work / wave)))
+            return replace(cfg, algorithm="stockham_reg", exchange="register_permute",
+                           twiddle_mode="table_recurrence", io_mode="interleaved_pair",
+                           stage_radices=order, num_warps=warps, block_size=work,
+                           batch_pack=1, inner_pack=pack, reuse_fourstep_table=False)
+        if not dense:
+            return cfg
+        lines = spec.n2 if spec.io_layout in FOURSTEP_ROW_LAYOUTS else spec.n1
+        pack_limit = min(64 // spec.complex_bytes, lines)
+    elif standalone:
+        populated_complex = (spec.real_boundary == "none" and spec.dtype == "complex64"
+                             and 2 * spec.batch_hint >= caps.multiprocessor_count
+                             and 2 * line_bytes >= wave_bytes)
+        # Keep a populated inverse boundary within half of a wave's registers.
+        # The retained headroom covers Hermitian loads and the local FFT banks.
+        populated_inverse = (spec.real_boundary == "packed_c2r" and cfg.io_mode == "packed_u64"
+                             and 2 * spec.batch_hint >= caps.multiprocessor_count
+                             and 2 * line_bytes < wave_bytes <= 4 * line_bytes)
+        direct_double = (spec.real_boundary == "packed_r2c_direct" and spec.dtype == "complex128"
+                         and line_bytes == wave_bytes)
+        if ((spec.real_boundary == "packed_r2c_direct" and not direct_double) or
+                (2 * line_bytes <= wave_bytes and not (populated_complex or populated_inverse))
+                or spec.length < 8 * wave):
+            return cfg
+        pack_limit = 1
+    elif src and dst and dense:
+        rotated_tile = (spec.volume_rotation and not src.transposed and not dst.transposed
+                        and spec.dtype == "complex64")
+        paired_volume = (spec.dtype == "complex128" and spec.length <= 4 * wave
+                         and min(src.lines, dst.lines) >= wave * wave)
+        if not (spec.real_boundary != "none" or compact_spectrum or paired_volume or rotated_tile):
+            return cfg
+        pack_limit = min(64 // spec.complex_bytes, src.lines, dst.lines) if (
+            paired_volume or rotated_tile or compact_spectrum
+        ) else 1
+    else:
+        return cfg
+
+    # Bound the whole live tile and codelet size independently. Bigger
+    # radices with a strided edge also keep more offsets and phases live.
+    short_real = (src and dst and dense and spec.real_boundary in ("packed_r2c_direct", "packed_c2r")
+                  and spec.length <= 2 * wave)
+    if (spec.length < wave and not short_real) or line_bytes > cta_warps * wave_bytes // 2:
+        return cfg
+    if spec.real_boundary == "packed_r2c":
+        # The Stockham postprocess gathers Hermitian partners across the
+        # register tile. Use the DIF boundary on devices without wave gather.
+        warps = _clamp_warps(caps, max(4, math.ceil(2 * line_bytes / wave_bytes)))
+        return replace(cfg, algorithm="dif_register", exchange="register_permute",
+                       twiddle_mode="table", num_warps=warps, batch_pack=1,
+                       block_size=spec.length, swizzle_smem=False, wave_radix=0,
+                       reorder_output_in_wave=False)
+    if (compact_spectrum and not src.transposed and not dst.transposed
+            and src.row_pitch == dst.row_pitch == spec.length and line_bytes >= wave_bytes):
+        # A full contiguous column already uses the transfer sector. More
+        # columns per block increase the scratch used for cross-wave exchange.
+        pack_limit = 1
+    if short_real:
+        # Fill the lane groups with independent short rows. Grouped pitches
+        # must remain divisible by the chosen pack.
+        pack_limit = min(wave // 4, src.lines, dst.lines, max(1, wave_bytes // (3 * line_bytes)))
+    pack_limit = min(pack_limit, cta_warps * wave_bytes // (2 * line_bytes))
+    pack = 1 << (pack_limit.bit_length() - 1)
+    large_codelet = (standalone and line_bytes <= wave_bytes) or (
+        src and dst and compact_spectrum and not src.transposed
+    )
+    radix_limit = min(16 if large_codelet else 8,
+                      cooperative_register_budget(caps, spec) //
+                      (spec.complex_bytes if large_codelet else 2 * spec.complex_bytes))
+    if radix_limit < 2:
+        return cfg
+    order = cooperative_radices(spec.length, radix_limit)
+    if len(order) < 2:
+        return cfg
+    # Place the narrowest butterfly at the end to minimize the live phase
+    # state at the strided store.
+    order = tuple(sorted(order, reverse=True))
+    work = spec.length // min(order) * pack
+    lanes_per_thread = 2 if standalone and line_bytes > wave_bytes else 1
+    warps = _clamp_warps(caps, min(cta_warps, max(
+        math.ceil(2 * line_bytes * pack / wave_bytes), math.ceil(work / (lanes_per_thread * wave)),
+    )))
+    io_mode = "interleaved_pair" if short_real and spec.dtype == "complex128" else cfg.io_mode
+    return replace(
+        cfg, algorithm="stockham_reg", exchange="register_permute", twiddle_mode="table_recurrence",
+        io_mode=io_mode,
+        stage_radices=order, num_warps=warps, block_size=work,
+        batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
+        smem_buffers=1, swizzle_smem=False, wave_radix=0, reorder_output_in_wave=False,
+        reuse_fourstep_table=False, reverse_fourstep_axis="none",
+    )
+
+
+def resident_stockham_digit_major(spec: TransformSpec) -> bool:
+    if not spec.packed_fourstep_axis:
+        return (spec.io_layout != "contiguous"
+                and (spec.dtype == "complex64" or max(spec.factors, default=1) <= 10))
+    if is_power_of_two(spec.n1 * spec.n2):
+        return True
+    if (spec.io_layout != "fourstep_row" or spec.batch_hint <= spec.n2
+            or max(spec.factors, default=1) > 10):
+        return False
+    if spec.dtype == "complex64":
+        return math.gcd(spec.n1, spec.n2) > 1
+    col = choose_ct2d_split(spec.n2)
+    return col is not None and col[0] != col[1] and all(_is_odd_prime(radix) for radix in col)
+
+
+def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
+    pack = spec.resident_stockham_pack
+    fourstep = spec.io_layout != "contiguous"
+    factors = spec.factors
+    if (spec.kind != "leaf_c2c" or spec.input_axis or spec.output_axis
+            or not 2 <= len(factors) <= 5
+            or any(radix not in RESIDENT_STOCKHAM_RADICES for radix in factors)
+            or math.prod(factors) != spec.length):
+        raise ValueError("resident Stockham requires a compact factorized axis")
+    work = pack * max(next_power_of_two(spec.length // radix) for radix in factors)
+    # Wider codelets also increase the number of co-resident values per lane.
+    # The largest gather determines the temporary shared allocation.
+    elements = pack * max(next_power_of_two(spec.length // radix) * next_power_of_two(radix)
+                          for radix in factors)
+    if elements * spec.complex_bytes > caps.max_shared_memory_bytes:
+        raise ValueError("resident Stockham exchange exceeds shared-memory capacity")
+    short_binary = (fourstep and spec.packed_fourstep_axis and pack * spec.complex_bytes >= 128
+                    and is_power_of_two(spec.n1) and is_power_of_two(spec.n2)
+                    and max(spec.n1, spec.n2) <= 2 * caps.warp_size)
+    threads = min(512, max(256, work)) if fourstep else 2 * caps.warp_size
+    if short_binary:
+        threads = min(8 * caps.warp_size, max(2 * caps.warp_size, work))
+    fourstep_twiddle: FourStepTwiddle = "compute"
+    if spec.io_layout == "fourstep_row":
+        # Sparse wide rows can amortize their phase loads with one
+        # anchor for a short group of butterfly outputs.
+        amortize_phase = (spec.dtype == "complex128" and spec.single_outer_batch
+                          and not spec.packed_fourstep_axis and spec.direction == "inverse"
+                          and len(factors) >= 4 and factors[-1] >= 4
+                          and spec.batch_hint >= 4 * caps.multiprocessor_count)
+        phase_grid = 8 * caps.multiprocessor_count
+        if (spec.dtype == "complex64" and not spec.packed_fourstep_axis and factors[-1] >= 8
+                and spec.length * spec.n2 * spec.complex_bytes >= 8 * caps.max_shared_memory_bytes):
+            phase_grid //= 2
+        fourstep_twiddle = ("recurrence" if amortize_phase or (
+            resident_stockham_digit_major(spec) and spec.batch_hint >= phase_grid
+        ) else "table")
+    io = ("packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
+          else "interleaved_pair" if fourstep else "scalar")
+    return OptimizationConfig(
+        algorithm="coop_smem", exchange="indexed_smem", io_mode=io,
+        twiddle_mode="table_recurrence", fourstep_twiddle=fourstep_twiddle,
+        batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
+        block_size=work, stage_radices=factors, num_warps=_clamp_warps(caps, threads // caps.warp_size),
+        real_boundary=spec.real_boundary, io_layout=spec.io_layout, smem_buffers=1,
+        use_pfa=not fourstep and spec.real_boundary in ("none", "packed_c2r"),
+    )
+
+
 def select_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
@@ -2555,17 +2987,38 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
+    if spec.resident_stockham_pack:
+        cfg = _resident_stockham_config(caps, spec)
+        if overrides and overrides.get("io_mode") == "scalar":
+            cfg = replace(cfg, io_mode="scalar")
+        validate_config(caps, spec, cfg)
+        return cfg
+    if spec.coalesced_fourstep:
+        cfg = _coalesced_fourstep_config(caps, spec)
+        validate_config(caps, spec, cfg)
+        return cfg
     if spec.disjoint_real_bands or spec.disjoint_complex_bands:
         if not real_band_factors(caps, spec):
             raise ValueError("real output bands exceed the wave budget")
         cfg = OptimizationConfig(algorithm="real_band", exchange="wave_gather", io_mode="packed_u64",
                                  twiddle_mode="fast_trig", num_warps=1, block_size=caps.warp_size)
     elif spec.tiled_transpose:
+        short, long = sorted((spec.n1, spec.n2))
+        spectrum_plane = (spec.kind == "transpose2d" and long >= 16 * caps.warp_size
+                          and ((is_power_of_two(long) and short == long // 2 + 1)
+                               or (short % 2 != 0 and short <= caps.warp_size)))
+        dense_binary = (spec.kind == "transpose2d" and is_power_of_two(short)
+                        and short >= 16 * caps.warp_size)
         tile = 32 if (spec.dtype == "complex64" and
                       2 * 32 ** 2 * spec.complex_bytes <= caps.max_shared_memory_bytes) else 16
         cfg = replace(fallback_config(caps, spec), tile_size=tile, block_size=tile,
                       io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
-                      else "interleaved_pair" if spec.dtype == "complex128" and spec.perm == "210"
+                      else "interleaved_pair" if spec.dtype == "complex128" and (
+                          spec.perm == "210" or spec.volume_rotation or (
+                              mode != "fallback" and (spec.kind == "transpose3d" or spectrum_plane or dense_binary)
+                              and caps.is_simt and caps.warp_size > 32
+                              and not caps.supports_tle_smem and not caps.supports_wave_gather
+                          ))
                       else "scalar", num_warps=_clamp_warps(caps, 4))
     elif spec.kind == "stockham_stage" and mode != "fallback":
         radix = spec.stage_radix
@@ -2583,8 +3036,12 @@ def select_config(
             elements = max(1, budget // ((streams + radix) * spec.complex_bytes))
         else:
             elements = min(cfg.block_size, max(1, budget // (streams * spec.complex_bytes)))
+        io = cfg.io_mode
+        if spec.n1:
+            io = "interleaved_pair" if spec.dtype == "complex128" else (
+                "packed_u64" if caps.supports_packed_u64_io else io)
         cfg = replace(cfg, block_size=1 << (elements.bit_length() - 1),
-                      io_mode="vector_interleaved" if vector else cfg.io_mode,
+                      io_mode="vector_interleaved" if vector else io,
                       twiddle_mode="table" if spec.stage_span > 1 else "compute")
     elif spec.kind == "fused_tensor":
         if caps.is_simt:
@@ -2618,11 +3075,10 @@ def select_config(
     if spec.kind == "leaf_c2c" and (spec.input_axis or spec.output_axis):
         cfg = _select_plane_axis_config(caps, spec, cfg)
     if mode != "fallback":
+        cfg = _select_register_exchange_tile(caps, spec, cfg)
         cfg = _select_vector_config(caps, spec, cfg)
-        if spec.kind == "leaf_c2c":
-            cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
-            cfg = _select_paired_real_tail(caps, spec, cfg)
-    if spec.kind == "leaf_c2c" and spec.io_layout == "contiguous":
+        if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
+            and not _short_pitched_stockham_real(caps, spec, cfg)):
         pack = cfg.leaf_pack
         for axis in (spec.input_axis, spec.output_axis):
             if axis:
@@ -2637,16 +3093,19 @@ def select_config(
                 else:
                     cfg = replace(cfg, block_size=lanes * pack,
                                   num_warps=_clamp_warps(caps, math.ceil(lanes * pack / caps.warp_size)))
-            elif cfg.algorithm in ("thread_local", "coop_smem"):
+            elif cfg.algorithm in ("thread_local", "coop_smem", "stockham_reg"):
                 cfg = replace(cfg, block_size=cfg.block_size // cfg.leaf_pack * pack)
             cfg = replace(cfg, batch_pack=pack)
     if (prefer_paired_io and mode != "fallback" and spec.kind == "leaf_c2c"
-            and _interleaved_pair_supported(caps, spec, cfg)
-            and any(axis and axis.lines >= 4 * caps.warp_size
-                    and axis.plane_pitch * spec.complex_bytes > caps.max_shared_memory_bytes
-                    for axis in (spec.input_axis, spec.output_axis))):
-        # Pair adjacent FP64 components when the pitched plane fills many waves.
-        cfg = replace(cfg, io_mode="interleaved_pair")
+            and _interleaved_pair_supported(caps, spec, cfg)):
+        dense_plane = any(axis and axis.lines >= 4 * caps.warp_size
+                          and axis.plane_pitch * spec.complex_bytes > caps.max_shared_memory_bytes
+                          for axis in (spec.input_axis, spec.output_axis))
+        packed_columns = cfg.io_layout in ("fourstep_row", "fourstep_col") and (
+            cfg.inner_pack * spec.complex_bytes >= 64
+        )
+        if dense_plane or packed_columns:
+            cfg = replace(cfg, io_mode="interleaved_pair")
     if mode != "fallback" and spec.kind != "completion_wait" and overrides:
         valid_fields = set(OptimizationConfig.__dataclass_fields__)
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
@@ -3015,13 +3474,30 @@ def _select_optimized(caps: HardwareCapabilities, spec: TransformSpec) -> Optimi
 
 
 def _interleaved_pair_supported(caps, spec, cfg):
+    if spec.coalesced_fourstep:
+        return caps.is_simt and (spec.dtype == "complex64" or caps.supports_fp64)
     if not caps.is_simt or not caps.supports_fp64 or spec.dtype != "complex128":
         return False
+    if spec.resident_stockham_pack:
+        return True
     if spec.tiled_transpose or spec.kind == "fused_tensor":
         return True
-    return (spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
-            and cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
-            and bool(spec.input_axis or spec.output_axis))
+    if spec.kind == "stockham_stage" and spec.n1:
+        return True
+    if (spec.kind == "leaf_c2c" and cfg.algorithm == "ct2d_register"
+            and spec.real_boundary == "none" and caps.warp_size > 32
+            and not caps.supports_wave_gather and not caps.supports_tle_smem):
+        return True
+    if (spec.kind == "leaf_c2c" and cfg.algorithm == "stockham_reg"
+            and cfg.io_layout in ("fourstep_row", "fourstep_col")
+            and not (spec.input_axis or spec.output_axis or spec.packed_fourstep_axis)):
+        return True
+    if spec.kind != "leaf_c2c" or cfg.io_layout != "contiguous" or not (spec.input_axis or spec.output_axis):
+        return False
+    if (caps.warp_size > 32 and not caps.supports_tle_smem and not caps.supports_wave_gather
+            and cfg.algorithm in ("ct2d_register", "thread_local")):
+        return True
+    return cfg.algorithm in ("coop_smem", "stockham_reg", "wave_dif", "dit_register", "dif_register")
 
 
 def _wide_pitched_axis(caps, spec):
@@ -3133,7 +3609,7 @@ def enumerate_configs(
     # Time the actual analytic launch before testing alternatives.
     base = select_config(caps, spec, mode=mode)
     candidates = [base]
-    if mode == "fallback" or max_candidates == 1:
+    if mode == "fallback" or max_candidates == 1 or spec.coalesced_fourstep:
         return candidates
     if spec.tiled_transpose:
         # Cover each traversal and tile before filling in the warp sweep.
@@ -3255,7 +3731,7 @@ def enumerate_configs(
                 fields["num_warps"] = _clamp_warps(caps, math.ceil(lanes * pack / caps.warp_size))
             packing.append(replace(base, **fields))
 
-        common = replace(base, smem_buffers=1, swizzle_smem=False, wave_radix=0,
+        common = replace(base, smem_buffers=1, swizzle_smem=False, wave_radix=0, stage_radices=(),
                          reorder_output_in_wave=False, real_pair_exchange="smem")
         if base.algorithm in VECTOR_LEAVES:
             phases.append(replace(base, twiddle_mode="table_recurrence"))
@@ -3379,7 +3855,7 @@ def enumerate_configs(
             ]
     elif spec.kind in PRIME_KERNELS and spec.kind not in PRIME_AXES:
         if spec.kind == "prime_leaf":
-            stockham = _stockham_candidates(caps, spec, base, False)
+            stockham = _stockham_candidates(caps, spec, replace(base, prime_digit_order=False), False)
             if base.algorithm == "dif_register":
                 smaller = [replace(base, num_warps=count) for count in warps if count < base.num_warps]
                 natural = [replace(cfg, prime_natural_order=True) for cfg in (*smaller, base)]

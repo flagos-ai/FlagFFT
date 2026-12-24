@@ -488,7 +488,54 @@ def _emit_dense_direct(spec, cfg, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
+def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
+    """Run DIF and its adjoint with the convolution spectrum in digit order."""
+    axis, pack = spec.prime_axis, cfg.batch_pack
+    factors = cfg.stage_radices
+    groups = axis if inverse else 1
+    for radix in reversed(factors) if inverse else factors:
+        if inverse:
+            groups //= radix
+        width = axis // (groups * radix)
+        rows = pack * groups
+        bits = (2,) * (radix.bit_length() - 1)
+        real = [f"r{j}" for j in range(radix)]
+        imag = [f"i{j}" for j in range(radix)]
+        for value, names in (("real", real), ("imag", imag)):
+            lines.append(
+                f"    _bank = tl.reshape(tl.permute(tl.reshape({value}, ({rows}, {radix}, {width})), "
+                f"(0, 2, 1)), {(rows, width, *bits)})"
+            )
+            split(lines, "_bank", names)
+
+        def phase():
+            if width == 1:
+                return
+            lines.append(f"    q = tl.arange(0, {width})[None, :]")
+            _load(lines, spec, cfg, "roots_ptr", f"q * {groups}", None, "wr1", "wi1")
+            if inverse:
+                lines.append("    wi1 = -wi1")
+            for j in range(1, radix):
+                if j > 1:
+                    a, b = j // 2, (j + 1) // 2
+                    lines.append(f"    wr{j}, wi{j} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
+                lines.append(f"    r{j}, i{j} = _cmul(r{j}, i{j}, wr{j}, wi{j})")
+
+        if inverse:
+            phase()
+        lines.extend(emit_codelet_call("    ", radix, "inverse" if inverse else "forward", real, imag))
+        if not inverse:
+            phase()
+        for value, names in (("real", real), ("imag", imag)):
+            lines.append(
+                f"    {value} = tl.reshape(tl.permute(tl.reshape({join(names)}, ({rows}, {width}, {radix})), "
+                f"(0, 2, 1)), ({pack}, {axis}))"
+            )
+        if not inverse:
+            groups *= radix
+
+
+def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages, split, join):
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr",
               "nbatch", "in_dist", "out_dist"]
@@ -502,11 +549,17 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
     prepare = spec.prime_phase != "finish"
     finish = spec.prime_phase != "prepare"
     valid = "2 * batch < nbatch" if spec.prime_real_pair else "batch < nbatch"
+    packed_input = cfg.prime_digit_order and pack > 1 and spec.input_axis.transposed
+    packed_output = cfg.prime_digit_order and pack > 1 and spec.output_axis.transposed
     if prepare:
+        if packed_input:
+            lines.extend(["    batch = tl.trans(batch)", "    j = tl.trans(j)"])
         mask = f"({valid}) & (j < {n})"
         _load_input(lines, spec, cfg, "j", mask)
         _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
         lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+        if packed_input:
+            lines.extend(["    real, imag = tl.trans(real), tl.trans(imag)", "    batch = tl.trans(batch)"])
         if cfg.num_warps > 1 and finish:
             lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
                           "        tl.debug_barrier()"])
@@ -515,15 +568,25 @@ def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages):
     butterfly = replace(spec, length=axis, direction="forward", prime_io="complex",
                         input_axis=None, output_axis=None)
     if prepare:
-        stockham_stages(lines, butterfly, cfg, caps)
+        if cfg.prime_digit_order:
+            _digit_order_stages(lines, spec, cfg, split, join, inverse=False)
+        else:
+            stockham_stages(lines, butterfly, cfg, caps)
         lines.append(f"    j = tl.arange(0, {axis})[None, :]")
     if finish:
-        _load(lines, spec, cfg, "b_ptr", "j", None, "br", "bi")
+        frequency = _frequency(cfg.stage_radices, "j") if cfg.prime_digit_order else "j"
+        _load(lines, spec, cfg, "b_ptr", frequency, None, "br", "bi")
         lines.append("    real, imag = _cmul(real, imag, br, bi)")
-        stockham_stages(lines, replace(butterfly, direction="inverse"), cfg, caps, conjugate_roots=True)
+        if cfg.prime_digit_order:
+            _digit_order_stages(lines, spec, cfg, split, join, inverse=True)
+        else:
+            stockham_stages(lines, replace(butterfly, direction="inverse"), cfg, caps, conjugate_roots=True)
         lines.append(f"    j = tl.arange(0, {axis})[None, :]")
         _load(lines, spec, cfg, "chirp_ptr", "j", f"j < {n}", "hr", "hi")
         lines.append("    real, imag = _cmul(real, imag, hr, hi)")
+        if packed_output:
+            lines.extend(["    real, imag = tl.trans(real), tl.trans(imag)",
+                          "    j = tl.trans(j)", "    batch = tl.trans(batch)"])
         _store_output(lines, spec, cfg, "j", valid)
     else:
         _store(lines, spec, cfg, "out_ptr", f"batch * {axis} + j", valid, "real", "imag")
@@ -610,7 +673,7 @@ def _emit_wave_column(spec, cfg, caps, name):
 
 
 def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join,
-               stockham_stages):
+               stockham_stages, split_bank, join_bank):
     """Fuse the prime boundary around whole CTA register FFTs."""
     n, axis, pack = spec.length, spec.prime_axis, cfg.batch_pack
     name = f"v2_{spec.kind}_{spec.prime_io}_{spec.direction}_n{n}_{spec.n1}x{spec.n2}_p{pack}_{spec.dtype_suffix}"
@@ -634,7 +697,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         return _emit_cooperative(spec, cfg, caps, name)
     if cfg.algorithm == "stockham_reg":
         tag = "x".join(map(str, cfg.stage_radices))
-        return _emit_stockham_prime(spec, cfg, caps, name + "_stockham_" + tag, stockham_stages)
+        layout = "dif" if cfg.prime_digit_order else "stockham"
+        return _emit_stockham_prime(spec, cfg, caps, f"{name}_{layout}_{tag}", stockham_stages, split_bank, join_bank)
 
 
     if cfg.prime_natural_order:

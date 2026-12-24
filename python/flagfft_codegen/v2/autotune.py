@@ -83,6 +83,9 @@ def compiler_version() -> str:
 
 def autotune_identity(caps: HardwareCapabilities, spec: TransformSpec, mode: str) -> dict[str, Any]:
     canonical_spec = json.loads(json.dumps(asdict(spec)))
+    for key in ("coalesced_fourstep", "segmented_fourstep_row"):
+        if not canonical_spec[key]:
+            del canonical_spec[key]
     return {
         "caps_fingerprint": caps.fingerprint,
         "compiler_version": compiler_version(),
@@ -122,8 +125,9 @@ def load_autotuned_config(
     if not isinstance(entry, dict) or entry.get("identity") != identity:
         return None
     raw = entry.get("config")
-    required = {field.name for field in fields(OptimizationConfig)} - {"stage_radices"}
-    if not isinstance(raw, dict) or not required <= raw.keys() <= required | {"stage_radices"}:
+    optional = {"stage_radices", "prime_digit_order"}
+    required = {field.name for field in fields(OptimizationConfig)} - optional
+    if not isinstance(raw, dict) or not required <= raw.keys() <= required | optional:
         return None
     try:
         cfg = OptimizationConfig(**raw)

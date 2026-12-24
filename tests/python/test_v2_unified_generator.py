@@ -62,6 +62,7 @@ from flagfft_codegen.v2 import (  # noqa: E402
     select_config,
     validate_config,
 )
+from flagfft_codegen.v2.config import AxisLayout  # noqa: E402
 
 # ---------------------------------------------------------------------------
 # Minimal Pure-Python Triton-Subset Numerical Simulator (no numpy/GPU needed)
@@ -1067,6 +1068,25 @@ class TestV2Slice1Numerical(unittest.TestCase):
                     in_dist=n + 2, out_dist=n + (2 if in_place else 4),
                 )
 
+    def test_indexed_stockham_mixed_radices_and_tail_pack(self) -> None:
+        caps = HardwareCapabilities(
+            warp_size=64, supports_wave_gather=False, supports_tle_smem=False,
+            max_shared_memory_bytes=65536,
+        )
+        for factors, direction, inplace in itertools.product(
+            ((7, 5, 3, 2), (13, 7, 4)), ("forward", "inverse"), (False, True),
+        ):
+            with self.subTest(factors=factors, direction=direction, inplace=inplace):
+                n = math.prod(factors)
+                spec = TransformSpec("leaf_c2c", n, direction, "complex128",
+                                     factors=factors, resident_stockham_pack=2,
+                                     preflight_launch=True)
+                cfg = select_config(caps, spec)
+                self.assertEqual(cfg.exchange, "indexed_smem")
+                self.assertIn("tl.gather(", generate_kernel(spec, cfg, caps).source)
+                self._verify_leaf(caps=caps, spec=spec, cfg=cfg, batch=3, in_place=inplace,
+                                  in_dist=n + 2, out_dist=n + (2 if inplace else 3))
+
     def test_ct2d_register_transforms_and_tail_pack(self) -> None:
         caps = HardwareCapabilities()
         for n in (60, 100, 120, 210, 360):
@@ -1291,6 +1311,57 @@ class TestV2UniversalFallbackPipelines(unittest.TestCase):
                 self._run_stockham_1d(in_buf, out_buf, n, 3, direction)
                 actual = _unpack_complex_flat(out_buf, 3, n, n)
                 self.assertLess(_max_rel_error(actual, expected), 2e-5)
+
+    def test_split_fourstep_column_layout(self) -> None:
+        caps = dataclasses.replace(self.caps, warp_size=64, supports_wave_gather=False,
+                                   supports_tle_smem=False, supports_packed_u64_io=True)
+        rows, batch = 7, 3
+        for factors, dtype in (((3, 5), "complex64"), ((3, 5, 7), "complex128")):
+            cols = math.prod(factors)
+            n = rows * cols
+            pitch = n + 1
+            elem = "f32" if dtype == "complex64" else "f64"
+            for direction in ("forward", "inverse"):
+                with self.subTest(factors=factors, direction=direction):
+                    data = _random_complex_batch(batch, n, seed=n)
+                    expected = []
+                    for plane in data:
+                        columns = [_naive_dft_1d(plane[x * cols:(x + 1) * cols], direction)
+                                   for x in range(rows)]
+                        expected.append([columns[x][k] for k in range(cols) for x in range(rows)])
+                    src = _pack_complex_flat(data, pitch)
+                    initial = src[:]
+                    sign = -1 if direction == "forward" else 1
+                    roots = _SimPointer([
+                        value for k in range(cols)
+                        for value in (math.cos(sign * math.tau * k / cols), math.sin(sign * math.tau * k / cols))
+                    ], elem)
+                    span = 1
+                    for radix in factors:
+                        last = span * radix == cols
+                        out_pitch = pitch if last else n
+                        result = [-7.0] * (2 * out_pitch * batch)
+                        spec = TransformSpec("stockham_stage", n, direction, dtype, n1=rows, n2=cols,
+                                             stage_radix=radix, stage_span=span)
+                        cfg = select_config(caps, spec)
+                        art = generate_kernel(spec, cfg, caps)
+                        blocks = batch * art.blocks_per_transform if span == 1 else math.ceil(
+                            batch * (n // radix) / cfg.block_size
+                        )
+                        args = [_SimPointer(src, elem), _SimPointer(result, elem)]
+                        if span > 1:
+                            args.append(roots)
+                        _run_simulated_kernel(art.source, art.kernel_name, (blocks, 1, 1),
+                                              *args, batch, pitch if span == 1 else n, out_pitch)
+                        if span == 1:
+                            self.assertEqual(src, initial)
+                        src = result
+                        span *= radix
+                    actual = _unpack_complex_flat(result, batch, n, pitch)
+                    self.assertLess(_max_rel_error(actual, expected), 2e-5)
+                    for row in range(batch):
+                        end = 2 * (row + 1) * pitch
+                        self.assertEqual(result[end - 2:end], [-7.0, -7.0])
 
     def test_direct_dft_primes(self) -> None:
         for n in (7, 13, 23):
@@ -1748,6 +1819,32 @@ class TestV2Slice2Numerical(unittest.TestCase):
                     self.assertLess(_max_rel_error(_unpack_complex_flat(dst, batch, n, n), expected),
                                     2e-6 if dtype == "complex64" else 2e-12)
 
+    def test_indexed_fourstep_preserves_natural_order_at_packed_edges(self):
+        caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, supports_tle_smem=False)
+        factors = ((5, 3), (7, 3, 2))
+        n1, n2 = map(math.prod, factors)
+        n = n1 * n2
+        batch = 2
+        for direction in ("forward", "inverse"):
+            values = _random_complex_batch(batch, n)
+            expected = [_naive_dft_1d(row, direction) for row in values]
+            src = _pack_complex_flat(values, n)
+            scratch = [0.0] * len(src)
+            dst = [0.0] * len(src)
+            for i, (length, count, layout, inp, out) in enumerate((
+                (n1, n2, "fourstep_row", src, scratch),
+                (n2, n1, "fourstep_col", scratch, dst),
+            )):
+                spec = TransformSpec("leaf_c2c", length, direction, "complex128",
+                                     factors=factors[i], n1=n1, n2=n2, io_layout=layout,
+                                     batch_hint=batch * count, resident_stockham_pack=4)
+                cfg = select_config(caps, spec)
+                kernel = generate_kernel(spec, cfg, caps)
+                self.assertEqual(cfg.exchange, "indexed_smem")
+                blocks = (count + cfg.inner_pack - 1) // cfg.inner_pack
+                self._launch(kernel, spec, inp, out, (blocks, batch, 1), count, n, n)
+            self.assertLess(_max_rel_error(_unpack_complex_flat(dst, batch, n, n), expected), 2e-12)
+
     def test_fourstep_uses_the_plan_register_budget(self):
         caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True)
         for length, inner, layout, radices, pack in (
@@ -1841,6 +1938,22 @@ class TestV2Slice2Numerical(unittest.TestCase):
         self.assertEqual((cfg.algorithm, cfg.batch_pack, cfg.num_warps), ("coop_smem", 1, 1))
         dense = select_config(caps, dataclasses.replace(spec, batch_hint=640))
         self.assertGreater(dense.batch_pack, 1)
+
+    def test_pitched_packed_real_uses_dif_without_wave_gather(self):
+        caps = HardwareCapabilities(
+            warp_size=64, register_file_bytes_per_thread=256, multiprocessor_count=32,
+            supports_packed_u64_io=True, supports_tle_smem=False, supports_wave_gather=False,
+        )
+        length = 8 * caps.warp_size
+        lines = 8 * caps.multiprocessor_count
+        pitch = 2 * (length + 1)
+        spec = TransformSpec(
+            "leaf_c2c", length, real_boundary="packed_r2c", batch_hint=lines,
+            input_axis=AxisLayout(lines, pitch, lines * pitch),
+            output_axis=AxisLayout(lines, lines, lines * (length + 1), transposed=True),
+        )
+        cfg = select_config(caps, spec)
+        self.assertEqual((cfg.algorithm, cfg.real_boundary), ("dif_register", "packed_r2c"))
 
     def test_native_trig_removes_single_precision_packed_real_tables(self):
         caps = HardwareCapabilities(supports_fast_trig=True, supports_tle_smem=True)
