@@ -649,6 +649,7 @@ class TransformSpec:
     vector_dif_flat_output: bool = field(default=False, repr=False)
     vector_dif_i32_compact: bool = field(default=False, repr=False)
     vector_dif_aligned_io: bool = field(default=False, repr=False)
+    single_complex_fourstep: bool = field(default=False, repr=False)
     vector_dif_out_of_place_half: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
@@ -751,6 +752,14 @@ class TransformSpec:
             or self.output_axis.lines % self.bluestein_cyclic_finish_outer
         ):
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
+        if self.single_complex_fourstep:
+            matrix = self.kind == "direct_dft" and (
+                self.matrix_fourstep_stage == "mix" and self.matrix_fourstep_direct_half_mix
+                or self.matrix_fourstep_stage == "finish" and self.matrix_fourstep_plane_accumulator)
+            dif = self.kind == "stockham_stage" and self.vector_dif_layout == "mixed_chain"
+            if (self.batch_hint != 1 or self.real_boundary != "none" or self.packed_fourstep_axis
+                    or not (matrix or dif) or self.vector_dif_batch_group != 1):
+                raise ValueError("single complex FourStep requires one dense complex transform")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
                 "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain", "mixed_chain")
@@ -1386,6 +1395,14 @@ def validate_config(
         if spec.vector_dif_layout == "mixed_chain":
             first, radix, prefix = spec.n1, spec.stage_radix, spec.stage_span
             previous = spec.vector_dif_previous_radix
+            if spec.single_complex_fourstep:
+                stride = next_power_of_two(first)
+                rows = stride // 2 if prefix == 1 else next_power_of_two(radix)
+                if (not 64 < first < stride or spec.n2 or cfg.tile_size != rows
+                        or prefix > 1 and not 16 < radix <= 64
+                        or prefix > 1 and stride % cfg.block_size
+                        or previous and previous * first != prefix):
+                    raise ValueError("invalid single complex DIF tile")
             if (not caps.supports_matrix_unit or not 64 <= first <= 256
                     or first * 20 < 17 * next_power_of_two(first) or spec.length % first
                     or radix < 2 or spec.length % (prefix * radix)
@@ -3702,6 +3719,8 @@ def select_config(
             block = tile = 16
         if stage == "mix" and spec.matrix_fourstep_direct_half_mix:
             block, tile = 32, 64
+        if spec.single_complex_fourstep:
+            block, tile = (32, 128) if stage == "mix" else (32, 64)
         if stage == "short_axis":
             block = spec.output_axis.lines
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))
@@ -3827,19 +3846,27 @@ def select_config(
                     rows = min(8, 2 ** max(0, (4096 // (radix * stride * spec.vector_dif_batch_group)).bit_length() - 1))
             elif prefix > 1 and lanes == 64:
                 lanes = min(stride, 256 if radix <= 32 or tail else 64)
+            if spec.single_complex_fourstep:
+                # The first dot keeps a half basis and both rotated bands.
+                # Only the terminal needs vector space to interleave output.
+                lanes = 32 if prefix == 1 else min(stride, (4096 if tail else 8192) // rows)
+                cfg = replace(cfg, num_warps=_clamp_warps(caps, 4))
             dense_head = prefix == 1 and spec.n2 and spec.batch_hint > 1
             if prefix == 1 and spec.n2 and spec.batch_hint == 1 and rows * 2 == stride:
                 lanes = 32
             if (dense_head or prefix == 1 and spec.vector_dif_aligned_io) and 4 in caps.legal_num_warps():
                 cfg = replace(cfg, num_warps=4)
-            if radix > 16 and (rows not in (16, 32, 64)
+            row_tiles = (64, 128) if spec.single_complex_fourstep and prefix == 1 else (16, 32, 64)
+            if radix > 16 and (rows not in row_tiles
                     or 4 * (2 * rows * lanes + 2 * next_power_of_two(radix) * lanes)
                     > 2 * caps.max_shared_memory_bytes):
                 raise ValueError("mixed DIF chain tile exceeds local storage")
             cfg = replace(cfg, block_size=lanes, tile_size=rows,
                           num_stages=1 if tail or dense_head else 2,
                           io_mode="vector_interleaved", twiddle_mode="table")
-            if tail and 16 < radix <= 32:
+            if spec.single_complex_fourstep and prefix > 1:
+                cfg = replace(cfg, num_stages=1)
+            elif tail and 16 < radix <= 32:
                 cfg = replace(cfg, num_stages=2)
         elif spec.vector_dif_layout == "matrix_chain":
             rows = spec.vector_dif_tile_hint

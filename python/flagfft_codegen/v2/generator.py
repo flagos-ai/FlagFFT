@@ -4385,6 +4385,55 @@ def _emit_vector_dif_sample_major_head(spec, cfg, name, params):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_single_dif_head(spec, cfg, name, params):
+    """Rotate both frequency bands directly in sample-major order."""
+    radix = spec.stage_radix
+    samples, pitch = spec.length // radix, spec.vector_dif_plane_pitch
+    rows, lanes = cfg.tile_size, cfg.block_size
+    stride = 2 * rows
+    name += "_rotated"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        f"    start = tl.program_id(0) * {lanes}",
+        f"    digit = tl.arange(0, {stride})[:, None]",
+        f"    word = 2 * start + tl.arange(0, {2 * lanes})[None, :]",
+        f"    raw = tl.load(in_ptr + 2 * digit * {samples} + word,"
+        f" (digit < {radix}) & (word < {2 * samples}), 0.)",
+        f"    coeff = tl.arange(0, {stride})[:, None] * {stride} + tl.arange(0, {stride})[None, :]",
+        "    basis = tl.load(roots_ptr + coeff)",
+        '    value = tl.dot(tl.trans(raw), tl.trans(basis), input_precision="ieee")',
+        f"    sample = (start + tl.arange(0, {lanes}))[:, None]",
+        f"    index = tl.arange(0, {rows})[None, :]",
+        f"    live = sample < {samples}",
+    ]
+    for offset, real, imag in ((0, "cr", "ci"), (rows, "sr", "si")):
+        lines += [
+            f"    plane = dsa.extract_slice(value, [0, {offset}], [{2 * lanes}, {rows}], [1, 1])",
+            f"    {real}, {imag} = tl.split(tl.permute(tl.reshape(plane, ({lanes}, 2, {rows})), (0, 2, 1)))",
+        ]
+    for offset in (0, rows):
+        if offset:
+            points = rows * lanes
+            lines += [
+                f"    lane = tl.arange(0, {points})",
+                f"    take = lane // {rows} * {rows} + tl.maximum(0, {radix - rows} - lane % {rows})",
+                f"    re = tl.reshape(tl.gather(tl.reshape(cr + si, ({points},)), take, 0), ({lanes}, {rows}))",
+                f"    im = tl.reshape(tl.gather(tl.reshape(ci - sr, ({points},)), take, 0), ({lanes}, {rows}))",
+            ]
+        else:
+            lines += ["    re = cr - si", "    im = ci + sr"]
+        lines += [
+            f"    dst = sample * {stride} + {offset} + index",
+            f"    wr = tl.load(roots_ptr + {stride * stride} + dst, live, 0.)",
+            f"    wi = tl.load(roots_ptr + {stride * stride + pitch} + dst, live, 0.)",
+            "    re, im = _cmul(re, im, wr, wi)",
+            "    tl.store(out_ptr + dst, re, live)",
+            f"    tl.store(out_ptr + {pitch} + dst, im, live)",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_mixed_head(spec, cfg, name, params):
     """Keep one half-spectrum dot live while rotating bounded row slices."""
     n, radix = spec.length, spec.stage_radix
@@ -4403,6 +4452,8 @@ def _emit_vector_dif_mixed_head(spec, cfg, name, params):
     # A single matrix digit can also write the full reflected tile with
     # its zero padding. This avoids a separate narrow store for each row.
     aligned_mirror = tiles == 1 and rows * 2 == stride and (not fused_phase or spec.batch_hint == 1)
+    if aligned_mirror and spec.single_complex_fourstep and fused_phase:
+        return _emit_single_dif_head(spec, cfg, name, params)
     if aligned_mirror and spec.batch_hint > 1 and spec.vector_dif_wide:
         return _emit_vector_dif_sample_major_head(spec, cfg, name, params)
     single_padding = spec.vector_dif_aligned_io and fused_phase and radix + 1 == stride
@@ -4629,6 +4680,49 @@ def _emit_vector_dif_mixed_finish(spec, cfg, name, params):
     return name, "\n".join(lines) + "\n", params, (radix,)
 
 
+def _emit_stacked_dif_axis(spec, cfg, name, params):
+    radix, first, prefix = spec.stage_radix, spec.n1, spec.stage_span
+    stride = next_power_of_two(first)
+    rows, lanes = cfg.tile_size, cfg.block_size
+    tail = prefix * radix == spec.length
+    groups = prefix // first if tail else spec.length // (first * radix)
+    name += "_stacked"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    pid = tl.program_id(0)",
+        f"    group = pid // {stride // lanes}",
+        f"    start = pid % {stride // lanes} * {lanes}",
+        f"    col = start + tl.arange(0, {lanes})[None, :]",
+        f"    row = tl.arange(0, {2 * rows})[:, None]",
+        f"    bank = group * {4 * rows * rows if tail else 0}",
+        f"    k = tl.arange(0, {2 * rows})[:, None]",
+        f"    src = (k * {groups} + group) * {stride} + col",
+        f"    x = tl.load(in_ptr + src, k < {2 * radix}, 0.)",
+        f"    basis = roots_ptr + bank + row * {2 * rows} + tl.arange(0, {2 * rows})[None, :]",
+        "    coef = tl.load(basis)",
+        '    value = tl.dot(coef, x, input_precision="ieee")',
+    ]
+    if not tail:
+        lines += [
+            f"    dst = (group * {2 * radix} + row) * {stride} + col",
+            f"    tl.store(out_ptr + dst, value, row < {2 * radix})",
+        ]
+    else:
+        lines += [f"    word = tl.arange(0, {2 * lanes})[None, :]"]
+        strip = min(rows, 2048 // lanes)
+        for offset in range(0, rows, strip):
+            lines += [
+                f"    re = dsa.extract_slice(value, [{offset}, 0], [{strip}, {lanes}], [1, 1])",
+                f"    im = dsa.extract_slice(value, [{rows + offset}, 0], [{strip}, {lanes}], [1, 1])",
+                f"    packed = tl.reshape(tl.join(re, im), ({strip}, {2 * lanes}))",
+                f"    freq = {offset} + tl.arange(0, {strip})[:, None]",
+                f"    dst = 2 * (freq * {prefix} + group * {first} + start)",
+                f"    tl.store(out_ptr + dst + word, packed, (freq < {radix}) & (2 * start + word < {2 * first}))",
+            ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_mixed_chain(spec, cfg):
     """Apply successive DIF digits down planar, power-of-two pitched bands."""
     n, first, radix, prefix = spec.length, spec.n1, spec.stage_radix, spec.stage_span
@@ -4644,6 +4738,8 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
         name += "_aligned"
     if prefix == 1:
         return _emit_vector_dif_mixed_head(spec, cfg, name, params)
+    if spec.single_complex_fourstep:
+        return _emit_stacked_dif_axis(spec, cfg, name, params)
     if radix <= 16 and not tail:
         return _emit_vector_dif_mixed_group(spec, cfg, name + "_packed", params)
     inplace_middle = spec.n2 != 0
