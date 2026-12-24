@@ -3118,20 +3118,24 @@ def _select_sector_stockham(
             or cfg.real_boundary not in ("none", "packed_c2r", "packed_r2c")):
         return cfg
     if not is_power_of_two(n):
-        # On a small odd inverse tile, keep the widest odd butterfly
-        # away from the two Hermitian input loads per output.
-        if (spec.input_axis or spec.output_axis or cfg.real_boundary != "packed_c2r"
+        # Keep the widest odd butterfly away from the Hermitian edge.
+        # A forward tile distributes the extra unpack across all lanes,
+        # while the inverse tile can overlap its two shared buffers.
+        if (spec.input_axis or spec.output_axis or cfg.real_boundary == "none"
                 or n % 2 == 0 or size != 16 or n > 4 * wave
                 or 2 * next_power_of_two(n) * size > caps.max_shared_memory_bytes):
             return cfg
         factors = cooperative_radices(n, caps.register_file_bytes_per_thread // (2 * size))
         if len(factors) != 3:
             return cfg
+        forward = cfg.real_boundary == "packed_r2c"
+        work = next_power_of_two(n // min(factors))
         return OptimizationConfig(
             algorithm="coop_smem", exchange="tle_smem", io_mode=cfg.io_mode,
-            real_boundary=cfg.real_boundary, num_warps=1, smem_buffers=2,
-            stage_radices=(factors[1], factors[0], factors[2]), twiddle_mode="table_recurrence",
-            block_size=next_power_of_two(n // min(factors)),
+            real_boundary=cfg.real_boundary, twiddle_mode="table_recurrence", block_size=work,
+            num_warps=_clamp_warps(caps, math.ceil(work / wave)) if forward else 1,
+            smem_buffers=1 if forward else 2,
+            stage_radices=factors if forward else (factors[1], factors[0], factors[2]),
         )
     pitched = bool(spec.input_axis and spec.output_axis)
     if pitched:

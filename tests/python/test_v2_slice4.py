@@ -1257,6 +1257,23 @@ def test_sector_real_boundary_requires_register_and_exchange_capabilities():
         assert not supports_sector_stockham(replace(caps, **fields))
 
 
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_sector_odd_real_keeps_wide_radix_off_hermitian_edge(direction):
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    n = 3 * 3 * 7
+    forward = direction == "forward"
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", direction=direction,
+                         real_boundary="packed_r2c" if forward else "packed_c2r")
+    real = np.random.default_rng(42).normal(size=2 * n)
+    spectrum = np.fft.rfft(real).view(np.float64)
+    data, expected = (real, spectrum) if forward else (spectrum, real * len(real))
+    out = [0.0] * len(expected)
+    cfg = launch(spec, data.tolist(), out, 1, caps)
+    assert cfg.stage_radices[-1 if forward else 0] < max(cfg.stage_radices)
+    np.testing.assert_allclose(out, expected, rtol=1e-12, atol=1e-11)
+
+
 def test_pitched_prime_scalar_sibling_has_no_alignment_constraint():
     caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
                                 supports_fast_trig=True, supports_tle_smem=True)
