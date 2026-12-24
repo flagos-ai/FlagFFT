@@ -17,6 +17,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <optional>
+#include <type_traits>
 #include "flagfft/base.hpp"
 #include "flagfft/codegen.hpp"
 
@@ -30,6 +31,64 @@
 #endif
 
 namespace flagfft {
+#if defined(CUDA_VERSION)
+namespace {
+struct ContextLocalLaunch {
+  CUcontext context;
+  CUfunction function;
+  unsigned int shared_memory;
+};
+
+template <typename Backend>
+inline constexpr bool uses_cuda_driver_types =
+    std::is_same_v<typename Backend::StreamType, CUstream> &&
+    std::is_same_v<typename Backend::KernelHandle, CUfunction>;
+
+template <typename Backend>
+std::shared_ptr<void> prepare_context_local(const JitKernel &kernel) {
+  if constexpr (uses_cuda_driver_types<Backend>) {
+    CUcontext context = nullptr;
+    if (!kernel.binary_dir.empty() && cuCtxGetCurrent(&context) == CUDA_SUCCESS && context) {
+      return std::make_shared<ContextLocalLaunch>(ContextLocalLaunch{
+          context, Backend::load_kernel(kernel.binary_dir, kernel.kernel_name),
+          Backend::get_shared_memory(kernel.binary_dir, kernel.kernel_name)});
+    }
+  }
+  return {};
+}
+
+template <typename Backend>
+bool launch_context_local(const JitKernel &kernel, adaptor::StreamHandle stream,
+                          unsigned int x, unsigned int y, unsigned int z, void **args) {
+  if constexpr (uses_cuda_driver_types<Backend>) {
+    const auto *launch = static_cast<const ContextLocalLaunch *>(kernel.context_local_launch.get());
+    CUcontext context = nullptr;
+    // A function handle belongs to its loading context. Leave launches
+    // with hooks or a different binding to the ordinary JIT dispatcher.
+    if (launch && stream && !triton_jit::detail::get_launch_hooks_snapshot() &&
+        cuCtxGetCurrent(&context) == CUDA_SUCCESS && context == launch->context) {
+      const auto status = cuLaunchKernel(launch->function, x, y, z, kernel.num_warps * kernel.warp_size,
+                                        1, 1, launch->shared_memory, reinterpret_cast<CUstream>(stream),
+                                        args, nullptr);
+      if (status != CUDA_SUCCESS) {
+        const char *message = nullptr;
+        cuGetErrorString(status, &message);
+        throw std::runtime_error(message ? message : "context-local kernel launch failed");
+      }
+      return true;
+    }
+  }
+  return false;
+}
+}
+#endif
+
+void JitKernel::prepare_context_local_launch() {
+#if defined(CUDA_VERSION)
+  context_local_launch = prepare_context_local<triton_jit::DefaultBackend>(*this);
+#endif
+}
+
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
 namespace jit_witness {
 using json = nlohmann::json;
@@ -410,7 +469,12 @@ void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream,
         static_cast<unsigned int>(num_stages), signature, args, num_args);
   }
 #else
-  function->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
+#if defined(CUDA_VERSION) && !defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  if (!launch_context_local<triton_jit::DefaultBackend>(*this, stream,
+          static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
+          static_cast<unsigned int>(grid_z), args))
+#endif
+    function->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
                                  static_cast<unsigned int>(grid_x),
                                  static_cast<unsigned int>(grid_y),
                                  static_cast<unsigned int>(grid_z),

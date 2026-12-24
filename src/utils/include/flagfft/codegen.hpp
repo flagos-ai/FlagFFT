@@ -49,6 +49,7 @@ struct JitKernel {
               int64_t grid_z);
   void launch_args(adaptor::StreamHandle stream, std::span<const JitKernelArg> args,
                    int64_t grid_x, int64_t grid_y, int64_t grid_z);
+  void prepare_context_local_launch();
 
   std::size_t device_workspace_per_program() const;
   void launch_args_with_workspace(adaptor::StreamHandle stream, std::span<const JitKernelArg> args,
@@ -69,6 +70,7 @@ struct JitKernel {
   bool npu_single_buffer = false;
   void *jit_function = nullptr;
   std::shared_ptr<void> direct_launch;
+  std::shared_ptr<void> context_local_launch;
   std::atomic<bool> compiled{false};
   std::mutex mutex;
 };

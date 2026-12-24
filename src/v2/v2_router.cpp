@@ -658,7 +658,8 @@ void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const 
 V2CompiledKernel compile_v2_kernel(const json &spec_json,
                                    const std::string &device_arch,
                                    V2Mode mode, const TuneLaunch &prime_launch = {},
-                                   bool probe_fourstep_smem = false) {
+                                   bool probe_fourstep_smem = false,
+                                   bool context_local_launch = false) {
   const bool coalesced_fourstep = spec_json.value("coalesced_fourstep", false);
   const bool resident_stockham = spec_json.value("resident_stockham_pack", int64_t{0}) > 0;
   const auto autotune = coalesced_fourstep || resident_stockham ? std::string_view{"off"} : autotune_mode_v2();
@@ -682,7 +683,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
   const std::string spec_str = spec_json.dump();
   const std::string cache_key =
       "v2|" + mode_str + "|" + spec_str + "|" + device_json + "|" +
-      (mode == V2Mode::Fallback ? "" : env_overrides_fingerprint());
+      (mode == V2Mode::Fallback ? "" : env_overrides_fingerprint()) + (context_local_launch ? "|local" : "");
 
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   const auto request = jit_witness::new_call();
@@ -773,6 +774,7 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
 #else
   auto result = load_v2_kernel(meta);
 #endif
+  if (context_local_launch) result.kernel->prepare_context_local_launch();
   if (!coalesced_fourstep) {
     prepare_unaligned_io(result, meta.at("config"), command,
                          meta.contains("unaligned") ? &meta.at("unaligned") : nullptr);
@@ -5223,7 +5225,13 @@ V2CompiledKernel compile_ct_leaf(const json &spec, const std::string &arch, V2Mo
       if (trace_planning()) plan_event("resident CT unavailable: %s", error.what());
     }
   }
-  return compile_v2_kernel(spec, arch, mode);
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
+  const bool context_local = spec.value("real_boundary", std::string{"none"}) == "none" &&
+      spec.at("length").get<int64_t>() * complex_bytes_for(spec.at("dtype").get<std::string>()) <= wave * registers &&
+      wave > 32 && caps.value("supports_wave_gather", false) && caps.value("supports_fast_trig", false) &&
+      caps.value("supports_packed_u64_io", false);
+  return compile_v2_kernel(spec, arch, mode, {}, false, context_local);
 }
 
 void select_expanded_ct_roots(json &spec, int64_t length, const std::string &dtype,
@@ -6588,7 +6596,7 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
         spec["single_band_row"] = true;
         spec["preflight_launch"] = true;
         try {
-          auto kernel = compile_v2_kernel(spec, device_arch, mode);
+          auto kernel = compile_v2_kernel(spec, device_arch, mode, {}, false, standalone_ct);
           if (kernel.blocks_per_transform <= max_grid_blocks()) disjoint = std::move(kernel);
         } catch (const std::runtime_error &error) {
           if (trace_planning()) plan_event("complex band candidate unavailable: %s", error.what());
