@@ -1523,13 +1523,12 @@ def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -
     return factors
 
 
-def _vector_real_direct_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
-    # One contiguous transform per vector block. Reserve the full padded
-    # coefficient square and the same live-tile allowance as vector complex IO.
+def _vector_dense_direct_fits(caps: HardwareCapabilities, spec: TransformSpec, pack: int = 1) -> bool:
+    # Budget the padded coefficient square and live vector tiles per row.
     return (spec.kind == "prime_direct" and vector_io_supported(caps, spec)
-            and spec.prime_io in ("real_forward", "real_inverse")
             and not (spec.input_axis or spec.output_axis)
-            and next_power_of_two(spec.length) ** 2 <= vector_local_elements(caps, spec))
+            and (pack == 1 or (pack == 2 and spec.prime_io == "complex"))
+            and pack * next_power_of_two(spec.length) ** 2 <= vector_local_elements(caps, spec))
 
 
 def _prime_direct_needs_gather_free(caps: HardwareCapabilities) -> bool:
@@ -1609,11 +1608,11 @@ def _validate_prime_config(
             raise PrimeCapacityError("prefetched pair tile exceeds the vector layout or memory budget")
         return
     if cfg.algorithm == "dense_direct" and not caps.is_simt:
-        if (not _vector_real_direct_fits(caps, spec) or cfg.batch_pack != 1 or cfg.num_warps != 1
+        if (not _vector_dense_direct_fits(caps, spec, cfg.batch_pack) or cfg.num_warps != 1
                 or cfg.io_mode != "vector_interleaved" or cfg.exchange != "register_permute"
                 or cfg.twiddle_mode != "table" or cfg.reverse_fourstep_axis != "none"
                 or cfg.reorder_output_in_wave or cfg.wave_radix):
-            raise PrimeCapacityError("vector real DirectDFT exceeds the layout or local memory budget")
+            raise PrimeCapacityError("vector dense DirectDFT exceeds the layout or local memory budget")
         return
     if cfg.algorithm == "dense_direct":
         if (not caps.is_simt or cfg.batch_pack != 1 or cfg.twiddle_mode != "table"
@@ -1775,10 +1774,12 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
                     block_size=caps.warp_size * pack,
                 )
     direct = spec.kind == "prime_direct"
-    if _vector_real_direct_fits(caps, spec):
+    if _vector_dense_direct_fits(caps, spec):
+        # Share the coefficient tile once the batch needs multiple waves.
+        pair = spec.batch_hint > caps.multiprocessor_count and _vector_dense_direct_fits(caps, spec, 2)
         return OptimizationConfig(algorithm="dense_direct", exchange="register_permute",
                                   io_mode="vector_interleaved", twiddle_mode="table",
-                                  num_warps=1, batch_pack=1)
+                                  num_warps=1, batch_pack=2 if pair else 1)
     wide = caps.warp_size
     if (direct and wide > 32 and caps.supports_wave_gather and caps.supports_packed_u64_io
             and spec.dtype == "complex64" and not (spec.input_axis or spec.output_axis)
@@ -2918,6 +2919,28 @@ def vector_padded_columns(spec: TransformSpec) -> bool:
                 and dst.plane_pitch == dst.row_pitch * spec.length)
 
 
+def vector_volume_axis(spec: TransformSpec) -> bool:
+    """Check dense rows and complete column tiles for a cyclic real volume."""
+    src, dst = spec.input_axis, spec.output_axis
+    if (not src or not dst or not spec.vector_structured_axis or not spec.vector_expanded_roots
+            or spec.io_layout != "contiguous" or spec.completion_signal or src.inner_lines or dst.inner_lines
+            or src.transposed == dst.transposed or src.lines != dst.lines
+            or spec.length < 8 or not is_power_of_two(spec.length)):
+        return False
+    columns, rows = (src, dst) if src.transposed else (dst, src)
+    if spec.real_boundary == "packed_c2r" and src.transposed:
+        width, bins = 2 * spec.length, spec.length + 1
+    elif spec.real_boundary == "packed_r2c_direct" and dst.transposed:
+        width, bins = spec.length, spec.length // 2 + 1
+    elif spec.real_boundary == "none" and src.transposed:
+        width = bins = spec.length
+    else:
+        return False
+    return (columns.row_pitch == rows.lines and rows.row_pitch == width
+            and rows.plane_pitch >= width * rows.lines and columns.plane_pitch >= columns.lines * bins
+            and columns.plane_pitch % VECTOR_DIF_SECTOR_WORDS == 0 and rows.lines % VECTOR_DIF_SECTOR_WORDS == 0)
+
+
 def _select_plane_axis_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -2930,6 +2953,14 @@ def _select_plane_axis_config(
         or (real_axis.inner_lines > 0 and real_axis.group_pitch % 2)
     ):
         cfg = replace(cfg, io_mode="scalar")
+    if vector_io_supported(caps, spec) and vector_volume_axis(spec):
+        row_width = 2 * spec.length if spec.real_boundary == "packed_c2r" else spec.length
+        local = vector_local_elements(caps, spec) // row_width
+        if local >= VECTOR_DIF_SECTOR_WORDS:
+            pack = math.gcd(src.lines, 1 << (local.bit_length() - 1))
+            return replace(cfg, algorithm="vector_radix4", exchange="register_permute",
+                           io_mode="vector_interleaved", twiddle_mode="table",
+                           batch_pack=pack, block_size=spec.length, num_warps=1)
     if (src and dst and vector_io_supported(caps, spec) and spec.vector_structured_axis
             and spec.real_boundary == "packed_c2r" and is_power_of_two(spec.length)
             and src.transposed and not dst.transposed and not (src.inner_lines or dst.inner_lines)
@@ -2975,6 +3006,10 @@ def _select_plane_axis_config(
             and src.lines == dst.lines == dst.row_pitch and src.row_pitch == spec.length
             and is_power_of_two(spec.length)):
         local_pack = vector_local_elements(caps, spec) // spec.length
+        # Keep one sector of each component together while spreading
+        # a single plane over the available vector cores.
+        if spec.batch_hint == src.lines and src.lines < VECTOR_DIF_SECTOR_WORDS * caps.multiprocessor_count:
+            local_pack = min(local_pack, VECTOR_DIF_SECTOR_WORDS)
         sector_rows = 2 * VECTOR_DIF_SECTOR_WORDS // spec.complex_bytes
         if local_pack >= sector_rows:
             pack = math.gcd(src.lines, 1 << (local_pack.bit_length() - 1))
@@ -3908,6 +3943,9 @@ def select_config(
             scalars = 32 * reduction + reduction * 64 + 32 * 64
             if 3 * scalars * spec.complex_bytes // 2 <= caps.max_shared_memory_bytes:
                 rows, columns = 32, 64
+                if (spec.real_boundary != "none" and not is_power_of_two(spec.length)
+                        and reduction <= columns and 9 * columns ** 2 * spec.complex_bytes // 2 <= caps.max_shared_memory_bytes):
+                    rows = columns
         cfg = replace(fallback_config(caps, spec), io_mode="vector_interleaved",
                       twiddle_mode="table", batch_pack=rows,
                       tile_size=columns, num_warps=_clamp_warps(caps, 4))

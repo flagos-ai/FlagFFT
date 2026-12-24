@@ -429,45 +429,35 @@ def _emit_prefetched_direct(spec, cfg, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_vector_real_direct(spec, name):
-    """One contiguous masked load and store around a table-based real DFT."""
-    n = spec.length
-    width = 1 << (n - 1).bit_length()
-    half = n // 2 + 1
+def _emit_vector_dense_direct(spec, pack, name):
+    """Reduce interleaved input words directly into interleaved output words."""
+    n, half = spec.length, spec.length // 2 + 1
+    real_in, real_out = spec.prime_io == "real_forward", spec.prime_io == "real_inverse"
+    inputs = n if real_in else 2 * (half if real_out else n)
+    outputs = n if real_out else 2 * (half if real_in else n)
+    cols, rows = 1 << (inputs - 1).bit_length(), 1 << (outputs - 1).bit_length()
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist", "non_aliasing"]
+    first = "tl.program_id(0).to(tl.int64)"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
-        "    batch = tl.program_id(0).to(tl.int64)",
+        f"    batch = {first}" if pack == 1 else f"    batch = {first} * {pack}",
         "    if batch >= nbatch:",
         "        return",
-        f"    k = tl.arange(0, {width})",
-        f"    lane = tl.arange(0, {2 * width})",
-        # The host table is symmetric in sample and frequency. Reduce
-        # adjacent input elements so both user boundaries stay contiguous.
-        f"    offset = k[:, None] * {width} + k[None, :]",
-        "    wr = tl.load(roots_ptr + offset)",
-        f"    wi = tl.load(roots_ptr + {width * width} + offset)",
+        f"    j = tl.arange(0, {cols})",
+        f"    k = tl.arange(0, {rows})",
+        f"    x = tl.load(in_ptr + batch * in_dist * {1 if real_in else 2} + j, j < {inputs}, 0.0)",
+        f"    w = tl.load(roots_ptr + k[:, None] * {cols} + j[None, :])",
+        "    y = tl.sum(w * x[None, :], axis=1)",
+        f"    tl.store(out_ptr + batch * out_dist * {1 if real_out else 2} + k, y, k < {outputs})",
     ]
-    endpoints = "k == 0" if n % 2 else f"(k == 0) | (k == {n // 2})"
-    if spec.prime_io == "real_forward":
+    if pack == 2:
+        # The shared tile was loaded for the first row. A final odd row
+        # needs no masked second reduction and may end exactly at the buffer.
         lines.extend([
-            f"    x = tl.load(in_ptr + batch * in_dist + k, k < {n}, other=0.0)",
-            "    real = tl.sum(wr * x[None, :], axis=1)",
-            "    imag = tl.sum(wi * x[None, :], axis=1)",
-            f"    imag = tl.where({endpoints}, 0.0, imag)",
-            f"    pairs = tl.reshape(tl.join(real, imag), ({2 * width},))",
-            f"    tl.store(out_ptr + batch * out_dist * 2 + lane, pairs, lane < {2 * half})",
-        ])
-    else:
-        # Mirror only the interior bins. DC and the even-length Nyquist
-        # bin contribute their real component exactly once.
-        lines.extend([
-            f"    raw = tl.load(in_ptr + batch * in_dist * 2 + lane, lane < {2 * half}, other=0.0)",
-            f"    real, imag = tl.split(tl.reshape(raw, ({width}, 2)))",
-            f"    real = tl.where({endpoints}, real, real + real)",
-            f"    imag = tl.where({endpoints}, 0.0, imag + imag)",
-            "    x = tl.sum(wr * real[None, :] - wi * imag[None, :], axis=1)",
-            f"    tl.store(out_ptr + batch * out_dist + k, x, k < {n})",
+            "    if batch + 1 < nbatch:",
+            f"        x = tl.load(in_ptr + (batch + 1) * in_dist * 2 + j, j < {inputs}, 0.0)",
+            "        y = tl.sum(w * x[None, :], axis=1)",
+            f"        tl.store(out_ptr + (batch + 1) * out_dist * 2 + k, y, k < {outputs})",
         ])
     return name, "\n".join(lines) + "\n", params, ()
 
@@ -709,7 +699,7 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
         if cfg.algorithm == "dense_direct":
             if cfg.io_mode == "vector_interleaved":
-                return _emit_vector_real_direct(spec, name + "_vector_real")
+                return _emit_vector_dense_direct(spec, pack, name + "_vector_dense")
             return _emit_dense_direct(spec, cfg, name + "_dense")
         if cfg.io_mode == "vector_interleaved":
             return _emit_vector_direct(spec, name + "_vector")

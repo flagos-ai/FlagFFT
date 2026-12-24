@@ -159,7 +159,10 @@ class _SimTensor:
         self.shape = shape
         self.dtype = dtype
 
-    def to(self, dtype: str) -> "_SimTensor":
+    def to(self, dtype: str, bitcast: bool = False) -> "_SimTensor":
+        if bitcast:
+            assert dtype == "i32"
+            return _SimTensor([struct.unpack("<i", struct.pack("<f", x))[0] for x in self.data], self.shape, dtype)
         if dtype in ("i64", "i32", "u32", "u64"):
             return _SimTensor([int(v) for v in self.data], self.shape, dtype)
         if dtype == "f32":
@@ -529,6 +532,24 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
         index, = indices
         return buf + index
 
+    def slice_indices(shape, offsets, sizes, strides):
+        for point in itertools.product(*(range(s) for s in sizes)):
+            position = tuple(o + i * d for o, i, d in zip(offsets, point, strides))
+            assert len(position) == len(shape) and all(0 <= i < n for i, n in zip(position, shape))
+            yield _flatten(position, shape)
+
+    def extract_slice(src, offsets, sizes, strides):
+        indices = slice_indices(src.shape, offsets, sizes, strides)
+        return _SimTensor([src.data[i] for i in indices], tuple(sizes), src.dtype)
+
+    def insert_slice(dst, src, offsets, sizes, strides):
+        assert src.shape == tuple(sizes)
+        result = list(dst.data)
+        for index, value in zip(slice_indices(dst.shape, offsets, sizes, strides), src.data):
+            result[index] = value
+        return _SimTensor(result, dst.shape, dst.dtype)
+
+    tle.dsa = types.SimpleNamespace(extract_slice=extract_slice, insert_slice=insert_slice)
     tle.gpu = types.SimpleNamespace(smem=scope, alloc=alloc, local_ptr=local_ptr)
     tl_mod.debug_barrier = lambda: None  # The simulator executes all lanes per instruction.
     return {
@@ -547,6 +568,7 @@ def _run_simulated_kernel(
     pid_ref = [(0, 0, 0)]
     saved = {}
     injected = _make_fake_triton(pid_ref)
+    injected["triton.language"].num_programs = lambda axis: _SimScalar(grid[axis])
     for k, v in injected.items():
         saved[k] = sys.modules.get(k)
         sys.modules[k] = v

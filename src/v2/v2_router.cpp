@@ -1271,7 +1271,8 @@ void launch_leaf(const V2CompiledKernel &compiled,
                  int64_t out_dist,
                  int64_t outer_count = 1,
                  adaptor::DevicePtr twiddles = 0,
-                 std::optional<adaptor::DevicePtr> completion = std::nullopt) {
+                 std::optional<adaptor::DevicePtr> completion = std::nullopt,
+                 adaptor::DevicePtr workspace = 0) {
   std::array<JitKernelArg, 8> args;
   std::size_t used = 0;
   args[used++] = JitKernelArg::device(input);
@@ -1286,8 +1287,8 @@ void launch_leaf(const V2CompiledKernel &compiled,
   args[used++] = JitKernelArg::i64(in_dist);
   args[used++] = JitKernelArg::i64(out_dist);
   if (completion) args[used++] = JitKernelArg::device(*completion);
-  compiled.for_buffers(input, output).launch_args(stream, std::span(args).first(used), grid_x,
-                                                ceil_div(outer_count, compiled.outer_pack), 1);
+  compiled.for_buffers(input, output).launch_args_with_workspace(
+      stream, std::span(args).first(used), grid_x, ceil_div(outer_count, compiled.outer_pack), 1, workspace);
 }
 
 struct CyclicTranspose {
@@ -2092,6 +2093,11 @@ struct PrimeTables {
   ConstantTable spectrum;
   ConstantTable twiddle;
 
+  // Scalar-pair and real-matrix direct candidates can coexist during tuning.
+  const ConstantTable &direct_roots(const V2CompiledKernel &kernel) const {
+    return kernel.vector_io && !kernel.prefetched_direct ? roots_col : roots_row;
+  }
+
   void release(adaptor::StreamHandle stream) {
     for (auto *table : {&roots_row, &roots_col, &boundary, &spectrum, &twiddle}) {
       table->release_ordered(stream);
@@ -2254,9 +2260,9 @@ void launch_prime_stage(const V2CompiledKernel &compiled, const PrimeTables &tab
   const auto odist = JitKernelArg::i64(out_dist);
   if (direct) {
     if (compiled.requires_root_table) {
-      kernel.launch(stream, {src, dst, JitKernelArg::device(tables.roots_row.get()), batch, idist, odist,
-                             JitKernelArg::i32(non_aliasing)},
-                    gx, gy, 1);
+      const std::array args{src, dst, JitKernelArg::device(tables.direct_roots(compiled).get()),
+                            batch, idist, odist, JitKernelArg::i32(non_aliasing)};
+      kernel.launch_args(stream, args, gx, gy, 1);
     } else {
       kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
     }
@@ -2356,7 +2362,8 @@ class V2PrimeNode final : public CompiledRawNode {
       if (m_ == 0) {
         const auto dense = stages_.front().requires_root_table;
         bool non_aliasing = false;
-        if (dense && input != output) {
+        // Only the pair-based kernels consume the disjoint-buffer hint.
+        if (dense && input != output && (!stages_.front().vector_io || stages_.front().prefetched_direct)) {
           const auto read_extent = real_out ? half : n_;
           const auto write_extent = real_in ? half : n_;
           const PlaneLayout placement {{read_extent, read_extent, in_dist, in_bytes},
@@ -2483,9 +2490,34 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     }
     return *tables;
   };
-  const auto direct_coefficients = [&](PrimeTables &coeffs, adaptor::Stream *init) {
-    if (coeffs.roots_row.size() > 0) return;
+  const auto direct_coefficients = [&](PrimeTables &coeffs, const V2CompiledKernel &kernel, adaptor::Stream *init) {
+    if (coeffs.direct_roots(kernel).size() > 0) return;
     const int64_t sign = direction == "inverse" ? 1 : -1;
+    if (kernel.vector_io && !kernel.prefetched_direct) {
+      // Embed the complex basis in a real matrix with both word axes
+      // interleaved. One reduction then produces the final user layout.
+      const bool real_in = io == FourStepIO::RealForward;
+      const bool real_out = io == FourStepIO::RealInverse;
+      const auto inputs = real_out ? n / 2 + 1 : n;
+      const auto outputs = real_in ? n / 2 + 1 : n;
+      const auto cols = ceil_power_of_two(inputs * (real_in ? 1 : 2));
+      const auto rows = ceil_power_of_two(outputs * (real_out ? 1 : 2));
+      std::vector<float> host(static_cast<std::size_t>(rows * cols), 0.0f);
+      for (int64_t k = 0; k < outputs; ++k) {
+        for (int64_t j = 0; j < inputs; ++j) {
+          const auto phase = prime_phase(2 * ((j * k) % n), n, sign);
+          const bool edge = real_out && (j == 0 || 2 * j == n);
+          const auto weight = real_out && !edge ? 2.0 : 1.0;
+          auto *entry = host.data() + k * (real_out ? 1 : 2) * cols + j * (real_in ? 1 : 2);
+          entry[0] = static_cast<float>(weight * phase.real());
+          if (!real_in && !edge) entry[1] = static_cast<float>(-weight * phase.imag());
+          if (!real_out && !(real_in && (k == 0 || 2 * k == n))) entry[cols] = static_cast<float>(phase.imag());
+          if (!real_in && !real_out) entry[cols + 1] = entry[0];
+        }
+      }
+      coeffs.roots_col = upload_table(host, init);
+      return;
+    }
     const auto width = ceil_power_of_two(n);
     const auto values = [&]<typename Scalar>() {
       std::vector<Scalar> host(static_cast<std::size_t>(2 * width * width));
@@ -2521,7 +2553,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       const bool dense = direct && compiled.requires_root_table;
       if (dense) {
         if (!ordered_direct) ordered_direct = adaptor::supports_ordered_memory();
-        direct_coefficients(coeffs, *ordered_direct ? &stream : nullptr);
+        direct_coefficients(coeffs, compiled, *ordered_direct ? &stream : nullptr);
       }
       const bool axis = prepare || pointwise || finish;
       const auto grid_x = ceil_div(pointwise ? n1 : axis ? n2 : count, compiled.kernel->batch_per_block);
@@ -2680,10 +2712,10 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     stages.push_back(compile("bluestein_finish_row"));
   }
   auto &coeffs = get_tables(m == 0, rader, m);
-  if (m == 0 && stages.front().requires_root_table && coeffs.roots_row.size() == 0) {
+  if (m == 0 && stages.front().requires_root_table && coeffs.direct_roots(stages.front()).size() == 0) {
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
-    direct_coefficients(coeffs, init ? &*init : nullptr);
+    direct_coefficients(coeffs, stages.front(), init ? &*init : nullptr);
   }
   return std::make_shared<V2PrimeNode>(n, m, n1, n2, desc.batch, elem_bytes, chunk,
                                       io, rader, std::move(stages), std::move(coeffs), endpoints != nullptr,
@@ -7125,6 +7157,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       lines >= 2 * cores && ends.input.lines > complex_sector ? cores : int64_t{0};
   const bool persistent_rotate = persistent_grid && ends.output.row_pitch % complex_sector == 0;
   try {
+    // A compact odd-width plane can feed both frequency bands from one
+    // matrix product without materializing padded input rows.
+    const bool compact_plane = io == FourStepIO::Complex && ends.output.transposed &&
+        ends.input.lines % complex_sector && !ends.input.transposed && ends.input.row_pitch == length;
     const char *boundary = real_in ? "packed_r2c_direct" : real_out ? "packed_c2r" : "none";
     const auto compile = [&](const char *stage, bool wide_pack = false, bool wide_mix = false,
                              int64_t group = 0, bool direct_mix = false) {
@@ -7145,7 +7181,8 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       if (wide_mix) spec["matrix_fourstep_wide_mix"] = true;
       if (tiled_mix && (std::string_view(stage) == "mix" || std::string_view(stage) == "finish")) {
         spec["matrix_fourstep_tiled_mix"] = true;
-        if (plane_accumulator) spec["matrix_fourstep_plane_accumulator"] = true;
+        if (plane_accumulator || (compact_plane && std::string_view(stage) == "finish"))
+          spec["matrix_fourstep_plane_accumulator"] = true;
       }
       if (half_rows) spec["matrix_fourstep_half_rows"] = true;
       if ((persistent_grid && (std::string_view(stage) == "pack" || std::string_view(stage) == "write")) ||
@@ -7187,8 +7224,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       }
       return compile("pack");
     };
-    const bool try_direct_half_mix = standalone && !short_axis && tiled_mix && !real_out && !plane_accumulator &&
-        !ends.input.transposed && !ends.output.transposed && lines >= cores && a % 2 && pa >= 128;
+    const bool try_direct_half_mix = !short_axis && tiled_mix && !real_out && !plane_accumulator &&
+        !ends.input.transposed && a % 2 && pa >= 128 &&
+        ((standalone && !ends.output.transposed && lines >= cores) || compact_plane);
     std::optional<V2CompiledKernel> pack;
     if (!try_direct_half_mix) pack.emplace(compile_pack());
     bool direct_half_mix = false;
@@ -7424,7 +7462,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           write->kernel->launch_args_with_workspace(stream, args,
               persistent_grid ? persistent_grid : ceil_div(samples * out_words + lead, write->block_size),
               1, 1, workspace);
-        }, line_limit, bytes, direct_half_mix ? 2 : (ends.output.transposed || short_axis ? 4 : 3),
+        }, line_limit, bytes, 2 + int(!direct_half_mix) + int(ends.output.transposed || short_axis),
         name, 0, fingerprints.dump()};
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("matrix FourStep unavailable: %s", error.what());
@@ -7830,13 +7868,25 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       }
       const auto limit = std::min<int64_t>(std::numeric_limits<int32_t>::max(),
           (max_grid_blocks() / kernel.blocks_per_transform) * kernel.kernel->batch_per_block);
+      // The plan's ordered scratch is shared between sequential axes. Bound
+      // the last partial block and align the matrix workspace within it.
+      const auto pack = kernel.kernel->batch_per_block;
+      const auto bytes = PlaneSide::checked_product(kernel.blocks_per_transform,
+          static_cast<int64_t>(kernel.kernel->device_workspace_per_program()));
+      constexpr int64_t alignment = 512;
+      const auto rows = endpoints.input.lines;
+      const auto plane = PlaneSide::checked_product(ceil_div(rows, pack), bytes);
+      const auto scratch = bytes ? ceil_div(plane + alignment - 1, rows) : 0;
       auto name = "MatrixLeaf(n=" + std::to_string(length) + ", " + kernel.describe() + ")";
       auto digest = kernel.launch_fingerprint().dump();
-      return {[kernel = std::move(kernel), roots,
+      return {[kernel = std::move(kernel), roots, rows, scratch,
                in_pitch = endpoints.input.row_pitch, out_pitch = endpoints.output.row_pitch](
-                  auto stream, auto src, auto, auto dst, auto count, auto) {
-                launch_leaf(kernel, *roots, stream, src, dst, count, in_pitch, out_pitch);
-              }, limit, 0, 1, std::move(name), 0, std::move(digest)};
+                  auto stream, auto src, auto tmp, auto dst, auto count, auto) {
+                // An axis split below one plane may not own a full workspace.
+                const auto buffer = scratch && count % rows == 0
+                    ? (tmp + alignment - 1) & ~adaptor::DevicePtr{alignment - 1} : 0;
+                launch_leaf(kernel, *roots, stream, src, dst, count, in_pitch, out_pitch, 1, 0, std::nullopt, buffer);
+              }, limit, scratch, 1, std::move(name), 0, std::move(digest)};
     }
   }
   const auto vector_limit = local_bytes / (16 * elem_bytes);
@@ -7856,7 +7906,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
     }
     if (cyclic_store) {
       spec["vector_structured_axis"] = true;
-      if (io == FourStepIO::Complex) spec["vector_expanded_roots"] = true;
+      if (io == FourStepIO::Complex || desc.rank == 3) spec["vector_expanded_roots"] = true;
       spec["preflight_launch"] = true;
     }
     auto kernel = [&] {
@@ -7873,7 +7923,7 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       }
       return compile_v2_kernel(spec, desc.device_arch, V2Mode::Slice4);
     }();
-    if (cyclic_store && (io == FourStepIO::Complex
+    if (cyclic_store && (io == FourStepIO::Complex || desc.rank == 3
         ? !kernel.vector_expanded_roots : !kernel.vector_io)) {
       throw std::invalid_argument("cyclic vector store is unavailable for this layout");
     }
@@ -9843,19 +9893,22 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const bool vector_rotation = vector_axes && !plane_local && (vector_leaf || resident_chirp) &&
         dense(plain_endpoints.input, input_width) && dense(plain_endpoints.output, output_width) &&
         tune_lines >= 8 * caps.value("multiprocessor_count", int64_t{1});
-    if (compact && vector_rotation && !reverse && !signal_leaf && io == FourStepIO::Complex &&
-        !fused.input.inner_lines && fused.output.transposed && !fused.output.inner_lines &&
-        fused.output.row_pitch == fused.input.lines) {
+    // A complete sector of adjacent transforms can stay together through
+    // the butterflies. Reverse rotation reads columns and writes dense rows.
+    const auto &linear = reverse ? fused.output : fused.input;
+    if (compact && vector_rotation && !signal_leaf && (!reverse || real) &&
+        !linear.inner_lines && strided.transposed && !strided.inner_lines &&
+        strided.row_pitch == linear.lines) {
       constexpr int64_t sector_bytes = 32;
       const auto sector = 2 * sector_bytes / elem_bytes;
-      if (fused.input.lines % sector == 0 && fused.output.plane_pitch % sector == 0 &&
+      if (linear.lines % sector == 0 && strided.plane_pitch % sector == 0 &&
           length <= smem / (12 * elem_bytes * sector)) {
         try {
           auto axis = compile_slice4_axis(length, fused, io, direction, dtype, desc,
-                                          *storage, init, false, false, tune_lines, true);
+                                          *storage, init, false, io == FourStepIO::RealForward, tune_lines, true);
           if (axis.line_limit >= strided.lines) return axis;
         } catch (const std::exception &error) {
-          if (trace_planning()) plan_event("cyclic vector store unavailable: %s", error.what());
+          if (trace_planning()) plan_event("cyclic vector axis unavailable: %s", error.what());
         }
       }
     }
@@ -10297,6 +10350,12 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         }
       }
     }
+    // Prefer the reverse cycle when both endpoint tiles can carry an
+    // aligned sector through their transforms, even with an odd spectrum.
+    const bool reverse_tiles = std::max(n0, n2) <= smem / (12 * sector_bytes) &&
+        n0 >= sector_bytes / elem_bytes && n2 >= 2 * sector_bytes / elem_bytes &&
+        plane_01 % (sector_bytes / elem_bytes) == 0 &&
+        std::min(plane_01, plane_12) >= 8 * volume_units;
     // Inverse complex axes commute. Rotate the middle axis into rows first,
     // then let the outer FFT write the compact rows consumed by C2R.
     if (desc.real_output && vector_axes && !signal && !for_inplace &&
@@ -10307,6 +10366,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
         n0 > 1 && n1 > 1 && n2 / 2 > 1 &&
         std::max(n1, n2 / 2) <= smem / (12 * elem_bytes) &&
         n0 <= smem / (12 * sector_bytes) &&
+        !reverse_tiles &&
         plane_12 % (sector_bytes / elem_bytes) == 0 && two_vol <= slot_budget) {
       try {
         const auto chunk = balanced_volume_chunk(desc.batch, slot_budget / two_vol);

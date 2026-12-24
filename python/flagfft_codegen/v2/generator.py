@@ -71,6 +71,7 @@ from .config import (
     vector_ct_factors,
     vector_dif_align,
     vector_padded_columns,
+    vector_volume_axis,
 )
 from .prime import _axis_address, emit_prime, emit_prime_pair_unpack
 from .primitives import (
@@ -1949,7 +1950,50 @@ def _emit_vector_leaf(spec, cfg):
             f"    tl.store(out_ptr + dst, value, word[None, :] < {2 * dst.row_pitch})",
         ]
         return entry, "\n".join(lines) + "\n", params, ()
-    if (cfg.algorithm == "vector_radix4" and cfg.real_boundary == "none" and spec.vector_structured_axis
+    volume_tile = (cfg.algorithm == "vector_radix4" and vector_volume_axis(spec)
+                   and cfg.twiddle_mode == "table" and src.lines % pack == 0)
+    if volume_tile and src.transposed:
+        entry = name + "_cyclic_load"
+        lines = [
+            "@triton.jit", f"def {entry}({', '.join(params)}):",
+            f"    tile = tl.program_id(0).to(tl.int64) * {pack}",
+            f"    row = tile % {src.lines}",
+            f"    batch = tile // {src.lines}",
+            f"    k = tl.arange(0, {n})",
+            f"    base = 2 * (batch * {src.plane_pitch} + row)",
+            f"    lane = tl.arange(0, {2 * pack})",
+            f"    offset = base + k[:, None] * {2 * src.row_pitch} + lane[None, :]",
+            "    raw = tl.load(in_ptr + offset, tile < nbatch, 0.0)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
+        ]
+        inverse = cfg.real_boundary == "packed_c2r"
+        if inverse:
+            lines.extend([
+                f"    end = tl.load(in_ptr + base + {2 * n * src.row_pitch} + lane, tile < nbatch, 0.0)",
+                f"    nyquist, unused = tl.split(tl.reshape(end, ({pack}, 2)))",
+                f"    pos = tl.arange(0, {n * pack})",
+                f"    peer = (({n} - pos // {pack}) % {n}) * {pack} + pos % {pack}",
+                f"    _peer_r = tl.reshape(tl.gather(real, peer, 0), ({n}, {pack}))",
+                f"    _peer_i = tl.reshape(tl.gather(imag, peer, 0), ({n}, {pack}))",
+                f"    real = tl.reshape(real, ({n}, {pack}))",
+                f"    imag = tl.reshape(imag, ({n}, {pack}))",
+                "    _peer_r = tl.where(k[:, None] == 0, nyquist[None, :], _peer_r)",
+                f"    phase = tl.load(roots_ptr + tl.arange(0, {2 * n}))",
+                f"    _wr, _wi = tl.split(tl.reshape(phase, ({n}, 1, 2)))",
+            ])
+            _LeafIO(spec, cfg, lines)._combine_hermitian_pairs("k[:, None]", "real", "imag")
+        _emit_dif_register_stages(lines, spec, replace(cfg, batch_pack=1), root_offset=4 * n if inverse else 0,
+                                  autosort=True, trailing=pack, slices=True, expanded_roots=True)
+        lines.extend([
+            f"    real = tl.trans(tl.reshape(real, ({n}, {pack})))",
+            f"    imag = tl.trans(tl.reshape(imag, ({n}, {pack})))",
+            f"    value = tl.reshape(tl.join(real, imag), ({pack}, {2 * n}))",
+            f"    dst = {dst.plane_pitch if inverse else 2 * dst.plane_pitch} * batch + (row + tl.arange(0, {pack})) * {2 * n}",
+            f"    tl.store(out_ptr + dst[:, None] + tl.arange(0, {2 * n})[None, :], value, tile < nbatch)",
+        ])
+        return entry, "\n".join(lines) + "\n", params, ()
+    if (cfg.algorithm == "vector_radix4" and spec.vector_structured_axis
+            and (cfg.real_boundary == "none" or volume_tile)
             and src and dst and not src.transposed and dst.transposed):
         entry = name + "_cyclic_store"
         lines = [
@@ -1957,17 +2001,33 @@ def _emit_vector_leaf(spec, cfg):
             f"    tile = tl.program_id(0).to(tl.int64) * {pack}",
             f"    row = tile % {src.lines}",
             f"    batch = tile // {src.lines}",
-            f"    src = 2 * (batch * {src.plane_pitch} + (row + tl.arange(0, {pack})[:, None]) * {n})",
-            f"    raw = tl.load(in_ptr + src + tl.arange(0, {2 * n})[None, :], tile < nbatch, 0.0)",
-            f"    real, imag = tl.split(tl.reshape(raw, ({pack}, {n}, 2)))",
-            "    real, imag = tl.trans(real), tl.trans(imag)",
+            f"    src = batch * {src.plane_pitch} + (row + tl.arange(0, {pack})[:, None]) * {n}",
         ]
+        forward = cfg.real_boundary == "packed_r2c_direct"
+        if forward:
+            lines += [
+                f"    real = tl.trans(tl.load(in_ptr + src + tl.arange(0, {n})[None, :], tile < nbatch, 0.0))",
+                f"    imag = tl.zeros(({n}, {pack}), tl.float32)",
+            ]
+        else:
+            lines += [
+                f"    raw = tl.load(in_ptr + 2 * src + tl.arange(0, {2 * n})[None, :], tile < nbatch, 0.0)",
+                f"    real, imag = tl.split(tl.reshape(raw, ({pack}, {n}, 2)))",
+                "    real, imag = tl.trans(real), tl.trans(imag)",
+            ]
         _emit_dif_register_stages(lines, spec, replace(cfg, batch_pack=1),
                                   autosort=True, trailing=pack, slices=True, expanded_roots=True)
+        mask = "tile < nbatch"
+        if forward:
+            lines += [
+                f"    bin_id = tl.arange(0, {n * pack}) // {pack}",
+                f"    imag = tl.where((bin_id == 0) | (bin_id == {n // 2}), 0.0, imag)",
+            ]
+            mask = f"(tile < nbatch) & (tl.arange(0, {n})[:, None] <= {n // 2})"
         lines += [
             f"    dst = 2 * (batch * {dst.plane_pitch} + row + tl.arange(0, {n})[:, None] * {dst.row_pitch})",
             f"    raw = tl.reshape(tl.join(real, imag), ({n}, {2 * pack}))",
-            f"    tl.store(out_ptr + dst + tl.arange(0, {2 * pack})[None, :], raw, tile < nbatch)",
+            f"    tl.store(out_ptr + dst + tl.arange(0, {2 * pack})[None, :], raw, {mask})",
         ]
         return entry, "\n".join(lines) + "\n", params, ()
     if cfg.algorithm == "vector_radix4" and src and dst and src.transposed and dst.transposed:
@@ -2556,6 +2616,22 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
     restore = tuple(order.index(i) for i in range(len(shape)))
+    if expanded and spec.n0 == 1 and spec.batch_hint == 1 and not (spec.tensor_real_forward or spec.tensor_real_inverse):
+        # Each strip owns contiguous output rows. Transpose it locally so
+        # the store needs neither scattered indices nor a plane-sized join.
+        strip = VECTOR_DIF_SECTOR_WORDS
+        for part in ("real", "imag"):
+            lines.append(f"    {part} = tl.reshape({part}, ({spec.n2}, {spec.n1}))")
+        for start in range(0, spec.n1, strip):
+            for part in ("real", "imag"):
+                lines.append(f"    {part}_slab = dsa.extract_slice({part}, [0, {start}], [{spec.n2}, {strip}], [1, 1])")
+            lines.extend([
+                "    pair = tl.join(tl.trans(real_slab), tl.trans(imag_slab))",
+                f"    word = tl.arange(0, {2 * strip * spec.n2})",
+                f"    tl.store(out_ptr + 2 * row * out_dist + {2 * start * spec.n2} + word,"
+                f" tl.reshape(pair, ({2 * strip * spec.n2},)))",
+            ])
+        return name, "\n".join(lines) + "\n", params, ()
     if expanded:
         # Restore physical order while writing each output tile. This keeps
         # the full plane permutation and interleave out of the live tile.
@@ -6002,6 +6078,20 @@ def _emit_table_rotation(rows, cols, tile):
     index_type = "int32" if 2 * (rows + tile) * (cols + tile) < 2**31 else "int64"
     name = f"v2_table_rotation_{rows}x{cols}_t{tile}"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    adjust = ""
+    if cols < tile:
+        # The tile spans whole short rows. Compact the gather indices once
+        # and read one contiguous range per iteration, including the tail.
+        adjust = f"    index = index - (index // {2 * tile}) * {2 * (tile - cols)}\n"
+        load = f"""        lane = tl.arange(0, {words})
+        offset = tile_row * {2 * tile * cols} + lane
+        values = tl.load(in_ptr + 2 * batch * in_dist + offset,
+                         (batch < nbatch) & (lane < {2 * tile * cols}) & (offset < {2 * rows * cols}), 0.)"""
+    else:
+        load = f"""        src_row = tile_row * {tile} + row
+        src_word = tile_col * {2 * tile} + word
+        values = tl.load(in_ptr + 2 * batch * in_dist + src_row * {2 * cols} + src_word,
+                         (batch < nbatch) & (src_row < {rows}) & (src_word < {2 * cols}), 0.)"""
     body = f"""@triton.jit
 def {name}({', '.join(params)}):
     if nbatch == 0:
@@ -6009,15 +6099,12 @@ def {name}({', '.join(params)}):
     batch = tl.program_id(1).to(tl.int64)
     tile_id = tl.program_id(0).to(tl.{index_type})
     index = tl.load(roots_ptr + tl.arange(0, {words})).to(tl.int32, bitcast=True)
-    row = tl.arange(0, {tile})[:, None]
+{adjust}    row = tl.arange(0, {tile})[:, None]
     word = tl.arange(0, {2 * tile})[None, :]
     while tile_id < {row_tiles * col_tiles}:
         tile_row = tile_id // {col_tiles}
         tile_col = tile_id % {col_tiles}
-        src_row = tile_row * {tile} + row
-        src_word = tile_col * {2 * tile} + word
-        values = tl.load(in_ptr + 2 * batch * in_dist + src_row * {2 * cols} + src_word,
-                         (batch < nbatch) & (src_row < {rows}) & (src_word < {2 * cols}), 0.)
+{load}
         rotated = tl.reshape(tl.gather(tl.reshape(values, ({words},)), index, 0), ({tile}, {2 * tile}))
         dst_row = tile_col * {tile} + row
         dst_word = tile_row * {2 * tile} + word
@@ -7164,7 +7251,7 @@ def generate_kernel(
             vector_expanded_roots = _vector_ct_expanded_roots(spec, cfg) or (
                 cfg.algorithm == "vector_radix4" and spec.vector_structured_axis and spec.vector_expanded_roots
                 and (cfg.io_layout in ("fourstep_row", "fourstep_col")
-                     or kernel_name.endswith(("_cyclic_store", "_strided_expanded")))
+                     or kernel_name.endswith(("_cyclic_store", "_cyclic_load", "_strided_expanded")))
             )
         elif cfg.algorithm == "thread_local":
             kernel_name, body, params, radices = _emit_thread_local_leaf(spec, cfg)
