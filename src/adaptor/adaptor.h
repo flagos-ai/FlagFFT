@@ -105,6 +105,7 @@ class Stream {
 bool supports_ordered_memory();
 // Distinguishes driver-ordered allocation from a software pool using events.
 bool has_native_ordered_memory_pool() noexcept;
+inline constexpr std::size_t kSoftwareOrderedPoolBudget = std::size_t{1} << 30;
 
 // Graph replay is qualified independently of stream-ordered allocation.
 bool supports_graph_replay();
@@ -166,6 +167,11 @@ class CudaGraph {
   // outlive this executable and may be used by other streams after launch.
   void end_capture(StreamHandle stream, CompletionEvent &completion);
   static std::uint64_t stream_id(StreamHandle stream);
+#if defined(FLAGFFT_BACKEND_NPU)
+  static bool fixed_capture_available(StreamHandle stream);
+#else
+  static bool fixed_capture_available(StreamHandle) { return false; }
+#endif
 
   void launch(StreamHandle stream);
   // Use the same completion event that was attached during end_capture.

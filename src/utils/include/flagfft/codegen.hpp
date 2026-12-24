@@ -50,6 +50,11 @@ struct JitKernel {
   void launch_args(adaptor::StreamHandle stream, std::span<const JitKernelArg> args,
                    int64_t grid_x, int64_t grid_y, int64_t grid_z);
 
+  std::size_t device_workspace_per_program() const;
+  void launch_args_with_workspace(adaptor::StreamHandle stream, std::span<const JitKernelArg> args,
+                                  int64_t grid_x, int64_t grid_y, int64_t grid_z,
+                                  adaptor::DevicePtr workspace);
+
   std::string kernel_name;
   std::string module_path;
   std::string signature;

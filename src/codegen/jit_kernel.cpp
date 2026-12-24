@@ -259,8 +259,27 @@ void JitKernel::launch(adaptor::StreamHandle stream,
   launch_args(stream, kernel_args, grid_x, grid_y, grid_z);
 }
 
+std::size_t JitKernel::device_workspace_per_program() const {
+#if defined(BACKEND_NPU) && __has_include("triton_jit/backends/npu_arg_buffer.h")
+  if (direct_launch) {
+    return static_cast<const triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get())->workspace_size;
+  }
+#endif
+  return 0;
+}
+
 void JitKernel::launch_args(adaptor::StreamHandle stream, std::span<const JitKernelArg> kernel_args,
                             int64_t grid_x, int64_t grid_y, int64_t grid_z) {
+  launch_args_with_workspace(stream, kernel_args, grid_x, grid_y, grid_z, 0);
+}
+
+void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream,
+                                           std::span<const JitKernelArg> kernel_args,
+                                           int64_t grid_x, int64_t grid_y, int64_t grid_z,
+                                           adaptor::DevicePtr workspace) {
+#if !defined(BACKEND_NPU) || !__has_include("triton_jit/backends/npu_arg_buffer.h")
+  if (workspace) throw std::invalid_argument("prepared launcher cannot bind device workspace");
+#endif
   compile();
 #if !defined(BACKEND_NPU)
   adaptor::DevicePtr global_scratch = 0;
@@ -326,11 +345,39 @@ void JitKernel::launch_args(adaptor::StreamHandle stream, std::span<const JitKer
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   dispatched_function = reinterpret_cast<std::uintptr_t>(direct->kernel);
 #endif
-  direct->launch(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
-                 static_cast<unsigned int>(grid_x),
-                 static_cast<unsigned int>(grid_y),
-                 static_cast<unsigned int>(grid_z),
-                 args);
+#if __has_include("triton_jit/backends/npu_arg_buffer.h")
+  if (workspace && direct->workspace_size) {
+    void *control = nullptr;
+    uint32_t control_size = 0;
+    if (rtGetC2cCtrlAddr(reinterpret_cast<uint64_t *>(&control), &control_size) != RT_ERROR_NONE) {
+      throw std::runtime_error("failed to resolve the prepared launch control address");
+    }
+    triton_jit::NpuArgBuffer buffer(direct->layout.size() * sizeof(void *));
+    buffer.set_system_args(control, nullptr, reinterpret_cast<void *>(workspace));
+    buffer.push_args_from_layout(args, direct->layout);
+    buffer.set_grid(static_cast<int32_t>(grid_x), static_cast<int32_t>(grid_y), static_cast<int32_t>(grid_z));
+    auto blocks = static_cast<uint32_t>(grid_x * grid_y * grid_z);
+    if (direct->enable_auto_blockify) {
+      uint32_t cores = 0;
+      if (rtGetAiCoreCount(&cores) != RT_ERROR_NONE || cores == 0) {
+        throw std::runtime_error("failed to determine the prepared launch core count");
+      }
+      blocks = std::min(blocks, cores * (direct->vector_kernel ? 2u : 1u));
+    }
+    const auto result = rtKernelLaunch(direct->kernel, blocks, buffer.data(),
+                                      static_cast<uint32_t>(buffer.size()), nullptr, stream);
+    if (result != RT_ERROR_NONE) {
+      throw std::runtime_error("prepared launch with workspace failed: " + std::to_string(result));
+    }
+  } else
+#endif
+  {
+    direct->launch(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
+                   static_cast<unsigned int>(grid_x),
+                   static_cast<unsigned int>(grid_y),
+                   static_cast<unsigned int>(grid_z),
+                   args);
+  }
 #elif defined(BACKEND_MACA)
   auto *kernel = static_cast<triton_jit::TritonKernelImpl<triton_jit::DefaultBackend> *>(jit_function);
   kernel->launch_with_signature(static_cast<unsigned int>(grid_x),

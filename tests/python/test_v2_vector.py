@@ -18,8 +18,8 @@ from flagfft_codegen.v2 import (
     generate_kernel,
     select_config,
 )
-from flagfft_codegen.v2.config import validate_config
-from test_v2_unified_generator import _SimPointer, _run_simulated_kernel
+from flagfft_codegen.v2.config import AxisLayout, validate_config
+from test_v2_unified_generator import _SimPointer, _SimTensor, _run_simulated_kernel
 
 
 VECTOR = HardwareCapabilities(
@@ -81,6 +81,62 @@ def test_vector_natural_order_padded_batches(algorithm, direction):
     expected = np.fft.fft(signal) if direction == "forward" else n * np.fft.ifft(signal)
     np.testing.assert_allclose(actual[:, :n], expected, atol=1e-12)
     np.testing.assert_array_equal(actual[:, n:], src[:, n:])
+
+
+@pytest.mark.parametrize("radix", [13, 17, 19])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_resident_dif_butterfly_matches_natural_order(radix, direction):
+    lanes = 5
+    n = radix * lanes
+    spec = TransformSpec("stockham_stage", n, direction, stage_radix=radix, stage_span=1,
+                         vector_dif_layout="sample", vector_dif_resident=True)
+    cfg = select_config(VECTOR, spec)
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    rng = np.random.default_rng(377)
+    signal = rng.normal(size=(radix, lanes)) + 1j * rng.normal(size=(radix, lanes))
+    sign = -1 if direction == "forward" else 1
+    phases = np.exp(sign * 2j * np.pi * np.arange(radix)[:, None] * np.arange(lanes) / n)
+    roots = np.stack((phases[1:].real, phases[1:].imag), axis=1).ravel()
+    dst = [0.0] * (2 * n) + [101.0] * 4
+    _run_simulated_kernel(artifact.source, artifact.kernel_name, (math.ceil(lanes / cfg.block_size), 1, 1),
+                          _SimPointer(list(signal.ravel().view(np.float64))), _SimPointer(dst),
+                          _SimPointer(list(roots)), 1, n, n)
+    expected = np.fft.fft(signal, axis=0) if direction == "forward" else radix * np.fft.ifft(signal, axis=0)
+    actual = (np.array(dst[:n]) + 1j * np.array(dst[n:2 * n])).reshape(radix, lanes)
+    np.testing.assert_allclose(actual, expected * phases, atol=1e-12)
+    assert dst[2 * n:] == [101.0] * 4
+
+
+@pytest.mark.parametrize("alignment", [0, 1, 6])
+def test_cyclic_chirp_finish_preserves_planes_and_output_guards(alignment):
+    class Output(_SimPointer):
+        def to(self, dtype):
+            assert dtype == "u64"
+            return _SimTensor([4 * alignment], (), dtype)
+
+        def __add__(self, other):
+            return super().__add__(other + self.offset)
+
+    outer, width, n, m, batch = 4, 5, 17, 64, 2
+    rows = outer * width
+    spec = TransformSpec("bluestein_finish", n, "inverse", conv_length=m, batch_hint=rows,
+                         bluestein_chirp_table=True, bluestein_flat_complex_finish=True,
+                         bluestein_cyclic_finish_outer=outer, output_axis=AxisLayout(rows, n, rows * n))
+    cfg = select_config(VECTOR, spec)
+    artifact = generate_kernel(spec, cfg, VECTOR)
+    rng = np.random.default_rng(281)
+    convolved = rng.normal(size=(batch, width, outer, m)) + 1j * rng.normal(size=(batch, width, outer, m))
+    chirp = np.exp(1j * np.pi * np.arange(n) ** 2 / n)
+    size = 2 * batch * rows * n
+    dst = [101.0] * (size + 8)
+    _run_simulated_kernel(artifact.source, artifact.kernel_name,
+                          (math.ceil((size + alignment) / (2 * cfg.block_size)), 1, 1),
+                          _SimPointer(list(convolved.ravel().view(np.float64))), Output(dst, offset=4),
+                          _SimPointer(list(chirp.view(np.float64))), batch * rows, m, n)
+    actual = np.array(dst[4:-4]).view(np.complex128).reshape(batch, outer, n, width)
+    expected = (convolved[..., :n] * chirp / m).transpose(0, 2, 3, 1)
+    np.testing.assert_allclose(actual, expected, atol=1e-12)
+    assert dst[:4] == dst[-4:] == [101.0] * 4
 
 
 @pytest.mark.parametrize("shape", [(8, 4), (4, 8, 2), (1, 8, 2)])
@@ -319,8 +375,10 @@ def test_vector_inner_pack_sweep(layout):
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("pack", [1, 2, 4, 8])
-def test_prefetched_direct_pairs(direction, pack):
-    n, width, batch, pitch = 23, 32, 5, 25
+@pytest.mark.parametrize("padding", [0, 2])
+def test_prefetched_direct_pairs(direction, pack, padding):
+    n, width, batch = 23, 32, 5
+    pitch = n + padding
     spec = TransformSpec("prime_direct", n, direction, batch_hint=8)
     configs = enumerate_configs(VECTOR, spec, max_candidates=32)
     cfg = next(c for c in configs if c.algorithm == "prefetched_direct" and c.batch_pack == pack)
@@ -350,6 +408,7 @@ def test_vector_half_real_in_place(boundary, pack):
     cfg = next(c for c in enumerate_configs(VECTOR, spec, max_candidates=32)
                if c.algorithm == "vector_ct2d" and c.batch_pack == pack and c.twiddle_mode == "table")
     artifact = generate_kernel(spec, cfg, VECTOR)
+    assert artifact.metadata("kernel.py")["vector_root_prefix"] == n
     signal = np.random.default_rng(591).normal(size=(batch, n))
     spectrum = np.fft.rfft(signal)
     # Include the real transform's padded complex slot and additional guard words.
