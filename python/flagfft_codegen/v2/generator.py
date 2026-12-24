@@ -5973,6 +5973,20 @@ def _emit_table_rotation(rows, cols, tile):
     index_type = "int32" if 2 * (rows + tile) * (cols + tile) < 2**31 else "int64"
     name = f"v2_table_rotation_{rows}x{cols}_t{tile}"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    adjust = ""
+    if cols < tile:
+        # The tile spans whole short rows. Compact the gather indices once
+        # and read one contiguous range per iteration, including the tail.
+        adjust = f"    index = index - (index // {2 * tile}) * {2 * (tile - cols)}\n"
+        load = f"""        lane = tl.arange(0, {words})
+        offset = tile_row * {2 * tile * cols} + lane
+        values = tl.load(in_ptr + 2 * batch * in_dist + offset,
+                         (batch < nbatch) & (lane < {2 * tile * cols}) & (offset < {2 * rows * cols}), 0.)"""
+    else:
+        load = f"""        src_row = tile_row * {tile} + row
+        src_word = tile_col * {2 * tile} + word
+        values = tl.load(in_ptr + 2 * batch * in_dist + src_row * {2 * cols} + src_word,
+                         (batch < nbatch) & (src_row < {rows}) & (src_word < {2 * cols}), 0.)"""
     body = f"""@triton.jit
 def {name}({', '.join(params)}):
     if nbatch == 0:
@@ -5980,15 +5994,12 @@ def {name}({', '.join(params)}):
     batch = tl.program_id(1).to(tl.int64)
     tile_id = tl.program_id(0).to(tl.{index_type})
     index = tl.load(roots_ptr + tl.arange(0, {words})).to(tl.int32, bitcast=True)
-    row = tl.arange(0, {tile})[:, None]
+{adjust}    row = tl.arange(0, {tile})[:, None]
     word = tl.arange(0, {2 * tile})[None, :]
     while tile_id < {row_tiles * col_tiles}:
         tile_row = tile_id // {col_tiles}
         tile_col = tile_id % {col_tiles}
-        src_row = tile_row * {tile} + row
-        src_word = tile_col * {2 * tile} + word
-        values = tl.load(in_ptr + 2 * batch * in_dist + src_row * {2 * cols} + src_word,
-                         (batch < nbatch) & (src_row < {rows}) & (src_word < {2 * cols}), 0.)
+{load}
         rotated = tl.reshape(tl.gather(tl.reshape(values, ({words},)), index, 0), ({tile}, {2 * tile}))
         dst_row = tile_col * {tile} + row
         dst_word = tile_row * {2 * tile} + word

@@ -159,7 +159,10 @@ class _SimTensor:
         self.shape = shape
         self.dtype = dtype
 
-    def to(self, dtype: str) -> "_SimTensor":
+    def to(self, dtype: str, bitcast: bool = False) -> "_SimTensor":
+        if bitcast:
+            assert dtype == "i32"
+            return _SimTensor([struct.unpack("<i", struct.pack("<f", x))[0] for x in self.data], self.shape, dtype)
         if dtype in ("i64", "i32", "u32", "u64"):
             return _SimTensor([int(v) for v in self.data], self.shape, dtype)
         if dtype == "f32":
@@ -565,6 +568,7 @@ def _run_simulated_kernel(
     pid_ref = [(0, 0, 0)]
     saved = {}
     injected = _make_fake_triton(pid_ref)
+    injected["triton.language"].num_programs = lambda axis: _SimScalar(grid[axis])
     for k, v in injected.items():
         saved[k] = sys.modules.get(k)
         sys.modules[k] = v

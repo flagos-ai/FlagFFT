@@ -573,3 +573,23 @@ def test_short_real_matrix_tile_budget(direction):
     assert select_config(smaller, spec, mode="slice4").batch_pack < cfg.batch_pack
     with pytest.raises(ValueError):
         select_config(VECTOR, spec, mode="slice4")
+
+
+@pytest.mark.parametrize("cols", [21, 37])
+def test_table_rotation_short_rows_and_tail(cols):
+    rows, batches = 71, 2
+    size = rows * cols
+    spec = TransformSpec("transpose3d", size, "forward", n0=1, n1=rows, n2=cols, perm="201",
+                         tiled_transpose=True, vector_table_rotation=True)
+    kernel = generate_kernel(spec, select_config(VECTOR, spec, mode="slice4"), VECTOR)
+    tile = kernel.config.tile_size
+    indices = np.arange(tile * tile * 2, dtype=np.int32).reshape(tile, tile, 2).transpose(1, 0, 2)
+    table = _SimPointer(indices.copy().view(np.float32).ravel().tolist())
+    src = np.arange(2 * batches * size, dtype=float).reshape(batches, rows, cols, 2)
+    pitch = size + 3
+    out = _SimPointer([-1.] * (2 * batches * pitch))
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, batches, 1),
+                          _SimPointer(src.ravel().tolist()), out, table, batches, size, pitch)
+    got = np.asarray(out.buf).reshape(batches, pitch, 2)
+    np.testing.assert_array_equal(got[:, :size], src.transpose(0, 2, 1, 3).reshape(batches, size, 2))
+    np.testing.assert_array_equal(got[:, size:], -1.)
