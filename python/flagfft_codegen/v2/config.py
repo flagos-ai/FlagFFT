@@ -111,6 +111,11 @@ def vector_local_elements(caps: HardwareCapabilities, spec: TransformSpec) -> in
     return caps.max_shared_memory_bytes // (live_tiles * spec.complex_bytes)
 
 
+def paired_vector_windows(spec: TransformSpec) -> bool:
+    return (spec.packed_vector_dif_boundary and spec.vector_real_boundary
+            and (spec.kind == "packed_r2c_postprocess" or spec.batch_hint > 1))
+
+
 def vector_io_supported(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
     return not caps.is_simt and not caps.supports_packed_u64_io and spec.dtype == "complex64"
 
@@ -676,6 +681,7 @@ class TransformSpec:
     vector_dif_flat_output: bool = field(default=False, repr=False)
     vector_dif_i32_compact: bool = field(default=False, repr=False)
     vector_dif_aligned_io: bool = field(default=False, repr=False)
+    single_complex_fourstep: bool = field(default=False, repr=False)
     vector_dif_out_of_place_half: bool = field(default=False, repr=False)
     packed_vector_dif_boundary: bool = field(default=False, repr=False)
     frequency_tile: int = field(default=0, repr=False)
@@ -780,6 +786,16 @@ class TransformSpec:
             or self.output_axis.lines % self.bluestein_cyclic_finish_outer
         ):
             raise ValueError("cyclic chirp output requires a whole number of volume slices")
+        if self.single_complex_fourstep:
+            matrix = self.kind == "direct_dft" and (
+                self.matrix_fourstep_stage == "mix" and self.matrix_fourstep_direct_half_mix
+                or self.matrix_fourstep_stage == "finish" and self.matrix_fourstep_plane_accumulator)
+            dif = self.kind == "stockham_stage" and self.vector_dif_layout == "mixed_chain"
+            if (self.batch_hint != 1 or self.real_boundary != "none" or self.packed_fourstep_axis
+                    or not (matrix or dif) or self.vector_dif_batch_group != 1
+                    or self.stockham_real or self.input_axis
+                    or self.output_axis and (self.output_axis.lines != 1 or self.output_axis.transposed)):
+                raise ValueError("single complex FourStep requires one dense complex transform")
         if self.vector_dif_layout and (
             self.kind != "stockham_stage" or self.vector_dif_layout not in (
                 "sample", "exchange", "prefix", "tail", "transpose", "compact", "trim", "power_axis", "matrix_suffix", "matrix_chain", "mixed_chain")
@@ -1241,6 +1257,8 @@ def validate_config(
         direction = "inverse" if spec.kind == "packed_c2r_preprocess" else "forward"
         if spec.direction != direction or spec.length % 2:
             raise ValueError("packed FourStep boundaries require an even length and matching direction")
+        if paired_vector_windows(spec) and (spec.length % 4 or cfg.block_size > spec.length // 4):
+            raise ValueError("paired packed windows require two disjoint input tiles")
         if cfg.twiddle_mode not in ("fast_trig", "table"):
             raise ValueError("packed FourStep boundaries require fast_trig or table phases")
 
@@ -1422,6 +1440,15 @@ def validate_config(
         if spec.vector_dif_layout == "mixed_chain":
             first, radix, prefix = spec.n1, spec.stage_radix, spec.stage_span
             previous = spec.vector_dif_previous_radix
+            if spec.single_complex_fourstep:
+                stride = next_power_of_two(first)
+                rows = stride // 2 if prefix == 1 else next_power_of_two(radix)
+                if (spec.n2 or cfg.tile_size != rows or prefix < 1
+                        or prefix == 1 and not 64 < first < stride
+                        or prefix > 1 and not 16 < radix <= 64
+                        or prefix > 1 and stride % cfg.block_size
+                        or previous and previous * first != prefix):
+                    raise ValueError("invalid single complex DIF tile")
             if (not caps.supports_matrix_unit or not 64 <= first <= 256
                     or first * 20 < 17 * next_power_of_two(first) or spec.length % first
                     or radix < 2 or spec.length % (prefix * radix)
@@ -2784,6 +2811,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         # reflected partner window in reverse. The half length has no tail.
         half = spec.length // 2
         elements = min(8 * cfg.block_size, vector_local_elements(caps, spec), half & -half)
+        if paired_vector_windows(spec):
+            elements = min(elements, half // 2)
         return replace(cfg, io_mode="vector_interleaved", twiddle_mode="table",
                        block_size=1 << (elements.bit_length() - 1))
     if spec.kind in VECTOR_CONVOLUTION_EDGES and (spec.input_axis or spec.output_axis):
@@ -3915,6 +3944,8 @@ def select_config(
             block = tile = 16
         if stage == "mix" and spec.matrix_fourstep_direct_half_mix:
             block, tile = 32, 64
+        if spec.single_complex_fourstep:
+            block, tile = (32, 128) if stage == "mix" else (32, 64)
         if stage == "short_axis":
             block = spec.output_axis.lines
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))
@@ -3966,7 +3997,7 @@ def select_config(
         elements = min(vector_local_elements(caps, spec) // 2,
                        max(cfg.block_size, math.ceil(spec.length * spec.batch_hint /
                                                      (8 * caps.multiprocessor_count))))
-        if spec.vector_real_boundary and spec.kind == "packed_r2c_postprocess":
+        if paired_vector_windows(spec):
             elements = min(elements, spec.length // 4)
             if elements < VECTOR_DIF_SECTOR_WORDS:
                 raise ValueError("packed vector DIF recombination requires a full vector sector")
@@ -4048,19 +4079,29 @@ def select_config(
                     rows = min(8, 2 ** max(0, (4096 // (radix * stride * spec.vector_dif_batch_group)).bit_length() - 1))
             elif prefix > 1 and lanes == 64:
                 lanes = min(stride, 256 if radix <= 32 or tail else 64)
+            if spec.single_complex_fourstep:
+                # The first dot keeps a half basis and both rotated bands.
+                # Only the terminal needs vector space to interleave output.
+                if rows <= 0:
+                    raise ValueError("single complex DIF requires a positive row tile")
+                lanes = 32 if prefix == 1 else min(stride, (4096 if tail else 8192) // rows)
+                cfg = replace(cfg, num_warps=_clamp_warps(caps, 4))
             dense_head = prefix == 1 and spec.n2 and spec.batch_hint > 1
             if prefix == 1 and spec.n2 and spec.batch_hint == 1 and rows * 2 == stride:
                 lanes = 32
             if (dense_head or prefix == 1 and spec.vector_dif_aligned_io) and 4 in caps.legal_num_warps():
                 cfg = replace(cfg, num_warps=4)
-            if radix > 16 and (rows not in (16, 32, 64)
+            row_tiles = (64, 128) if spec.single_complex_fourstep and prefix == 1 else (16, 32, 64)
+            if radix > 16 and (rows not in row_tiles
                     or 4 * (2 * rows * lanes + 2 * next_power_of_two(radix) * lanes)
                     > 2 * caps.max_shared_memory_bytes):
                 raise ValueError("mixed DIF chain tile exceeds local storage")
             cfg = replace(cfg, block_size=lanes, tile_size=rows,
                           num_stages=1 if tail or dense_head else 2,
                           io_mode="vector_interleaved", twiddle_mode="table")
-            if tail and 16 < radix <= 32:
+            if spec.single_complex_fourstep and prefix > 1:
+                cfg = replace(cfg, num_stages=1)
+            elif tail and 16 < radix <= 32:
                 cfg = replace(cfg, num_stages=2)
         elif spec.vector_dif_layout == "matrix_chain":
             rows = spec.vector_dif_tile_hint
@@ -4230,6 +4271,12 @@ def select_config(
     if mode != "fallback":
         cfg = _select_register_exchange_tile(caps, spec, cfg)
         cfg = _select_vector_config(caps, spec, cfg)
+        if spec.packed_vector_dif_boundary and spec.vector_real_boundary and spec.batch_hint > 1:
+            # Reuse a pair of reflected windows' phase vector across rows
+            # only when the grouped grid still fills the vector cores.
+            tiles = math.ceil(spec.length / (4 * cfg.block_size))
+            if spec.batch_hint >= 8 and tiles * (spec.batch_hint // 8) >= caps.multiprocessor_count:
+                cfg = replace(cfg, batch_pack=8)
         if spec.kind == "leaf_c2c":
             cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
             cfg = _select_paired_real_tail(caps, spec, cfg)

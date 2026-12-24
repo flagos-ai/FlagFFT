@@ -270,6 +270,37 @@ def test_fourstep_cases_require_a_fourstep_runtime_plan():
     assert RUN_TESTS.fourstep_path_error(case, "FourStep(n=16384)\n") is None
 
 
+@pytest.mark.parametrize("node", [
+    "V2MatrixFourStep(55x77, direct_input=1)",
+    "V2VectorDIF(n=8192, stages=3, radix=32)",
+    "V2PackedVectorDIF(half=4096, batch_chunk=2)",
+])
+def test_fourstep_accepts_slice4_execution(node):
+    plan = f"V2Router(mode=slice4)\n\n-- Forward execution --\n{node}\n"
+    assert RUN_TESTS.fourstep_path_error({"algorithm": "fourstep"}, plan) is None
+
+
+@pytest.mark.parametrize("plan", [
+    None, "", "V2Router(mode=slice4)",
+    "V2Router(mode=slice4)\nV2Leaf(n=256)",
+    "V2Router(mode=slice4)\nV2BluesteinFourStep(n=97, ...)",
+    "V2Router(mode=slice4)\nV2VectorDIF(n=256, stages=1, radix=256)",
+    "V2Router(mode=slice4)\nV2ThreeDim(first=V2MatrixFourStep(55x77, ...))",
+    "V2Router(mode=slice3)\nV2VectorDIF(n=8192, stages=3, radix=32)",
+])
+def test_fourstep_rejects_missing_or_unrelated_execution(plan):
+    assert RUN_TESTS.fourstep_path_error({"algorithm": "fourstep"}, plan)
+
+
+def test_fourstep_checks_requested_direction():
+    case = {"algorithm": "fourstep", "direction": "inverse"}
+    plan = ("V2Router(mode=slice4)\n-- Forward execution --\nV2FusedFourStep(n=8192)\n"
+            "-- Inverse execution --\nV2Leaf(n=8192)")
+    assert RUN_TESTS.fourstep_path_error(case, plan)
+    assert RUN_TESTS.fourstep_path_error(dict(case, direction="forward"), plan) is None
+    assert RUN_TESTS.fourstep_path_error(dict(case, require_fourstep_plan=False), None) is None
+
+
 @pytest.mark.parametrize("backend", ["ix", "npu"])
 def test_unsupported_fp64_is_omitted_from_case_totals(operators, matrix, backend):
     op = operators[0]
