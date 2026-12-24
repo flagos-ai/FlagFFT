@@ -3705,7 +3705,6 @@ def select_config(
         if stage == "mix" and spec.matrix_fourstep_direct_half_mix:
             block, tile = 32, 64
         if spec.matrix_fourstep_batch_group != 1:
-            # A grouped tile covers 64 frequencies and their reflections.
             # Keep the live rotated complex bands within vector storage.
             if (spec.matrix_fourstep_batch_group != VECTOR_DIF_SECTOR_WORDS
                     or spec.real_boundary != "none" or not spec.matrix_fourstep_tiled_mix
@@ -3716,7 +3715,12 @@ def select_config(
                                 and spec.output_axis and not spec.output_axis.transposed
                                 and spec.output_axis.lines == 1 and spec.output_axis.row_pitch == spec.length))):
                 raise ValueError("grouped matrix bands require dense odd complex axes")
-            block, tile = 32, 128 if stage == "mix" else 256
+            # A full half-spectrum tile reads each complex input row once.
+            # Halve the sample count to keep the live output size fixed.
+            if stage == "mix" and next_power_of_two(spec.n1) == 256:
+                block, tile = 16, 256
+            else:
+                block, tile = 32, 128 if stage == "mix" else 256
         if stage == "short_axis":
             block = spec.output_axis.lines
             lanes = min(128, caps.max_shared_memory_bytes // (12 * block * spec.complex_bytes))

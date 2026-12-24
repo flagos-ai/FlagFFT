@@ -4684,22 +4684,34 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
                 "@triton.jit", f"def {name}({', '.join(params)}):",
                 "    group = tl.program_id(0)",
                 f"    row = tl.arange(0, {2 * extent})[:, None]",
-                f"    digit = tl.arange(0, {extent})",
                 f"    col = tl.arange(0, {stride})[None, :]",
-                f"    coeff = roots_ptr + row * {2 * extent} + digit[None, :]",
-                "    lhs_r = tl.load(coeff)",
-                f"    lhs_i = tl.load(coeff + {extent})",
-                f"    src = (digit[:, None] * {remaining} + group) * {2 * stride} + col",
                 f"    dst = (group * {2 * radix} + row) * {stride} + col",
             ]
-            body = [
-                f"    base = 2 * batch * {pitch}",
-                f"    xr = tl.load(in_ptr + base + src, digit[:, None] < {radix}, 0.)",
-                f"    xi = tl.load(in_ptr + base + src + {stride}, digit[:, None] < {radix}, 0.)",
-                '    value = tl.dot(lhs_r, xr, input_precision="ieee")',
-                '    value = tl.dot(lhs_i, xi, acc=value, input_precision="ieee")',
-                f"    tl.store(out_ptr + base + dst, value, row < {2 * radix})",
-            ]
+            body = [f"    base = 2 * batch * {pitch}"]
+            # Skip a padded quarter by loading two native reduction tiles.
+            # Keep the larger product intact when extra loads cost more.
+            split = extent <= 64 and radix <= 3 * extent // 4
+            start = 0
+            for width in ((extent // 2, extent // 4) if split else (extent,)):
+                lines += [
+                    f"    digit = {start} + tl.arange(0, {width})",
+                    f"    coeff = roots_ptr + row * {2 * extent} + digit[None, :]",
+                    f"    src{start} = (digit[:, None] * {remaining} + group) * {2 * stride} + col",
+                ]
+                mask = ""
+                if start + width > radix:
+                    lines.append(f"    live = digit[:, None] < {radix}")
+                    mask = ", live, 0."
+                for plane in range(2):
+                    acc = "" if not plane and not start else "acc=value, "
+                    lhs = f"lhs_{plane}_{start}"
+                    lines.append(f"    {lhs} = tl.load(coeff + {plane * extent})")
+                    body += [
+                        f"    x = tl.load(in_ptr + base + src{start} + {plane * stride}{mask})",
+                        f'    value = tl.dot({lhs}, x, {acc}input_precision="ieee")',
+                    ]
+                start += width
+            body.append(f"    tl.store(out_ptr + base + dst, value, row < {2 * radix})")
             _emit_dif_batch_loop(lines, body, pack)
             return name, "\n".join(lines) + "\n", params, ()
     if prefix == 1:

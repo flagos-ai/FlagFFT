@@ -5906,6 +5906,10 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
             spec["vector_dif_batch_group"] = 8;
           if (stacked) {
             spec["vector_dif_stacked"] = true;
+            // The smaller matrix digits can reuse their coefficient tile
+            // for longer without reducing the grid below two waves.
+            if (!head && radix <= 64 && (tail ? axes[1] : remaining) * ceil_div(batch, int64_t{16}) >= 2 * cores)
+              spec["vector_dif_batch_group"] = 16;
           } else if (compact_middle && index == 1) {
             spec["vector_dif_out_of_place_half"] = true;
             spec["vector_dif_aligned_io"] = true;

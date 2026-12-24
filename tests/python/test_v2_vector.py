@@ -540,9 +540,9 @@ def test_fourstep_grouped_complex_bands(direction):
     )
     finish = replace(mix, matrix_fourstep_stage="finish", matrix_fourstep_direct_half_mix=False,
                      output_axis=AxisLayout(1, a * b, a * b, False))
-    for spec, columns in ((mix, 128), (finish, 256)):
+    for spec, samples in ((mix, 16), (finish, 32)):
         cfg = select_config(caps, spec)
-        assert (cfg.block_size, cfg.tile_size) == (32, columns)
+        assert (cfg.block_size, cfg.tile_size) == (samples, 256)
         kernel = generate_kernel(spec, cfg, caps)
         compile(kernel.source, "<matrix bands>", "exec")
         assert kernel.batch_per_block == 8
@@ -564,7 +564,7 @@ def test_fourstep_grouped_complex_bands(direction):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (123, 97, 42, 64)])
+@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64)])
 def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
     caps = replace(VECTOR, supports_matrix_unit=True)
     n = a * b * c
@@ -574,16 +574,19 @@ def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
         vector_dif_batch_group=8, batch_hint=48, vector_dif_stacked=True,
         vector_dif_tile_hint=64, vector_dif_wide=True,
     )
-    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=rows)
+    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=rows,
+                     vector_dif_batch_group=16 if b <= 64 else 8)
     tail = replace(head, stage_span=a * b, stage_radix=c, vector_dif_previous_radix=b,
-                   vector_dif_tile_hint=rows)
+                   vector_dif_tile_hint=rows, vector_dif_batch_group=16)
     for stage, width in ((head, 64), (middle, 128), (tail, 128)):
         cfg = select_config(caps, stage)
         kernel = generate_kernel(stage, cfg, caps)
         assert cfg.block_size == width
-        assert kernel.batch_per_block == 8
+        assert kernel.batch_per_block == stage.vector_dif_batch_group
         assert "stacked" in kernel.kernel_name
-        assert "range(tl.minimum(8, nbatch - begin))" in kernel.source
+        assert f"range(tl.minimum({stage.vector_dif_batch_group}, nbatch - begin))" in kernel.source
+        if stage is middle:
+            assert kernel.source.count("tl.dot(") == (4 if b <= 48 else 2)
         compile(kernel.source, "<stacked>", "exec")
     for invalid in (replace(head, batch_hint=1), replace(middle, vector_dif_wide=False),
                     replace(middle, vector_dif_out_of_place_half=True),
