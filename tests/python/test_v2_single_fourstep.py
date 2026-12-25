@@ -36,6 +36,8 @@ def test_rotated_half_spectrum_and_matrix_suffix(first, middle, last):
         if index == 0:
             assert 2 * cfg.tile_size > first
             assert "_cmul(" in kernel.source
+            assert kernel.source.index("basis = tl.load") < kernel.source.index("for tile in tl.range")
+            assert "tl.num_programs(0)" in kernel.source
         else:
             assert cfg.tile_size >= spec.stage_radix
             assert (1 << (first - 1).bit_length()) % cfg.block_size == 0
@@ -80,3 +82,35 @@ def test_single_matrix_tiles_do_not_change_default(stage):
     assert (cfg.block_size, cfg.tile_size) == (32, 128 if stage == "mix" else 64)
     assert cfg != select_config(CAPS, spec)
     assert generate_kernel(single, cfg, CAPS).requires_root_table
+
+
+@pytest.mark.parametrize("first,middle,last", [(127, 35, 23), (255, 37, 47)])
+def test_single_reflection_is_folded_into_final_interleave(first, middle, last):
+    head = _digit(first, middle, last, 0)
+    tail = _digit(first, middle, last, 2)
+    cfg = select_config(CAPS, tail)
+    assert cfg.block_size * 2 == first + 1
+    with pytest.raises(ValueError, match="invalid single complex DIF tile"):
+        generate_kernel(tail, replace(cfg, block_size=cfg.block_size // 2), CAPS)
+    assert "tl.gather(" not in generate_kernel(head, select_config(CAPS, head), CAPS).source
+    source = generate_kernel(tail, cfg, CAPS).source
+    assert f"shape=({2 * last}, {cfg.block_size})" in source
+    assert "tl.gather(" in source
+
+    # Both half tiles are stored in increasing projection order. The
+    # reflected DC slot is the last masked word of the external output.
+    width = cfg.block_size
+    projected = list(range(width)) + [first - i for i in range(width)]
+    for output in range(first + 1):
+        band, index = divmod(output, width)
+        lane = index ^ (band * (width - 1))
+        assert projected[band * width + lane] == output
+
+
+def test_single_partial_reflection_stays_in_first_pass():
+    head = _digit(123, 43, 55, 0)
+    tail = _digit(123, 43, 55, 2)
+    assert "tl.gather(" in generate_kernel(head, select_config(CAPS, head), CAPS).source
+    cfg = select_config(CAPS, tail)
+    assert cfg.block_size * cfg.tile_size == 2048
+    assert "tl.join(" in generate_kernel(tail, cfg, CAPS).source

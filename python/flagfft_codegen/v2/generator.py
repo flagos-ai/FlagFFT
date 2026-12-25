@@ -4621,35 +4621,44 @@ def _emit_single_dif_head(spec, cfg, name, params):
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
-        f"    start = tl.program_id(0) * {lanes}",
+        f"    basis = tl.load({_matrix_block('roots_ptr', stride, stride, stride)})",
+        f"    for tile in tl.range(tl.program_id(0), {math.ceil(samples / lanes)}, tl.num_programs(0),"
+        f" num_stages={cfg.num_stages}):",
+    ]
+    body = [
+        f"    start = tile * {lanes}",
         f"    digit = tl.arange(0, {stride})[:, None]",
         f"    word = 2 * start + tl.arange(0, {2 * lanes})[None, :]",
         f"    raw = tl.load(in_ptr + 2 * digit * {samples} + word,"
         f" (digit < {radix}) & (word < {2 * samples}), 0.)",
-        f"    coeff = tl.arange(0, {stride})[:, None] * {stride} + tl.arange(0, {stride})[None, :]",
-        "    basis = tl.load(roots_ptr + coeff)",
         '    value = tl.dot(tl.trans(raw), tl.trans(basis), input_precision="ieee")',
         f"    sample = (start + tl.arange(0, {lanes}))[:, None]",
         f"    index = tl.arange(0, {rows})[None, :]",
         f"    live = sample < {samples}",
     ]
+    # Successive rows of the matrix accumulator alternate real and
+    # imaginary samples. Read the two row strides without a transpose.
     for offset, real, imag in ((0, "cr", "ci"), (rows, "sr", "si")):
-        lines += [
-            f"    plane = dsa.extract_slice(value, [0, {offset}], [{2 * lanes}, {rows}], [1, 1])",
-            f"    {real}, {imag} = tl.split(tl.permute(tl.reshape(plane, ({lanes}, 2, {rows})), (0, 2, 1)))",
+        body += [
+            f"    {real} = dsa.extract_slice(value, [0, {offset}], [{lanes}, {rows}], [2, 1])",
+            f"    {imag} = dsa.extract_slice(value, [1, {offset}], [{lanes}, {rows}], [2, 1])",
         ]
     for offset in (0, rows):
-        if offset:
+        if offset and radix + 1 == stride:
+            # With a single padding column, a reversed half band fits a
+            # complete terminal tile. Its rotation table uses this order.
+            body += ["    re = cr + si", "    im = ci - sr"]
+        elif offset:
             points = rows * lanes
-            lines += [
+            body += [
                 f"    lane = tl.arange(0, {points})",
                 f"    take = lane // {rows} * {rows} + tl.maximum(0, {radix - rows} - lane % {rows})",
                 f"    re = tl.reshape(tl.gather(tl.reshape(cr + si, ({points},)), take, 0), ({lanes}, {rows}))",
                 f"    im = tl.reshape(tl.gather(tl.reshape(ci - sr, ({points},)), take, 0), ({lanes}, {rows}))",
             ]
         else:
-            lines += ["    re = cr - si", "    im = ci + sr"]
-        lines += [
+            body += ["    re = cr - si", "    im = ci + sr"]
+        body += [
             f"    dst = sample * {stride} + {offset} + index",
             f"    wr = tl.load(roots_ptr + {stride * stride} + dst, live, 0.)",
             f"    wi = tl.load(roots_ptr + {stride * stride + pitch} + dst, live, 0.)",
@@ -4657,6 +4666,7 @@ def _emit_single_dif_head(spec, cfg, name, params):
             "    tl.store(out_ptr + dst, re, live)",
             f"    tl.store(out_ptr + {pitch} + dst, im, live)",
         ]
+    lines.extend("    " + line for line in body)
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -4906,11 +4916,54 @@ def _emit_vector_dif_mixed_finish(spec, cfg, name, params):
     return name, "\n".join(lines) + "\n", params, (radix,)
 
 
+def _emit_single_reflected_finish(spec, cfg, name, params):
+    """Reverse the negative band while interleaving the two output planes."""
+    first, prefix, radix = spec.n1, spec.stage_span, spec.stage_radix
+    rows, lanes = cfg.tile_size, cfg.block_size
+    stride = first + 1
+    groups = prefix // first
+    weights = _matrix_block("roots", 2 * rows, 2 * radix, 2 * rows)
+    samples = _matrix_block("src", 2 * radix, lanes, groups * stride)
+    # Balance the remaining frequencies across vector transfers instead
+    # of gathering a full padded strip for the last few outputs.
+    strips = math.ceil(radix * lanes / 2048)
+    strip = math.ceil(radix / strips)
+    name += "_reflected"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:", "        return",
+        "    pid = tl.program_id(0)",
+        "    group = pid // 2",
+        f"    start = (pid % 2) * {lanes}",
+        f"    src = in_ptr + group * {stride} + start",
+        f"    roots = roots_ptr + group * {4 * rows * rows}",
+        f"    basis = tl.load({weights})",
+        f"    x = tl.load({samples})",
+        '    value = tl.dot(basis, x, input_precision="ieee")',
+        f"    plane = tl.reshape(value, ({2 * rows * lanes},))",
+        f"    slot = tl.arange(0, {2 * strip * lanes})",
+        f"    reverse = (pid % 2) * {lanes - 1}",
+        f"    pick = (slot & 1) * {rows * lanes} + ((slot // 2) ^ reverse)",
+        f"    word = tl.arange(0, {2 * lanes})[None, :]",
+    ]
+    for offset in range(0, radix, strip):
+        lines += [
+            f"    pair = tl.gather(plane, pick + {offset * lanes}, 0)",
+            f"    packed = tl.reshape(pair, ({strip}, {2 * lanes}))",
+            f"    freq = {offset} + tl.arange(0, {strip})[:, None]",
+            f"    dst = 2 * (freq * {prefix} + group * {first} + start)",
+            f"    tl.store(out_ptr + dst + word, packed, (freq < {radix}) & (2 * start + word < {2 * first}))",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_stacked_dif_axis(spec, cfg, name, params):
     radix, first, prefix = spec.stage_radix, spec.n1, spec.stage_span
     stride = next_power_of_two(first)
     rows, lanes = cfg.tile_size, cfg.block_size
     tail = prefix * radix == spec.length
+    if tail and first + 1 == stride:
+        return _emit_single_reflected_finish(spec, cfg, name, params)
     groups = prefix // first if tail else spec.length // (first * radix)
     name += "_stacked"
     lines = [

@@ -1465,6 +1465,7 @@ def validate_config(
                         or prefix == 1 and not 64 < first < stride
                         or prefix > 1 and not 16 < radix <= 64
                         or prefix > 1 and stride % cfg.block_size
+                        or previous and first + 1 == stride and 2 * cfg.block_size != stride
                         or previous and previous * first != prefix):
                     raise ValueError("invalid single complex DIF tile")
             if (not caps.supports_matrix_unit or not 64 <= first <= 256
@@ -4126,6 +4127,11 @@ def select_config(
                 if rows <= 0:
                     raise ValueError("single complex DIF requires a positive row tile")
                 lanes = 32 if prefix == 1 else min(stride, (4096 if tail else 8192) // rows)
+                if tail and first + 1 == stride:
+                    # A complete half band needs no cross-tile permutation.
+                    lanes = stride // 2
+                elif tail and first < stride and rows * 2 == stride:
+                    lanes = stride // 4
                 cfg = replace(cfg, num_warps=_clamp_warps(caps, 4))
             elif spec.vector_dif_stacked:
                 if (not spec.vector_dif_wide or spec.n2 or stride != 128 or first == stride
