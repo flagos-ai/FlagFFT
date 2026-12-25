@@ -33,6 +33,7 @@ if [ ! -f "${PROJECT_ROOT}/deps/libtriton_jit/CMakeLists.txt" ]; then
     exit 1
 fi
 
+(cd "${PROJECT_ROOT}" && sh packaging/rpm/source-version.sh) >/dev/null
 mkdir -p "${OUTPUT_DIR}"
 IMAGE_TAG="flagfft-rpm-builder:$(date +%s)"
 
