@@ -5739,6 +5739,19 @@ class V2PackedVectorDIF final : public CompiledRawNode {
       : half_(half), chunk_(chunk), inverse_(inverse), edge_(std::move(edge)), roots_(std::move(roots)),
         edge_blocks_(edge_blocks), fft_(std::move(fft)), make_fallback_(std::move(fallback)),
         workspace_(true, !roots_.owns_uncached_buffer()) {
+    // Bind the inverse boundary and both resident axes as one submission.
+    // Only a complete dense batch with fixed scratch addresses can replay.
+    if (inverse_ && chunk_ > 1 && edge_.kernel->compiled && !edge_.kernel->device_workspace_per_program()) {
+      if (const auto *axes = dynamic_cast<const V2FusedFourStepNode *>(fft_.get())) {
+        const auto per_line = half_ * 2 * int64_t{sizeof(float)} + axes->scratch_per_line();
+        if (per_line <= submission_budget / chunk_) {
+          inverse_axes_ = axes;
+          fixed_bytes_ = per_line * chunk_;
+          submission_ = std::make_unique<FourStepSubmission>();
+          inverse_replay_ = std::make_unique<PlanGraphReplay<adaptor::StreamHandle>>();
+        }
+      }
+    }
     if (!allow_fixed_submission || !edge_.kernel->compiled || edge_.kernel->device_workspace_per_program()) return;
     const auto packed_bytes = half_ * 2 * int64_t{sizeof(float)};
     if (const auto *dif = dynamic_cast<const V2StockhamNode *>(fft_.get())) {
@@ -5777,7 +5790,15 @@ class V2PackedVectorDIF final : public CompiledRawNode {
             JitKernelArg::i64(inverse_ ? half_ : out_dist)}, edge_blocks_,
             ceil_div(count, edge_.kernel->batch_per_block), 1);
       };
-      if (submission_ && ctx.batch == 1 &&
+      if (inverse_axes_ && ctx.batch == chunk_ &&
+          submission_->submit(input, output, ctx.stream, fixed_bytes_, [&](auto packed) {
+            const auto run = [&] {
+              launch_edge(ctx.stream, input, packed, chunk_);
+              inverse_axes_->launch_axes(ctx.stream, packed, packed + bytes, output, half_, half_, chunk_);
+            };
+            if (!inverse_replay_->try_replay(ctx.stream, ctx.stream, nullptr, run)) run();
+          })) return FLAGFFT_SUCCESS;
+      if (fixed_axes_ && ctx.batch == 1 &&
           submission_->submit(input, output, ctx.stream, fixed_bytes_, [&](auto packed) {
             fixed_axes_->launch_fixed_axes(ctx.stream, input, packed, packed + bytes);
             launch_edge(ctx.stream, packed, output, 1);
@@ -5805,7 +5826,7 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   std::string describe() const override {
     return "V2PackedVectorDIF(half=" + std::to_string(half_) + ", batch_chunk=" +
            std::to_string(chunk_) + ", boundary=[" + edge_.describe() + "], fft=" + fft_->describe() +
-           (submission_ ? ", fixed_direct=1)" : ")");
+           (inverse_axes_ ? ", fixed_batch=1)" : submission_ ? ", fixed_direct=1)" : ")");
   }
 
  private:
@@ -5820,6 +5841,8 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   mutable std::once_flag fallback_once_;
   mutable std::shared_ptr<CompiledRawNode> fallback_;
   NodeWorkspace<1> workspace_;
+  const V2FusedFourStepNode *inverse_axes_ = nullptr;
+  std::unique_ptr<PlanGraphReplay<adaptor::StreamHandle>> inverse_replay_;
   const V2StockhamNode *fixed_axes_ = nullptr;
   int64_t fixed_bytes_ = 0;
   std::unique_ptr<FourStepSubmission> submission_;
