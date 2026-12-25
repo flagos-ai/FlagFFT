@@ -5349,7 +5349,9 @@ std::shared_ptr<CompiledRawNode> compile_packed_real(
   auto compiled = [&] {
     if (!direct && dtype == "complex64" && is_pow2(length)) {
       auto expanded = spec;
-      select_expanded_ct_roots(expanded, length, dtype, json::parse(adaptor::device_capabilities_json()));
+      // The packed axis is half-length, but its real edge also keeps the
+      // mirrored bins and rotation live. Budget it as a full transform.
+      select_expanded_ct_roots(expanded, n, dtype, caps);
       if (expanded.value("vector_expanded_roots", false)) {
         expanded["preflight_launch"] = true;
         try {
@@ -10987,6 +10989,21 @@ bool is_slice3_prime_eligible(const FlagFFTPlanDesc &desc) {
   return n <= kPrimeDirectLimit && is_prime_length(n);
 }
 
+// The interleaved DirectDFT basis also handles short binary CT leaves.
+// Limit the quadratic projection to tiles with room for two padded rows
+// under the same live-vector budget as the generator.
+bool use_vector_ct_projection(const FlagFFTPlanDesc &desc, const std::string &dtype) {
+  if (desc.rank != 1 || desc.n.size() != 1 || dtype != "complex64" || desc.batch <= 0 ||
+      autotune_mode_v2() != "off") return false;
+  const auto n = desc.n[0];
+  if (n < 2 || n > kPrimeDirectLimit || !is_pow2(n) ||
+      !valid_1d_embed(desc.inembed, desc.idist, desc.real_output ? n / 2 + 1 : n) ||
+      !valid_1d_embed(desc.onembed, desc.odist, desc.real_input ? n / 2 + 1 : n)) return false;
+  const auto caps = json::parse(adaptor::device_capabilities_json());
+  return caps.value("warp_size", 32) == 1 && !caps.value("supports_packed_u64_io", true) &&
+         2 * n * n * 12 * complex_bytes_for(dtype) <= caps.value("max_dynamic_shared_memory", int64_t{0});
+}
+
 std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, const std::string &dtype,
                                                    const PlaneLayout &layout) {
   if (desc.rank != 3 || !adaptor::supports_ordered_memory()) return std::nullopt;
@@ -11245,7 +11262,9 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
           return std::make_shared<V2LeafNode>(plane, dtype, std::move(kernel), std::move(roots), layout);
         };
         auto forward = node("forward");
-        if (desc.batch == 1) {
+        // Square tiles share the same axis geometry in both directions.
+        // Keep both axes resident instead of materializing the transpose.
+        if (desc.batch == 1 || n0 == n1) {
           return V2CompiledPlan{std::move(forward), node("inverse"), "V2Router(mode=slice4)"};
         }
         auto plan = compile_slice4_2d(desc, dtype, workspace_budget(kFusedFourStepWorkspaceBytes));
@@ -11491,7 +11510,7 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
   }
   if (mode == V2Mode::Slice3) {
     const int64_t budget = workspace_budget(kFusedFourStepWorkspaceBytes);
-    if (is_slice3_prime_eligible(desc)) {
+    if (is_slice3_prime_eligible(desc) || use_vector_ct_projection(desc, dtype)) {
       const auto length = desc.n[0];
       if (!real_fwd && !real_inv && length > kPrimeDirectLimit &&
           2 * length - 1 <= kMaxPower2LeafLength &&

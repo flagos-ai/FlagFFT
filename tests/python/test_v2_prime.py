@@ -528,7 +528,8 @@ def test_scalar_wave_fourstep_real_guards(n, inverse):
 @pytest.mark.parametrize("n", [17, 22, 23, 24, 29, 32])
 @pytest.mark.parametrize("inverse", [False, True])
 @pytest.mark.parametrize("alias", [False, True])
-def test_vector_real_direct_compact_rows(n, inverse, alias):
+@pytest.mark.parametrize("pack", [1, 2])
+def test_vector_real_direct_compact_rows(n, inverse, alias, pack):
     """Exercise odd and even ends with distinct row data and protected gaps."""
     caps = HardwareCapabilities(warp_size=1, register_file_bytes_per_thread=256,
                                 supports_wave_gather=False, supports_packed_u64_io=False,
@@ -536,9 +537,9 @@ def test_vector_real_direct_compact_rows(n, inverse, alias):
     batch, half = 3, n // 2 + 1
     spec = TransformSpec("prime_direct", n, "inverse" if inverse else "forward",
                          prime_io="real_inverse" if inverse else "real_forward", batch_hint=batch)
-    kernel = artifact(spec, caps)
+    kernel = artifact(spec, replace(caps, multiprocessor_count=4 // pack))
     assert kernel.config.algorithm == "dense_direct" and kernel.requires_root_table
-    assert kernel.batch_per_block == 1 and kernel.source.count("tl.store(") == 1
+    assert kernel.batch_per_block == pack and kernel.source.count("tl.store(") == pack
     assert "tl.gather(" not in kernel.source
     rng = np.random.default_rng(23)
     signal = rng.standard_normal((batch, n), dtype=np.float32)

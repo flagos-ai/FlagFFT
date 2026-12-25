@@ -455,9 +455,9 @@ def _emit_vector_dense_direct(spec, pack, name):
         # needs no masked second reduction and may end exactly at the buffer.
         lines.extend([
             "    if batch + 1 < nbatch:",
-            f"        x = tl.load(in_ptr + (batch + 1) * in_dist * 2 + j, j < {inputs}, 0.0)",
+            f"        x = tl.load(in_ptr + (batch + 1) * in_dist * {1 if real_in else 2} + j, j < {inputs}, 0.0)",
             "        y = tl.sum(w * x[None, :], axis=1)",
-            f"        tl.store(out_ptr + (batch + 1) * out_dist * 2 + k, y, k < {outputs})",
+            f"        tl.store(out_ptr + (batch + 1) * out_dist * {1 if real_out else 2} + k, y, k < {outputs})",
         ])
     return name, "\n".join(lines) + "\n", params, ()
 

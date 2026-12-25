@@ -50,6 +50,8 @@ def _roots(artifact, direction, *, cross=False):
                 tile = np.exp(sign * 2j * np.pi * power * np.arange(span // 4) / span)
                 if artifact.vector_expanded_roots:
                     trailing = axis if artifact.config.algorithm == "fused_tensor" else artifact.batch_per_block
+                    if artifact.config.algorithm == "vector_ct2d":
+                        trailing = math.prod(artifact.vector_root_axes) // axis
                     tile = np.tile(np.repeat(tile, trailing), axis // span)
                 values.extend(tile.real)
                 values.extend(tile.imag)
@@ -57,6 +59,8 @@ def _roots(artifact, direction, *, cross=False):
     if cross:
         a, b = artifact.vector_root_axes
         phase = np.arange(b)[:, None] * np.arange(a)[None, :]
+        if artifact.vector_expanded_roots:
+            phase = phase.T
         tile = np.exp(sign * 2j * np.pi * phase / (a * b)).ravel()
         values.extend(tile.real)
         values.extend(tile.imag)
@@ -444,14 +448,20 @@ def test_prefetched_direct_pairs(direction, pack, padding):
 
 
 @pytest.mark.parametrize("boundary", ["packed_r2c", "packed_c2r"])
-@pytest.mark.parametrize("pack", [1, 2, 4, 8])
+@pytest.mark.parametrize("pack", [1, 2, 4, 8, None])
 def test_vector_half_real_in_place(boundary, pack):
-    n, batch = 256, 3
+    n, batch = (1024 if pack is None else 256), 3
     inverse = boundary == "packed_c2r"
     direction = "inverse" if inverse else "forward"
     spec = TransformSpec("leaf_c2c", n // 2, direction, real_boundary=boundary, batch_hint=8)
-    cfg = next(c for c in enumerate_configs(VECTOR, spec, max_candidates=32)
-               if c.algorithm == "vector_ct2d" and c.batch_pack == pack and c.twiddle_mode == "table")
+    if pack is None:
+        spec = replace(spec, vector_structured_axis=True, vector_expanded_roots=True, batch_hint=64)
+        cfg = select_config(VECTOR, spec)
+        pack = 1
+        assert cfg.batch_pack == pack and cfg.algorithm == "vector_ct2d"
+    else:
+        cfg = next(c for c in enumerate_configs(VECTOR, spec, max_candidates=32)
+                   if c.algorithm == "vector_ct2d" and c.batch_pack == pack and c.twiddle_mode == "table")
     artifact = generate_kernel(spec, cfg, VECTOR)
     assert artifact.metadata("kernel.py")["vector_root_prefix"] == n
     signal = np.random.default_rng(591).normal(size=(batch, n))
@@ -639,18 +649,19 @@ def test_table_rotation_short_rows_and_tail(cols):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-def test_fused_vector_square_strips(direction):
+@pytest.mark.parametrize("batch", [1, 3])
+def test_fused_vector_square_strips(direction, batch):
     side = 32
     spec = TransformSpec("fused_tensor", side**2, direction, n0=1, n1=side, n2=side,
-                         vector_structured_axis=True, batch_hint=1)
+                         vector_structured_axis=True, batch_hint=batch)
     kernel = generate_kernel(spec, select_config(VECTOR, spec, mode="slice4"), VECTOR)
     assert kernel.vector_expanded_roots and "tl.trans(real_slab)" in kernel.source
     rng = np.random.default_rng(340)
-    shape = (side, side)
+    shape = (batch, side, side)
     signal = rng.normal(size=shape) + 1j * rng.normal(size=shape)
     ptr = _SimPointer(signal.ravel().view(float).tolist() + [151., 151.])
-    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1),
-                          ptr, ptr, _roots(kernel, direction), 1, side**2, side**2)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (batch, 1, 1),
+                          ptr, ptr, _roots(kernel, direction), batch, side**2, side**2)
     expected = np.fft.fft2(signal) if direction == "forward" else side**2 * np.fft.ifft2(signal)
     np.testing.assert_allclose(np.array(ptr.buf[:-2]).view(complex).reshape(shape), expected, atol=1e-11)
     assert ptr.buf[-2:] == [151., 151.]
