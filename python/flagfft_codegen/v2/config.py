@@ -162,11 +162,13 @@ def vector_ct_factors(length: int) -> tuple[int, int]:
 
 def vector_ct_prefers_single_row(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
     # For wide rows, reserve a second row's worth of local space for
-    # the slice assembly and the inter-axis exchange.
+    # the slice assembly and the inter-axis exchange. A packed real edge
+    # also holds the reflected bins and the recombination operands.
+    live_rows = 2 if spec.real_boundary == "none" else 4
     return (spec.vector_expanded_roots and spec.io_layout == "contiguous"
             and spec.real_boundary in ("none", "packed_r2c", "packed_c2r")
             and not (spec.input_axis or spec.output_axis)
-            and vector_local_elements(caps, spec) // spec.length <= 2)
+            and vector_local_elements(caps, spec) // spec.length <= live_rows)
 
 
 def tensor_axes(spec: TransformSpec) -> tuple[int, ...]:
@@ -1570,7 +1572,7 @@ def _vector_dense_direct_fits(caps: HardwareCapabilities, spec: TransformSpec, p
     # Budget the padded coefficient square and live vector tiles per row.
     return (spec.kind == "prime_direct" and vector_io_supported(caps, spec)
             and not (spec.input_axis or spec.output_axis)
-            and (pack == 1 or (pack == 2 and spec.prime_io == "complex"))
+            and pack in (1, 2)
             and pack * next_power_of_two(spec.length) ** 2 <= vector_local_elements(caps, spec))
 
 

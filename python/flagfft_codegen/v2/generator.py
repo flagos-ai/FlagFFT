@@ -2617,7 +2617,7 @@ def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
             offset = _emit_vector_axis(lines, spec, cfg, length, n // length, offset)
         order = next_order
     restore = tuple(order.index(i) for i in range(len(shape)))
-    if expanded and spec.n0 == 1 and spec.batch_hint == 1 and not (spec.tensor_real_forward or spec.tensor_real_inverse):
+    if expanded and spec.n0 == 1 and not (spec.tensor_real_forward or spec.tensor_real_inverse):
         # Each strip owns contiguous output rows. Transpose it locally so
         # the store needs neither scattered indices nor a plane-sized join.
         strip = VECTOR_DIF_SECTOR_WORDS
