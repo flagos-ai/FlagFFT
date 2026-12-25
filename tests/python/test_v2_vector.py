@@ -710,6 +710,25 @@ def test_fourstep_padded_power_bands(direction):
             select_config(caps, invalid)
 
 
+def test_fourstep_batched_real_half_basis():
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    a, b = 171, 223
+    mix = TransformSpec(
+        "direct_dft", a * b, "forward", n1=a, n2=b,
+        matrix_fourstep_stage="mix", matrix_fourstep_tiled_mix=True,
+        matrix_fourstep_direct_half_mix=True, real_boundary="packed_r2c_direct",
+        batch_hint=caps.multiprocessor_count,
+    )
+    cfg = select_config(caps, mix)
+    assert (cfg.block_size, cfg.tile_size) == (32, 256)
+    kernel = generate_kernel(mix, cfg, caps)
+    assert kernel.source.count("tl.dot(") == 1
+    assert "reflected" in kernel.source
+    for batch in (1, caps.multiprocessor_count - 1):
+        assert select_config(caps, replace(mix, batch_hint=batch)).tile_size == 64
+    assert select_config(replace(caps, max_shared_memory_bytes=128 * 1024), mix).tile_size == 64
+
+
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("group", [8, 16])
 def test_fourstep_grouped_complex_bands(direction, group):
@@ -748,7 +767,7 @@ def test_fourstep_grouped_complex_bands(direction, group):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64), (123, 97, 43, 64)])
+@pytest.mark.parametrize("a,b,c,rows", [(117, 27, 28, 32), (117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64), (123, 97, 43, 64)])
 def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
     caps = replace(VECTOR, supports_matrix_unit=True)
     n = a * b * c
@@ -758,7 +777,7 @@ def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
         vector_dif_batch_group=8, batch_hint=48, vector_dif_stacked=True,
         vector_dif_tile_hint=64, vector_dif_wide=True,
     )
-    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=rows,
+    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=16 if b < 32 else rows,
                      vector_dif_batch_group=16 if b <= 64 else 8)
     tail = replace(head, stage_span=a * b, stage_radix=c, vector_dif_previous_radix=b,
                    vector_dif_tile_hint=rows, vector_dif_batch_group=16)

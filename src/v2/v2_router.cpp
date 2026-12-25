@@ -5931,7 +5931,7 @@ std::vector<int64_t> single_dif_axes(int64_t length, int64_t vector_cores) {
 // Put real and imaginary rows next to each other. The middle DFT then
 // writes both output planes directly from a single matrix accumulator.
 // Only use this when all three products fit in one frequency tile each.
-std::vector<int64_t> stacked_dif_axes(int64_t length) {
+std::vector<int64_t> stacked_dif_axes(int64_t length, bool packed) {
   constexpr int64_t width = 128;
   std::vector<int64_t> best;
   double best_cost = std::numeric_limits<double>::infinity();
@@ -5939,13 +5939,19 @@ std::vector<int64_t> stacked_dif_axes(int64_t length) {
     const auto span = ceil_power_of_two(digit);
     return static_cast<double>(span * span) / digit;
   };
+  // Half-length transforms can fill a stack with a smaller middle
+  // matrix. Keep both matrix axes above the vector-codelet range.
+  const auto min_middle = packed ? width / 8 : width / 4;
   for (int64_t a = ceil_div(17 * width, int64_t{20}); a < width; ++a) {
     if (length % a) continue;
-    for (int64_t b = width / 4 + 1; b < width; ++b) {
+    for (int64_t b = min_middle + 1; b < width; ++b) {
       if (length / a % b) continue;
       const auto c = length / a / b;
       if (c <= 16 || c > width / 2 || b == width / 2) continue;
-      const auto cost = (width + padded_work(b) + 2 * padded_work(c)) * width / a;
+      // Two half-sized projections halve the terminal arithmetic. Account
+      // for that saving when balancing the shorter packed interior.
+      const bool split = packed && c > width / 4 && c % 2 == 0;
+      const auto cost = (width + padded_work(b) + (split ? 1 : 2) * padded_work(c)) * width / a;
       if (cost < best_cost) {
         best_cost = cost;
         best = {a, b, c};
@@ -5997,7 +6003,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
   bool batch_stacked = false;
   if (batch > 1 && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
       (axes.size() > 3 || axes.front() > 128)) {
-    if (auto compact = stacked_dif_axes(length); !compact.empty()) {
+    if (auto compact = stacked_dif_axes(length, packed); !compact.empty()) {
       axes = std::move(compact);
       batch_stacked = true;
     }
@@ -7459,7 +7465,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         spec["single_complex_fourstep"] = true;
         if (!direct_mix) spec["matrix_fourstep_plane_accumulator"] = true;
       }
-      if (direct_mix) spec["matrix_fourstep_direct_half_mix"] = true;
+      if (direct_mix) {
+        spec["matrix_fourstep_direct_half_mix"] = true;
+        if (standalone && lines > 1 && real_in) spec["batch_hint"] = lines;
+      }
       if (matrix_group > 1 && (direct_mix || std::string_view(stage) == "finish"))
         spec["matrix_fourstep_batch_group"] = matrix_group;
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;

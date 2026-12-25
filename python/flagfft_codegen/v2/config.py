@@ -3960,6 +3960,13 @@ def select_config(
             block = tile = 16
         if stage == "mix" and spec.matrix_fourstep_direct_half_mix:
             block, tile = 32, 64
+            # A real input needs just one dot for the two conjugate
+            # frequency bands. Read each sample tile once if it fits.
+            if (spec.real_boundary == "packed_r2c_direct" and spec.n1 % 2
+                    and spec.batch_hint > 1 and spec.batch_hint >= caps.multiprocessor_count
+                    and next_power_of_two(spec.n1) == 256
+                    and 6 * block * next_power_of_two(spec.n1) * 4 <= caps.max_shared_memory_bytes):
+                tile = next_power_of_two(spec.n1)
         if spec.single_complex_fourstep:
             block, tile = (32, 128) if stage == "mix" else (32, 64)
         elif spec.matrix_fourstep_batch_group != 1:
@@ -4131,7 +4138,7 @@ def select_config(
                         or spec.batch_hint <= 1 or spec.vector_dif_batch_group == 1
                         or spec.vector_dif_out_of_place_half or spec.vector_dif_aligned_io
                         or (prefix == 1 and rows * 2 != stride)
-                        or (prefix > 1 and not tail and not (prefix == first and 32 < radix < 128))
+                        or (prefix > 1 and not tail and not (prefix == first and 16 < radix < 128))
                         or (tail and not (16 < radix <= 64 and prefix == first * spec.vector_dif_previous_radix))):
                     raise ValueError("invalid stacked matrix axes")
                 if prefix > 1:
