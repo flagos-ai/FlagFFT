@@ -5913,8 +5913,13 @@ std::vector<int64_t> single_dif_axes(int64_t length, int64_t vector_cores) {
       const auto last = samples / middle;
       if (last <= 16 || last > 64) continue;
       const auto mid_width = std::min(stride, 8192 / ceil_power_of_two(middle));
-      const auto last_width = 4096 / ceil_power_of_two(last);
-      const auto waste = idle(last * (stride / mid_width)) + idle(middle * (stride / last_width));
+      // A full reflected half can be interleaved while gathering the
+      // result. Its wider terminal tiles put more weight on the last wave.
+      const bool mirror = first + 1 == stride;
+      const auto last_width = mirror ? stride / 2 :
+          last > 32 && stride == 128 ? stride / 4 : 4096 / ceil_power_of_two(last);
+      const auto waste = idle(last * (stride / mid_width)) +
+          (mirror ? 2 : 1) * idle(middle * (stride / last_width));
       // Count terminal coefficient storage in full matrix tiles. Prefer
       // the denser head at equal reduction width before balancing waves.
       const auto tile = ceil_power_of_two(last);
@@ -6140,10 +6145,13 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       const auto rows = axis->tile_size;
       const auto lanes = axis->block_size;
       const auto tiles = ceil_div(tail ? radix : half, rows);
-      const auto grid = vector ? (tail ? ceil_div(prefix / first, rows)
+      auto grid = vector ? (tail ? ceil_div(prefix / first, rows)
                                       : remaining * (physical_prefix / lanes))
           : head ? tiles * ceil_div(remaining, lanes)
                  : tiles * (tail ? prefix / first : remaining) * (stride / lanes);
+      // The single-row producer reuses its basis over a strided sequence
+      // of sample tiles. Launch one program per matrix unit at most.
+      if (single_stacked && head) grid = std::min(grid, std::max<int64_t>(1, cores / 2));
       const auto programs = grid * ceil_div(batch, axis->kernel->batch_per_block);
       if (programs > max_grid_blocks() || programs < ceil_div(cores, 4)) return {};
       auto workspace = static_cast<int64_t>(axis->kernel->device_workspace_per_program());
@@ -6255,7 +6263,11 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
           for (int64_t j = 0; j < remaining; ++j) {
             for (int64_t k = 0; k < radix; ++k) {
               const auto w = prime_phase(2 * k * j, length, sign);
-              const auto at = offset + matrix_words + j * stride + k;
+              // Leave the reflected band in projection order. Its DC
+              // column is padding and never contributes to the output.
+              const auto col = single_stacked && radix + 1 == stride && k >= rows
+                  ? rows + (radix - k) : k;
+              const auto at = offset + matrix_words + j * stride + col;
               roots[at] = static_cast<float>(w.real());
               roots[at + pitch] = static_cast<float>(w.imag());
             }
