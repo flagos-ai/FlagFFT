@@ -4482,7 +4482,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
     bool probe_fourstep_smem = false, bool preflight_vector = false, bool fused_packed_inverse = false,
-    bool coalesced_plane = false, bool full_sector_pack = false) {
+    bool coalesced_plane = false, bool full_sector_pack = false, bool planar_scratch = false) {
   const auto [n1, n2, row_budget, col_budget, split_column, column_prepare, resident_stockham,
               compact_codelets] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
@@ -4560,6 +4560,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (structured) {
       spec["vector_structured_axis"] = true;
       spec["vector_expanded_roots"] = true;
+      if (planar_scratch && batch > 1) spec["vector_planar_scratch"] = true;
       if (full_sector_pack) spec["vector_fourstep_full_sectors"] = true;
     }
     if (packed && !inverse && std::string_view(layout) == "fourstep_row" &&
@@ -6609,7 +6610,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     try {
       auto axes = compile_fused_four_step({rows, half / rows, 0, 0}, direction, dtype, desc.device_arch,
                                           desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true,
-                                          false, false, desc.batch == 1);
+                                          false, false, desc.batch == 1, desc.batch > 1);
       scratch = axes->scratch_per_line();
       fft_limit = axes->line_limit();
       fft = std::move(axes);

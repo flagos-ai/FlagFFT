@@ -819,3 +819,30 @@ def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
         assert "tl.gather(plane, interleave" in stacked_source
     assert "tl.join(re, im)" in ordinary_source
     assert "interleave" not in ordinary_source
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_packed_batch_planar_fourstep_scratch(direction):
+    rows, cols, batch = 32, 16, 3
+    n = rows * cols
+    rng = np.random.default_rng(501)
+    signal = rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))
+    sign = -1 if direction == "forward" else 1
+    twiddle = np.exp(sign * 2j * np.pi * np.outer(np.arange(rows), np.arange(cols)) / n)
+    src = _SimPointer(signal.view(float).ravel().tolist())
+    for length, layout in ((rows, "fourstep_row"), (cols, "fourstep_col")):
+        inner = n // length
+        spec = TransformSpec("leaf_c2c", length, direction, n1=rows, n2=cols, io_layout=layout,
+                             vector_structured_axis=True, vector_expanded_roots=True,
+                             vector_planar_scratch=True, batch_hint=batch * inner)
+        cfg = select_config(VECTOR, spec, mode="slice2")
+        kernel = generate_kernel(spec, cfg, VECTOR)
+        assert "_planar" in kernel.kernel_name
+        dst = _SimPointer([math.nan] * (2 * batch * n) + [911.])
+        extra = [_SimPointer(twiddle.view(float).ravel().tolist())] if layout == "fourstep_row" else []
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (inner // kernel.batch_per_block, batch, 1),
+                              src, dst, _roots(kernel, direction), *extra, batch * inner, n, n)
+        assert dst.buf[-1] == 911.
+        src = dst
+    expected = np.fft.fft(signal) if sign < 0 else n * np.fft.ifft(signal)
+    np.testing.assert_allclose(np.array(src.buf[:-1]).view(complex).reshape(batch, n), expected, atol=1e-11)

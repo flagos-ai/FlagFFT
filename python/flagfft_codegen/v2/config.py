@@ -714,6 +714,7 @@ class TransformSpec:
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     vector_persistent_axis: bool = field(default=False, repr=False)
+    vector_planar_scratch: bool = field(default=False, repr=False)
     vector_fourstep_full_sectors: bool = field(default=False, repr=False)
     n0: int = 0
     n1: int = 0
@@ -1303,6 +1304,12 @@ def validate_config(
               or cfg not in _vector_tensor_configs(caps, spec)):
             raise ValueError("unsupported fused tensor shape, layout, or resource budget")
     elif spec.kind == "leaf_c2c":
+        if spec.vector_planar_scratch and (
+            cfg.algorithm != "vector_radix4" or not spec.vector_structured_axis or not spec.vector_expanded_roots
+            or spec.bluestein_middle or spec.io_layout not in ("fourstep_row", "fourstep_col")
+            or spec.batch_hint <= (spec.n2 if spec.io_layout == "fourstep_row" else spec.n1)
+        ):
+            raise ValueError("planar scratch requires paired batched vector axes")
         if spec.bluestein_middle and (
             cfg.algorithm != "vector_radix4" or not spec.vector_structured_axis or not spec.vector_expanded_roots
             or spec.direction != "inverse" or spec.io_layout != "fourstep_row" or spec.length != spec.n1
