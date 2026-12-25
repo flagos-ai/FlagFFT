@@ -4482,7 +4482,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     const std::string &device_arch, int64_t batch, FourStepIO io,
     bool packed = false, const AxisEndpoints *endpoints = nullptr, adaptor::Stream *init = nullptr,
     bool probe_fourstep_smem = false, bool preflight_vector = false, bool fused_packed_inverse = false,
-    bool coalesced_plane = false, bool full_sector_pack = false) {
+    bool coalesced_plane = false, bool full_sector_pack = false, bool planar_scratch = false) {
   const auto [n1, n2, row_budget, col_budget, split_column, column_prepare, resident_stockham,
               compact_codelets] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
@@ -4560,6 +4560,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     if (structured) {
       spec["vector_structured_axis"] = true;
       spec["vector_expanded_roots"] = true;
+      if (planar_scratch && batch > 1) spec["vector_planar_scratch"] = true;
       if (full_sector_pack) spec["vector_fourstep_full_sectors"] = true;
     }
     if (packed && !inverse && std::string_view(layout) == "fourstep_row" &&
@@ -5740,6 +5741,19 @@ class V2PackedVectorDIF final : public CompiledRawNode {
       : half_(half), chunk_(chunk), inverse_(inverse), edge_(std::move(edge)), roots_(std::move(roots)),
         edge_blocks_(edge_blocks), fft_(std::move(fft)), make_fallback_(std::move(fallback)),
         workspace_(true, !roots_.owns_uncached_buffer()) {
+    // Bind the inverse boundary and both resident axes as one submission.
+    // Only a complete dense batch with fixed scratch addresses can replay.
+    if (inverse_ && chunk_ > 1 && edge_.kernel->compiled && !edge_.kernel->device_workspace_per_program()) {
+      if (const auto *axes = dynamic_cast<const V2FusedFourStepNode *>(fft_.get())) {
+        const auto per_line = half_ * 2 * int64_t{sizeof(float)} + axes->scratch_per_line();
+        if (per_line <= submission_budget / chunk_) {
+          inverse_axes_ = axes;
+          fixed_bytes_ = per_line * chunk_;
+          submission_ = std::make_unique<FourStepSubmission>();
+          inverse_replay_ = std::make_unique<PlanGraphReplay<adaptor::StreamHandle>>();
+        }
+      }
+    }
     if (!allow_fixed_submission || !edge_.kernel->compiled || edge_.kernel->device_workspace_per_program()) return;
     const auto packed_bytes = half_ * 2 * int64_t{sizeof(float)};
     if (const auto *dif = dynamic_cast<const V2StockhamNode *>(fft_.get())) {
@@ -5778,7 +5792,15 @@ class V2PackedVectorDIF final : public CompiledRawNode {
             JitKernelArg::i64(inverse_ ? half_ : out_dist)}, edge_blocks_,
             ceil_div(count, edge_.kernel->batch_per_block), 1);
       };
-      if (submission_ && ctx.batch == 1 &&
+      if (inverse_axes_ && ctx.batch == chunk_ &&
+          submission_->submit(input, output, ctx.stream, fixed_bytes_, [&](auto packed) {
+            const auto run = [&] {
+              launch_edge(ctx.stream, input, packed, chunk_);
+              inverse_axes_->launch_axes(ctx.stream, packed, packed + bytes, output, half_, half_, chunk_);
+            };
+            if (!inverse_replay_->try_replay(ctx.stream, ctx.stream, nullptr, run)) run();
+          })) return FLAGFFT_SUCCESS;
+      if (fixed_axes_ && ctx.batch == 1 &&
           submission_->submit(input, output, ctx.stream, fixed_bytes_, [&](auto packed) {
             fixed_axes_->launch_fixed_axes(ctx.stream, input, packed, packed + bytes);
             launch_edge(ctx.stream, packed, output, 1);
@@ -5806,7 +5828,7 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   std::string describe() const override {
     return "V2PackedVectorDIF(half=" + std::to_string(half_) + ", batch_chunk=" +
            std::to_string(chunk_) + ", boundary=[" + edge_.describe() + "], fft=" + fft_->describe() +
-           (submission_ ? ", fixed_direct=1)" : ")");
+           (inverse_axes_ ? ", fixed_batch=1)" : submission_ ? ", fixed_direct=1)" : ")");
   }
 
  private:
@@ -5821,6 +5843,8 @@ class V2PackedVectorDIF final : public CompiledRawNode {
   mutable std::once_flag fallback_once_;
   mutable std::shared_ptr<CompiledRawNode> fallback_;
   NodeWorkspace<1> workspace_;
+  const V2FusedFourStepNode *inverse_axes_ = nullptr;
+  std::unique_ptr<PlanGraphReplay<adaptor::StreamHandle>> inverse_replay_;
   const V2StockhamNode *fixed_axes_ = nullptr;
   int64_t fixed_bytes_ = 0;
   std::unique_ptr<FourStepSubmission> submission_;
@@ -5938,7 +5962,7 @@ std::vector<int64_t> single_dif_axes(int64_t length, int64_t vector_cores) {
 // Put real and imaginary rows next to each other. The middle DFT then
 // writes both output planes directly from a single matrix accumulator.
 // Only use this when all three products fit in one frequency tile each.
-std::vector<int64_t> stacked_dif_axes(int64_t length) {
+std::vector<int64_t> stacked_dif_axes(int64_t length, bool packed) {
   constexpr int64_t width = 128;
   std::vector<int64_t> best;
   double best_cost = std::numeric_limits<double>::infinity();
@@ -5946,13 +5970,19 @@ std::vector<int64_t> stacked_dif_axes(int64_t length) {
     const auto span = ceil_power_of_two(digit);
     return static_cast<double>(span * span) / digit;
   };
+  // Half-length transforms can fill a stack with a smaller middle
+  // matrix. Keep both matrix axes above the vector-codelet range.
+  const auto min_middle = packed ? width / 8 : width / 4;
   for (int64_t a = ceil_div(17 * width, int64_t{20}); a < width; ++a) {
     if (length % a) continue;
-    for (int64_t b = width / 4 + 1; b < width; ++b) {
+    for (int64_t b = min_middle + 1; b < width; ++b) {
       if (length / a % b) continue;
       const auto c = length / a / b;
       if (c <= 16 || c > width / 2 || b == width / 2) continue;
-      const auto cost = (width + padded_work(b) + 2 * padded_work(c)) * width / a;
+      // Two half-sized projections halve the terminal arithmetic. Account
+      // for that saving when balancing the shorter packed interior.
+      const bool split = packed && c > width / 4 && c % 2 == 0;
+      const auto cost = (width + padded_work(b) + (split ? 1 : 2) * padded_work(c)) * width / a;
       if (cost < best_cost) {
         best_cost = cost;
         best = {a, b, c};
@@ -5999,10 +6029,12 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       factorize_v2(length).size() < 4) return {};
   auto axes = binary ? std::vector<int64_t>{} : mixed_dif_axes(length, packed && batch >= cores);
   if (!binary && axes.empty()) return {};
+  // The packed real boundary hands the inner transform the same dense
+  // complex rows. Include its extra buffer when fitting the batch below.
   bool batch_stacked = false;
-  if (!packed && batch > 1 && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
+  if (batch > 1 && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
       (axes.size() > 3 || axes.front() > 128)) {
-    if (auto compact = stacked_dif_axes(length); !compact.empty()) {
+    if (auto compact = stacked_dif_axes(length, packed); !compact.empty()) {
       axes = std::move(compact);
       batch_stacked = true;
     }
@@ -6114,7 +6146,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
           // A sample-major tile amortizes the matrix basis over rows.
           // Grouping a double-buffered producer also reduces its scratch
           // per batch, keeping more rows in the same submission.
-          if (head && batch >= cores && ((compact_middle && !packed) ||
+          if (head && batch >= cores && (batch_stacked || (compact_middle && !packed) ||
               (vector_middle && wide && 2 * rows == stride && rows >= half)))
             spec["vector_dif_batch_group"] = 8;
           if (batch_stacked) {
@@ -6615,7 +6647,7 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
     try {
       auto axes = compile_fused_four_step({rows, half / rows, 0, 0}, direction, dtype, desc.device_arch,
                                           desc.batch, FourStepIO::Complex, false, nullptr, nullptr, false, true,
-                                          false, false, desc.batch == 1);
+                                          false, false, desc.batch == 1, desc.batch > 1);
       scratch = axes->scratch_per_line();
       fft_limit = axes->line_limit();
       fft = std::move(axes);
@@ -7471,7 +7503,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
         spec["single_complex_fourstep"] = true;
         if (!direct_mix) spec["matrix_fourstep_plane_accumulator"] = true;
       }
-      if (direct_mix) spec["matrix_fourstep_direct_half_mix"] = true;
+      if (direct_mix) {
+        spec["matrix_fourstep_direct_half_mix"] = true;
+        if (standalone && lines > 1 && real_in) spec["batch_hint"] = lines;
+      }
       if (matrix_group > 1 && (direct_mix || std::string_view(stage) == "finish"))
         spec["matrix_fourstep_batch_group"] = matrix_group;
       if (wide_pack) spec["matrix_fourstep_wide_pack"] = true;

@@ -1819,9 +1819,20 @@ def _emit_structured_axis(spec, cfg, name, params, lines):
         f"    r = tl.arange(0, {n})[:, None]",
         f"    lane = tl.arange(0, {2 * pack})[None, :]",
         f"    src = 2 * (r * {pitch} + tile) + lane",
-        "    raw = tl.load(in_ptr + 2 * outer * in_dist + src)",
-        f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
     ]
+    # Only the internal transpose is planar. Its two components share a
+    # single complex allocation and the same outer stride as interleaved IO.
+    if spec.vector_planar_scratch and not first:
+        lines += [
+            f"    local = r * {pitch} + tile + tl.arange(0, {pack})[None, :]",
+            f"    real = tl.reshape(tl.load(in_ptr + 2 * outer * in_dist + local), ({n * pack},))",
+            f"    imag = tl.reshape(tl.load(in_ptr + 2 * outer * in_dist + {n * pitch} + local), ({n * pack},))",
+        ]
+    else:
+        lines += [
+            "    raw = tl.load(in_ptr + 2 * outer * in_dist + src)",
+            f"    real, imag = tl.split(tl.reshape(raw, ({n * pack}, 2)))",
+        ]
     if spec.bluestein_middle:
         # Forward and inverse FFTs along the same axis surround a
         # pointwise multiply. The spectrum follows the forward output order.
@@ -1847,6 +1858,13 @@ def _emit_structured_axis(spec, cfg, name, params, lines):
         ]
         for part in ("real", "imag"):
             lines.append(f"    {part} = tl.reshape(tl.trans(tl.reshape({part}, ({n}, {pack}))), ({n * pack},))")
+        if spec.vector_planar_scratch:
+            lines += [
+                f"    dst = (tile + tl.arange(0, {pack})[:, None]) * {n} + tl.arange(0, {n})[None, :]",
+                f"    tl.store(out_ptr + 2 * outer * out_dist + dst, tl.reshape(real, ({pack}, {n})))",
+                f"    tl.store(out_ptr + 2 * outer * out_dist + {n * pitch} + dst, tl.reshape(imag, ({pack}, {n})))",
+            ]
+            return name, "\n".join(lines) + "\n", params, ()
         lines += [
             f"    dst = 2 * (tile + tl.arange(0, {pack})[:, None]) * {n} + tl.arange(0, {2 * n})[None, :]",
             f"    value = tl.reshape(tl.join(real, imag), ({pack}, {2 * n}))",
@@ -1925,6 +1943,8 @@ def _emit_vector_leaf(spec, cfg):
     lines.extend(io.bases())
     if spec.vector_structured_axis and spec.io_layout != "contiguous":
         name += "_expanded" if spec.vector_expanded_roots else "_sliced"
+        if spec.vector_planar_scratch:
+            name += "_planar"
         if spec.bluestein_middle:
             name += "_bluestein_middle"
             params[4:4] = ["reciprocal_roots_ptr", "spectrum_ptr"]
@@ -7349,6 +7369,16 @@ def _emit_interleaved_pair_tail(spec: TransformSpec, cfg: OptimizationConfig):
         f"        tl.store(dst + pos, lo, pos < {2 * (center + 1)})",
         f"        tl.store(dst + peer, tl.gather(hi, rev, axis=0), {mask})",
     ]
+    # Exact windows stop before the self-paired bin. One program owns
+    # its two adjacent components, including in a partial batch group.
+    if center % block == 0:
+        scale = "2.0 * " if inverse else ""
+        lines += [
+            "        if tl.program_id(0) == 0:",
+            "            pair = tl.arange(0, 2)",
+            f"            mid = tl.load(src + {half} + pair)",
+            f"            tl.store(dst + {half} + pair, {scale}mid * tl.where(pair == 0, 1., -1.))",
+        ]
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -7815,9 +7845,8 @@ def generate_kernel(
     elif spec.kind == "bluestein_finish":
         kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg, caps)
     elif spec.kind in PACKED_FOURSTEP_BOUNDARIES:
-        # Partial tiles use a narrower vector allocation and can keep
-        # the interleaved rotation operands live across the row group.
-        if (paired_vector_windows(spec) and cfg.batch_pack > 1 and spec.length % (4 * cfg.block_size)
+        # Keep the rotation weights live across the row group.
+        if (paired_vector_windows(spec) and spec.batch_hint > 1 and cfg.batch_pack > 1
                 and 24 * cfg.block_size * spec.complex_bytes <= caps.max_shared_memory_bytes):
             vector_expanded_roots = True
             kernel_name, body, params, radices = _emit_interleaved_pair_tail(spec, cfg)

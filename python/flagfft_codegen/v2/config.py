@@ -716,6 +716,7 @@ class TransformSpec:
     vector_structured_axis: bool = field(default=False, repr=False)
     vector_expanded_roots: bool = field(default=False, repr=False)
     vector_persistent_axis: bool = field(default=False, repr=False)
+    vector_planar_scratch: bool = field(default=False, repr=False)
     vector_fourstep_full_sectors: bool = field(default=False, repr=False)
     n0: int = 0
     n1: int = 0
@@ -1305,6 +1306,12 @@ def validate_config(
               or cfg not in _vector_tensor_configs(caps, spec)):
             raise ValueError("unsupported fused tensor shape, layout, or resource budget")
     elif spec.kind == "leaf_c2c":
+        if spec.vector_planar_scratch and (
+            cfg.algorithm != "vector_radix4" or not spec.vector_structured_axis or not spec.vector_expanded_roots
+            or spec.bluestein_middle or spec.io_layout not in ("fourstep_row", "fourstep_col")
+            or spec.batch_hint <= (spec.n2 if spec.io_layout == "fourstep_row" else spec.n1)
+        ):
+            raise ValueError("planar scratch requires paired batched vector axes")
         if spec.bluestein_middle and (
             cfg.algorithm != "vector_radix4" or not spec.vector_structured_axis or not spec.vector_expanded_roots
             or spec.direction != "inverse" or spec.io_layout != "fourstep_row" or spec.length != spec.n1
@@ -3963,6 +3970,13 @@ def select_config(
             block = tile = 16
         if stage == "mix" and spec.matrix_fourstep_direct_half_mix:
             block, tile = 32, 64
+            # A real input needs just one dot for the two conjugate
+            # frequency bands. Read each sample tile once if it fits.
+            if (spec.real_boundary == "packed_r2c_direct" and spec.n1 % 2
+                    and spec.batch_hint > 1 and spec.batch_hint >= caps.multiprocessor_count
+                    and next_power_of_two(spec.n1) == 256
+                    and 6 * block * next_power_of_two(spec.n1) * 4 <= caps.max_shared_memory_bytes):
+                tile = next_power_of_two(spec.n1)
         if spec.single_complex_fourstep:
             block, tile = (32, 128) if stage == "mix" else (32, 64)
         elif spec.matrix_fourstep_batch_group != 1:
@@ -4139,7 +4153,7 @@ def select_config(
                         or spec.batch_hint <= 1 or spec.vector_dif_batch_group == 1
                         or spec.vector_dif_out_of_place_half or spec.vector_dif_aligned_io
                         or (prefix == 1 and rows * 2 != stride)
-                        or (prefix > 1 and not tail and not (prefix == first and 32 < radix < 128))
+                        or (prefix > 1 and not tail and not (prefix == first and 16 < radix < 128))
                         or (tail and not (16 < radix <= 64 and prefix == first * spec.vector_dif_previous_radix))):
                     raise ValueError("invalid stacked matrix axes")
                 if prefix > 1:
@@ -4334,9 +4348,17 @@ def select_config(
         if spec.packed_vector_dif_boundary and spec.vector_real_boundary and spec.batch_hint > 1:
             # Reuse a pair of reflected windows' phase vector across rows
             # only when the grouped grid still fills the vector cores.
-            tiles = math.ceil(spec.length / (4 * cfg.block_size))
-            if spec.batch_hint >= 8 and tiles * (spec.batch_hint // 8) >= caps.multiprocessor_count:
-                cfg = replace(cfg, batch_pack=8)
+            # A full window can use the interleaved rotation too. Reserve
+            # its signed weights and partner vectors before grouping rows.
+            full = spec.length % (4 * cfg.block_size) == 0
+            block = cfg.block_size
+            if full and 24 * block * spec.complex_bytes > caps.max_shared_memory_bytes:
+                block = max(VECTOR_DIF_SECTOR_WORDS, block // 2)
+            tiles = math.ceil(spec.length / (4 * block))
+            for group in ((8, 4) if full else (8,)):
+                if tiles * (spec.batch_hint // group) >= caps.multiprocessor_count:
+                    cfg = replace(cfg, block_size=block, batch_pack=group)
+                    break
         if spec.kind == "leaf_c2c":
             cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
             cfg = _select_paired_real_tail(caps, spec, cfg)

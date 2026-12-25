@@ -90,19 +90,23 @@ def test_vector_natural_order_padded_batches(algorithm, direction):
     np.testing.assert_array_equal(actual[:, n:], src[:, n:])
 
 
-@pytest.mark.parametrize("n", [1024, 1112])
+@pytest.mark.parametrize("n, batch", [(1024, 9), (1112, 9), (512, 5)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-def test_packed_fourstep_vector_pairs(n, direction):
+def test_packed_fourstep_vector_pairs(n, batch, direction):
     # A partial batch group and a partial frequency tile are independent.
     caps = replace(VECTOR, multiprocessor_count=2, max_shared_memory_bytes=12 * 1024)
     inverse = direction == "inverse"
-    half, batch = n // 2, 9
+    half = n // 2
     spec = TransformSpec("packed_c2r_preprocess" if inverse else "packed_r2c_postprocess",
                          n, direction, batch_hint=batch, packed_vector_dif_boundary=True,
                          vector_real_boundary=True, preflight_launch=True)
     cfg = select_config(caps, spec)
     kernel = generate_kernel(spec, cfg, caps)
-    assert 1 < kernel.batch_per_block < batch
+    assert kernel.batch_per_block == (8 if batch > 8 else 4)
+    assert kernel.vector_expanded_roots
+    assert ("mid = tl.load" in kernel.source) == (half % (2 * cfg.block_size) == 0)
+    sparse = replace(spec, batch_hint=1)
+    assert select_config(caps, sparse).batch_pack == 1
     rng = np.random.default_rng(1234)
     if inverse:
         # Nonzero imaginary endpoints must be ignored.
@@ -717,6 +721,25 @@ def test_fourstep_padded_power_bands(direction):
             select_config(caps, invalid)
 
 
+def test_fourstep_batched_real_half_basis():
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    a, b = 171, 223
+    mix = TransformSpec(
+        "direct_dft", a * b, "forward", n1=a, n2=b,
+        matrix_fourstep_stage="mix", matrix_fourstep_tiled_mix=True,
+        matrix_fourstep_direct_half_mix=True, real_boundary="packed_r2c_direct",
+        batch_hint=caps.multiprocessor_count,
+    )
+    cfg = select_config(caps, mix)
+    assert (cfg.block_size, cfg.tile_size) == (32, 256)
+    kernel = generate_kernel(mix, cfg, caps)
+    assert kernel.source.count("tl.dot(") == 1
+    assert "reflected" in kernel.source
+    for batch in (1, caps.multiprocessor_count - 1):
+        assert select_config(caps, replace(mix, batch_hint=batch)).tile_size == 64
+    assert select_config(replace(caps, max_shared_memory_bytes=128 * 1024), mix).tile_size == 64
+
+
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("group", [8, 16])
 def test_fourstep_grouped_complex_bands(direction, group):
@@ -755,7 +778,7 @@ def test_fourstep_grouped_complex_bands(direction, group):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-@pytest.mark.parametrize("a,b,c,rows", [(117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64), (123, 97, 43, 64)])
+@pytest.mark.parametrize("a,b,c,rows", [(117, 27, 28, 32), (117, 55, 30, 32), (119, 43, 27, 32), (123, 97, 42, 64), (123, 97, 43, 64)])
 def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
     caps = replace(VECTOR, supports_matrix_unit=True)
     n = a * b * c
@@ -765,7 +788,7 @@ def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
         vector_dif_batch_group=8, batch_hint=48, vector_dif_stacked=True,
         vector_dif_tile_hint=64, vector_dif_wide=True,
     )
-    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=rows,
+    middle = replace(head, stage_span=a, stage_radix=b, vector_dif_tile_hint=16 if b < 32 else rows,
                      vector_dif_batch_group=16 if b <= 64 else 8)
     tail = replace(head, stage_span=a * b, stage_radix=c, vector_dif_previous_radix=b,
                    vector_dif_tile_hint=rows, vector_dif_batch_group=16)
@@ -807,3 +830,30 @@ def test_fourstep_stacked_matrix_rows(direction, a, b, c, rows):
         assert "tl.gather(plane, interleave" in stacked_source
     assert "tl.join(re, im)" in ordinary_source
     assert "interleave" not in ordinary_source
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_packed_batch_planar_fourstep_scratch(direction):
+    rows, cols, batch = 32, 16, 3
+    n = rows * cols
+    rng = np.random.default_rng(501)
+    signal = rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))
+    sign = -1 if direction == "forward" else 1
+    twiddle = np.exp(sign * 2j * np.pi * np.outer(np.arange(rows), np.arange(cols)) / n)
+    src = _SimPointer(signal.view(float).ravel().tolist())
+    for length, layout in ((rows, "fourstep_row"), (cols, "fourstep_col")):
+        inner = n // length
+        spec = TransformSpec("leaf_c2c", length, direction, n1=rows, n2=cols, io_layout=layout,
+                             vector_structured_axis=True, vector_expanded_roots=True,
+                             vector_planar_scratch=True, batch_hint=batch * inner)
+        cfg = select_config(VECTOR, spec, mode="slice2")
+        kernel = generate_kernel(spec, cfg, VECTOR)
+        assert "_planar" in kernel.kernel_name
+        dst = _SimPointer([math.nan] * (2 * batch * n) + [911.])
+        extra = [_SimPointer(twiddle.view(float).ravel().tolist())] if layout == "fourstep_row" else []
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (inner // kernel.batch_per_block, batch, 1),
+                              src, dst, _roots(kernel, direction), *extra, batch * inner, n, n)
+        assert dst.buf[-1] == 911.
+        src = dst
+    expected = np.fft.fft(signal) if sign < 0 else n * np.fft.ifft(signal)
+    np.testing.assert_allclose(np.array(src.buf[:-1]).view(complex).reshape(batch, n), expected, atol=1e-11)
