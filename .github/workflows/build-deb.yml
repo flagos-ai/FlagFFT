@@ -21,7 +21,8 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'packaging/**'
+      - 'packaging/debian/**'
+      - 'packaging/common/**'
       - '.github/workflows/build-deb.yml'
   workflow_dispatch:
 

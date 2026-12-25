@@ -21,7 +21,9 @@ on:
   pull_request:
     branches: [main]
     paths:
-      - 'packaging/**'
+      - 'packaging/rpm/**'
+      - 'packaging/common/**'
+      - 'packaging/debian/changelog'
       - '.github/workflows/build-rpm.yml'
   workflow_dispatch:
 
