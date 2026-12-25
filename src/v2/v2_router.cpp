@@ -5992,8 +5992,10 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       factorize_v2(length).size() < 4) return {};
   auto axes = binary ? std::vector<int64_t>{} : mixed_dif_axes(length, packed && batch >= cores);
   if (!binary && axes.empty()) return {};
+  // The packed real boundary hands the inner transform the same dense
+  // complex rows. Include its extra buffer when fitting the batch below.
   bool batch_stacked = false;
-  if (!packed && batch > 1 && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
+  if (batch > 1 && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
       (axes.size() > 3 || axes.front() > 128)) {
     if (auto compact = stacked_dif_axes(length); !compact.empty()) {
       axes = std::move(compact);
@@ -6107,7 +6109,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
           // A sample-major tile amortizes the matrix basis over rows.
           // Grouping a double-buffered producer also reduces its scratch
           // per batch, keeping more rows in the same submission.
-          if (head && batch >= cores && ((compact_middle && !packed) ||
+          if (head && batch >= cores && (batch_stacked || (compact_middle && !packed) ||
               (vector_middle && wide && 2 * rows == stride && rows >= half)))
             spec["vector_dif_batch_group"] = 8;
           if (batch_stacked) {
