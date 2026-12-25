@@ -540,6 +540,10 @@ def test_vector_real_direct_compact_rows(n, inverse, alias, pack):
     kernel = artifact(spec, replace(caps, multiprocessor_count=4 // pack))
     assert kernel.config.algorithm == "dense_direct" and kernel.requires_root_table
     assert kernel.batch_per_block == pack and kernel.source.count("tl.store(") == pack
+    if pack == 2 and not inverse:
+        from flagfft_codegen.v2.config import VECTOR_DIF_SECTOR_WORDS
+        both_loaded = kernel.source.rindex("tl.load(in_ptr") < kernel.source.index("tl.store(out_ptr")
+        assert both_loaded == bool(n % VECTOR_DIF_SECTOR_WORDS)
     assert "tl.gather(" not in kernel.source
     rng = np.random.default_rng(23)
     signal = rng.standard_normal((batch, n), dtype=np.float32)

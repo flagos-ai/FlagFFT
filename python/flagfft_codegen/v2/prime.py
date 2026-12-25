@@ -20,6 +20,7 @@ import math
 from .config import (
     OptimizationConfig,
     TransformSpec,
+    VECTOR_DIF_SECTOR_WORDS,
     has_large_exchange_tiles,
     next_power_of_two,
     prime_cooperative_radices,
@@ -445,11 +446,26 @@ def _emit_vector_dense_direct(spec, pack, name):
         "        return",
         f"    j = tl.arange(0, {cols})",
         f"    k = tl.arange(0, {rows})",
+    ]
+    if real_in and pack == 2 and inputs % VECTOR_DIF_SECTOR_WORDS:
+        # A compact real row may end inside a transfer sector. Issue both
+        # reads before either store, including for padded in-place batches.
+        lines.extend([
+            f"    w = tl.load(roots_ptr + k[:, None] * {cols} + j[None, :])",
+            f"    x = tl.load(in_ptr + batch * in_dist + j, j < {inputs}, 0.0)",
+            f"    z = tl.load(in_ptr + (batch + 1) * in_dist + j, (batch + 1 < nbatch) & (j < {inputs}), 0.0)",
+            "    y = tl.sum(w * x[None, :], axis=1)",
+            "    t = tl.sum(w * z[None, :], axis=1)",
+            f"    tl.store(out_ptr + batch * out_dist * 2 + k, y, k < {outputs})",
+            f"    tl.store(out_ptr + (batch + 1) * out_dist * 2 + k, t, (batch + 1 < nbatch) & (k < {outputs}))",
+        ])
+        return name, "\n".join(lines) + "\n", params, ()
+    lines.extend([
         f"    x = tl.load(in_ptr + batch * in_dist * {1 if real_in else 2} + j, j < {inputs}, 0.0)",
         f"    w = tl.load(roots_ptr + k[:, None] * {cols} + j[None, :])",
         "    y = tl.sum(w * x[None, :], axis=1)",
         f"    tl.store(out_ptr + batch * out_dist * {1 if real_out else 2} + k, y, k < {outputs})",
-    ]
+    ])
     if pack == 2:
         # The shared tile was loaded for the first row. A final odd row
         # needs no masked second reduction and may end exactly at the buffer.
