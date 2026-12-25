@@ -4326,9 +4326,17 @@ def select_config(
         if spec.packed_vector_dif_boundary and spec.vector_real_boundary and spec.batch_hint > 1:
             # Reuse a pair of reflected windows' phase vector across rows
             # only when the grouped grid still fills the vector cores.
-            tiles = math.ceil(spec.length / (4 * cfg.block_size))
-            if spec.batch_hint >= 8 and tiles * (spec.batch_hint // 8) >= caps.multiprocessor_count:
-                cfg = replace(cfg, batch_pack=8)
+            # A full window can use the interleaved rotation too. Reserve
+            # its signed weights and partner vectors before grouping rows.
+            full = spec.length % (4 * cfg.block_size) == 0
+            block = cfg.block_size
+            if full and 24 * block * spec.complex_bytes > caps.max_shared_memory_bytes:
+                block = max(VECTOR_DIF_SECTOR_WORDS, block // 2)
+            tiles = math.ceil(spec.length / (4 * block))
+            for group in ((8, 4) if full else (8,)):
+                if tiles * (spec.batch_hint // group) >= caps.multiprocessor_count:
+                    cfg = replace(cfg, block_size=block, batch_pack=group)
+                    break
         if spec.kind == "leaf_c2c":
             cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
             cfg = _select_paired_real_tail(caps, spec, cfg)

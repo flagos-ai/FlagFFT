@@ -7296,6 +7296,16 @@ def _emit_interleaved_pair_tail(spec: TransformSpec, cfg: OptimizationConfig):
         f"        tl.store(dst + pos, lo, pos < {2 * (center + 1)})",
         f"        tl.store(dst + peer, tl.gather(hi, rev, axis=0), {mask})",
     ]
+    # Exact windows stop before the self-paired bin. One program owns
+    # its two adjacent components, including in a partial batch group.
+    if center % block == 0:
+        scale = "2.0 * " if inverse else ""
+        lines += [
+            "        if tl.program_id(0) == 0:",
+            "            pair = tl.arange(0, 2)",
+            f"            mid = tl.load(src + {half} + pair)",
+            f"            tl.store(dst + {half} + pair, {scale}mid * tl.where(pair == 0, 1., -1.))",
+        ]
     return name, "\n".join(lines) + "\n", params, ()
 
 
@@ -7762,9 +7772,8 @@ def generate_kernel(
     elif spec.kind == "bluestein_finish":
         kernel_name, body, params, radices = _emit_bluestein_finish(spec, cfg, caps)
     elif spec.kind in PACKED_FOURSTEP_BOUNDARIES:
-        # Partial tiles use a narrower vector allocation and can keep
-        # the interleaved rotation operands live across the row group.
-        if (paired_vector_windows(spec) and cfg.batch_pack > 1 and spec.length % (4 * cfg.block_size)
+        # Keep the rotation weights live across the row group.
+        if (paired_vector_windows(spec) and spec.batch_hint > 1 and cfg.batch_pack > 1
                 and 24 * cfg.block_size * spec.complex_bytes <= caps.max_shared_memory_bytes):
             vector_expanded_roots = True
             kernel_name, body, params, radices = _emit_interleaved_pair_tail(spec, cfg)

@@ -86,19 +86,23 @@ def test_vector_natural_order_padded_batches(algorithm, direction):
     np.testing.assert_array_equal(actual[:, n:], src[:, n:])
 
 
-@pytest.mark.parametrize("n", [1024, 1112])
+@pytest.mark.parametrize("n, batch", [(1024, 9), (1112, 9), (512, 5)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-def test_packed_fourstep_vector_pairs(n, direction):
+def test_packed_fourstep_vector_pairs(n, batch, direction):
     # A partial batch group and a partial frequency tile are independent.
     caps = replace(VECTOR, multiprocessor_count=2, max_shared_memory_bytes=12 * 1024)
     inverse = direction == "inverse"
-    half, batch = n // 2, 9
+    half = n // 2
     spec = TransformSpec("packed_c2r_preprocess" if inverse else "packed_r2c_postprocess",
                          n, direction, batch_hint=batch, packed_vector_dif_boundary=True,
                          vector_real_boundary=True, preflight_launch=True)
     cfg = select_config(caps, spec)
     kernel = generate_kernel(spec, cfg, caps)
-    assert 1 < kernel.batch_per_block < batch
+    assert kernel.batch_per_block == (8 if batch > 8 else 4)
+    assert kernel.vector_expanded_roots
+    assert ("mid = tl.load" in kernel.source) == (half % (2 * cfg.block_size) == 0)
+    sparse = replace(spec, batch_hint=1)
+    assert select_config(caps, sparse).batch_pack == 1
     rng = np.random.default_rng(1234)
     if inverse:
         # Nonzero imaginary endpoints must be ignored.
