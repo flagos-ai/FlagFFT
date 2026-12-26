@@ -914,7 +914,7 @@ def test_vector_mapped_real_matrix(monkeypatch, length, inverse):
     table[:basis.shape[0], :basis.shape[1]] = basis
     output = _SimPointer([0.] * expected.size)
     _run_simulated_kernel(kernel.source, kernel.kernel_name,
-                          (math.ceil(2 * lines / kernel.batch_per_block) * kernel.blocks_per_transform, 1, 1),
+                          (math.ceil(lines / kernel.batch_per_block) * kernel.blocks_per_transform, 2, 1),
                           _SimPointer(src.ravel().tolist()), output, _SimPointer(table.ravel().tolist()),
-                          2 * lines, 0, 0)
+                          lines, 0, 0)
     np.testing.assert_allclose(output.buf, expected.ravel(), atol=1e-10)

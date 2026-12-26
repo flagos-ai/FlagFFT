@@ -8319,14 +8319,21 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       const auto scratch = bytes ? ceil_div(plane + alignment - 1, rows) : 0;
       auto name = "MatrixLeaf(n=" + std::to_string(length) + ", " + kernel.describe() + ")";
       auto digest = kernel.launch_fingerprint().dump();
-      return {[kernel = std::move(kernel), roots, rows, scratch,
+      // A transposed matrix tile cannot span the end of a plane.
+      // Keep its tail masked and use the second grid dimension for planes.
+      const auto line_limit = mapped ? std::min(limit, std::min(rows, limit) * kV2MaxGridYZ) : limit;
+      return {[kernel = std::move(kernel), roots, rows, scratch, mapped,
                in_pitch = endpoints.input.row_pitch, out_pitch = endpoints.output.row_pitch](
                   auto stream, auto src, auto tmp, auto dst, auto count, auto) {
                 // An axis split below one plane may not own a full workspace.
                 const auto buffer = scratch && count % rows == 0
                     ? (tmp + alignment - 1) & ~adaptor::DevicePtr{alignment - 1} : 0;
-                launch_leaf(kernel, *roots, stream, src, dst, count, in_pitch, out_pitch, 1, 0, std::nullopt, buffer);
-              }, limit, scratch, 1, std::move(name), 0, std::move(digest)};
+                if (mapped && count > rows && count % rows)
+                  throw std::invalid_argument("matrix projection spans a partial plane");
+                const auto planes = mapped && count > rows ? count / rows : 1;
+                launch_leaf(kernel, *roots, stream, src, dst, count / planes, in_pitch, out_pitch,
+                            planes, 0, std::nullopt, buffer);
+              }, line_limit, scratch, 1, std::move(name), 0, std::move(digest)};
     }
   }
   if (!signal && wave == 1 && !is_pow2(length) && length > local_bytes / (96 * elem_bytes) &&

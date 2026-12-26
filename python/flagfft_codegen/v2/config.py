@@ -4030,7 +4030,9 @@ def select_config(
         if (not caps.supports_matrix_unit or not vector_io_supported(caps, spec)
                 or spec.kind != "direct_dft" or spec.length > 512
                 or (spec.output_axis and (not spec.input_axis or spec.input_axis.lines != spec.output_axis.lines
-                    or spec.input_axis.inner_lines or spec.output_axis.inner_lines))
+                    or spec.input_axis.inner_lines or spec.output_axis.inner_lines
+                    or (spec.real_boundary == "packed_r2c_direct" and spec.input_axis.transposed)
+                    or (spec.real_boundary == "packed_c2r" and spec.output_axis.transposed)))
                 or (not spec.output_axis and spec.input_axis and (not spec.input_axis.transposed or spec.input_axis.inner_lines
                     or spec.input_axis.row_pitch < spec.input_axis.lines
                     or spec.input_axis.plane_pitch != spec.input_axis.row_pitch * spec.length
