@@ -3972,6 +3972,9 @@ def select_config(
                              or spec.input_axis.plane_pitch % 4):
             raise ValueError("rotated matrix input packs require aligned complex sectors")
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
+        if stage == "write" and spec.input_axis:
+            # Bound a flat transfer to at most two neighboring source rows.
+            block = min(block, 1 << ((2 * (spec.length // 2 + 1)).bit_length() - 1))
         tile = 32 if stage == "pack" else 64
         if stage == "mix" and spec.matrix_fourstep_tiled_mix and rows == 64 and min(spec.n1, spec.n2) >= 128:
             # Reserve vector storage for the transposed output and compensated sum.

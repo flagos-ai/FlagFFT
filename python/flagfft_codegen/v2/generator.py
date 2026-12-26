@@ -6214,6 +6214,24 @@ def _emit_matrix_fourstep(spec, cfg):
         axis = spec.output_axis
         pitch = axis.row_pitch if axis else width
         block = cfg.block_size
+        if spec.input_axis and pitch == width and not (axis and axis.transposed):
+            # A block owns whole output sectors. Avoid a division and a
+            # scattered load per lane by splitting at one scalar row edge.
+            span = components * width
+            gap = compact_pitch - span
+            lines += [
+                "    lead = (out_ptr.to(tl.uint64) % 32).to(tl.int32) // 4",
+                f"    start = tl.program_id(0).to(tl.int64) * {block} - lead",
+                f"    word = start + tl.arange(0, {block})",
+                f"    next_row = (start + {span}) // {span}",
+                f"    left = word < next_row * {span}",
+                f"    valid = (word >= 0) & (word < nbatch.to(tl.int64) * {span})",
+                f"    src = word + next_row * {gap}",
+                f"    first = tl.load(in_ptr + (src - {gap}), valid & left, 0.0)",
+                "    second = tl.load(in_ptr + src, valid & (left == 0), 0.0)",
+                "    tl.store(out_ptr + word, first + second, valid)",
+            ]
+            return name, "\n".join(lines) + "\n", params, ()
         lines += [
             "    lead = (out_ptr.to(tl.uint64) % 32).to(tl.int32) // 4",
             f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
