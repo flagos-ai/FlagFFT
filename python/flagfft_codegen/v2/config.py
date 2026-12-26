@@ -3418,7 +3418,7 @@ def _select_sector_stockham(
         # Rows are already contiguous. Exchange a sector of adjacent
         # columns so both global edges stay coalesced without a rotation.
         pack = 64 // size
-        factors = cooperative_radices(n, min(16, caps.register_file_bytes_per_thread // (2 * size)))
+        factors = cooperative_radices(n, min(16, caps.register_file_bytes_per_thread // size))
         if pack * n * size <= caps.max_shared_memory_bytes // 2 and len(factors) >= 2:
             work = pack * n // min(factors)
             return OptimizationConfig(

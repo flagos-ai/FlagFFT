@@ -11674,13 +11674,30 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         const auto half = n / 2 + 1;
         if (!valid_1d_embed(desc.inembed, desc.idist, real_fwd ? n : half) ||
             !valid_1d_embed(desc.onembed, desc.odist, real_inv ? n : half)) return std::nullopt;
-        if (n == 1 || n % 2 != 0 || (!has_single_cta_leaf(n / 2) &&
-            !compact_mixed_axis(n / 2, complex_bytes_for(dtype),
-                json::parse(adaptor::device_capabilities_json())).pack) ||
-            !supports_small_packed_real(n, dtype, real_inv, desc.batch)) {
-          node = compile_v2_1d_real(n, real_inv, dtype, desc.device_arch, desc.batch, mode);
-        } else {
+        const auto caps = json::parse(adaptor::device_capabilities_json());
+        const auto bytes = complex_bytes_for(dtype);
+        const bool even = n > 1 && n % 2 == 0;
+        const bool packed = even && (has_single_cta_leaf(n / 2) ||
+            compact_mixed_axis(n / 2, bytes, caps).pack);
+        if (packed && supports_small_packed_real(n, dtype, real_inv, desc.batch)) {
           node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
+        } else {
+          // A smooth row may exceed the resident digit bank even though
+          // both sub-axes fit. Fuse the real boundary into the two passes
+          // before resorting to a separate global pass per radix.
+          if (even && !packed && caps.value("warp_size", int64_t{1}) > 1 &&
+              !factorize_v2(n).empty() && n <= workspace_budget(kFusedFourStepWorkspaceBytes) / bytes) {
+            const auto split = fused_fourstep_split(n, bytes, desc.batch);
+            if (split.row && !split.split_column) {
+              try {
+                node = compile_fused_four_step(split, real_inv ? "inverse" : "forward", dtype,
+                    desc.device_arch, desc.batch, real_inv ? FourStepIO::RealInverse : FourStepIO::RealForward);
+              } catch (const std::runtime_error &error) {
+                if (trace_planning()) plan_event("mixed real FourStep unavailable: %s", error.what());
+              }
+            }
+          }
+          if (!node) node = compile_v2_1d_real(n, real_inv, dtype, desc.device_arch, desc.batch, mode);
         }
         if (auto fused = try_real_frequency_dft(desc, real_inv, dtype, node)) node = std::move(fused);
         auto matrix = try_matrix_dft(n, real_inv ? "inverse" : "forward", dtype, desc.device_arch,
