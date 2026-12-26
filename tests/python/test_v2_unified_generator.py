@@ -2312,6 +2312,40 @@ class TestV2Slice2Numerical(unittest.TestCase):
                         self.assertEqual(dst[2 * ((row + 1) * out_dist - 1):2 * (row + 1) * out_dist],
                                          [sentinel, sentinel])
 
+    def test_transposed_mixed_real_reflected_bank_borrow(self):
+        caps = HardwareCapabilities(warp_size=64, supports_fp64=False, supports_tle_smem=True,
+                                    max_shared_memory_bytes=128 * 1024)
+        factors = (8, 8, 6)
+        half = math.prod(factors)
+        lines, pack = 9, 8
+        pitch = 2 * (half + 1)
+        spec = TransformSpec(
+            "leaf_c2c", half, real_boundary="packed_r2c", factors=factors,
+            resident_stockham_pack=pack, batch_hint=lines,
+            input_axis=AxisLayout(lines, pitch, lines * pitch),
+            output_axis=AxisLayout(lines, lines, lines * (half + 1), transposed=True),
+        )
+        cfg = select_config(caps, spec)
+        kernel = generate_kernel(spec, cfg, caps)
+        self.assertIn("idx = lane % 512", kernel.source)
+        for other in (dataclasses.replace(caps, supports_fp64=True), dataclasses.replace(caps, warp_size=32)):
+            control = generate_kernel(spec, select_config(other, spec), other)
+            self.assertIn("idx = lane // 8", control.source)
+
+        # A different impulse per row exposes an incorrect peer on either
+        # side of each bank boundary, including the partial final pack.
+        src = [0.0] * (lines * pitch)
+        dst = [math.nan] * len(src)
+        for row in range(lines):
+            src[row * pitch + row + 1] = 1.0
+        self._launch(kernel, spec, src, dst, (2, 1, 1), lines, pitch, half + 1)
+        for k in range(half + 1):
+            for row in range(lines):
+                offset = 2 * (k * lines + row)
+                phase = -math.pi * k * (row + 1) / half
+                expected = complex(math.cos(phase), math.sin(phase))
+                self.assertLess(abs(complex(*dst[offset:offset + 2]) - expected), 2e-6)
+
     def test_resident_mixed_real_exchanges(self):
         # Exercise a non-binary digit at either end, including padding in
         # both the producer lane bank and the reflected Hermitian gather.

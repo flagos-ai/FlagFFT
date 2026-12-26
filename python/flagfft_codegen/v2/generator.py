@@ -3710,11 +3710,13 @@ def _emit_coop_smem_leaf(
     mixed_tile = (spec.resident_stockham_pack and not indexed and caps.supports_smem_swizzle
                   and cfg.io_layout == "contiguous" and not is_power_of_two(n))
 
+    mixed_banks = 256 // spec.complex_bytes
+
     def shared_index(index: str, span: int, radix: int, slot="slot") -> str:
         if mixed_tile:
             # Every row has a power-of-two pitch. XOR only lower bits with
             # higher bits so the permutation is bijective even for odd digits.
-            banks = 256 // spec.complex_bytes
+            banks = mixed_banks
             if is_power_of_two(span * radix):
                 groups = min(radix, banks // span)
                 if groups > 1:
@@ -4024,6 +4026,12 @@ def _emit_coop_smem_leaf(
     if unpack:
         width = pitch // 2 if reflected_pair else pitch
         strided_output = spec.output_axis and spec.output_axis.transposed
+        # On FP32-only wide waves, interleaving slots can make the compiler
+        # treat the reflected bank quotient as wave-uniform across a borrow.
+        # Keep adjacent frequencies in adjacent lanes for the shared read.
+        if (mixed_tile and not caps.supports_fp64
+                and caps.warp_size > mixed_banks > caps.warp_size // pack):
+            strided_output = False
         slot = f"lane % {pack}" if strided_output else f"lane // {width}"
         idx = f"lane // {pack}" if strided_output else f"lane % {width}"
         if reflected_pair:
