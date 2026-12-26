@@ -2312,6 +2312,35 @@ class TestV2Slice2Numerical(unittest.TestCase):
                         self.assertEqual(dst[2 * ((row + 1) * out_dist - 1):2 * (row + 1) * out_dist],
                                          [sentinel, sentinel])
 
+    def test_resident_mixed_real_exchanges(self):
+        # Exercise a non-binary digit at either end, including padding in
+        # both the producer lane bank and the reflected Hermitian gather.
+        factors = (8, 6, 6)
+        m = math.prod(factors)
+        n = 2 * m
+        row = [v.real for v in _random_complex_batch(1, n)[0]]
+        expected = _naive_dft_1d(row, "forward")[:m + 1]
+        for explicit in (True, False):
+            caps = HardwareCapabilities(warp_size=32, supports_tle_smem=explicit, supports_wave_gather=False)
+            data = row + [0.0, 0.0]
+            for direction, boundary, order in (
+                ("forward", "packed_r2c", factors), ("inverse", "packed_c2r", factors[::-1])
+            ):
+                spec = TransformSpec("leaf_c2c", m, direction, "complex128", factors=order,
+                                     resident_stockham_pack=1, real_boundary=boundary)
+                cfg = select_config(caps, spec)
+                self.assertEqual(cfg.exchange, "tle_smem" if explicit else "indexed_smem")
+                self.assertGreater(cfg.num_warps, 1)
+                art = generate_kernel(spec, cfg, caps)
+                self.assertNotIn("_peer_idx", art.source)
+                if direction == "forward":
+                    self._launch(art, spec, data, data, (1, 1, 1), 1, n + 2, m + 1)
+                    result = _unpack_complex_flat(data, 1, m + 1, m + 1)
+                    self.assertLess(_max_rel_error(result, [expected]), 2e-11)
+                else:
+                    self._launch(art, spec, data, data, (1, 1, 1), 1, m + 1, n + 2)
+                    self.assertLess(_max_rel_error([data[:n]], [[x * n for x in row]]), 2e-11)
+
     def test_packed_real_independent_oracles_and_padded_inplace(self):
         batch = 3
         for n, dtype, shared in itertools.product(

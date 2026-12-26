@@ -4386,6 +4386,50 @@ ResidentStockhamAxis resident_stockham_axis(int64_t length, int64_t lines, int64
   return best;
 }
 
+// A register CT split pads both dimensions and can turn a short odd
+// codelet into a whole unrolled sub-FFT. Instead budget each exchange
+// separately. The indexed implementation pads the digit bank as well as
+// the lanes; explicit shared memory only needs a single padded row.
+ResidentStockhamAxis compact_mixed_axis(int64_t length, int64_t bytes, const json &caps,
+                                       int64_t line_alignment = 1) {
+  const auto wave = caps.value("warp_size", int64_t{1});
+  const auto shared = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
+  const auto threads = std::min(int64_t{512}, caps.value("max_threads_per_block", int64_t{0}));
+  if (wave <= 1 || length <= 4 * wave || length > shared / bytes || is_pow2(length) ||
+      length % (64 / bytes) != 0 || threads < 2 * wave) return {};
+  const bool indexed = !caps.value("supports_tle_smem", false);
+  ResidentStockhamAxis best;
+  std::vector<int64_t> factors;
+  const auto search = [&](const auto &visit, int64_t left, int64_t limit) -> void {
+    if (left == 1) {
+      int64_t bank = ceil_power_of_two(length);
+      double work = 0;
+      for (auto radix : factors) {
+        const auto lanes = ceil_power_of_two(length / radix);
+        if (indexed) bank = std::max(bank, lanes * ceil_power_of_two(radix));
+        work += double(lanes * radix) * (1.0 + 0.035 * radix);
+      }
+      if (bank > shared / bytes || 2 * bank * bytes > registers * threads) return;
+      int64_t pack = 1;
+      while (line_alignment % (2 * pack) == 0 && 2 * pack * bytes <= 64 &&
+             4 * pack * bank * bytes <= std::min(shared, registers * threads)) pack *= 2;
+      const double cost = work / length + double(bank) / length + 1.0 / pack;
+      if (cost < best.cost) best = {factors, pack, cost};
+      return;
+    }
+    if (factors.size() >= 4) return;
+    for (auto radix : kResidentStockhamRadices) {
+      if (radix > limit || left % radix != 0) continue;
+      factors.push_back(radix);
+      visit(visit, left / radix, radix);
+      factors.pop_back();
+    }
+  };
+  search(search, length, std::min(int64_t{12}, registers / bytes));
+  return best;
+}
+
 struct FourStepSplit {
   int64_t row;
   int64_t col;
@@ -5290,6 +5334,14 @@ bool use_full_real_forward(int64_t length, const std::string &dtype, bool contig
 
 V2CompiledKernel compile_ct_leaf(const json &spec, const std::string &arch, V2Mode mode) {
   const auto caps = json::parse(adaptor::device_capabilities_json());
+  auto compact = compact_mixed_axis(spec.at("length").get<int64_t>(),
+      complex_bytes_for(spec.at("dtype").get<std::string>()), caps);
+  if (compact.pack) {
+    if (spec.value("real_boundary", std::string{}) == "packed_c2r") {
+      std::reverse(compact.factors.begin(), compact.factors.end());
+    }
+    return compile_resident_stockham(spec, compact, arch, mode);
+  }
   auto axis = resident_stockham_axis(spec.at("length").get<int64_t>(), 1,
       spec.at("batch_hint").get<int64_t>(), complex_bytes_for(spec.at("dtype").get<std::string>()), caps, false);
   if (axis.pack) {
@@ -6926,7 +6978,9 @@ std::shared_ptr<CompiledRawNode> compile_v2_1d_complex(int64_t length,
   const auto factors = factorize_v2(length);
 
   // 1. Single-CTA leaf within Slice 1's structural bounds.
-  if (mode != V2Mode::Fallback && has_single_cta_leaf(length)) {
+  if (mode != V2Mode::Fallback && (has_single_cta_leaf(length) ||
+      (standalone_ct && compact_mixed_axis(length, complex_bytes_for(dtype),
+          json::parse(adaptor::device_capabilities_json())).pack))) {
     json spec = {
         {"kind", "leaf_c2c"},
         {"length", length},
@@ -8203,8 +8257,12 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       caps.value("supports_tle_smem", false) && caps.value("supports_packed_u64_io", false);
   const char *boundary = "none";
   int64_t leaf_length = length;
-  if (io != FourStepIO::Complex && length % 2 == 0 && has_single_cta_leaf(length / 2)) {
-    const bool direct = !dir && !dense_volume_axis &&
+  auto compact = desc.rank == 2 && (io == FourStepIO::Complex || length % 2 == 0)
+      ? compact_mixed_axis(io == FourStepIO::Complex ? length : length / 2, elem_bytes, caps,
+            endpoints.input.transposed || endpoints.output.transposed ? aligned_lines : 1)
+      : ResidentStockhamAxis{};
+  if (io != FourStepIO::Complex && length % 2 == 0 && (compact.pack || has_single_cta_leaf(length / 2))) {
+    const bool direct = !compact.pack && !dir && !dense_volume_axis &&
         (full_real_forward || dense_real_wave || use_full_real_forward(length, dtype));
     leaf_length = direct ? length : length / 2;
     boundary = dir ? "packed_c2r" : direct ? "packed_r2c_direct" : "packed_r2c";
@@ -8260,13 +8318,19 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   const bool budgeted = caps.value("warp_size", int64_t{32}) > 1 ||
       (is_pow2(leaf_length) ? leaf_length <= vector_limit :
        leaf_length <= vector_limit / 4);
-  if (budgeted && ((io == FourStepIO::Complex && (length == 1 || has_single_cta_leaf(length))) ||
+  if (budgeted && (compact.pack || (io == FourStepIO::Complex && (length == 1 || has_single_cta_leaf(length))) ||
       std::string_view(boundary) != "none")) {
     json spec{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction}, {"dtype", dtype},
          {"factors", factorize_v2(leaf_length)}, {"batch_hint", lines}, {"real_boundary", boundary},
          {"input_axis", axis_spec(endpoints.input)}, {"output_axis", axis_spec(endpoints.output)},
          {"completion_signal", signal}, {"volume_rotation", volume_rotation}};
     if (desc.rank == 2 && io == FourStepIO::RealInverse) spec["real_plane_edge"] = true;
+    if (desc.rank == 2 && io == FourStepIO::Complex && !desc.real_input && !desc.real_output &&
+        endpoints.input.transposed && endpoints.output.transposed && is_pow2(length) &&
+        (supports_sector_stockham(caps) || wide_register_only_exchange(caps)) &&
+        compact_mixed_axis(desc.n[1], elem_bytes, caps).pack) {
+      spec["mixed_plane_columns"] = true;
+    }
     if (dense_volume_axis) {
       spec["dense_volume_axis"] = true;
       spec["preflight_launch"] = true;
@@ -8277,6 +8341,10 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
       spec["preflight_launch"] = true;
     }
     auto kernel = [&] {
+      if (compact.pack) {
+        if (dir) std::reverse(compact.factors.begin(), compact.factors.end());
+        return compile_resident_stockham(spec, compact, desc.device_arch, V2Mode::Slice4);
+      }
       if (expanded_column_roots) {
         auto expanded = spec;
         expanded["vector_structured_axis"] = true;
@@ -9201,7 +9269,12 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // Compact odd spectra expose only a fraction of a sector to a strided leaf
     // on each edge. Tiled rotations pay for an extra plane with coalesced IO.
     const bool short_real_edge = real && n1 <= wave;
-    const bool rotate_dense_spectrum = desc.real_input && packed_spectrum_columns && !signal &&
+    // An indexed mixed row can saturate a wave before it covers a
+    // sector of adjacent stores. Rotate the compact spectrum in tiles.
+    const bool mixed_spectrum = desc.real_input && wide_register_only_exchange(caps) &&
+        is_pow2(n0) && has_single_cta_leaf(n0) && n1 % 2 == 0 &&
+        compact_mixed_axis(n1 / 2, elem_bytes, caps).pack && column_bytes <= sector / 4;
+    const bool rotate_dense_spectrum = desc.real_input && (packed_spectrum_columns || mixed_spectrum) && !signal &&
         n0 * elem_bytes >= wave_registers && spectrum.row_pitch == width &&
         spectrum.batch_pitch == plane && intermediate <= slot_budget / 2 &&
         local_bytes >= 2 * 16 * 16 * elem_bytes;
@@ -9314,12 +9387,15 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         n1 > local_bytes / elem_bytes && !factorize_v2(n1).empty();
     // A sector-wide column tile lets both axes use a single pass. Keep
     // the intermediate in natural row order, including the Nyquist bin.
-    const bool direct_columns = supports_sector_stockham(caps) &&
-        is_pow2(n0) && is_pow2(n1) && std::min(n0, n1) > 16 * wave &&
-        n0 <= local_bytes / 64 && !padded_rotation && !signal;
+    const bool mixed_rows = !real && compact_mixed_axis(n1, elem_bytes, caps).pack;
+    const bool mixed_columns = mixed_rows && (supports_sector_stockham(caps) || wide_register_only_exchange(caps)) &&
+        n0 >= 4 * wave && n0 <= local_bytes / 64 && !signal;
+    const bool direct_columns = is_pow2(n0) && !padded_rotation && (mixed_columns ||
+        (supports_sector_stockham(caps) && is_pow2(n1) && std::min(n0, n1) > 16 * wave &&
+         n0 <= local_bytes / 64 && !signal));
     const bool transposed = !direct_columns && (transpose_inverse || fuse_short_rotation ||
         (!row_major_spectrum && !row_major_complex && !outer_first &&
-         (n1 == 1 || has_single_cta_leaf(n1) ||
+         (n1 == 1 || has_single_cta_leaf(n1) || mixed_rows ||
           (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)))));
     // Odd half-spectrum widths split most sector stores. Align the
     // inverse scratch rows without changing the external FFT distances.
@@ -11603,11 +11679,30 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
         const auto half = n / 2 + 1;
         if (!valid_1d_embed(desc.inembed, desc.idist, real_fwd ? n : half) ||
             !valid_1d_embed(desc.onembed, desc.odist, real_inv ? n : half)) return std::nullopt;
-        if (n == 1 || n % 2 != 0 || !has_single_cta_leaf(n / 2) ||
-            !supports_small_packed_real(n, dtype, real_inv, desc.batch)) {
-          node = compile_v2_1d_real(n, real_inv, dtype, desc.device_arch, desc.batch, mode);
-        } else {
+        const auto caps = json::parse(adaptor::device_capabilities_json());
+        const auto bytes = complex_bytes_for(dtype);
+        const bool even = n > 1 && n % 2 == 0;
+        const bool packed = even && (has_single_cta_leaf(n / 2) ||
+            compact_mixed_axis(n / 2, bytes, caps).pack);
+        if (packed && supports_small_packed_real(n, dtype, real_inv, desc.batch)) {
           node = compile_packed_real(n, real_inv, dtype, desc.device_arch, desc.batch);
+        } else {
+          // A smooth row may exceed the resident digit bank even though
+          // both sub-axes fit. Fuse the real boundary into the two passes
+          // before resorting to a separate global pass per radix.
+          if (even && !packed && caps.value("warp_size", int64_t{1}) > 1 &&
+              !factorize_v2(n).empty() && n <= workspace_budget(kFusedFourStepWorkspaceBytes) / bytes) {
+            const auto split = fused_fourstep_split(n, bytes, desc.batch);
+            if (split.row && !split.split_column) {
+              try {
+                node = compile_fused_four_step(split, real_inv ? "inverse" : "forward", dtype,
+                    desc.device_arch, desc.batch, real_inv ? FourStepIO::RealInverse : FourStepIO::RealForward);
+              } catch (const std::runtime_error &error) {
+                if (trace_planning()) plan_event("mixed real FourStep unavailable: %s", error.what());
+              }
+            }
+          }
+          if (!node) node = compile_v2_1d_real(n, real_inv, dtype, desc.device_arch, desc.batch, mode);
         }
         if (auto fused = try_real_frequency_dft(desc, real_inv, dtype, node)) node = std::move(fused);
         auto matrix = try_matrix_dft(n, real_inv ? "inverse" : "forward", dtype, desc.device_arch,
@@ -11619,6 +11714,15 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
+      // Preserve parallel work across both short sub-axes when a single
+      // indexed CTA per transform would leave most compute units idle.
+      const bool sparse_grid = wide_register_only_exchange(caps) && split.row && !split.split_column &&
+          desc.batch < ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2);
+      if (!sparse_grid && compact_mixed_axis(n, elem_bytes, caps).pack) {
+        out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode, true);
+        out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode, true);
+        return out;
+      }
       const bool packed_mixed = elem_bytes == sizeof(uint64_t) && caps.value("supports_packed_u64_io", false) &&
           wide_register_only_exchange(caps);
       // Keep one-word packed traffic on the existing wide FP32 path.
