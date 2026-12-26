@@ -8322,6 +8322,17 @@ Slice4Axis compile_prime_axis_fallback(int64_t n, const AxisEndpoints &ends,
           }, limit, PlaneSide::checked_product(2, bytes), count, desc, 0, std::move(digest)};
 }
 
+// A pitched real leaf can lower to scalar DIF even for a dense input
+// (the other endpoint may be transposed). Budget the lowered recurrence,
+// not just its input and output. Aligned direct stores have required up
+// to 68 complex tiles including indices and masks. Leave room for
+// alignment. Packed edges use a half-length FFT and reflected bins.
+constexpr bool fits_pitched_real_leaf(int64_t leaf_length, int64_t local_bytes,
+                                      int64_t elem_bytes, bool direct) {
+  const auto tiles = direct ? 72 : 24;
+  return leaf_length <= local_bytes / elem_bytes / tiles;
+}
+
 Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, FourStepIO io,
                               const std::string &direction, const std::string &dtype,
                               const FlagFFTPlanDesc &desc, Slice4Storage &storage,
@@ -8446,9 +8457,13 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
           false, false, false, false, true)) return std::move(*axis);
   }
   const auto vector_limit = local_bytes / (16 * elem_bytes);
-  const bool budgeted = caps.value("warp_size", int64_t{32}) > 1 ||
-      (is_pow2(leaf_length) ? leaf_length <= vector_limit :
-       leaf_length <= vector_limit / 4);
+  // Apply this before JIT for both the requested and the alias plan.
+  // Oversized rows continue to the pitched FourStep / staged paths below.
+  const bool real_plane = desc.rank == 2 && io != FourStepIO::Complex;
+  const bool budgeted = wave > 1 ||
+      ((is_pow2(leaf_length) ? leaf_length <= vector_limit : leaf_length <= vector_limit / 4) &&
+       (!real_plane || fits_pitched_real_leaf(leaf_length, local_bytes, elem_bytes,
+                                              leaf_length == length)));
   if (budgeted && (compact.pack || (io == FourStepIO::Complex && (length == 1 || has_single_cta_leaf(length))) ||
       std::string_view(boundary) != "none")) {
     json spec{{"kind", "leaf_c2c"}, {"length", leaf_length}, {"direction", direction}, {"dtype", dtype},
@@ -9393,8 +9408,11 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         // write when the full transform still fits in a vector block.
         const bool direct_forward = !outer_first && short_real_rows && !short_matrix &&
             n1 > local_bytes / (64 * elem_bytes) && n1 <= local_bytes / (24 * elem_bytes);
+        // Mirror vector_ct_row_limit for the linear ABI. A packed row
+        // needs eight more live tiles than a complex row.
+        const auto row_limit = local_bytes / ((real ? 20 : 12) * elem_bytes);
         auto inner = dif ? std::move(*dif) :
-            !short_matrix && n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 <= local_bytes / (12 * elem_bytes)
+            !short_matrix && n1 % 2 == 0 && is_pow2(n1 / 2) && n1 / 2 <= row_limit
             ? compile_slice4_vector_axis(n1, io, PlaneSide::checked_product(n0, desc.batch),
                                         direction, dtype, desc.device_arch, local_bytes, *storage, init,
                                         short_real_rows, direct_forward, false, padded_rows ? real_width : 0)
