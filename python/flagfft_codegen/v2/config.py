@@ -3847,7 +3847,8 @@ def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -
     pack = spec.resident_stockham_pack
     fourstep = spec.io_layout != "contiguous"
     factors = spec.factors
-    if (spec.kind != "leaf_c2c" or spec.input_axis or spec.output_axis
+    compact = (not fourstep and spec.length > 4 * caps.warp_size and not is_power_of_two(spec.length))
+    if (spec.kind != "leaf_c2c" or ((spec.input_axis or spec.output_axis) and not compact)
             or not 2 <= len(factors) <= 5
             or any(radix not in RESIDENT_STOCKHAM_RADICES for radix in factors)
             or math.prod(factors) != spec.length):
@@ -3857,12 +3858,20 @@ def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -
     # The largest gather determines the temporary shared allocation.
     elements = pack * max(next_power_of_two(spec.length // radix) * next_power_of_two(radix)
                           for radix in factors)
+    if compact and caps.supports_tle_smem:
+        elements = pack * next_power_of_two(spec.length)
     if elements * spec.complex_bytes > caps.max_shared_memory_bytes:
         raise ValueError("resident Stockham exchange exceeds shared-memory capacity")
     short_binary = (fourstep and spec.packed_fourstep_axis and pack * spec.complex_bytes >= 128
                     and is_power_of_two(spec.n1) and is_power_of_two(spec.n2)
                     and max(spec.n1, spec.n2) <= 2 * caps.warp_size)
     threads = min(512, max(256, work)) if fourstep else 2 * caps.warp_size
+    if compact:
+        # Distribute both padded banks across waves. This also keeps the
+        # packed Hermitian gather out of the single-wave shuffle lowering.
+        live = 2 * elements * spec.complex_bytes
+        required = math.ceil(live / cooperative_register_budget(caps, spec))
+        threads = min(512, max(2 * caps.warp_size, work, next_power_of_two(required)))
     if short_binary:
         threads = min(8 * caps.warp_size, max(2 * caps.warp_size, work))
     fourstep_twiddle: FourStepTwiddle = "compute"
@@ -3881,14 +3890,15 @@ def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -
             resident_stockham_digit_major(spec) and spec.batch_hint >= phase_grid
         ) else "table")
     io = ("packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io
-          else "interleaved_pair" if fourstep else "scalar")
+          else "interleaved_pair" if fourstep or (compact and spec.dtype == "complex128") else "scalar")
+    exchange = "tle_smem" if compact and caps.supports_tle_smem else "indexed_smem"
     return OptimizationConfig(
-        algorithm="coop_smem", exchange="indexed_smem", io_mode=io,
+        algorithm="coop_smem", exchange=exchange, io_mode=io,
         twiddle_mode="table_recurrence", fourstep_twiddle=fourstep_twiddle,
         batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
         block_size=work, stage_radices=factors, num_warps=_clamp_warps(caps, threads // caps.warp_size),
         real_boundary=spec.real_boundary, io_layout=spec.io_layout, smem_buffers=1,
-        use_pfa=not fourstep and spec.real_boundary in ("none", "packed_c2r"),
+        use_pfa=not fourstep and not compact and spec.real_boundary in ("none", "packed_c2r"),
     )
 
 
