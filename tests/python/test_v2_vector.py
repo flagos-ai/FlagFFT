@@ -857,3 +857,64 @@ def test_packed_batch_planar_fourstep_scratch(direction):
         src = dst
     expected = np.fft.fft(signal) if sign < 0 else n * np.fft.ifft(signal)
     np.testing.assert_allclose(np.array(src.buf[:-1]).view(complex).reshape(batch, n), expected, atol=1e-11)
+
+
+@pytest.mark.parametrize("boundary", ["packed_r2c", "packed_c2r"])
+def test_vector_ct_real_row_budget(boundary):
+    from flagfft_codegen.v2.config import vector_ct_row_limit
+
+    direction = "forward" if boundary == "packed_r2c" else "inverse"
+    spec = TransformSpec("leaf_c2c", 256, direction, batch_hint=4096, real_boundary=boundary)
+    cfg = select_config(VECTOR, spec, mode="slice4")
+    assert cfg.batch_pack == 4
+    with pytest.raises(ValueError, match="local-memory"):
+        validate_config(VECTOR, spec, replace(cfg, batch_pack=8))
+    mixed = replace(spec, length=720)
+    assert vector_ct_row_limit(VECTOR, mixed, "ct2d_register") == 0
+    with pytest.raises(ValueError, match="local-memory"):
+        select_config(VECTOR, mixed, mode="slice4")
+
+
+@pytest.mark.parametrize("length", [18, 20, 24, 30])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_vector_mapped_real_matrix(monkeypatch, length, inverse):
+    """The real endpoint of a cyclic 3D pass crosses planes and a partial tile."""
+    import test_v2_unified_generator as sim
+
+    def dot(lhs, rhs, input_precision):
+        assert input_precision == "ieee"
+        product = np.asarray(lhs.data).reshape(lhs.shape) @ np.asarray(rhs.data).reshape(rhs.shape)
+        return _SimTensor(product.ravel().tolist(), product.shape)
+
+    original = sim._make_fake_triton
+
+    def with_matrix(pid):
+        modules = original(pid)
+        modules["triton.language"].dot = dot
+        return modules
+
+    monkeypatch.setattr(sim, "_make_fake_triton", with_matrix)
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    lines, bins = 15, length // 2 + 1
+    real = AxisLayout(lines, length + 2, lines * (length + 2))
+    spectrum = AxisLayout(lines, lines, lines * bins, transposed=True)
+    spec = TransformSpec("direct_dft", length, "inverse" if inverse else "forward",
+                         real_boundary="packed_c2r" if inverse else "packed_r2c_direct",
+                         matrix_dft=True, matrix_dft_wide_rows=True, batch_hint=2 * lines,
+                         input_axis=spectrum if inverse else real, output_axis=real if inverse else spectrum)
+    kernel = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+    x = np.random.default_rng(41).normal(size=(2, lines, length))
+    y = np.fft.rfft(x).transpose(0, 2, 1).copy().view(np.float64)
+    padded = np.pad(x, ((0, 0), (0, 0), (0, 2)))
+    src, expected = (y, padded * length) if inverse else (padded, y)
+    eye = np.eye(2 * bins if inverse else length)
+    basis = (length * np.fft.irfft(eye.view(np.complex128), n=length) if inverse else
+             np.fft.rfft(eye).view(np.float64))
+    table = np.zeros(tuple(1 << (n - 1).bit_length() for n in basis.shape))
+    table[:basis.shape[0], :basis.shape[1]] = basis
+    output = _SimPointer([0.] * expected.size)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name,
+                          (math.ceil(2 * lines / kernel.batch_per_block) * kernel.blocks_per_transform, 1, 1),
+                          _SimPointer(src.ravel().tolist()), output, _SimPointer(table.ravel().tolist()),
+                          2 * lines, 0, 0)
+    np.testing.assert_allclose(output.buf, expected.ravel(), atol=1e-10)

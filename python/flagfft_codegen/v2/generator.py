@@ -5797,11 +5797,20 @@ def _emit_matrix_dft(spec, cfg):
     ]
     if axis:
         lines.append("    plane = tl.program_id(1).to(tl.int64)")
-    # Narrow complex output tiles fit the full real embedding in one dot.
-    step = reduction if spec.real_boundary == "none" else min(256, reduction)
+    mapped = spec.output_axis is not None
+    # Split longer projections along the reduction. The same output
+    # accumulator serves every chunk of the basis.
+    step = reduction if spec.real_boundary == "none" and reduction <= 512 else min(256, reduction)
     for offset in range(0, reduction, step):
         lines.append(f"    j = {offset} + tl.arange(0, {step})")
-        if axis:
+        if mapped:
+            lines += [
+                f"    base = {axis.base('row')}",
+                f"    src = base[:, None] * {input_scale} + {axis.offset('j[None, :] // ' + str(input_scale))}"
+                f" * {input_scale} + j[None, :] % {input_scale}",
+                f"    lhs = tl.load(in_ptr + src, (row[:, None] < nbatch) & (j[None, :] < {inputs}), 0.0)",
+            ]
+        elif axis:
             lines += [
                 f"    word = 2 * (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {2 * rows})",
                 f"    k = tl.arange(0, {step // 2})",
@@ -5827,7 +5836,15 @@ def _emit_matrix_dft(spec, cfg):
                 "    residual = (result - (rounded - virtual)) + (partial - virtual)",
                 "    result = rounded + residual",
             ])
-    if axis:
+    if mapped:
+        dst = spec.output_axis
+        lines += [
+            f"    base = {dst.base('row')}",
+            f"    dst = base[:, None] * {output_scale} + {dst.offset('col[None, :] // ' + str(output_scale))}"
+            f" * {output_scale} + col[None, :] % {output_scale}",
+            f"    tl.store(out_ptr + dst, result, (row[:, None] < nbatch) & (col[None, :] < {outputs}))",
+        ]
+    elif axis:
         lines.append(f"    tl.store(out_ptr + (plane * {axis.lines} + row[:, None]) * {outputs} + col[None, :],"
                      f" result, (row[:, None] < {axis.lines}) & (col[None, :] < {outputs}))")
     else:
