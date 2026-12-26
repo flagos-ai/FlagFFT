@@ -2542,6 +2542,11 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       if (stage["kind"] != "bluestein_pointwise_col" && stage["kind"] != "bluestein_prepare_row")
         stage["output_axis"] = axis_spec(endpoints->output);
     }
+    if (endpoints && desc.rank == 3 && stage["kind"] == "prime_rader" &&
+        endpoints->input.transposed && endpoints->output.transposed &&
+        endpoints->input.lines == endpoints->output.lines && endpoints->input.lines < desc.batch) {
+      stage["volume_prime_axis"] = true;
+    }
     const bool direct = stage["kind"] == "prime_direct";
     const bool rader = stage["kind"] == "prime_rader";
     std::optional<bool> ordered_direct;
@@ -10506,9 +10511,29 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       std::max({n0, n1, n2}) <= smem / (2 * sector_bytes) &&
       vol_bytes / smem >= 4 * volume_units;
 
+  // A strip of adjacent bins can share the indexed loads and stores of
+  // a short smooth convolution. Keep both ends in frequency-bin order.
+  const bool column_grid = mode == "off" && wave >= 32 && volume_units > 0 &&
+      caps.value("supports_tle_smem", false) && caps.value("supports_wave_gather", false) &&
+      is_pow2(n0) && is_pow2(n2) && std::min(n0, w2) >= sector_bytes / elem_bytes &&
+      std::max(n0, n2) <= smem / (2 * sector_bytes) && plane_20 >= 4 * volume_units;
+  const bool prime_columns = column_grid && n1 > kPrimeDirectLimit &&
+      n1 <= kMaxPower2LeafLength / 2 && is_prime_length(n1) &&
+      !factorize_v2(n1 - 1).empty() && ceil_power_of_two(n1 - 1) <= smem / (2 * sector_bytes);
+  // Reserve two sector tiles and distribute the butterflies across
+  // waves when the middle pass would otherwise serialize long columns.
+  const bool local_columns = column_grid && !signal && wave > 32 && elem_bytes == sizeof(uint64_t) &&
+      caps.value("supports_smem_swizzle", false) && caps.value("supports_packed_u64_io", false) &&
+      is_pow2(n1) && n1 >= wave && n1 <= smem / (2 * sector_bytes) &&
+      vol_bytes / smem >= volume_units && plane_12 >= wave * wave &&
+      (!desc.real_input || n1 > 2 * wave) &&
+      ((!caps.value("supports_fast_trig", false) && vol_bytes / smem <= 8 * volume_units) ||
+       (desc.real_output && n1 > 4 * wave && n1 <= smem / (4 * sector_bytes)));
+
   const auto build_plane_local = [&](const VolumeLayout &sides, const std::string &direction,
                                      bool for_inplace, int64_t buffers, Slice4ThreeDimMode decomposition,
-                                     bool probe_axes = false, int64_t scratch_width = 0) {
+                                     bool probe_axes = false, int64_t scratch_width = 0,
+                                     bool columns = false) {
     const auto &in = sides.input;
     const auto &out = sides.output;
     const auto scratch_volume_bytes = scratch_width
@@ -10520,9 +10545,12 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const AxisPitch outer_grouped{plane_12, plane_01, vol, false, w2, n0};
     const AxisPitch middle_transposed{plane_20, n0, vol, true, n0, plane_01};
     const auto compile = [&](int64_t length, int64_t lines, AxisEndpoints ends, FourStepIO io, bool signal_leaf) {
+      const bool long_columns = ends.input.transposed && ends.output.transposed && length > wave;
+      const bool packed_inverse = io == FourStepIO::RealInverse && !caps.value("supports_fast_trig", false);
+      const bool dense_strip = columns && local_columns && (long_columns || packed_inverse);
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
                                  signal_leaf, false, PlaneSide::checked_product(lines, chunk),
-                                 false, false, false, probe_axes);
+                                 false, false, false, probe_axes || dense_strip);
     };
     if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclic ||
         decomposition == Slice4ThreeDimMode::PlaneLocalCyclicInverse ||
@@ -10534,7 +10562,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       if (decomposition == Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst) {
         order = PlaneLocalOrder::CompactOuterFirst;
       }
-      if ((sector_axes || probe_axes) && (buffers != 1 || out.batch_pitch == vol)) {
+      if ((sector_axes || probe_axes || columns) && (buffers != 1 || out.batch_pitch == vol)) {
         if (order == PlaneLocalOrder::Forward) {
           order = rotate_bins ? PlaneLocalOrder::RotateBins : PlaneLocalOrder::RowsFirst;
         } else if (order == PlaneLocalOrder::CompactOuterFirst) {
@@ -10757,6 +10785,18 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
     const bool resident_prime_middle = !has_single_cta_leaf(n1) && factorize_v2(n1).empty() &&
         n1 > kPrimeDirectLimit && n1 <= kMaxPower2LeafLength / 2;
+    if ((prime_columns || local_columns) && two_vol <= slot_budget) {
+      const auto buffers = !desc.real_output && !for_inplace && out_is_compact && out.batch_pitch == vol ? 1 : 2;
+      const auto order = desc.real_output ? Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst
+                                          : Slice4ThreeDimMode::PlaneLocalCyclic;
+      try {
+        return build_plane_local(sides, direction, for_inplace, buffers, order, false, 0, true);
+      } catch (const std::bad_alloc &) {
+        throw;
+      } catch (const std::exception &e) {
+        if (trace_planning()) plan_event("volume columns unavailable: %s", e.what());
+      }
+    }
     const bool packed_real = real && elem_bytes == sizeof(uint64_t) &&
         caps.value("supports_packed_u64_io", false);
     // Wider values use the original Bluestein codelets. Bound the working
@@ -11143,6 +11183,12 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
   const auto caps = json::parse(adaptor::device_capabilities_json());
   const bool sliced = caps.value("warp_size", int64_t{32}) == 1 &&
       !caps.value("supports_packed_u64_io", true) && dtype == "complex64";
+  // Once the volume exceeds aggregate tile storage, reserve space for
+  // an exchange tile alongside the plane to limit register pressure.
+  const auto smem = caps.value("max_dynamic_shared_memory", int64_t{0});
+  if (caps.value("warp_size", 1) > 32 && smem > 0 &&
+      bytes / smem > caps.value("multiprocessor_count", int64_t{1}) &&
+      plane > smem / (2 * complex_bytes_for(dtype))) return std::nullopt;
   // The contiguous radix-4 wings fill entire FP32 transfer sectors.
   const bool wide_square = n1 == n2 && n2 / 4 * sizeof(float) >= 32;
   const auto node = [&](const char *direction) {
