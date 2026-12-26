@@ -9269,7 +9269,12 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // Compact odd spectra expose only a fraction of a sector to a strided leaf
     // on each edge. Tiled rotations pay for an extra plane with coalesced IO.
     const bool short_real_edge = real && n1 <= wave;
-    const bool rotate_dense_spectrum = desc.real_input && packed_spectrum_columns && !signal &&
+    // An indexed mixed row can saturate a wave before it covers a
+    // sector of adjacent stores. Rotate the compact spectrum in tiles.
+    const bool mixed_spectrum = desc.real_input && wide_register_only_exchange(caps) &&
+        is_pow2(n0) && has_single_cta_leaf(n0) && n1 % 2 == 0 &&
+        compact_mixed_axis(n1 / 2, elem_bytes, caps).pack && column_bytes <= sector / 4;
+    const bool rotate_dense_spectrum = desc.real_input && (packed_spectrum_columns || mixed_spectrum) && !signal &&
         n0 * elem_bytes >= wave_registers && spectrum.row_pitch == width &&
         spectrum.batch_pitch == plane && intermediate <= slot_budget / 2 &&
         local_bytes >= 2 * 16 * 16 * elem_bytes;
@@ -11709,7 +11714,11 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
       auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
       if (n > workspace_budget(kFusedFourStepWorkspaceBytes) / elem_bytes) return std::nullopt;
       const auto caps = json::parse(adaptor::device_capabilities_json());
-      if (compact_mixed_axis(n, elem_bytes, caps).pack) {
+      // Preserve parallel work across both short sub-axes when a single
+      // indexed CTA per transform would leave most compute units idle.
+      const bool sparse_grid = wide_register_only_exchange(caps) && split.row && !split.split_column &&
+          desc.batch < ceil_div(caps.value("multiprocessor_count", int64_t{1}), 2);
+      if (!sparse_grid && compact_mixed_axis(n, elem_bytes, caps).pack) {
         out.forward = compile_v2_1d_complex(n, "forward", dtype, desc.device_arch, desc.batch, mode, true);
         out.inverse = compile_v2_1d_complex(n, "inverse", dtype, desc.device_arch, desc.batch, mode, true);
         return out;
