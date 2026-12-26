@@ -7498,7 +7498,16 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
   if (ends.input.transposed &&
       (io != FourStepIO::Complex || ends.input.lines % pack_group || ends.input.row_pitch % pack_group))
     return {};
-  const auto compact_stride = ceil_div(output_width * out_words, sector_words) * sector_words;
+  // A two-dimensional masked matrix store can touch the tail of its
+  // last frequency tile. With an odd Hermitian pitch that tail belongs
+  // to the next transform. Give every mixed CT row its own padded tile
+  // and compact with a flat, sector-aligned writer after the matrix pass.
+  const bool compact_real = mixed_ct && real_in;
+  constexpr int64_t finish_columns = 64;
+  const auto compact_stride = compact_real
+      ? ceil_div(output_width * out_words, a * finish_columns) * a * finish_columns
+      : ceil_div(output_width * out_words, sector_words) * sector_words;
+  const AxisPitch compact_axis{1, compact_stride / out_words, compact_stride / out_words, false};
   const auto first_plane = std::max(pack_stride * mix_rows, compact_stride);
   const auto second_plane = 2 * padded_mix_rows * a;
   const auto plane_bytes = (first_plane + second_plane) * scalar_bytes;
@@ -7528,6 +7537,10 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           (std::string_view(stage) == "finish" && !ends.output.transposed && !short_axis)) {
         spec["output_axis"] = axis_spec(ends.output);
       }
+      if (compact_real && std::string_view(stage) == "finish")
+        spec["output_axis"] = axis_spec(compact_axis);
+      if (compact_real && std::string_view(stage) == "write")
+        spec["input_axis"] = axis_spec(compact_axis);
       if (single_complex && (direct_mix || std::string_view(stage) == "finish")) {
         spec["single_complex_fourstep"] = true;
         if (!direct_mix) spec["matrix_fourstep_plane_accumulator"] = true;
@@ -7654,7 +7667,9 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
       append_expanded_axis_roots(roots, ends.output.lines, short_fft->tile_size, sign * 2.0 * kPi);
       short_roots = std::make_shared<ConstantTable>(upload_table(roots, &init));
     }
-    if (ends.output.transposed && !short_matrix) {
+    if (compact_real) {
+      write = compile("write");
+    } else if (ends.output.transposed && !short_matrix) {
       write = compile("write");
       if (ends.output.row_pitch % (sector_bytes / (2 * scalar_bytes)) == 0 ||
           (ends.output.row_pitch % 2 && ends.output.lines == ends.output.row_pitch &&
@@ -7675,6 +7690,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
     const auto produced_rows = matrix_group > 1 ? mix_rows : padded_mix_rows;
     const std::array mix_grid{ceil_div(2 * mix_frequencies, mix.tile_size),
                               ceil_div(produced_rows, mix.block_size)};
+    if (compact_real && finish.tile_size != finish_columns) return {};
     const auto last_frequency = ceil_div(output_width, a);
     const std::array finish_grid{ceil_div(out_words * last_frequency, finish.tile_size),
                                  ceil_div(a, finish.block_size)};
@@ -7849,7 +7865,7 @@ std::optional<Slice4Axis> compile_matrix_fourstep_axis(
           write->kernel->launch_args_with_workspace(stream, args,
               persistent_grid ? persistent_grid : ceil_div(samples * out_words + lead, write->block_size),
               1, 1, workspace);
-        }, line_limit, bytes, 2 + int(!direct_half_mix) + int(ends.output.transposed || short_axis),
+        }, line_limit, bytes, 2 + int(!direct_half_mix) + int(ends.output.transposed || short_axis || compact_real),
         name, 0, fingerprints.dump()};
   } catch (const std::exception &error) {
     if (trace_planning()) plan_event("matrix FourStep unavailable: %s", error.what());

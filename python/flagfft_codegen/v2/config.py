@@ -3949,7 +3949,11 @@ def select_config(
                 or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"
                 or (spec.matrix_fourstep_half_rows
                     and (spec.real_boundary != "packed_c2r" or spec.n1 % 2 == 0 or spec.n2 % 2 == 0))
-                or (spec.input_axis and (stage != "pack" or spec.input_axis.inner_lines))
+                or (spec.input_axis and (stage not in ("pack", "write") or spec.input_axis.inner_lines))
+                or (stage == "write" and spec.input_axis and (
+                    spec.real_boundary != "packed_r2c_direct" or spec.input_axis.transposed
+                    or spec.input_axis.row_pitch < spec.length // 2 + 1
+                    or spec.input_axis.plane_pitch != spec.input_axis.lines * spec.input_axis.row_pitch))
                 or (stage == "rotate" and (not spec.output_axis or not spec.output_axis.transposed))
                 or (stage == "short_axis" and (not spec.output_axis or spec.output_axis.transposed
                     or not is_power_of_two(spec.output_axis.lines) or spec.real_boundary == "packed_c2r"))

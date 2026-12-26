@@ -918,3 +918,29 @@ def test_vector_mapped_real_matrix(monkeypatch, length, inverse):
                           _SimPointer(src.ravel().tolist()), output, _SimPointer(table.ravel().tolist()),
                           lines, 0, 0)
     np.testing.assert_allclose(output.buf, expected.ravel(), atol=1e-10)
+
+
+@pytest.mark.parametrize("a,b", [(24, 32), (24, 60), (40, 64)])
+def test_vector_ct_compact_half_spectrum(a, b):
+    """A masked dot tile may dirty scratch padding. Never copy it to the next row."""
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    bins, lines = a * b // 2 + 1, 5
+    pitch = math.ceil(bins / (32 * a)) * 32 * a
+    spec = TransformSpec("direct_dft", a * b, "forward", n1=a, n2=b,
+                         matrix_fourstep_stage="write", real_boundary="packed_r2c_direct",
+                         input_axis=AxisLayout(1, pitch, pitch), output_axis=AxisLayout(1, bins, bins))
+    cfg = select_config(caps, spec)
+    kernel = generate_kernel(spec, cfg, caps)
+
+    class AlignedOutput(_SimPointer):
+        def to(self, dtype):
+            assert dtype == "u64"
+            return _SimTensor([0], ())
+
+    source = np.arange(lines * pitch * 2, dtype=float).reshape(lines, 2 * pitch)
+    source[:, 2 * bins:] = np.nan
+    dst = AlignedOutput([math.nan] * (2 * bins * lines) + [745.])
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (math.ceil(lines * bins * 2 / cfg.block_size), 1, 1),
+                          _SimPointer(source.ravel().tolist()), dst, lines, 0, 0)
+    np.testing.assert_array_equal(dst.buf[:-1], source[:, :2 * bins].ravel())
+    assert dst.buf[-1] == 745.

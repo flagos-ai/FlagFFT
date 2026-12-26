@@ -6209,6 +6209,8 @@ def _emit_matrix_fourstep(spec, cfg):
         return name, edge_source(x, y, f"nbatch // {axis.lines}"), params, ()
 
     if stage == "write":
+        if spec.input_axis:
+            compact_pitch = spec.input_axis.row_pitch * components
         axis = spec.output_axis
         pitch = axis.row_pitch if axis else width
         block = cfg.block_size
