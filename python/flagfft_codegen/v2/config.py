@@ -111,6 +111,24 @@ def vector_local_elements(caps: HardwareCapabilities, spec: TransformSpec) -> in
     return caps.max_shared_memory_bytes // (live_tiles * spec.complex_bytes)
 
 
+def vector_ct_row_limit(caps: HardwareCapabilities, spec: TransformSpec, algorithm: str) -> int:
+    """Bound a contiguous CT block by padded, simultaneously live UB tiles."""
+    width = spec.length
+    tiles = 12  # paired I/O, split/join, butterflies, roots and exchange
+    if algorithm == "ct2d_register":
+        split = choose_ct2d_split(width)
+        if split is None:
+            return 0
+        a, b = split
+        width = next_power_of_two(a) * next_power_of_two(b)
+        # Both register banks and the indices for the two permutations.
+        tiles += 8
+    if spec.real_boundary in ("packed_r2c", "packed_c2r"):
+        # Reflected bins, recombination, masks and endpoint assembly.
+        tiles += 8
+    return caps.max_shared_memory_bytes // (tiles * width * spec.complex_bytes)
+
+
 def paired_vector_windows(spec: TransformSpec) -> bool:
     return (spec.packed_vector_dif_boundary and spec.vector_real_boundary
             and (spec.kind == "packed_r2c_postprocess" or spec.batch_hint > 1))
@@ -1330,6 +1348,10 @@ def validate_config(
         if ((cfg.io_mode == "vector_interleaved" or cfg.algorithm in VECTOR_LEAVES)
                 and cfg.leaf_pack * spec.length > vector_local_elements(caps, spec)):
             raise ValueError("vector pack exceeds the local-memory resource budget")
+        if (vector_io_supported(caps, spec) and spec.io_layout == "contiguous"
+                and cfg.algorithm in ("ct2d_register", "vector_ct2d")
+                and cfg.leaf_pack > vector_ct_row_limit(caps, spec, cfg.algorithm)):
+            raise ValueError("CT row pack exceeds the padded local-memory resource budget")
         if cfg.algorithm in VECTOR_LEAVES:
             if (
                 not vector_io_supported(caps, spec) or cfg.exchange != "register_permute"
@@ -4007,7 +4029,11 @@ def select_config(
                 or spec.real_boundary == "packed_c2r" and spec.direction != "inverse"
                 or (spec.matrix_fourstep_half_rows
                     and (spec.real_boundary != "packed_c2r" or spec.n1 % 2 == 0 or spec.n2 % 2 == 0))
-                or (spec.input_axis and (stage != "pack" or spec.input_axis.inner_lines))
+                or (spec.input_axis and (stage not in ("pack", "write") or spec.input_axis.inner_lines))
+                or (stage == "write" and spec.input_axis and (
+                    spec.real_boundary != "packed_r2c_direct" or spec.input_axis.transposed
+                    or spec.input_axis.row_pitch < spec.length // 2 + 1
+                    or spec.input_axis.plane_pitch != spec.input_axis.lines * spec.input_axis.row_pitch))
                 or (stage == "rotate" and (not spec.output_axis or not spec.output_axis.transposed))
                 or (stage == "short_axis" and (not spec.output_axis or spec.output_axis.transposed
                     or not is_power_of_two(spec.output_axis.lines) or spec.real_boundary == "packed_c2r"))
@@ -4026,6 +4052,9 @@ def select_config(
                              or spec.input_axis.plane_pitch % 4):
             raise ValueError("rotated matrix input packs require aligned complex sectors")
         block = 1024 if stage == "write" else 32 if stage in ("pack", "rotate") else rows
+        if stage == "write" and spec.input_axis:
+            # Bound a flat transfer to at most two neighboring source rows.
+            block = min(block, 1 << ((2 * (spec.length // 2 + 1)).bit_length() - 1))
         tile = 32 if stage == "pack" else 64
         if stage == "mix" and spec.matrix_fourstep_tiled_mix and rows == 64 and min(spec.n1, spec.n2) >= 128:
             # Reserve vector storage for the transposed output and compensated sum.
@@ -4086,8 +4115,12 @@ def select_config(
                       tile_size=tile, twiddle_mode="table", num_warps=_clamp_warps(caps, 4))
     elif spec.matrix_dft:
         if (not caps.supports_matrix_unit or not vector_io_supported(caps, spec)
-                or spec.kind != "direct_dft" or spec.length > 256 or spec.output_axis
-                or (spec.input_axis and (not spec.input_axis.transposed or spec.input_axis.inner_lines
+                or spec.kind != "direct_dft" or spec.length > 512
+                or (spec.output_axis and (not spec.input_axis or spec.input_axis.lines != spec.output_axis.lines
+                    or spec.input_axis.inner_lines or spec.output_axis.inner_lines
+                    or (spec.real_boundary == "packed_r2c_direct" and spec.input_axis.transposed)
+                    or (spec.real_boundary == "packed_c2r" and spec.output_axis.transposed)))
+                or (not spec.output_axis and spec.input_axis and (not spec.input_axis.transposed or spec.input_axis.inner_lines
                     or spec.input_axis.row_pitch < spec.input_axis.lines
                     or spec.input_axis.plane_pitch != spec.input_axis.row_pitch * spec.length
                     or spec.real_boundary != "none" or spec.length % (VECTOR_DIF_SECTOR_WORDS // 2)))
@@ -4425,6 +4458,11 @@ def select_config(
     if mode != "fallback":
         cfg = _select_register_exchange_tile(caps, spec, cfg)
         cfg = _select_vector_config(caps, spec, cfg)
+        if (vector_io_supported(caps, spec) and spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
+                and cfg.algorithm in ("ct2d_register", "vector_ct2d")):
+            rows = vector_ct_row_limit(caps, spec, cfg.algorithm)
+            if rows and rows < cfg.leaf_pack:
+                cfg = replace(cfg, batch_pack=1 << (rows.bit_length() - 1))
         if spec.packed_vector_dif_boundary and spec.vector_real_boundary and spec.batch_hint > 1:
             # Reuse a pair of reflected windows' phase vector across rows
             # only when the grouped grid still fills the vector cores.

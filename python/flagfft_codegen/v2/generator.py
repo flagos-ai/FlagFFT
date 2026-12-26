@@ -5795,7 +5795,7 @@ def _emit_matrix_dft(spec, cfg):
     reduction = next_power_of_two(inputs)
     stride = next_power_of_two(outputs)
     rows, columns = cfg.batch_pack, cfg.tile_size
-    tiles = max(1, stride // columns) if spec.real_boundary == "none" else (
+    tiles = max(1, stride // columns) if spec.real_boundary == "none" and not spec.output_axis else (
         outputs + columns - 1) // columns
     name = (f"v2_matrix_dft_{spec.direction}_n{spec.length}_{spec.real_boundary}"
             f"_r{rows}_c{columns}")
@@ -5811,11 +5811,29 @@ def _emit_matrix_dft(spec, cfg):
     ]
     if axis:
         lines.append("    plane = tl.program_id(1).to(tl.int64)")
-    # Narrow complex output tiles fit the full real embedding in one dot.
-    step = reduction if spec.real_boundary == "none" else min(256, reduction)
-    for offset in range(0, reduction, step):
+    mapped = spec.output_axis is not None
+    # Split longer projections along the reduction. The same output
+    # accumulator serves every chunk of the basis.
+    step = reduction if spec.real_boundary == "none" and reduction <= 512 else min(256, reduction)
+    for offset in range(0, inputs, step):
         lines.append(f"    j = {offset} + tl.arange(0, {step})")
-        if axis:
+        if mapped and not axis.transposed:
+            lines += [
+                f"    base = plane * {axis.plane_pitch} + row * {axis.row_pitch}",
+                f"    src = base[:, None] * {input_scale} + j[None, :]",
+                f"    lhs = tl.load(in_ptr + src, (row[:, None] < nbatch) & (j[None, :] < {inputs}), 0.0)",
+            ]
+        elif mapped:
+            # Read complete pairs across neighboring lines. Transpose the
+            # tile locally so the dot sees one transform per matrix row.
+            lines += [
+                f"    word = 2 * (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {2 * rows})",
+                f"    k = {offset // 2} + tl.arange(0, {step // 2})",
+                f"    src = 2 * (plane * {axis.plane_pitch} + k[:, None] * {axis.row_pitch}) + word[None, :]",
+                f"    raw = tl.load(in_ptr + src, (k[:, None] < {inputs // 2}) & (word[None, :] < 2 * nbatch), 0.0)",
+                f"    lhs = tl.reshape(tl.permute(tl.reshape(raw, ({step // 2}, {rows}, 2)), (1, 0, 2)), ({rows}, {step}))",
+            ]
+        elif axis:
             lines += [
                 f"    word = 2 * (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {2 * rows})",
                 f"    k = tl.arange(0, {step // 2})",
@@ -5841,7 +5859,24 @@ def _emit_matrix_dft(spec, cfg):
                 "    residual = (result - (rounded - virtual)) + (partial - virtual)",
                 "    result = rounded + residual",
             ])
-    if axis:
+    if mapped:
+        dst = spec.output_axis
+        if dst.transposed:
+            lines += [
+                f"    word = 2 * (block // {tiles}).to(tl.int64) * {rows} + tl.arange(0, {2 * rows})",
+                f"    k = (block % {tiles}) * {columns // 2} + tl.arange(0, {columns // 2})",
+                f"    dst = 2 * (plane * {dst.plane_pitch} + k[:, None] * {dst.row_pitch}) + word[None, :]",
+                f"    raw = tl.reshape(tl.permute(tl.reshape(result, ({rows}, {columns // 2}, 2)), (1, 0, 2)),"
+                f" ({columns // 2}, {2 * rows}))",
+                f"    tl.store(out_ptr + dst, raw, (k[:, None] < {outputs // 2}) & (word[None, :] < 2 * nbatch))",
+            ]
+        else:
+            lines += [
+                f"    base = plane * {dst.plane_pitch} + row * {dst.row_pitch}",
+                f"    dst = base[:, None] * {output_scale} + col[None, :]",
+                f"    tl.store(out_ptr + dst, result, (row[:, None] < nbatch) & (col[None, :] < {outputs}))",
+            ]
+    elif axis:
         lines.append(f"    tl.store(out_ptr + (plane * {axis.lines} + row[:, None]) * {outputs} + col[None, :],"
                      f" result, (row[:, None] < {axis.lines}) & (col[None, :] < {outputs}))")
     else:
@@ -6188,9 +6223,29 @@ def _emit_matrix_fourstep(spec, cfg):
         return name, edge_source(x, y, f"nbatch // {axis.lines}"), params, ()
 
     if stage == "write":
+        if spec.input_axis:
+            compact_pitch = spec.input_axis.row_pitch * components
         axis = spec.output_axis
         pitch = axis.row_pitch if axis else width
         block = cfg.block_size
+        if spec.input_axis and pitch == width and not (axis and axis.transposed):
+            # A block owns whole output sectors. Avoid a division and a
+            # scattered load per lane by splitting at one scalar row edge.
+            span = components * width
+            gap = compact_pitch - span
+            lines += [
+                "    lead = (out_ptr.to(tl.uint64) % 32).to(tl.int32) // 4",
+                f"    start = tl.program_id(0).to(tl.int64) * {block} - lead",
+                f"    word = start + tl.arange(0, {block})",
+                f"    next_row = (start + {span}) // {span}",
+                f"    left = word < next_row * {span}",
+                f"    valid = (word >= 0) & (word < nbatch.to(tl.int64) * {span})",
+                f"    src = word + next_row * {gap}",
+                f"    first = tl.load(in_ptr + (src - {gap}), valid & left, 0.0)",
+                "    second = tl.load(in_ptr + src, valid & (left == 0), 0.0)",
+                "    tl.store(out_ptr + word, first + second, valid)",
+            ]
+            return name, "\n".join(lines) + "\n", params, ()
         lines += [
             "    lead = (out_ptr.to(tl.uint64) % 32).to(tl.int32) // 4",
             f"    word = tl.program_id(0).to(tl.int64) * {block} + tl.arange(0, {block}) - lead",
@@ -7840,7 +7895,7 @@ def generate_kernel(
         elif spec.matrix_dft:
             kernel_name, body, params, radices = _emit_matrix_dft(spec, cfg)
             _, words, _, _ = _matrix_dft_shape(spec)
-            grid_words = next_power_of_two(words) if spec.real_boundary == "none" else words
+            grid_words = next_power_of_two(words) if spec.real_boundary == "none" and not spec.output_axis else words
             partitions = (grid_words + cfg.tile_size - 1) // cfg.tile_size
         else:
             kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
