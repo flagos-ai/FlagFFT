@@ -875,6 +875,32 @@ def test_vector_ct_real_row_budget(boundary):
         select_config(VECTOR, mixed, mode="slice4")
 
 
+@pytest.mark.parametrize("pitched", [False, True])
+def test_wide_inverse_row_avoids_sliced_radix4(pitched):
+    n, lines = 1024, 384
+    spec = TransformSpec("leaf_c2c", n, "inverse", batch_hint=lines, real_boundary="packed_c2r",
+                         vector_real_boundary=True)
+    if pitched:
+        spec = replace(spec, input_axis=AxisLayout(lines, n + 1, lines * (n + 1)),
+                       output_axis=AxisLayout(lines, 2 * n, lines * 2 * n))
+    cfg = select_config(VECTOR, spec, mode="slice4")
+    assert cfg.algorithm == "vector_ct2d" and cfg.batch_pack == 1
+    with pytest.raises(ValueError, match="local-memory"):
+        validate_config(VECTOR, spec, replace(cfg, algorithm="vector_radix4"))
+
+
+def test_mapped_matrix_splits_transposed_reduction():
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    n, lines = 199, 25
+    columns = AxisLayout(lines, lines, lines * n, transposed=True)
+    rows = AxisLayout(lines, n, lines * n)
+    spec = TransformSpec("direct_dft", n, "inverse", matrix_dft=True, matrix_dft_wide_rows=True,
+                         input_axis=columns, output_axis=rows)
+    kernel = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+    assert kernel.source.count("tl.dot(") == 2
+    assert "k = 128 + tl.arange(0, 128)" in kernel.source
+
+
 @pytest.mark.parametrize("length", [18, 20, 24, 30])
 @pytest.mark.parametrize("inverse", [False, True])
 def test_vector_mapped_real_matrix(monkeypatch, length, inverse):

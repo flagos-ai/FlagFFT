@@ -173,6 +173,13 @@ def dense_vector_real_rows(spec: TransformSpec) -> bool:
             and dst.plane_pitch == dst.lines * output_width)
 
 
+def _sliced_inverse_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
+    # The sliced radix-4 C2R path keeps the reflected spectrum and
+    # intermediate slices live. A single wide row can exceed 40 complex
+    # tiles even when a multi-row pack of shorter butterflies fits.
+    return spec.length <= vector_local_elements(caps, spec) // 4
+
+
 def vector_ct_factors(length: int) -> tuple[int, int]:
     log_length = length.bit_length() - 1
     return 1 << (log_length // 2), 1 << ((log_length + 1) // 2)
@@ -1359,6 +1366,9 @@ def validate_config(
                 or cfg.twiddle_mode not in ("compute", "table", "table_recurrence")
             ):
                 raise ValueError("unsupported vector leaf shape, twiddles, or resource budget")
+            if (cfg.algorithm == "vector_radix4" and spec.real_boundary == "packed_c2r"
+                    and dense_vector_real_rows(spec) and not _sliced_inverse_fits(caps, spec)):
+                raise ValueError("sliced inverse row exceeds the local-memory resource budget")
             if cfg.algorithm == "vector_ct2d" and min(vector_ct_factors(spec.length)) < 2:
                 raise ValueError("vector_ct2d requires two nontrivial power-of-two factors")
             if cfg.io_layout != "contiguous" and (
@@ -3001,7 +3011,8 @@ def _select_vector_config(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     # Splitting an axis that already fits one butterfly only adds a phase
     # multiply and a layout exchange. Use the balanced tile for more stages.
     algorithm = "vector_ct2d" if short_axis >= 4 and long_axis > 4 else "vector_radix4"
-    if dense_vector_real_rows(spec) and spec.real_boundary == "packed_c2r":
+    if (dense_vector_real_rows(spec) and spec.real_boundary == "packed_c2r"
+            and _sliced_inverse_fits(caps, spec)):
         algorithm = "vector_radix4"
         pack = min(pack, 1 << (max(1, available // 2).bit_length() - 1))
     if (fourstep and spec.vector_structured_axis) or (spec.vector_row_scratch and spec.io_layout == "fourstep_row"
@@ -3169,7 +3180,8 @@ def _select_plane_axis_config(
             pack = 1 << (available.bit_length() - 1)
             short, long = vector_ct_factors(spec.length)
             algorithm = "vector_ct2d" if short >= 4 and long >= 16 else "vector_radix4"
-            if dense_vector_real_rows(spec) and spec.real_boundary == "packed_c2r":
+            if (dense_vector_real_rows(spec) and spec.real_boundary == "packed_c2r"
+                    and _sliced_inverse_fits(caps, spec)):
                 algorithm = "vector_radix4"
             return replace(cfg, algorithm=algorithm, exchange="register_permute",
                            io_mode="vector_interleaved", twiddle_mode="table",

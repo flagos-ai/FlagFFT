@@ -5832,7 +5832,10 @@ def _emit_matrix_dft(spec, cfg):
     mapped = spec.output_axis is not None
     # Split longer projections along the reduction. The same output
     # accumulator serves every chunk of the basis.
-    step = reduction if spec.real_boundary == "none" and reduction <= 512 else min(256, reduction)
+    # A mapped transposed input keeps both the paired load and its
+    # permutation live. Use the split reduction budget for this edge too.
+    full = spec.real_boundary == "none" and not (mapped and axis.transposed)
+    step = reduction if full and reduction <= 512 else min(256, reduction)
     for offset in range(0, inputs, step):
         lines.append(f"    j = {offset} + tl.arange(0, {step})")
         if mapped and not axis.transposed:

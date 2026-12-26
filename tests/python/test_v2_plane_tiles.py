@@ -32,6 +32,10 @@ def schedule(tmp_path_factory):
 
 int main(int argc, char **argv) {
   using namespace flagfft::v2;
+  if (argc == 4) {
+    std::cout << fits_pitched_real_leaf(std::stoi(argv[1]), std::stoi(argv[2]), 8, std::stoi(argv[3])) << "\n";
+    return 0;
+  }
   assert(argc == 9);
   const int64_t h = std::stoi(argv[1]), n = std::stoi(argv[2]), batch = std::stoi(argv[3]);
   const int kind = std::stoi(argv[4]);  // complex, real forward, real inverse
@@ -77,6 +81,15 @@ int main(int argc, char **argv) {
     def run(*args):
         return subprocess.check_output([exe, *map(str, args)], text=True).splitlines()
     return run
+
+
+@pytest.mark.parametrize("length", [256, 512, 1024, 2048])
+def test_pitched_real_leaf_budget(schedule, length):
+    # Neither the height nor the user's row padding changes the UB limit.
+    assert schedule(length, 192 * 1024, 1) == [str(int(length <= 256))]
+    assert schedule(length // 2, 192 * 1024, 0) == ["1"]
+    assert schedule(length, 72 * length * 8, 1) == ["1"]
+    assert schedule(length, 72 * length * 8 - 1, 1) == ["0"]
 
 
 @pytest.mark.parametrize("kind", range(3))
