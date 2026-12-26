@@ -867,7 +867,13 @@ def _emit_cooperative(spec, cfg, caps, name):
         _emit_reversed_cooperative_column(lines, spec, cfg, radices)
         return name, "\n".join(lines) + "\n", params, radices
     if rader:
-        lines.extend(["    batch = tl.program_id(0).to(tl.int64)", "    valid = batch < nbatch"])
+        if pack > 1:
+            # Both DC stores and the final sum use the last butterfly's lane layout.
+            width = next_power_of_two(axis // radices[-1]) * pack
+            lines.append(f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {width}) % {pack}")
+        else:
+            lines.append("    batch = tl.program_id(0).to(tl.int64)")
+        lines.append("    valid = batch < nbatch")
         _load_input(lines, spec, cfg, "0", "valid")
         lines.append("    original_r, original_i = real, imag")
 

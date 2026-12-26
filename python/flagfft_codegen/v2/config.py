@@ -755,6 +755,7 @@ class TransformSpec:
     tiled_transpose: bool = False
     volume_rotation: bool = False
     dense_volume_axis: bool = False
+    volume_prime_axis: bool = False
     real_plane_edge: bool = False
     vector_split_rotation: bool = field(default=False, repr=False)
     vector_table_rotation: bool = field(default=False, repr=False)
@@ -1588,6 +1589,21 @@ def _prime_direct_needs_gather_free(caps: HardwareCapabilities) -> bool:
     return caps.is_simt and caps.warp_size >= 64 and not caps.supports_wave_gather
 
 
+def _volume_rader_pack(caps: HardwareCapabilities, spec: TransformSpec) -> int:
+    """Bound a strip of adjacent volume lines by residency and grid parallelism."""
+    if not (spec.volume_prime_axis and spec.kind == "prime_rader" and spec.prime_io == "complex"
+            and caps.is_simt and caps.supports_tle_smem and prime_cooperative_radices(caps, spec)
+            and spec.input_axis and spec.input_axis.transposed
+            and spec.output_axis and spec.output_axis.transposed):
+        return 1
+    tile = next_power_of_two(spec.prime_axis) * spec.complex_bytes
+    limit = min(64 // spec.complex_bytes, caps.max_shared_memory_bytes // (2 * tile),
+                caps.max_warps_per_block * caps.warp_size * caps.register_file_bytes_per_thread // (3 * tile),
+                spec.batch_hint // (2 * caps.multiprocessor_count),
+                spec.input_axis.lines, spec.output_axis.lines)
+    return 1 << (max(1, limit).bit_length() - 1)
+
+
 def _validate_prime_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> None:
@@ -1613,8 +1629,8 @@ def _validate_prime_config(
     elif spec.kind == "prime_rader":
         if spec.conv_length != spec.length - 1 or spec.conv_length < 2:
             raise ValueError("Rader requires a convolution of length N - 1")
-        if cfg.batch_pack != 1 or cfg.algorithm != "coop_smem":
-            raise ValueError("Rader requires one cooperative CTA per transform")
+        if cfg.batch_pack > _volume_rader_pack(caps, spec) or cfg.algorithm != "coop_smem":
+            raise ValueError("Rader pack exceeds the cooperative tile budget")
     else:
         if not is_power_of_two(spec.conv_length) or spec.conv_length < 2 * spec.length - 1:
             raise ValueError("invalid prime convolution length")
@@ -1910,6 +1926,17 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
             and 2 * next_power_of_two(spec.prime_axis) <= bluestein_axis
             and len(radices) < bluestein_axis.bit_length() - 1
         )
+        # Count the padded exchange tile. Indexed IO pays off when the
+        # strip shares each permutation and at least halves the work.
+        volume_pack = _volume_rader_pack(caps, spec)
+        if volume_pack > 1 and 2 * next_power_of_two(spec.prime_axis) <= bluestein_axis:
+            lanes = volume_pack * next_power_of_two(spec.prime_axis // min(radices))
+            return OptimizationConfig(
+                algorithm="coop_smem", exchange="tle_smem", batch_pack=volume_pack,
+                io_mode="packed_u64" if spec.dtype == "complex64" and caps.supports_packed_u64_io else "scalar",
+                num_warps=_clamp_warps(caps, math.ceil(lanes / caps.warp_size)),
+                smem_buffers=1, twiddle_mode="table",
+            )
         if not smooth_batch and not _prime_prefers_cooperative(caps, bluestein_axis, spec.complex_bytes):
             raise PrimeCapacityError("the binary convolution fits the register FFT")
     prefer_cooperative = rader or (
@@ -3539,7 +3566,8 @@ def _dense_volume_axis_config(caps: HardwareCapabilities, spec: TransformSpec) -
         pack = math.gcd(pack, src.inner_lines, dst.inner_lines)
     # Smaller codelets keep the live FP64 banks within the register file
     # while still preserving a sector of neighboring columns.
-    factors = cooperative_radices(n, 8 if register_exchange else 16)
+    radix_limit = 8 if register_exchange else min(16, cooperative_radix_limit(caps, spec))
+    factors = cooperative_radices(n, radix_limit)
     if spec.real_boundary == "packed_c2r" and not register_exchange:
         factors = factors[::-1]
     work = pack * n // min(factors)
