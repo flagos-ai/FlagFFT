@@ -6027,13 +6027,17 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       !caps.value("supports_matrix_unit", false) || caps.value("supports_packed_u64_io", true) ||
       (binary && !single_complex) || length <= 2 * local / complex_bytes_for(dtype) ||
       factorize_v2(length).size() < 4) return {};
-  auto axes = binary ? std::vector<int64_t>{} : mixed_dif_axes(length, packed && batch >= cores);
-  if (!binary && axes.empty()) return {};
+  auto axes = binary ? std::vector<int64_t>{} : mixed_dif_axes(length, packed && batch > 1);
+  // A packed single row may have too few 64-column producer tiles.
+  // Try the narrower single-row projection before falling back to vector stages.
+  const bool sparse_packed = packed && batch == 1 && local >= 192 * 1024 &&
+      (axes.empty() || ceil_div(axes.front() / 2 + 1, 64) * ceil_div(length / axes.front(), 64) <
+                           ceil_div(cores, 4));
   // The packed real boundary hands the inner transform the same dense
   // complex rows. Include its extra buffer when fitting the batch below.
   bool batch_stacked = false;
-  if (batch > 1 && batch >= cores && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
-      (axes.size() > 3 || axes.front() > 128)) {
+  if (batch > 1 && !binary && local >= 3 * 128 * 128 * static_cast<int64_t>(sizeof(float)) &&
+      (axes.empty() || axes.size() > 3 || axes.front() > 128 || (packed && axes.back() <= 16))) {
     if (auto compact = stacked_dif_axes(length, packed); !compact.empty()) {
       axes = std::move(compact);
       batch_stacked = true;
@@ -6047,16 +6051,13 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
     if (product % 2 == 0 && product / 2 > 16 && product / 2 <= 64 && 2 * axes.back() <= 64)
       axes = {axes.front(), product / 2, 2 * axes.back()};
   }
-  auto single = single_complex ? single_dif_axes(length, cores) : std::vector<int64_t>{};
+  auto single = (single_complex || sparse_packed) ? single_dif_axes(length, cores) : std::vector<int64_t>{};
   const bool single_stacked = !single.empty();
   if (single_stacked) axes = std::move(single);
   const bool stacked = single_stacked || batch_stacked;
   if (axes.empty()) return {};
   const auto first = axes.front();
   const bool vector_middle = axes[1] <= 16;
-  // A single dense row has enough sample tiles for an unpacked vector
-  // middle pass. Other sparse batches retain their existing schedules.
-  if (vector_middle && batch < cores && batch != 1) return {};
   const auto stride = ceil_power_of_two(first);
   const auto pitch = length / first * stride;
   const auto standard_budget = workspace_budget(kFusedFourStepWorkspaceBytes);
@@ -6070,7 +6071,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
   };
   // Compact matrix chains can reuse the padded bands across two alternating
   // planes. Fit the execution chunk to the workspace before binding them.
-  const bool compact_middle = batch_stacked || (can_update_middle && batch >= cores &&
+  const bool compact_middle = batch_stacked || (can_update_middle && batch > 1 &&
                                           axes[1] <= 32 && first + 1 == stride);
   bool in_place_middle = !compact_middle && can_update_middle &&
                          batch > standard_budget / bytes_per_batch(false);
@@ -6080,8 +6081,9 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
   const auto workspace_limit = [&](bool in_place) {
     return in_place || compact_middle ? 3 * kVolumeWorkspaceBytes / 4 : kFusedFourStepWorkspaceBytes;
   };
-  if ((compact_middle ? 1 : batch) >
-      workspace_budget(workspace_limit(in_place_middle)) / bytes_per_batch(in_place_middle)) return {};
+  // V2StockhamNode chunks both the row planes and the compiled scratch.
+  // Only a single row needs to fit for a legal batched plan.
+  if (bytes_per_batch(in_place_middle) > workspace_budget(workspace_limit(in_place_middle))) return {};
 
   const auto sign = direction == "inverse" ? 1 : -1;
   int64_t prefix = 1;
@@ -6124,7 +6126,7 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       const auto row_hint = single_stacked ? (head ? stride / 2 : reduction)
           : vector ? 1 : std::max<int64_t>(16, std::min<int64_t>(64, ceil_power_of_two(tail ? radix : half)));
       const bool compact_finish = tail && vector && is_pow2(radix) && first * 100 >= stride * 99;
-      const auto pack = head || batch < cores ? 1 : vector ? (!tail || compact_finish ? 4 : 1) : 8;
+      const auto pack = head || batch == 1 ? 1 : vector ? (!tail || compact_finish ? 4 : 1) : 8;
       std::optional<V2CompiledKernel> axis, aligned;
       for (const auto &[rows, wide] : {std::pair{row_hint, true}, {row_hint, false}, {row_hint / 2, false}}) {
         if (stacked && !wide) break;
@@ -6146,15 +6148,17 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
           // A sample-major tile amortizes the matrix basis over rows.
           // Grouping a double-buffered producer also reduces its scratch
           // per batch, keeping more rows in the same submission.
-          if (head && batch >= cores && (batch_stacked || (compact_middle && !packed) ||
+          if (head && batch > 1 && ((compact_middle && !packed) ||
               (vector_middle && wide && 2 * rows == stride && rows >= half)))
             spec["vector_dif_batch_group"] = 8;
           if (batch_stacked) {
             spec["vector_dif_stacked"] = true;
             // The smaller matrix digits can reuse their coefficient tile
             // for longer without reducing the grid below two waves.
-            if (!head && radix <= 64 && (tail ? axes[1] : remaining) * ceil_div(batch, int64_t{16}) >= 2 * cores)
-              spec["vector_dif_batch_group"] = 16;
+            const auto tiles = head ? ceil_div(remaining, 64) : tail ? axes[1] : remaining;
+            int64_t group = !head && radix <= 64 ? 16 : 8;
+            while (group > 1 && tiles * ceil_div(batch, group) < 2 * cores) group /= 2;
+            spec["vector_dif_batch_group"] = group;
           } else if (compact_middle && index == 1) {
             spec["vector_dif_out_of_place_half"] = true;
             spec["vector_dif_aligned_io"] = true;
@@ -6186,17 +6190,14 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
       // The single-row producer reuses its basis over a strided sequence
       // of sample tiles. Launch one program per matrix unit at most.
       if (single_stacked && head) grid = std::min(grid, std::max<int64_t>(1, cores / 2));
-      const auto programs = grid * ceil_div(batch, axis->kernel->batch_per_block);
-      if (programs > max_grid_blocks() || programs < ceil_div(cores, 4)) return {};
+      if (grid > max_grid_blocks() || (batch == 1 && grid < ceil_div(cores, 4))) return {};
       auto workspace = static_cast<int64_t>(axis->kernel->device_workspace_per_program());
       if (aligned) workspace = std::max(workspace, static_cast<int64_t>(aligned->kernel->device_workspace_per_program()));
       const auto workspace_fits = [&](bool in_place) {
         constexpr int64_t alignment = 512;
-        const auto resident = compact_middle ? int64_t{1} : batch;
-        const auto available = workspace_budget(workspace_limit(in_place)) - resident * bytes_per_batch(in_place);
-        const auto launches = compact_middle ? grid : programs;
+        const auto available = workspace_budget(workspace_limit(in_place)) - bytes_per_batch(in_place);
         return available >= 0 &&
-            (!workspace || (available >= alignment && workspace <= (available - alignment) / launches));
+            (!workspace || (available >= alignment && workspace <= (available - alignment) / grid));
       };
       // The producer uses the same output bands in either schedule. Its
       // compiled spill size can now decide whether to reuse the plane.
@@ -6204,8 +6205,8 @@ std::shared_ptr<V2StockhamNode> try_mixed_dif_chain(
         in_place_middle = true;
       if (!workspace_fits(in_place_middle)) {
         if (trace_planning())
-          plan_event("mixed DIF radix=%lld exceeds single-chunk workspace (%lld programs, %lld bytes each)",
-                     static_cast<long long>(radix), static_cast<long long>(programs),
+          plan_event("mixed DIF radix=%lld exceeds one-row workspace (%lld programs, %lld bytes each)",
+                     static_cast<long long>(radix), static_cast<long long>(grid),
                      static_cast<long long>(workspace));
         return {};
       }
@@ -6328,11 +6329,11 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   constexpr int64_t sector = 32 / sizeof(float);
-  const auto resident_planes = batch == 1 ? 16 : packed ? 6 : 4;
+  const auto resident_limit = (batch == 1 ? 16 * local : packed ? local / 3 : local / 2) /
+                              complex_bytes_for(dtype);
   if (dtype != "complex64" || caps.value("warp_size", 32) != 1 ||
       !caps.value("supports_matrix_unit", false) || caps.value("supports_packed_u64_io", true) ||
-      (batch > 1 && batch < ceil_div(cores, 2)) ||
-      length <= resident_planes * local / complex_bytes_for(dtype) ||
+      length <= resident_limit ||
       is_pow2(length) || length % (sector / 2) || factorize_v2(length).size() < 4) return {};
 
   int64_t first = 0, middle = 0;
@@ -6365,8 +6366,7 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
 
   const auto sign = direction == "inverse" ? 1 : -1;
   int64_t prefix = 1;
-  const auto pack = batch >= cores ? std::bit_floor(static_cast<uint64_t>(
-      std::clamp<int64_t>(batch / 4, 4, 16))) : 1;
+  const auto pack = std::bit_floor(static_cast<uint64_t>(std::clamp<int64_t>(batch / 4, 1, 16)));
   std::vector<V2StockhamNode::Stage> stages;
   std::vector<float> roots;
   try {
@@ -6448,29 +6448,45 @@ std::shared_ptr<V2StockhamNode> try_matrix_dif_chain(
   }
 }
 
-std::shared_ptr<V2StockhamNode> try_padded_power_axes(
+std::shared_ptr<V2StockhamNode> try_vector_matrix_axes(
     int64_t length, const std::string &direction, const std::string &dtype,
-    const std::string &device_arch, int64_t batch, const json &caps, bool allow_single,
-    bool dense_complex = false) {
+    const std::string &device_arch, int64_t batch, const json &caps, bool dense_complex) {
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto cores = caps.value("multiprocessor_count", int64_t{1});
   const auto bytes = complex_bytes_for(dtype);
   constexpr int64_t sector_words = 32 / sizeof(float);
-  const auto bits = std::bit_width(static_cast<uint64_t>(length)) - 1;
-  const int64_t first = int64_t{1} << (bits / 3);
-  const int64_t middle = int64_t{1} << ((bits + 1) / 3);
+  constexpr int64_t max_matrix = 128;
+  const auto tile = local / (6 * bytes);
+  const bool binary = is_pow2(length);
+  if (!caps.value("supports_matrix_unit", false) || tile < 2 * sector_words * sector_words ||
+      (binary && length <= (batch == 1 ? 4 : 1) * local / bytes) ||
+      length <= local / (3 * bytes)) return {};
+
+  // One producer can transform at most tile / sector_words rows while
+  // retaining a full transfer sector. An even suffix can use two half
+  // projections without a separate middle digit or a phase bank per band.
+  int64_t first, middle;
+  const bool direct = length <= max_matrix * (tile / sector_words);
+  if (direct) {
+    first = 2 * sector_words;
+    while (length / first > max_matrix) first *= 2;
+    if (first > tile / sector_words || length % (first * sector_words)) return {};
+    middle = 1;
+  } else {
+    if (!binary) return {};
+    const auto bits = std::bit_width(static_cast<uint64_t>(length)) - 1;
+    first = int64_t{1} << (bits / 3);
+    middle = int64_t{1} << ((bits + 1) / 3);
+  }
   const auto last = length / (first * middle);
-  // Equal vector digits let the two producers pad each row by a
-  // complete frequency band, avoiding identical power-of-two strides.
-  // The terminal then owns every column of its middle digit.
-  const auto padding = dense_complex && batch > 1 && batch >= cores &&
-      first == middle && last == 2 * first && first >= 8 * sector_words &&
+  if (last < 32 || last > max_matrix || middle > tile / sector_words) return {};
+  // The first transpose pads each middle-digit band. Both subsequent
+  // passes keep this gap even when the middle digit is twice as wide.
+  const auto padding = (batch > 1 || (dense_complex && middle > first)) &&
+      (first == middle || middle == 2 * first) && last == 2 * first && first >= 8 * sector_words &&
       local >= 3 * last * last * static_cast<int64_t>(sizeof(float)) ? first : 0;
   const auto pitch = length + first * sector_words + last * padding;
-  if (!caps.value("supports_matrix_unit", false) ||
-      (batch < ceil_div(cores, 2) && !(allow_single && batch == 1)) || length <= 4 * local / bytes ||
-      first < 2 * sector_words || last > 128 || middle > local / (6 * bytes * sector_words) ||
-      pitch > workspace_budget() / (2 * bytes)) return {};
+  if (pitch > workspace_budget() / (2 * bytes)) return {};
 
   const auto sign = direction == "inverse" ? 1 : -1;
   const auto group = [&](int64_t tiles, int64_t maximum = 8) {
@@ -6481,16 +6497,17 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
   int64_t prefix = 1;
   try {
     for (const auto radix : {first, middle}) {
+      if (radix == 1) break;
       const auto offset = roots.size();
       const bool head = prefix == 1;
-      const auto pack = head ? group(ceil_div(length, local / (6 * bytes)), 16) : 1;
+      const auto pack = head && (!direct || !binary) ? group(ceil_div(length, tile), 16) : 1;
       auto axis = compile_v2_kernel(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
            {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
            {"vector_dif_row_padding", padding}, {"preflight_launch", true}}, device_arch, V2Mode::Slice2);
       const auto grid = length / (radix * axis.block_size);
-      if (grid > max_grid_blocks() || axis.block_size < sector_words) return {};
+      if (grid > max_grid_blocks() || axis.block_size < sector_words || length % (radix * axis.block_size)) return {};
       if (head) {
         const auto order = length / prefix;
         roots.resize(offset + 2 * order);
@@ -6509,8 +6526,9 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
       prefix *= radix;
     }
     std::optional<V2CompiledKernel> terminal;
-    const auto pack = group(middle);
-    for (auto tile = last; tile >= 32; tile /= 2) {
+    const auto pack = direct ? (binary ? 1 : group(first / 32)) : group(middle);
+    for (auto tile = ceil_power_of_two(last); tile >= 32; tile /= 2) {
+      if (direct && tile < last) break;
       try {
         terminal.emplace(compile_v2_kernel(
             {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
@@ -6532,7 +6550,7 @@ std::shared_ptr<V2StockhamNode> try_padded_power_axes(
     const auto grid = prefix / terminal->block_size * tiles;
     if (grid > max_grid_blocks()) return {};
     const auto offset = roots.size();
-    if (padding && rows == last) {
+    if (direct || (padding && rows == last)) {
       append_split_terminal_roots(roots, last, middle, sign);
     } else {
       roots.resize(offset + middle * tiles * 4 * rows * last);
@@ -6657,10 +6675,8 @@ std::shared_ptr<CompiledRawNode> try_packed_vector_dif(
   }
   if (inverse && is_pow2(half) && !fft && half <= local / (2 * elem_bytes)) return {};
   if (!fft) {
-    auto dif = is_pow2(half)
-        ? try_padded_power_axes(half, direction, dtype, desc.device_arch, desc.batch, caps, true)
-        : nullptr;
-    if (!is_pow2(half))
+    auto dif = try_vector_matrix_axes(half, direction, dtype, desc.device_arch, desc.batch, caps, false);
+    if (!dif && !is_pow2(half))
       dif = try_mixed_dif_chain(half, direction, dtype, desc.device_arch, desc.batch, caps, true);
     if (!dif && !is_pow2(half) && desc.batch > 1)
       dif = try_matrix_dif_chain(half, direction, dtype, desc.device_arch, desc.batch, caps, true);
@@ -11724,34 +11740,38 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           if (trace_planning()) plan_event("resident binary FourStep unavailable: %s", error.what());
         }
       }
-      // Wide binary rows use contiguous radix passes once the complete
-      // two-axis tile exceeds the vector local memory.
+      // A dense row can combine one or two binary vector axes with
+      // an even matrix suffix, including nonbinary transform lengths.
       const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
-      if (is_pow2(n) && dtype == "complex64" && caps.value("warp_size", 32) == 1 &&
-          !caps.value("supports_packed_u64_io", true) &&
-          n > local / (2 * elem_bytes)) {
-        if (desc.idist == n && desc.odist == n) {
-          if (desc.batch == 1 && n > 4 * local / elem_bytes) {
-            if (auto forward = try_mixed_dif_chain(n, "forward", dtype, desc.device_arch, desc.batch, caps)) {
-              if (auto inverse = try_mixed_dif_chain(n, "inverse", dtype, desc.device_arch, desc.batch, caps)) {
-                forward->enable_single_submission();
-                inverse->enable_single_submission();
-                out.forward = std::move(forward);
-                out.inverse = std::move(inverse);
-                return out;
-              }
-            }
-          }
-          if (auto forward = try_padded_power_axes(n, "forward", dtype, desc.device_arch,
-                                                   desc.batch, caps, true, true)) {
-            if (auto inverse = try_padded_power_axes(n, "inverse", dtype, desc.device_arch,
-                                                     desc.batch, caps, true, true)) {
+      const bool vector_axes = dtype == "complex64" && caps.value("warp_size", 32) == 1 &&
+          !caps.value("supports_packed_u64_io", true) && n > local / (2 * elem_bytes);
+      if (vector_axes && desc.idist == n && desc.odist == n) {
+        if (is_pow2(n) && desc.batch == 1 && n > 4 * local / elem_bytes) {
+          if (auto forward = try_mixed_dif_chain(n, "forward", dtype, desc.device_arch, desc.batch, caps)) {
+            if (auto inverse = try_mixed_dif_chain(n, "inverse", dtype, desc.device_arch, desc.batch, caps)) {
+              forward->enable_single_submission();
+              inverse->enable_single_submission();
               out.forward = std::move(forward);
               out.inverse = std::move(inverse);
               return out;
             }
           }
         }
+        if (auto forward = try_vector_matrix_axes(n, "forward", dtype, desc.device_arch,
+                                                 desc.batch, caps, true)) {
+          if (auto inverse = try_vector_matrix_axes(n, "inverse", dtype, desc.device_arch,
+                                                   desc.batch, caps, true)) {
+            if (desc.batch == 1) {
+              forward->enable_single_submission();
+              inverse->enable_single_submission();
+            }
+            out.forward = std::move(forward);
+            out.inverse = std::move(inverse);
+            return out;
+          }
+        }
+      }
+      if (vector_axes && is_pow2(n)) {
         // Once the transform spans several local tiles, widen the radix
         // while reserving a complete vector transfer tile for each digit.
         constexpr int64_t axis_lanes = 32;
