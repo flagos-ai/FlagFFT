@@ -1531,17 +1531,25 @@ def validate_config(
         if spec.vector_dif_layout == "matrix_suffix":
             previous = spec.vector_dif_previous_radix
             if (not caps.supports_matrix_unit or spec.length != spec.stage_span * spec.stage_radix
-                    or not is_power_of_two(spec.stage_radix) or not 16 <= spec.stage_radix <= 128
-                    or previous < 2 or spec.stage_span % previous
+                    or not 16 <= spec.stage_radix <= 128
+                    or (previous == 1 and (spec.stage_radix % VECTOR_DIF_SECTOR_WORDS
+                                           or cfg.tile_size != next_power_of_two(spec.stage_radix)))
+                    or (spec.vector_dif_wide and (previous != 4 or cfg.tile_size != spec.stage_radix
+                                                 or spec.vector_dif_row_padding))
+                    or (previous != 1 and not is_power_of_two(spec.stage_radix))
+                    or previous < 1 or spec.stage_span % previous
                     or spec.stage_span // previous % cfg.block_size
-                    or not 16 <= cfg.tile_size <= spec.stage_radix
+                    or not 16 <= cfg.tile_size <= next_power_of_two(spec.stage_radix)
                     or spec.vector_dif_plane_pitch < spec.length
                     or spec.input_axis or spec.output_axis or spec.stockham_real):
                 raise ValueError("invalid matrix DIF suffix")
             return
         if spec.vector_dif_layout == "power_axis":
-            if (not is_power_of_two(spec.length) or not is_power_of_two(spec.stage_span)
+            if (not is_power_of_two(spec.stage_span)
                     or not is_power_of_two(spec.stage_radix) or spec.stage_radix < 4
+                    or (not is_power_of_two(spec.length) and (not spec.vector_dif_plane_pitch
+                        or spec.stage_span != 1 or cfg.block_size < VECTOR_DIF_SECTOR_WORDS
+                        or spec.length % (cfg.block_size * spec.stage_radix)))
                     or spec.length % (spec.stage_span * spec.stage_radix)
                     or spec.input_axis or spec.output_axis or spec.vector_dif_padded_prefix
                     or spec.stockham_real or cfg.block_size * spec.stage_radix > spec.length
@@ -4222,16 +4230,19 @@ def select_config(
             raise ValueError("vector DIF requires vector FP32 IO")
         cfg = fallback_config(caps, spec)
         pad = spec.vector_dif_row_padding
-        if pad and (pad < 16 or not is_power_of_two(pad) or spec.length != 2 * pad ** 3
+        if pad and (pad < 16 or not is_power_of_two(pad) or spec.length not in (2 * pad ** 3, 4 * pad ** 3)
                     or spec.vector_dif_plane_pitch < spec.length + 2 * pad ** 2):
             raise ValueError("invalid row padding for vector DIF")
         if spec.vector_dif_layout == "power_axis":
             radix = spec.stage_radix
             local = caps.max_shared_memory_bytes // (6 * radix * spec.complex_bytes)
-            lanes = min(spec.length // radix, max(1, local))
+            samples = spec.length // radix
+            # A power-of-two strip must divide the actual sample count.
+            lanes = min(samples & -samples, max(1, local))
             cfg = replace(cfg, block_size=1 << (lanes.bit_length() - 1),
                           io_mode="vector_interleaved", twiddle_mode="table")
-            if pad and (radix != pad or spec.stage_span not in (1, pad) or cfg.block_size > pad):
+            if pad and (spec.stage_span not in (1, pad) or cfg.block_size > pad
+                        or radix != (pad if spec.stage_span == 1 else spec.length // (2 * pad ** 2))):
                 raise ValueError("invalid padded vector digit")
             if spec.vector_dif_plane_pitch and spec.stage_span == 1 and spec.vector_dif_batch_group > 1:
                 cfg = replace(cfg, num_stages=2)
@@ -4263,7 +4274,7 @@ def select_config(
             elif spec.vector_dif_stacked:
                 if (not spec.vector_dif_wide or spec.n2 or stride != 128 or first == stride
                         or caps.max_shared_memory_bytes < 3 * stride * stride * 4
-                        or spec.batch_hint <= 1 or spec.vector_dif_batch_group == 1
+                        or spec.batch_hint <= 1
                         or spec.vector_dif_out_of_place_half or spec.vector_dif_aligned_io
                         or (prefix == 1 and rows * 2 != stride)
                         or (prefix > 1 and not tail and not (prefix == first and 16 < radix < 128))
@@ -4308,7 +4319,8 @@ def select_config(
             # The coefficient matrices reside in matrix-engine storage.
             # Reserve vector storage for input planes and output slices.
             columns = min(previous, 64, caps.max_shared_memory_bytes // (4 * (4 * radix + 2 * rows)))
-            if pad and (columns != pad or previous != pad or spec.vector_dif_previous_radix != pad):
+            if pad and (columns != pad or previous != pad
+                        or spec.vector_dif_previous_radix != spec.length // (2 * pad ** 2)):
                 raise ValueError("split matrix suffix requires one complete digit tile")
             if columns < 16:
                 raise ValueError("matrix DIF suffix exceeds the local tile budget")

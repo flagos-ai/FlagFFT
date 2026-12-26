@@ -4185,7 +4185,7 @@ def _emit_vector_power_axis(spec, cfg):
             "    xr, xi = _cmul(xr, xi, wr, wi)",
         ]
         if pad:
-            lines.append(f"    dst += tile // {samples // radix // lanes} * {pad}")
+            lines.append(f"    dst += tile // {2 * pad // lanes} * {pad}")
         lines += [
             f"    tl.store(out_ptr + 2 * batch * {pitch} + dst, xr)",
             f"    tl.store(out_ptr + 2 * batch * {pitch} + {pitch} + dst, xi)",
@@ -4236,7 +4236,7 @@ def _emit_vector_dif_matrix_suffix(spec, cfg):
     pack = spec.vector_dif_batch_group
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_matrix_{pitch}_g{pack}"
-    if spec.vector_dif_row_padding and rows == radix:
+    if spec.vector_dif_previous_radix == 1 or spec.vector_dif_wide or (spec.vector_dif_row_padding and rows == radix):
         return _emit_split_terminal(spec, cfg, name, params)
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -5064,11 +5064,17 @@ def _emit_split_terminal(spec, cfg, name, params):
         f"    pick = (slot & 1) * {width // 2 * lanes} + slot // 2",
         f"    word = tl.arange(0, {2 * lanes})[None, :]",
     ]
+    direct = binary and spec.vector_dif_previous_radix == 1
+    bank = "group"
+    if binary and spec.vector_dif_wide:
+        # Several column tiles share the phase of one middle frequency.
+        lines.append(f"    band = group // {prefix // spec.vector_dif_previous_radix // lanes}")
+        bank = "band"
     body = [f"    src = in_ptr + 2 * batch * {pitch} + group * {lanes}"]
     for part in range(2):
         for plane in range(2):
             offset = part * width * width + plane * (width // 2)
-            ptr = f"roots_ptr + group * {2 * width * width} + {offset}"
+            ptr = f"roots_ptr + {offset}" if direct else f"roots_ptr + {bank} * {2 * width * width} + {offset}"
             weight = _matrix_block(ptr, width, half, width)
             index = part * sample_step + plane * plane_step
             source = _matrix_block(f"src + {index}", half, lanes, 2 * sample_step)
@@ -5080,10 +5086,21 @@ def _emit_split_terminal(spec, cfg, name, params):
             ]
         body.append(f"    f{part} = tl.reshape(y{part}, ({width * lanes},))")
     mask = "" if binary else ", live"
-    for start in range(0, half, strip):
+    start = 0
+    pick = "pick"
+    while start < half:
+        # The two-axis case has no padded output. Decompose its final
+        # partial strip into full transfers without a masked gather.
+        if direct and start + strip > half:
+            strip = 1 << ((half - start).bit_length() - 1)
+            slot, pick = f"slot{start}", f"pick{start}"
+            lines += [
+                f"    {slot} = tl.arange(0, {2 * lanes * strip})",
+                f"    {pick} = ({slot} & 1) * {width // 2 * lanes} + {slot} // 2",
+            ]
         body += [
-            f"    even = tl.gather(f0, pick + {start * lanes}, 0)",
-            f"    odd = tl.gather(f1, pick + {start * lanes}, 0)",
+            f"    even = tl.gather(f0, {pick} + {start * lanes}, 0)",
+            f"    odd = tl.gather(f1, {pick} + {start * lanes}, 0)",
             f"    freq = {start} + tl.arange(0, {strip})[:, None]",
             f"    dst = 2 * (batch * {spec.length} + freq * {prefix} + group * {first}) + word",
         ]
@@ -5093,6 +5110,7 @@ def _emit_split_terminal(spec, cfg, name, params):
             f"    tl.store(out_ptr + dst, tl.reshape(even + odd, ({strip}, {2 * lanes})){mask})",
             f"    tl.store(out_ptr + dst + {spec.length}, tl.reshape(even - odd, ({strip}, {2 * lanes})){mask})",
         ]
+        start += strip
     _emit_dif_batch_loop(lines, body, pack)
     return name, "\n".join(lines) + "\n", params, ()
 
