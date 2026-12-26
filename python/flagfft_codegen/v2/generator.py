@@ -3707,8 +3707,22 @@ def _emit_coop_smem_leaf(
     # stores through local pointers otherwise serialize between digits.
     joint_bank = columns and n > 16 * caps.warp_size and buffer_count == 1
 
+    mixed_tile = (spec.resident_stockham_pack and not indexed and caps.supports_smem_swizzle
+                  and cfg.io_layout == "contiguous" and not is_power_of_two(n))
+
     def shared_index(index: str, span: int, radix: int, slot="slot") -> str:
-        if resident_real:
+        if mixed_tile:
+            # Every row has a power-of-two pitch. XOR only lower bits with
+            # higher bits so the permutation is bijective even for odd digits.
+            banks = 256 // spec.complex_bytes
+            if is_power_of_two(span * radix):
+                groups = min(radix, banks // span)
+                if groups > 1:
+                    stride = max(banks, span * radix)
+                    index = f"(({index}) ^ (((({index}) // {stride}) % {groups}) * {span}))"
+            else:
+                index = f"(({index}) ^ (({index}) // {banks}))"
+        elif resident_real:
             # Fold the next bank row into the low lane bits. Both sides of
             # every Stockham exchange use this same bijective permutation.
             index = f"(({index}) ^ (({index}) // {caps.warp_size}))"
@@ -3731,7 +3745,7 @@ def _emit_coop_smem_leaf(
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if columns or cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             return f"({index}) * {pack} + {slot}"
-        if skew_columns or (strided_plane and pack > 1 and is_power_of_two(n)):
+        if skew_columns or (strided_plane and pack > 1 and (mixed_tile or is_power_of_two(n))):
             # Neighboring FFTs occupy different banks when the output
             # interleaves their lanes after reading a slot-major tile.
             bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))

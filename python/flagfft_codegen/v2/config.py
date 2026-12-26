@@ -756,6 +756,7 @@ class TransformSpec:
     volume_rotation: bool = False
     dense_volume_axis: bool = False
     real_plane_edge: bool = False
+    mixed_plane_columns: bool = field(default=False, repr=False)
     vector_split_rotation: bool = field(default=False, repr=False)
     vector_table_rotation: bool = field(default=False, repr=False)
     tight_real_plane: bool = field(default=False, repr=False)
@@ -3413,6 +3414,19 @@ def _select_sector_stockham(
             smem_buffers=1 if forward else 2,
             stage_radices=factors if forward else (factors[1], factors[0], factors[2]),
         )
+    if spec.mixed_plane_columns:
+        # Rows are already contiguous. Exchange a sector of adjacent
+        # columns so both global edges stay coalesced without a rotation.
+        pack = 64 // size
+        factors = cooperative_radices(n, min(16, caps.register_file_bytes_per_thread // (2 * size)))
+        if pack * n * size <= caps.max_shared_memory_bytes // 2 and len(factors) >= 2:
+            work = pack * n // min(factors)
+            return OptimizationConfig(
+                algorithm="coop_smem", exchange="tle_smem", io_mode=cfg.io_mode,
+                batch_pack=pack, num_warps=_clamp_warps(caps, math.ceil(n * pack / (16 * wave))),
+                stage_radices=factors, block_size=work, smem_buffers=1,
+                swizzle_smem=True, twiddle_mode="table_recurrence",
+            )
     pitched = bool(spec.input_axis and spec.output_axis)
     if pitched:
         if spec.batch_hint < 8 * caps.multiprocessor_count:
@@ -3647,7 +3661,17 @@ def short_pitched_real_axis(caps, spec, cfg):
 
 def _select_register_exchange_tile(caps, spec, cfg):
     """Budget short codelets and adjacent lines when explicit exchanges are unavailable."""
-    if not _wide_register_only_exchange(caps) or spec.kind != "leaf_c2c" or spec.completion_signal:
+    if not _wide_register_only_exchange(caps) or spec.kind != "leaf_c2c":
+        return cfg
+    if spec.completion_signal:
+        # A terminal inverse must retain the mirrored spectrum and
+        # completion state. Share a saturated register tile across waves.
+        if (spec.real_plane_edge and cfg.algorithm == "dif_register" and cfg.real_boundary == "packed_c2r"
+                and cfg.leaf_pack > 1 and spec.dtype == "complex128"):
+            live = 2 * cfg.leaf_pack * spec.length * spec.complex_bytes
+            waves = math.ceil(live / (caps.warp_size * caps.register_file_bytes_per_thread))
+            if waves > cfg.num_warps:
+                return replace(cfg, num_warps=_clamp_warps(caps, waves))
         return cfg
 
     wave = caps.warp_size
@@ -3660,6 +3684,18 @@ def _select_register_exchange_tile(caps, spec, cfg):
     compact_spectrum = (src and dst and spec.length >= 8 * wave
                         and min(src.lines, dst.lines) == spec.length // 2 + 1)
     standalone = src is None and dst is None and spec.io_layout == "contiguous"
+    if spec.mixed_plane_columns and is_power_of_two(spec.length):
+        # A register permutation has room for a smaller strip than the
+        # explicit shared tile. Keep two live banks per block.
+        pack = 32 // spec.complex_bytes
+        order = cooperative_radices(spec.length, min(8, cooperative_register_budget(caps, spec) // spec.complex_bytes))
+        if len(order) >= 2 and 2 * pack * line_bytes <= min(caps.max_shared_memory_bytes, cta_warps * wave_bytes):
+            work = spec.length * pack // min(order)
+            return OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", io_mode=cfg.io_mode,
+                batch_pack=pack, num_warps=_clamp_warps(caps, math.ceil(work / wave)),
+                stage_radices=order, block_size=work, smem_buffers=1, twiddle_mode="table_recurrence",
+            )
     if short_pitched_real_axis(caps, spec, cfg):
         # Neighboring rows share each sector at the transposed spectrum edge.
         # Budget the padded PFA tile and the live boundary operands together.
@@ -3871,7 +3907,13 @@ def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -
         # packed Hermitian gather out of the single-wave shuffle lowering.
         live = 2 * elements * spec.complex_bytes
         required = math.ceil(live / cooperative_register_budget(caps, spec))
-        threads = min(512, max(2 * caps.warp_size, work, next_power_of_two(required)))
+        # With explicit shared memory a thread can process two lane
+        # groups when that keeps a contiguous row within the live budget.
+        if caps.supports_tle_smem and spec.input_axis and spec.output_axis and pack == 1:
+            work_threads = min(work, next_power_of_two(spec.length // 8))
+        else:
+            work_threads = work
+        threads = min(512, max(2 * caps.warp_size, work_threads, next_power_of_two(required)))
     if short_binary:
         threads = min(8 * caps.warp_size, max(2 * caps.warp_size, work))
     fourstep_twiddle: FourStepTwiddle = "compute"

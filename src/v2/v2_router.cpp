@@ -4397,7 +4397,7 @@ ResidentStockhamAxis compact_mixed_axis(int64_t length, int64_t bytes, const jso
   const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
   const auto threads = std::min(int64_t{512}, caps.value("max_threads_per_block", int64_t{0}));
   if (wave <= 1 || length <= 4 * wave || length > shared / bytes || is_pow2(length) ||
-      length % 8 != 0 || threads < 2 * wave) return {};
+      length % (64 / bytes) != 0 || threads < 2 * wave) return {};
   const bool indexed = !caps.value("supports_tle_smem", false);
   ResidentStockhamAxis best;
   std::vector<int64_t> factors;
@@ -8258,7 +8258,8 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
   const char *boundary = "none";
   int64_t leaf_length = length;
   auto compact = desc.rank == 2 && (io == FourStepIO::Complex || length % 2 == 0)
-      ? compact_mixed_axis(io == FourStepIO::Complex ? length : length / 2, elem_bytes, caps, aligned_lines)
+      ? compact_mixed_axis(io == FourStepIO::Complex ? length : length / 2, elem_bytes, caps,
+            endpoints.input.transposed || endpoints.output.transposed ? aligned_lines : 1)
       : ResidentStockhamAxis{};
   if (io != FourStepIO::Complex && length % 2 == 0 && (compact.pack || has_single_cta_leaf(length / 2))) {
     const bool direct = !compact.pack && !dir && !dense_volume_axis &&
@@ -8324,6 +8325,12 @@ Slice4Axis compile_slice4_axis(int64_t length, const AxisEndpoints &endpoints, F
          {"input_axis", axis_spec(endpoints.input)}, {"output_axis", axis_spec(endpoints.output)},
          {"completion_signal", signal}, {"volume_rotation", volume_rotation}};
     if (desc.rank == 2 && io == FourStepIO::RealInverse) spec["real_plane_edge"] = true;
+    if (desc.rank == 2 && io == FourStepIO::Complex && !desc.real_input && !desc.real_output &&
+        endpoints.input.transposed && endpoints.output.transposed && is_pow2(length) &&
+        (supports_sector_stockham(caps) || wide_register_only_exchange(caps)) &&
+        compact_mixed_axis(desc.n[1], elem_bytes, caps).pack) {
+      spec["mixed_plane_columns"] = true;
+    }
     if (dense_volume_axis) {
       spec["dense_volume_axis"] = true;
       spec["preflight_launch"] = true;
@@ -9375,12 +9382,15 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         n1 > local_bytes / elem_bytes && !factorize_v2(n1).empty();
     // A sector-wide column tile lets both axes use a single pass. Keep
     // the intermediate in natural row order, including the Nyquist bin.
-    const bool direct_columns = supports_sector_stockham(caps) &&
-        is_pow2(n0) && is_pow2(n1) && std::min(n0, n1) > 16 * wave &&
-        n0 <= local_bytes / 64 && !padded_rotation && !signal;
+    const bool mixed_rows = !real && compact_mixed_axis(n1, elem_bytes, caps).pack;
+    const bool mixed_columns = mixed_rows && (supports_sector_stockham(caps) || wide_register_only_exchange(caps)) &&
+        n0 >= 4 * wave && n0 <= local_bytes / 64 && !signal;
+    const bool direct_columns = is_pow2(n0) && !padded_rotation && (mixed_columns ||
+        (supports_sector_stockham(caps) && is_pow2(n1) && std::min(n0, n1) > 16 * wave &&
+         n0 <= local_bytes / 64 && !signal));
     const bool transposed = !direct_columns && (transpose_inverse || fuse_short_rotation ||
         (!row_major_spectrum && !row_major_complex && !outer_first &&
-         (n1 == 1 || has_single_cta_leaf(n1) || compact_mixed_axis(n1, elem_bytes, caps).pack ||
+         (n1 == 1 || has_single_cta_leaf(n1) || mixed_rows ||
           (real && n1 % 2 == 0 && has_single_cta_leaf(n1 / 2)))));
     // Odd half-spectrum widths split most sector stores. Align the
     // inverse scratch rows without changing the external FFT distances.
