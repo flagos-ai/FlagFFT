@@ -1508,7 +1508,10 @@ def validate_config(
             previous = spec.vector_dif_previous_radix
             if (not caps.supports_matrix_unit or spec.length != spec.stage_span * spec.stage_radix
                     or not 16 <= spec.stage_radix <= 128
-                    or (previous == 1 and (spec.stage_radix % 2 or cfg.tile_size != next_power_of_two(spec.stage_radix)))
+                    or (previous == 1 and (spec.stage_radix % VECTOR_DIF_SECTOR_WORDS
+                                           or cfg.tile_size != next_power_of_two(spec.stage_radix)))
+                    or (spec.vector_dif_wide and (previous != 4 or cfg.tile_size != spec.stage_radix
+                                                 or spec.vector_dif_row_padding))
                     or (previous != 1 and not is_power_of_two(spec.stage_radix))
                     or previous < 1 or spec.stage_span % previous
                     or spec.stage_span // previous % cfg.block_size
@@ -4203,7 +4206,8 @@ def select_config(
             # The coefficient matrices reside in matrix-engine storage.
             # Reserve vector storage for input planes and output slices.
             columns = min(previous, 64, caps.max_shared_memory_bytes // (4 * (4 * radix + 2 * rows)))
-            if pad and (columns != pad or previous != pad or spec.vector_dif_previous_radix != spec.length // (2 * pad ** 2)):
+            if pad and (columns != pad or previous != pad
+                        or spec.vector_dif_previous_radix != spec.length // (2 * pad ** 2)):
                 raise ValueError("split matrix suffix requires one complete digit tile")
             if columns < 16:
                 raise ValueError("matrix DIF suffix exceeds the local tile budget")

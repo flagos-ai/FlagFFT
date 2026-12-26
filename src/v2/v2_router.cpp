@@ -6466,20 +6466,26 @@ std::shared_ptr<V2StockhamNode> try_vector_matrix_axes(
   // retaining a full transfer sector. An even suffix can use two half
   // projections without a separate middle digit or a phase bank per band.
   int64_t first, middle;
-  const bool direct = length <= max_matrix * (tile / sector_words);
-  if (direct) {
+  const auto max_digit = tile / sector_words;
+  const bool short_chain = length <= max_matrix * max_digit;
+  if (short_chain) {
     first = 2 * sector_words;
     while (length / first > max_matrix) first *= 2;
-    if (first > tile / sector_words || length % (first * sector_words)) return {};
-    middle = 1;
+    if (first > max_digit || length % (first * sector_words)) return {};
+    // A one-sector binary producer is bandwidth limited. Move a radix-4
+    // digit into a wide middle pass and fold its phase into the last dot.
+    middle = binary && first > max_digit / 2 ? 4 : 1;
+    first /= middle;
   } else {
     if (!binary) return {};
     const auto bits = std::bit_width(static_cast<uint64_t>(length)) - 1;
-    first = int64_t{1} << (bits / 3);
-    middle = int64_t{1} << ((bits + 1) / 3);
+    const auto prefix_bits = std::max(bits - (std::bit_width(uint64_t{max_matrix}) - 1), 2 * bits / 3);
+    first = int64_t{1} << (prefix_bits / 2);
+    middle = int64_t{1} << ((prefix_bits + 1) / 2);
   }
   const auto last = length / (first * middle);
-  if (last < 32 || last > max_matrix || middle > tile / sector_words) return {};
+  if (last < 32 || last > max_matrix || middle > max_digit) return {};
+  const bool direct = middle == 1;
   // The first transpose pads each middle-digit band. Both subsequent
   // passes keep this gap even when the middle digit is twice as wide.
   const auto padding = (batch > 1 || (dense_complex && middle > first)) &&
@@ -6500,7 +6506,7 @@ std::shared_ptr<V2StockhamNode> try_vector_matrix_axes(
       if (radix == 1) break;
       const auto offset = roots.size();
       const bool head = prefix == 1;
-      const auto pack = head && (!direct || !binary) ? group(ceil_div(length, tile), 16) : 1;
+      const auto pack = head ? group(ceil_div(length, tile), 16) : 1;
       auto axis = compile_v2_kernel(
           {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
            {"stage_radix", radix}, {"stage_span", prefix}, {"vector_dif_layout", "power_axis"},
@@ -6526,15 +6532,17 @@ std::shared_ptr<V2StockhamNode> try_vector_matrix_axes(
       prefix *= radix;
     }
     std::optional<V2CompiledKernel> terminal;
-    const auto pack = direct ? (binary ? 1 : group(first / 32)) : group(middle);
+    // A two-axis suffix tiles independent columns. Budget
+    // one wave of matrix units across the column blocks.
+    const auto pack = direct ? group(first / 32) : short_chain ? 1 : group(middle);
     for (auto tile = ceil_power_of_two(last); tile >= 32; tile /= 2) {
-      if (direct && tile < last) break;
+      if (short_chain && tile < last) break;
       try {
         terminal.emplace(compile_v2_kernel(
             {{"kind", "stockham_stage"}, {"length", length}, {"direction", direction}, {"dtype", dtype},
              {"stage_radix", last}, {"stage_span", prefix}, {"vector_dif_layout", "matrix_suffix"},
              {"vector_dif_plane_pitch", pitch}, {"vector_dif_batch_group", pack},
-             {"vector_dif_row_padding", padding},
+             {"vector_dif_row_padding", padding}, {"vector_dif_wide", short_chain && !direct},
              {"vector_dif_previous_radix", middle}, {"vector_dif_tile_hint", tile},
              {"preflight_launch", true}}, device_arch, V2Mode::Slice2));
         break;
@@ -6550,7 +6558,7 @@ std::shared_ptr<V2StockhamNode> try_vector_matrix_axes(
     const auto grid = prefix / terminal->block_size * tiles;
     if (grid > max_grid_blocks()) return {};
     const auto offset = roots.size();
-    if (direct || (padding && rows == last)) {
+    if (short_chain || (padding && rows == last)) {
       append_split_terminal_roots(roots, last, middle, sign);
     } else {
       roots.resize(offset + middle * tiles * 4 * rows * last);

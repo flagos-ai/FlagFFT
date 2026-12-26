@@ -34,7 +34,8 @@ def test_even_terminal_shares_one_basis_across_column_blocks(direction):
     assert kernel.block_size < a and a % kernel.block_size == 0
     assert kernel.batch_per_block == 3
     assert "roots_ptr + group" not in kernel.source
-    assert "freq < 40" in kernel.source
+    assert "freq <" not in kernel.source
+    assert "freq = 32 + tl.arange(0, 8)" in kernel.source
     assert f"dst + {a * b}, tl.reshape(even - odd" in kernel.source
     assert "tl.minimum(3, nbatch - begin)" in kernel.source
     with pytest.raises(ValueError):
@@ -82,3 +83,17 @@ def test_padded_middle_has_independent_row_and_sample_counts():
     assert f"strides=({2 * (a * b + a)}, 1)" in _generate(tail).source
     with pytest.raises(ValueError):
         select_config(CAPS, replace(spec, stage_span=a))
+
+
+def test_short_middle_shares_phase_bank_across_column_tiles():
+    a, b, c = 128, 4, 64
+    tail = TransformSpec(
+        "stockham_stage", a * b * c, "forward", stage_span=a * b, stage_radix=c,
+        vector_dif_layout="matrix_suffix", vector_dif_plane_pitch=a * b * c,
+        vector_dif_previous_radix=b, vector_dif_tile_hint=c, vector_dif_wide=True,
+    )
+    kernel = _generate(tail)
+    assert f"band = group // {a // kernel.block_size}" in kernel.source
+    assert f"roots_ptr + band * {2 * c * c}" in kernel.source
+    with pytest.raises(ValueError):
+        select_config(CAPS, replace(tail, vector_dif_tile_hint=c // 2))
