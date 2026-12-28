@@ -6958,7 +6958,7 @@ def enumerate_configs(
             # convolution can spill heavily even when its tile is legal.
             # The mirrored pair aliases one buffer by construction. Keep
             # the ordinary engine available for double buffering.
-            ordinary = replace(base, stage_radices=(), twiddle_mode="table")
+            ordinary = replace(base, stage_radices=(), twiddle_mode="table", packed_register_exchange=False)
             shared = [replace(ordinary, smem_buffers=3 - base.smem_buffers)]
             if base.stage_radices:
                 cooperative.extend(_table_prime_tiles(caps, spec))
