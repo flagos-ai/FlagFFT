@@ -107,8 +107,9 @@ def test_column_stripes_require_plan_measurement():
     assert not choices[0].stripe_output
     assert any(tile.stripe_output for tile in choices[1:])
     rows = plan_axis_candidates(CAPS, axis(False), "slice4")
-    assert rows[0].packed_smem and not rows[0].stripe_output
-    assert any(not tile.packed_smem for tile in rows[1:])
+    assert rows[0].algorithm == "stockham_reg" and not rows[0].stripe_output
+    assert any(tile.packed_smem for tile in rows[1:])
+    assert any(not tile.packed_smem and tile.algorithm == "coop_smem" for tile in rows[1:])
 
 
 def test_consider_isolated_and_interleaved_timing():

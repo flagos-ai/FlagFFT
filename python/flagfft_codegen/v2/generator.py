@@ -3244,6 +3244,8 @@ def _emit_stockham_register_stages(
     padded = next_power_of_two(n)
 
     def lane_block(radix, stage):
+        if cfg.packed_register_exchange:
+            return n // radix
         if n != padded:
             return padded // next_power_of_two(radix)
         if compact_tail and stage + 1 == len(factors):
@@ -3330,7 +3332,15 @@ def _emit_stockham_register_stages(
         lane_axes = (group, digit, inner)
         order = (*lane_axes, slot) if interleaved and not last else (slot, *lane_axes)
         order = (*order, next_digit, *padding)
-        for bank, values in (("real", reals), ("imag", imags)):
+        banks = (("real", reals), ("imag", imags))
+        if cfg.packed_register_exchange:
+            # One bitwise permutation transports both FP32 components.
+            # This also avoids a second LDS synchronization per exchange.
+            for d in range(radix):
+                lines.append(f"    v{d} = tl.cast(tl.cast(r{d}, tl.uint32, bitcast=True), tl.uint64)"
+                             f" | (tl.cast(tl.cast(i{d}, tl.uint32, bitcast=True), tl.uint64) << 32)")
+            banks = (("pair", [f"v{d}" for d in range(radix)]),)
+        for bank, values in banks:
             lines.append(
                 f"    _bank = tl.permute(tl.reshape({_join_register_bank(values)}, {shape}), {order})"
             )
@@ -3342,10 +3352,16 @@ def _emit_stockham_register_stages(
                 next_lanes = padded // bank_radix
                 layout = (next_lanes, pack, bank_radix) if interleaved else (pack, next_lanes, bank_radix)
                 lines.append(f"    _bank = tl.reshape(_bank, {layout})")
-                prefix = "r" if bank == "real" else "i"
+                prefix = "v" if bank == "pair" else bank[0]
                 next_values = [f"{prefix}{d}" for d in range(bank_radix)]
                 _emit_padded_bank_split(lines, "_bank", next_values, pack=pack, lanes=next_lanes,
                                         block=lane_block(next_radix, stage + 1), interleaved=interleaved)
+        if cfg.packed_register_exchange:
+            for d in range(next_radix):
+                lines.extend([
+                    f"    r{d} = tl.cast(tl.cast(v{d}, tl.uint32), tl.float32, bitcast=True)",
+                    f"    i{d} = tl.cast(tl.cast(v{d} >> 32, tl.uint32), tl.float32, bitcast=True)",
+                ])
         span *= radix
 
 
@@ -3360,6 +3376,9 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
         and caps.warp_size >= 64 and spec.length >= 16 * caps.warp_size
         and spec.batch_hint >= caps.multiprocessor_count
     )
+    if cfg.packed_register_exchange:
+        uniform_batch = True
+        name += "_packed_exchange"
     if uniform_batch:
         name += "_uniform_batch"
     if _uses_compact_stockham_tail(spec, cfg, caps):

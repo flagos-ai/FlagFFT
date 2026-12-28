@@ -307,3 +307,36 @@ def test_plane_row_order_and_tail(n, factors, inverse):
     expected = n * np.fft.ifft(x) if inverse else np.fft.fft(x)
     result = np.asarray(buf[:-2], dtype=np.float32).view(np.complex64)
     assert np.linalg.norm(result - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("n", [256, 512, 1024, 2048, 4096])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_sparse_packed_register_banks(n, direction):
+    spec = TransformSpec("leaf_c2c", n, batch_hint=2, direction=direction)
+    configs = plan_axis_candidates(CAPS, spec, mode="slice4")
+    cfg = configs[0]
+    assert cfg.packed_register_exchange and cfg.num_warps * CAPS.warp_size * max(cfg.stage_radices) == n
+    assert any(not c.packed_register_exchange for c in configs)
+    assert cfg.fingerprint != replace(cfg, packed_register_exchange=False).fingerprint
+    with pytest.raises(ValueError, match="packed register exchange"):
+        validate_config(CAPS, spec, replace(cfg, batch_pack=2))
+    raw = np.random.default_rng(37).normal(size=(2, n * 2)).astype(np.float32)
+    buf = raw.ravel().tolist() + [-97., 51.]
+    g = generate_kernel(spec, cfg, CAPS)
+    sim.TestV2Slice2Numerical._launch(g, spec, buf, buf, (3, 1, 1), 2, n, n)
+    x = raw.view(np.complex64).astype(np.complex128)
+    expected = np.fft.fft(x) if direction == "forward" else n * np.fft.ifft(x)
+    result = np.asarray(buf[:-2], dtype=np.float32).view(np.complex64).reshape(2, -1)
+    assert np.linalg.norm(result - expected) < 2e-6 * np.linalg.norm(expected)
+    assert buf[-2:] == [-97., 51.]
+
+
+@pytest.mark.parametrize("n", [256, 512, 1024])
+def test_fourstep_producer_ends_with_full_lane_bank(n):
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=n, io_layout="fourstep_row", batch_hint=n,
+                         packed_fourstep_axis=True)
+    configs = plan_axis_candidates(CAPS, spec, mode="slice2")
+    row = configs[0]
+    assert row.stage_radices[-1] == max(row.stage_radices)
+    assert row.num_warps * CAPS.warp_size * row.stage_radices[-1] == n * row.inner_pack
+    assert any(c.stage_radices != row.stage_radices for c in configs)

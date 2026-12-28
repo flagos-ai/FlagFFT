@@ -1038,6 +1038,7 @@ class OptimizationConfig:
     stage_radices: tuple[int, ...] = ()
     packed_smem: bool = False
     stripe_output: bool = False
+    packed_register_exchange: bool = False
 
     def __post_init__(self) -> None:
         # JSON cache and CLI overrides represent tuples as arrays.
@@ -1073,7 +1074,7 @@ class OptimizationConfig:
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
-        for field in ("packed_smem", "stripe_output"):
+        for field in ("packed_smem", "stripe_output", "packed_register_exchange"):
             if not result[field]:
                 del result[field]
         if self.stage_radices:
@@ -1275,6 +1276,14 @@ def validate_config(
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
+    if cfg.packed_register_exchange and (
+        not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
+        or cfg.algorithm != "stockham_reg" or cfg.io_layout != "contiguous" or cfg.io_mode != "packed_u64"
+        or spec.input_axis or spec.output_axis or spec.completion_signal or spec.real_boundary != "none"
+        or cfg.real_boundary != "none" or cfg.leaf_pack != 1 or not is_power_of_two(spec.length)
+        or 2 * spec.length * spec.complex_bytes > caps.max_shared_memory_bytes
+    ):
+        raise ValueError("packed register exchange needs a standalone binary complex row")
     if cfg.packed_smem or cfg.stripe_output:
         if not _can_tile_plane_access(caps, spec, cfg):
             raise ValueError("packed or striped exchange requires an aligned binary plane tile")
@@ -3940,8 +3949,21 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     if max_width < 2:
         return
     width = 1 << (max_width.bit_length() - 1)
+    compact = cooperative_radices(n, 4)
+    preferred = order
+    if spec.io_layout == "fourstep_row" and order[-1] < max(order):
+        # Emit the rotation when the last digit occupies exactly the
+        # physical lane bank. A padded tail otherwise forces the phase
+        # and the codelet to exchange twice. Preserve contiguous edges.
+        if n <= 4 * wave:
+            preferred = compact
+        else:
+            high = max(order)
+            digits = list(order)
+            digits.remove(high)
+            preferred = (*digits, high)
     for pack in (width, width // 2):
-        for factors in dict.fromkeys((order, cooperative_radices(n, 4))):
+        for factors in dict.fromkeys((preferred, order, compact)):
             warps = _clamp_warps(caps, math.ceil(pack * n / (wave * max(factors))))
             if pack * n > warps * wave * max(factors):
                 continue
@@ -4750,6 +4772,23 @@ def _table_sparse_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: Op
         return
     footprint = n * spec.complex_bytes
     lane_budget = wave * caps.register_file_bytes_per_thread
+    # A complete complex value can be permuted as one integer without
+    # rounding. Match each stage's lane count to its own radix, starting
+    # with the short digit so the terminal store has a full register bank.
+    limit = min(8, cooperative_register_budget(caps, spec) // (2 * spec.complex_bytes))
+    if (limit >= 4 and n >= 4 * wave and n <= MAX_POWER2_LEAF_LENGTH
+            and 2 * footprint <= caps.max_shared_memory_bytes):
+        narrow = cooperative_radices(n, 4)
+        wide = footprint > lane_budget or (narrow[-1] == 2 and n <= wave * limit)
+        factors = tuple(reversed(cooperative_radices(n, limit))) if wide else narrow
+        waves = _clamp_warps(caps, math.ceil(n / (max(factors) * wave)))
+        if n <= waves * wave * max(factors) and 2 * footprint <= waves * lane_budget:
+            yield OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", stage_radices=factors, packed_register_exchange=True,
+                block_size=n // min(factors), num_warps=waves, smem_buffers=1,
+                num_stages=caps.preferred_num_stages,
+            )
     if cfg.algorithm == "wave_dif":
         for twiddle in ("table", "compute"):
             yield replace(cfg, twiddle_mode=twiddle)
@@ -7087,6 +7126,8 @@ def plan_axis_candidates(
         return [base]
 
     def proposals():
+        if base.packed_register_exchange:
+            yield replace(base, packed_register_exchange=False)
         if _can_tile_plane_access(caps, spec, base):
             yield replace(base, packed_smem=not base.packed_smem)
             if spec.output_axis.transposed and base.stage_radices[-1] < max(base.stage_radices):
@@ -7095,6 +7136,10 @@ def plan_axis_candidates(
         tiles = [*_table_sparse_tiles(caps, spec, base), *_table_real_tiles(caps, spec),
                  *_table_volume_tiles(caps, spec), *_table_mixed_tiles(caps, spec),
                  *_table_exchange_tiles(caps, spec), *_table_fourstep_tiles(caps, spec, base)]
+        if base.algorithm == "stockham_reg" and spec.output_axis and not spec.output_axis.transposed:
+            tile = next((t for t in tiles if _can_tile_plane_access(caps, spec, t)), None)
+            if tile:
+                yield replace(tile, packed_smem=True)
         for key in ("stage_radices", "leaf_pack", "algorithm", "twiddle_mode"):
             other = next((tile for tile in tiles if getattr(tile, key) != getattr(base, key)), None)
             if other:
