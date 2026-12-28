@@ -141,7 +141,14 @@ def test_real_sector_tail_and_volume_candidates():
     assert select_config(replace(CAPS, max_shared_memory_bytes=32768), odd).batch_pack == 4
     aligned = replace(plane(128, 128, True), volume_strips=True, batch_hint=128 ** 2)
     candidates = plan_axis_candidates(CAPS, aligned, "slice4")
-    assert candidates[0].batch_pack == 32
+    assert (candidates[0].batch_pack, candidates[0].stage_radices) == (16, (4, 4, 8))
+    outer = replace(plane(128, 128 ** 2, True), volume_strips=True)
+    far = plan_axis_candidates(CAPS, outer, "slice4")
+    assert (far[0].batch_pack, far[0].stage_radices) == (32, (8, 4, 4))
+    row = replace(plane(128, 128, False), volume_strips=True, batch_hint=128 ** 2)
+    variants = plan_axis_candidates(CAPS, row, "slice4")
+    assert variants[0].reorder_output_in_wave
+    assert any(not c.reorder_output_in_wave for c in variants)
     assert {16, 32, 64} <= {cfg.batch_pack for cfg in candidates}
     for cfg in candidates:
         assert cfg.batch_pack * aligned.length * aligned.complex_bytes <= CAPS.max_shared_memory_bytes

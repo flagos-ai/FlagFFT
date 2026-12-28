@@ -3788,10 +3788,19 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     if limit < 2:
         return
     full = math.gcd(src.lines, 1 << (limit.bit_length() - 1))
-    for width in dict.fromkeys((full // 2, full, full // 4, 64 // size)):
+    # A small pitch repeats within the volume. Use more independent
+    # CTAs there and put the widest butterfly on the final stores.
+    # A longer stride benefits from the wider contiguous transaction.
+    short = (src.lines < spec.batch_hint and max(src.row_pitch, dst.row_pitch) * size
+             <= wave * caps.register_file_bytes_per_thread)
+    balanced = cooperative_radices(n, radix)
+    reverse = tuple(reversed(balanced))
+    preferred = full // 4 if short and full // 4 >= 128 // size else full // 2
+    for width in dict.fromkeys((preferred, full // 2, full, full // 4, 64 // size)):
         if width < 2 or width > full:
             continue
-        for factors in dict.fromkeys((order, cooperative_radices(n, radix), cooperative_radices(n, 4))):
+        for factors in dict.fromkeys((reverse if short else balanced, order, balanced,
+                                      reverse, cooperative_radices(n, 4))):
             waves = _clamp_warps(caps, math.ceil(width * n / (wave * max(factors))))
             if width * n > waves * wave * max(factors):
                 continue
@@ -5925,6 +5934,11 @@ def select_config(
             elif spec.volume_strips:
                 cfg = (next(_table_volume_tiles(caps, spec), None)
                        or next(_table_mixed_tiles(caps, spec), None) or _volume_strip_config(caps, spec, cfg))
+                if (supports_table_exchange(caps) and cfg.algorithm == "wave_dif" and spec.dtype == "complex64"
+                        and spec.real_boundary == "none" and spec.input_axis and not spec.input_axis.transposed
+                        and spec.output_axis and not spec.output_axis.transposed and is_power_of_two(spec.length)
+                        and spec.length > caps.warp_size and cfg.num_warps == 1):
+                    cfg = replace(cfg, reorder_output_in_wave=True)
             else:
                 cfg = _select_sector_stockham(caps, spec, cfg)
     if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
@@ -7055,6 +7069,8 @@ def plan_axis_candidates(
             if base.io_layout == "fourstep_row" and base.fourstep_twiddle in ("table", "recurrence"):
                 phase = "table" if base.fourstep_twiddle == "recurrence" else "recurrence"
                 yield replace(base, fourstep_twiddle=phase, reuse_fourstep_table=False)
+        if base.algorithm == "wave_dif" and spec.real_boundary == "none" and spec.io_layout == "contiguous":
+            yield replace(base, reorder_output_in_wave=not base.reorder_output_in_wave)
         yield from tiles
         if not tiles and not spec.resident_stockham_pack:
             yield from enumerate_configs(caps, spec, mode=mode, max_candidates=8)
