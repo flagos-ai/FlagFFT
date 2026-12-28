@@ -2887,11 +2887,11 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                       bool fold_hermitian_rows, bool external_scratch = false,
                       SplitColumn split_column = {}, bool segmented_column = false,
                       bool use_output_for_boundary = false,
-                      bool fused_packed_inverse = false)
+                      bool fused_packed_inverse = false, ConstantTable recovery_roots = {})
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
-        row_twiddles_(std::move(row_twiddles)), io_(io),
+        row_twiddles_(std::move(row_twiddles)), recovery_roots_(std::move(recovery_roots)), io_(io),
         boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)),
         row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_), split_column_(std::move(split_column)),
         segmented_column_(segmented_column), use_output_for_boundary_(use_output_for_boundary),
@@ -2924,7 +2924,8 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                           ? *aligned_edge_ : col_;
     launch_leaf(row, row_roots_, stream, input, scratch, row_count_, in_dist, scratch_dist, count, row_twiddles_.get());
     if (split_column_.empty()) {
-      launch_leaf(col, col_roots_, stream, scratch, output, n1_, scratch_dist, out_dist, count);
+      launch_leaf(col, col_roots_, stream, scratch, output, column_count(), scratch_dist, out_dist, count,
+                  recovery_roots_.get());
       return;
     }
     auto src = scratch;
@@ -3001,7 +3002,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
       return std::min(kV2MaxGridYZ, max_grid_blocks() / grid_x) * compiled.outer_pack;
     };
     auto lines = limit(row_count_, row_);
-    if (split_column_.empty()) lines = std::min(lines, limit(n1_, col_));
+    if (split_column_.empty()) lines = std::min(lines, limit(column_count(), col_));
     for (std::size_t i = 0; i < split_column_.size(); ++i) {
       const auto &[radix, stage] = split_column_[i];
       if (segmented_column_) {
@@ -3026,20 +3027,21 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   int64_t scratch_per_line() const { return bytes_per_batch(); }
 
   void release_tables(adaptor::StreamHandle stream) {
-    for (auto *table : {&row_roots_, &col_roots_, &row_twiddles_}) table->release_ordered(stream);
+    for (auto *table : {&row_roots_, &col_roots_, &row_twiddles_, &recovery_roots_}) table->release_ordered(stream);
     if (boundary_) boundary_->roots.release_ordered(stream);
   }
 
   bool owns_uncached_tables() const {
     return row_roots_.owns_uncached_buffer() || col_roots_.owns_uncached_buffer() ||
-           row_twiddles_.owns_uncached_buffer() || (boundary_ && boundary_->roots.owns_uncached_buffer());
+           row_twiddles_.owns_uncached_buffer() || recovery_roots_.owns_uncached_buffer() ||
+           (boundary_ && boundary_->roots.owns_uncached_buffer());
   }
 
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
       const int64_t n = n1_ * n2_;
-      const int64_t length = boundary_ || fused_packed_inverse_ ? 2 * n : n;
+      const int64_t length = packed_real() ? 2 * n : n;
       const bool real_input = io_ == FourStepIO::RealForward;
       const bool real_output = io_ == FourStepIO::RealInverse;
       const int64_t half = length / 2 + 1;
@@ -3061,9 +3063,11 @@ class V2FusedFourStepNode final : public CompiledRawNode {
       const auto chunk = vector_finish ? chunk_ : std::min(chunk_, line_limit(false));
       if (chunk < 1) return FLAGFFT_NOT_SUPPORTED;
       const auto bytes = static_cast<std::size_t>(std::min(chunk, ctx.batch) * scratch_length() * elem_bytes_);
+      const auto axis_in_dist = fused_forward() ? in_dist / 2 : in_dist;
+      const auto axis_out_dist = fused_packed_inverse_ ? out_dist / 2 : out_dist;
       if (submission_ && ctx.batch == 1 &&
           submission_->submit(input, output, ctx.stream, bytes, [&](auto scratch) {
-            launch_axes(ctx.stream, input, scratch, output, in_dist, out_dist, 1);
+            launch_axes(ctx.stream, input, scratch, output, axis_in_dist, axis_out_dist, 1);
           })) return FLAGFFT_SUCCESS;
       workspace_.submit(ctx.stream, {bytes, needs_auxiliary_buffer() ? bytes : 0}, [&](const auto &buffers) {
         const auto scratch = buffers[0];
@@ -3106,8 +3110,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                           boundary_work(), n, out_dist, count);
             }
           } else {
-            launch_axes(ctx.stream, src, scratch, dst, in_dist,
-                        fused_packed_inverse_ ? out_dist / 2 : out_dist, count, auxiliary);
+            launch_axes(ctx.stream, src, scratch, dst, axis_in_dist, axis_out_dist, count, auxiliary);
           }
         }
       });
@@ -3123,9 +3126,9 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                           std::max(int64_t{1}, static_cast<int64_t>(split_column_.size()));
     const int64_t n = n1_ * n2_;
     std::ostringstream oss;
-    const char *kind = boundary_ || fused_packed_inverse_ ? "V2PackedRealFourStep" :
+    const char *kind = packed_real() ? "V2PackedRealFourStep" :
                        io_ == FourStepIO::Complex ? "V2FusedFourStep" : "V2DirectRealFourStep";
-    oss << kind << "(n=" << (boundary_ || fused_packed_inverse_ ? 2 * n : n)
+    oss << kind << "(n=" << (packed_real() ? 2 * n : n)
         << (io_ == FourStepIO::Complex ? "=" : ", factors=") << n1_ << "x" << n2_
         << (segmented_column_ ? ", input=j1*n2+j2, scratch=j2*n1+k1, output=k2*n1+k1"
                               : ", input=j1*n2+j2, scratch=k1*n2+j2, output=k2*n1+k1")
@@ -3159,6 +3162,12 @@ class V2FusedFourStepNode final : public CompiledRawNode {
     return io_ == FourStepIO::RealInverse && boundary_->kernel.vector_io ? half : half / 2 + 1;
   }
 
+  bool fused_forward() const { return recovery_roots_.get() != 0; }
+  bool packed_real() const { return boundary_ || fused_packed_inverse_ || fused_forward(); }
+
+  // Each self-mirrored residue occupies a pair of columns but only writes once.
+  int64_t column_count() const { return n1_ + (fused_forward() ? 2 : 0); }
+
   int64_t scratch_length() const { return n1_ * row_count_; }
 
   bool needs_auxiliary_buffer() const {
@@ -3178,6 +3187,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   ConstantTable row_roots_;
   ConstantTable col_roots_;
   ConstantTable row_twiddles_;
+  ConstantTable recovery_roots_;
   FourStepIO io_;
   std::optional<PackedBoundary> boundary_;
   std::optional<V2CompiledKernel> aligned_edge_;
@@ -4716,6 +4726,16 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     return a && b * elem_bytes <= 2 * bytes &&
            ceil_power_of_two(a) * ceil_power_of_two(b) * 2 * elem_bytes <= budget_waves * wave * bytes;
   };
+  // Pair mirror residues within a wave and recover the real spectrum
+  // at the column stores. Reserve room for two resident column tiles.
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
+  bool fused_packed_forward = packed && io == FourStepIO::RealForward && batch == 1 &&
+      !endpoints && !split_column && !column_prepare && !resident_stockham && !preflight &&
+      dtype == "complex64" && supports_table_exchange(caps) && autotune_mode_v2() == "off" &&
+      is_pow2(n1) && is_pow2(n2) && n1 >= 4 * wave && n2 >= 8 * wave &&
+      n2 <= wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
+      n2 <= local_bytes / (4 * elem_bytes);
   const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&
       !is_pow2(n1) && !is_pow2(n2) && elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
       batch >= ceil_div(8 * cores, std::min(n1, n2)) && tile_fits(n1) && tile_fits(n2);
@@ -4761,6 +4781,9 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       return compile_resident_stockham(std::move(spec), axis, device_arch, mode);
     }
     if (preflight) spec["preflight_launch"] = true;
+    if (fused_packed_forward && std::string_view(layout) == "fourstep_col") {
+      spec["fused_packed_forward_col"] = true;
+    }
     if (fused_packed_inverse && std::string_view(layout) == "fourstep_row") {
       spec["fused_packed_inverse_row"] = true;
       spec["preflight_launch"] = true;
@@ -4834,7 +4857,14 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       span *= radix;
     }
   } else {
-    col = compile_axis(n2, n1, col_layout, col_budget);
+    try {
+      col = compile_axis(n2, n1, col_layout, col_budget);
+    } catch (const std::exception &error) {
+      if (!fused_packed_forward) throw;
+      if (trace_planning()) plan_event("packed column recovery unavailable: %s", error.what());
+      fused_packed_forward = false;
+      col = compile_axis(n2, n1, col_layout, col_budget);
+    }
   }
   std::optional<V2CompiledKernel> aligned_edge;
   if (direct && dtype == "complex128") {
@@ -4860,7 +4890,10 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                        : build_fourstep_twiddles<float>(n1, n2, group, stride, crt_step, direction, init);
   }
   std::optional<V2FusedFourStepNode::PackedBoundary> boundary;
-  if (packed && !fused_packed_inverse) {
+  ConstantTable recovery_roots;
+  if (fused_packed_forward) {
+    recovery_roots = build_root_table(2 * n1 * n2, direction, dtype, n1 * n2, init);
+  } else if (packed && !fused_packed_inverse) {
     const int64_t half = n1 * n2;
     json spec = {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"},
                  {"length", 2 * half}, {"direction", direction}, {"dtype", dtype}, {"batch_hint", batch},
@@ -4892,7 +4925,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
       std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary),
       std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr, std::move(column_stages),
-      column_prepare != 0, reuse_boundary_output, fused_packed_inverse);
+      column_prepare != 0, reuse_boundary_output, fused_packed_inverse, std::move(recovery_roots));
 }
 
 // Each program holds a strip of adjacent transforms. The full matrix

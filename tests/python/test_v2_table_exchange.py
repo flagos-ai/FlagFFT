@@ -246,3 +246,42 @@ def test_mixed_columns_with_padding(n, width, volume, inverse):
     assert np.all(output[:, width:] == 57)
     expected = n * np.fft.ifft(x, axis=0) if inverse else np.fft.fft(x, axis=0)
     assert np.linalg.norm(output[:, :width] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize(("n1", "n2"), [(256, 512), (512, 1024)])
+def test_fourstep_recovery_pairs(n1, n2):
+    spec = TransformSpec("leaf_c2c", n2, n1=n1, n2=n2, io_layout="fourstep_col", batch_hint=n1,
+                         packed_fourstep_axis=True, fused_packed_forward_col=True)
+    candidates = plan_axis_candidates(CAPS, spec, "slice2")
+    cfg = candidates[0]
+    assert len({c.inner_pack for c in candidates}) >= 2
+    for c in candidates:
+        g = generate_kernel(spec, c, CAPS)
+        assert "twiddle_ptr" in g.arg_names and "_packed_forward" in g.kernel_name
+    for change in (dict(inner_pack=1), dict(reverse_fourstep_axis="output")):
+        with pytest.raises(ValueError, match="paired FourStep"):
+            validate_config(CAPS, spec, replace(cfg, **change))
+    # A reduced number of strips exercises DC, Nyquist and the partial
+    # tile in the simulator without running the whole device-sized grid.
+    n1 = 2 * cfg.inner_pack
+    spec = replace(spec, n1=n1, batch_hint=n1)
+    g = generate_kernel(spec, cfg, CAPS)
+    half = n1 * n2
+    signal = np.random.default_rng(76).normal(size=2 * half).astype(np.float32)
+    row = np.fft.fft(signal.view(np.complex64).reshape(n1, n2), axis=0)
+    row *= np.exp((-2j * np.pi / half) * np.outer(np.arange(n1), np.arange(n2)))
+
+    def ptr(x):
+        return sim._SimPointer(np.ascontiguousarray(x, dtype=np.complex64).view(np.float32).ravel().tolist(), "f32")
+
+    out = [np.nan] * (2 * half + 2) + [33., -17.]
+    sim._run_simulated_kernel(
+        g.source, g.kernel_name, (n1 // cfg.inner_pack + 1, 1, 1), ptr(row), sim._SimPointer(out, "f32"),
+        ptr(np.exp((-2j * np.pi / n2) * np.arange(n2))), ptr(np.exp((-1j * np.pi / half) * np.arange(half))),
+        n1 + 2, half, half + 1,
+    )
+    assert out[-2:] == [33., -17.]
+    actual = np.asarray(out[:-2], dtype=np.float32).view(np.complex64)
+    expected = np.fft.rfft(signal.astype(np.float64))
+    assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 3e-6
+    assert actual[0].imag == actual[-1].imag == 0.

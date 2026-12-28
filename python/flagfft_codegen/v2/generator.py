@@ -228,7 +228,8 @@ def _leaf_parameters(spec: TransformSpec, cfg: OptimizationConfig, use_table: bo
     params = ["in_ptr", "out_ptr"]
     if use_table or cfg.uses_real_roots(spec) or cfg.io_layout == "fourstep_col_prepare":
         params.append("roots_ptr")
-    if cfg.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.fourstep_twiddle in ("table", "recurrence"):
+    if spec.fused_packed_forward_col or (cfg.io_layout in FOURSTEP_ROW_LAYOUTS
+                                          and cfg.fourstep_twiddle in ("table", "recurrence")):
         params.append("twiddle_ptr")
     return params + ["nbatch", "in_dist", "out_dist"]
 
@@ -3580,6 +3581,44 @@ def _rotate_resident_column(io, digit):
     lines.append(f"    r{digit}, i{digit} = _cmul(r{digit}, i{digit}, wr{digit}, wi{digit})")
 
 
+def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) -> None:
+    """Recover the real half-spectrum while both mirror columns are live."""
+    lines, spec, cfg = io.lines, io.spec, io.cfg
+    n1, pack = spec.n1, cfg.inner_pack
+    total = pack * lanes
+    # A column paired with itself is computed in both halves. Only its
+    # lower half writes. Column zero has no borrow into the second digit.
+    lines.extend([
+        f"    peer = tl.broadcast_to((tl.arange(0, {wave}) ^ {pack // 2})[None, :], ({total // wave}, {wave}))",
+        "    no_borrow = (lower == 0) & (k == 0)",
+        f"    write = (lower <= {n1 // 2}) & ((slot < {pack // 2}) | ((lower > 0) & (lower < {n1 // 2})))",
+    ])
+    for d in range(radix):
+        for c in ("r", "i"):
+            tile = f"tl.reshape({c}{d}, ({total // wave}, {wave}))"
+            lines.append(f"    p{c}{d} = tl.reshape(tl.gather({tile}, peer, axis=1), ({total},))")
+    for d in range(radix):
+        for c in ("r", "i"):
+            lines.append(f"    b{c} = tl.where(no_borrow, p{c}{(-d) % radix}, p{c}{radix - 1 - d})")
+        lines.append(f"    freq = batch + (k + {lanes * d}) * {n1}")
+        io._load_phase("twiddle_ptr", "freq", "write", "_wr", "_wi")
+        lines.extend([
+            f"    _dr, _di = _cmul(r{d} - br, i{d} + bi, _wr, _wi)",
+            f"    _xr = 0.5 * (r{d} + br + _di)",
+            f"    _xi = 0.5 * (i{d} - bi - _dr)",
+        ])
+        lines.extend(emit_complex_store(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+            idx_expr="outer * out_dist + freq", mask_expr="write", r_expr="_xr", i_expr="_xi",
+        ))
+        if d == 0:
+            lines.extend(emit_complex_store(
+                "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+                idx_expr=f"outer * out_dist + freq + {n1 * spec.n2}", mask_expr="write & (freq == 0)",
+                r_expr="r0 - i0", i_expr="tl.zeros_like(_xr)",
+            ))
+
+
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -3910,7 +3949,21 @@ def _emit_coop_smem_leaf(
             *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
             f"    j = k % {span}",
         ])
-        if group_outer:
+        if spec.fused_packed_forward_col:
+            # Each CTA spans two contiguous, oppositely directed strips.
+            # Keep dividends nonnegative even for k=0 and the Nyquist pair.
+            lines.extend([
+                f"    lower = tl.program_id(0).to(tl.int64) * {pack // 2} + slot % {pack // 2}",
+                f"    high = slot >= {pack // 2}",
+                f"    batch = tl.where(high, ({spec.n1} - lower) % {spec.n1}, lower)",
+            ])
+            if last:
+                lines.extend([
+                    f"    k = tl.where(high, ({m} - k - (lower != 0).to(tl.int32)) % {m}, k)",
+                    "    j = k",
+                ])
+            lines.append(f"    mask = (batch < {spec.n1}) & (k < {m})")
+        elif group_outer:
             lines.extend([
                 "    batch = tl.program_id(0).to(tl.int64)",
                 f"    outer = tl.program_id(1).to(tl.int64) * {pack} + slot",
@@ -4040,6 +4093,9 @@ def _emit_coop_smem_leaf(
         lines.extend(emit_codelet_call(
             "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
         ))
+        if last and spec.fused_packed_forward_col:
+            _emit_packed_forward_column(io, caps.warp_size, lanes, radix)
+            break
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
         if pair_in_wave and last:
             # For a nonzero residue j, -(j + d*span) has residue span-j
@@ -8557,6 +8613,8 @@ def generate_kernel(
         alignment_tag = "_unaligned" if spec.packed_fourstep_axis else ""
         if spec.fused_packed_inverse_row:
             alignment_tag += "_packed_inverse"
+        if spec.fused_packed_forward_col:
+            alignment_tag += "_packed_forward"
         if spec.aligned_complex_edge:
             alignment_tag = "_aligned"
         fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"

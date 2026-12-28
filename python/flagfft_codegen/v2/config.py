@@ -781,6 +781,7 @@ class TransformSpec:
     single_outer_batch: bool = False
     packed_fourstep_axis: bool = False
     fused_packed_inverse_row: bool = False
+    fused_packed_forward_col: bool = False
     resident_real_fourstep: bool = False
     aligned_complex_edge: bool = False
     fold_hermitian_rows: bool = False
@@ -1323,6 +1324,20 @@ def validate_config(
         or cfg.twiddle_mode not in ("table_recurrence", "fast_trig") or not cfg.swizzle_smem
     ):
         raise ValueError("resident real FourStep needs a packed shared row tile and one column codelet")
+    if spec.fused_packed_forward_col and (
+        not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
+        or spec.direction != "forward" or not spec.packed_fourstep_axis or spec.batch_hint != spec.n1
+        or spec.input_axis or spec.output_axis or spec.real_boundary != "none" or spec.coalesced_fourstep or spec.single_outer_batch
+        or spec.io_layout != "fourstep_col" or cfg.io_layout != spec.io_layout or spec.length != spec.n2
+        or not is_power_of_two(spec.n1) or not is_power_of_two(spec.n2)
+        or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
+        or cfg.batch_pack != 1 or cfg.smem_buffers != 1 or cfg.reverse_fourstep_axis != "none"
+        or cfg.use_pfa or cfg.stripe_output or cfg.packed_smem or not cfg.stage_radices
+        or cfg.inner_pack < 2 or not is_power_of_two(cfg.inner_pack) or spec.n1 % cfg.inner_pack
+        or caps.warp_size % cfg.inner_pack or not is_power_of_two(caps.warp_size)
+        or (spec.n2 // cfg.stage_radices[-1] * cfg.inner_pack) % caps.warp_size
+    ):
+        raise ValueError("packed forward recovery requires paired FourStep columns within a wave")
     if spec.fused_packed_inverse_row and (
         cfg.io_layout != "fourstep_row" or not spec.packed_fourstep_axis or spec.direction != "inverse"
         or spec.input_axis or spec.output_axis or not caps.supports_fast_trig or cfg.io_mode != "packed_u64"
