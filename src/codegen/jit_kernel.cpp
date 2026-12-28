@@ -235,10 +235,17 @@ void JitKernel::compile() {
   triton_jit::CompileOptions options;
   options.num_warps = static_cast<int>(num_warps);
   options.num_stages = static_cast<int>(num_stages);
-  direct_launch = function->prepare_direct_launch(signature, options);
+  // Bind the dispatch preference to the prepared kernel. Stream and
+  // tracing hooks remain dynamic and are checked on every invocation.
+  const char *setting = std::getenv("FLAGFFT_HCU_PREPARED_LAUNCH");
+  if (!setting || std::strcmp(setting, "1") == 0) {
+    direct_launch = function->prepare_direct_launch(signature, options);
+  }
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
-  prepared_function = reinterpret_cast<std::uintptr_t>(
-      static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get())->function);
+  if (direct_launch) {
+    prepared_function = reinterpret_cast<std::uintptr_t>(
+        static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get())->function);
+  }
 #endif
 #endif
 #endif
@@ -391,12 +398,10 @@ void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream,
                                 signature,
                                 num_args);
 #elif defined(BACKEND_HCU)
-  const char *prepared_setting = std::getenv("FLAGFFT_HCU_PREPARED_LAUNCH");
-  const bool prepared_enabled = prepared_setting == nullptr || std::strcmp(prepared_setting, "1") == 0;
   // Explicit streams and the compiled module identify the launch device.
   // Preserve the generic launcher when hooks are installed or the caller
   // uses a default stream, whose device can change independently.
-  if (prepared_enabled && direct_launch != nullptr && stream != nullptr &&
+  if (direct_launch != nullptr && stream != nullptr &&
       !triton_jit::detail::get_launch_hooks_snapshot()) {
     const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get());
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)

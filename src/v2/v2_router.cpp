@@ -5289,8 +5289,13 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
       std::fprintf(stderr, "[flagfft-v2] wide FourStep candidate unavailable: %s\n", error.what());
     }
   }
+  // The phase-producing axis also carries twiddle temporaries. If both
+  // axes fit a wave of registers, put the shorter butterfly chain here.
+  const bool compact_phase = supports_table_exchange(caps) && bytes == sizeof(uint64_t)
+      && !register_pressure && std::min(split.row, split.col) >= 8 * wave;
   if (caps.value("supports_tle_smem", false) && wave >= 64 && batch == 1 &&
-      is_pow2(length) && split.col / wave >= 8 && split.row < split.col) {
+      is_pow2(length) && split.col / wave >= 8 &&
+      (compact_phase ? split.row > split.col : split.row < split.col)) {
     // More adjacent output columns per tile and fewer contiguous reads per
     // output frequency in the final pass.
     std::swap(split.row, split.col);
@@ -10527,7 +10532,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // Cover the odd spectrum tail with a masked partial sector.
     const bool wide_columns = wide_tile && width >= 2 * cores && (natural_row || mixed_edge) &&
         (full_sector || (is_pow2(n0) && n0 >= 4 * wave && n0 <= local_bytes / (4 * sector_bytes)));
-    const bool table_plane = !real && elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
+    const bool table_plane = (!real || (binary_row && n1 >= 8 * wave)) &&
+        elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
         is_pow2(n0) && n0 >= 4 * wave && n0 <= local_bytes / sector_bytes &&
         n1 >= 4 * wave && n1 % wave == 0 && n1 <= wave_registers / elem_bytes && has_single_cta_leaf(n1);
     const auto *layout_option = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
@@ -10569,10 +10575,11 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // indexed strips. Advance by a whole strip so every vectorized
     // producer still sees a naturally aligned, private row.
     const auto wide_pitch = width + 2 * sector_bins;
-    const bool shared_skew = wide_columns && !real && width % (wave * sector_bins) == 0 &&
+    const bool skew_table = table_columns && is_pow2(width) && width >= wave * sector_bins;
+    const bool shared_skew = (wide_columns || skew_table) && !real && width % (wave * sector_bins) == 0 &&
         wide_pitch <= slot_budget / elem_bytes / n0;
     const auto plain_pitch = paired_pitch ? shifted : (shared_skew ? wide_pitch : width);
-    const bool aligned_forward = indexed && desc.real_input && sector_producer && indexed_columns &&
+    const bool aligned_forward = desc.real_input && (table_columns || (indexed && sector_producer && indexed_columns)) &&
         padded_width <= slot_budget / elem_bytes / n0;
     const auto intermediate_pitch = transposed ? rotation_pitch :
         ((aligned_inverse || aligned_forward) ? padded_width : plain_pitch);

@@ -3645,7 +3645,13 @@ def _emit_coop_smem_leaf(
                    and pack == 1 and cfg.swizzle_smem and factors[-1] == 2 and not indexed
                    and is_power_of_two(n) and n > 16 * caps.warp_size
                    and not any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)))
-    paired_forward = paired_forward or sector_pair
+    table_real = (supports_table_exchange(caps) and cfg.io_layout == "contiguous" and pack == 1
+                  and cfg.io_mode == "packed_u64" and spec.dtype == "complex64" and cfg.swizzle_smem
+                  and cfg.real_pair_exchange == "smem" and not indexed and is_power_of_two(n)
+                  and n >= 4 * caps.warp_size and not spec.completion_signal and not spec.resident_real_fourstep
+                  and not any(a and (a.transposed or a.inner_lines) for a in (spec.input_axis, spec.output_axis)))
+    paired_forward = (paired_forward or sector_pair or
+                      (table_real and cfg.real_boundary == "packed_r2c" and factors[-1] == 2))
     # The CTA owns a complete row, so bounds on a wide binary leaf can be
     # enforced once before its shared-memory exchanges.
     uniform_batch = (
@@ -3674,6 +3680,7 @@ def _emit_coop_smem_leaf(
     wide_real_stripes = (phase_ladder and cfg.real_boundary == "packed_c2r"
                          and factors[0] <= 4 < max(factors))
     paired_inverse = wide_real_stripes and factors[0] == 2 and cfg.leaf_pack == 1
+    paired_inverse = paired_inverse or (table_real and cfg.real_boundary == "packed_c2r" and factors[0] == 2)
     short_phase_ladder = (
         cfg.real_boundary == "packed_r2c" and cfg.smem_buffers == 2
         and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
@@ -3780,8 +3787,13 @@ def _emit_coop_smem_leaf(
 
     # Group a complete digit bank into one shared operation. Separate
     # stores through local pointers otherwise serialize between digits.
+    # Reshaping a full digit bank can introduce another shared tile
+    # during lowering. Keep wide table-driven column stores separate.
+    table_strip = (supports_table_exchange(caps) and spec.volume_strips and spec.dtype == "complex64"
+                   and pack * spec.complex_bytes >= 2 * 64)
     uniform_bank = (columns and not table_pair and not _wide_plane_columns(caps, spec)
-                    and (spec.volume_strips or n > 16 * caps.warp_size) and buffer_count == 1)
+                    and (n > 16 * caps.warp_size or (spec.volume_strips and not table_strip))
+                    and buffer_count == 1)
 
     mixed_tile = (spec.resident_stockham_pack and not indexed and caps.supports_smem_swizzle
                   and cfg.io_layout == "contiguous" and not is_power_of_two(n))

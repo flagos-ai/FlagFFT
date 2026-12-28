@@ -1,10 +1,13 @@
 """Capability and resource boundaries for table-driven Stockham exchange."""
 from dataclasses import replace
 
+import numpy as np
 import pytest
 
+import test_v2_unified_generator as sim
+
 from flagfft_codegen.v2.config import (
-    AxisLayout, HardwareCapabilities, TransformSpec, _table_exchange_tiles, select_config,
+    AxisLayout, HardwareCapabilities, TransformSpec, _table_exchange_tiles, plan_axis_candidates, select_config,
     supports_table_exchange, validate_config,
 )
 from flagfft_codegen.v2.generator import generate_kernel
@@ -76,7 +79,12 @@ def test_packed_fourstep_short_digits(direction, side):
     assert cfg.inner_pack * spec.length * spec.complex_bytes <= CAPS.max_shared_memory_bytes // 2
     generate_kernel(spec, cfg, CAPS)
     plain = select_config(CAPS, replace(spec, packed_fourstep_axis=False), mode="slice2")
-    assert plain != cfg
+    assert plain == cfg
+    if side == "fourstep_row":
+        assert cfg.fourstep_twiddle == "recurrence"
+        assert {"table", "recurrence"} <= {
+            c.fourstep_twiddle for c in plan_axis_candidates(CAPS, spec, "slice2")
+        }
     assert select_config(CAPS, replace(spec, batch_hint=1024), mode="slice2") != cfg
 
 
@@ -96,3 +104,41 @@ def test_single_buffer_pair_access_and_stripes(column):
     if not column:
         with pytest.raises(ValueError, match="output stripes"):
             validate_config(CAPS, spec, replace(cfg, stripe_output=True))
+
+
+@pytest.mark.parametrize("half", [256, 512, 2048])
+@pytest.mark.parametrize("inverse", [True, False])
+def test_paired_edge_matches_numpy_inplace(half, inverse):
+    n, batch = half * 2, 2
+    spec = TransformSpec("leaf_c2c", half, direction="inverse" if inverse else "forward",
+                         real_boundary="packed_c2r" if inverse else "packed_r2c", batch_hint=batch)
+    cfg = select_config(CAPS, spec, mode="slice2")
+    assert cfg.algorithm == "coop_smem" and cfg.stage_radices[0 if inverse else -1] == 2
+    assert max(cfg.stage_radices) <= 8 and cfg.smem_buffers == cfg.batch_pack == 1
+    artifact = generate_kernel(spec, cfg, CAPS)
+    assert ("_paired_input" if inverse else "_paired_tail") in artifact.kernel_name
+    x = np.random.default_rng(541).normal(size=(batch, n)).astype(np.float32)
+    spectrum = np.fft.rfft(x.astype(np.float64)).astype(np.complex64).view(np.float32)
+    buf = (spectrum if inverse else np.pad(x, ((0, 0), (0, 2)))).ravel().tolist() + [57., 73.]
+    distances = (half + 1, n + 2) if inverse else (n + 2, half + 1)
+    sim.TestV2Slice2Numerical._launch(artifact, spec, buf, buf, (batch, 1, 1), batch, *distances)
+    assert buf[-2:] == [57., 73.]
+    actual = np.asarray(buf[:-2]).reshape(batch, n + 2)
+    expected = np.fft.irfft(spectrum.view(np.complex64).astype(np.complex128)) * n if inverse else spectrum
+    error = np.linalg.norm(actual[:, :expected.shape[1]] - expected) / np.linalg.norm(expected)
+    assert error < 3e-6
+
+
+def test_real_sector_tail_and_volume_candidates():
+    odd = plane(1024, 513, True)
+    assert select_config(CAPS, odd).batch_pack == 8
+    assert select_config(replace(CAPS, max_shared_memory_bytes=32768), odd).batch_pack == 4
+    aligned = replace(plane(128, 128, True), volume_strips=True, batch_hint=128 ** 2)
+    candidates = plan_axis_candidates(CAPS, aligned, "slice4")
+    assert candidates[0].batch_pack == 32
+    assert {16, 32, 64} <= {cfg.batch_pack for cfg in candidates}
+    for cfg in candidates:
+        assert cfg.batch_pack * aligned.length * aligned.complex_bytes <= CAPS.max_shared_memory_bytes
+        validate_config(CAPS, aligned, cfg)
+    assert all(c.batch_pack <= 8 for c in plan_axis_candidates(CAPS, replace(aligned, dense_volume_axis=False,
+                               volume_strips=False), "slice4"))

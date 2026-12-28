@@ -817,7 +817,11 @@ def test_volume_sector_exchange_fits_four_resident_column_strips(dtype):
     assert "tl.join" in generate_kernel(spec, cfg, caps).source
     aligned = AxisLayout(n, n, n * n, True)
     wide = select_config(caps, replace(spec, input_axis=aligned, output_axis=aligned), mode="slice4")
-    assert wide.exchange == "register_permute" and wide.batch_pack * spec.complex_bytes == 64
+    if dtype == "complex64":
+        assert wide.exchange == "tle_smem" and wide.num_warps == 8
+        assert wide.batch_pack * n * spec.complex_bytes == caps.max_shared_memory_bytes // 2
+    else:
+        assert wide.exchange == "register_permute" and wide.batch_pack * spec.complex_bytes == 64
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
