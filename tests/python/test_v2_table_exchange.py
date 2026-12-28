@@ -63,3 +63,18 @@ def test_sparse_complex_leaf(batch):
     assert select_config(replace(CAPS, max_shared_memory_bytes=32768), spec).algorithm != "stockham_reg"
     with pytest.raises(ValueError, match="scalar fallback"):
         select_config(CAPS, spec, mode="fallback")
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("side", ["fourstep_row", "fourstep_col"])
+def test_packed_fourstep_short_digits(direction, side):
+    spec = TransformSpec("leaf_c2c", 512, direction=direction, io_layout=side, n1=512, n2=512,
+                         batch_hint=512, packed_fourstep_axis=True)
+    cfg = select_config(CAPS, spec, mode="slice2")
+    assert cfg.stage_radices == (8, 8, 8)
+    assert cfg.inner_pack == 8 and cfg.num_warps == 8
+    assert cfg.inner_pack * spec.length * spec.complex_bytes <= CAPS.max_shared_memory_bytes // 2
+    generate_kernel(spec, cfg, CAPS)
+    plain = select_config(CAPS, replace(spec, packed_fourstep_axis=False), mode="slice2")
+    assert plain != cfg
+    assert select_config(CAPS, replace(spec, batch_hint=1024), mode="slice2") != cfg

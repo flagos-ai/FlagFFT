@@ -3671,6 +3671,39 @@ def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
                 )
 
 
+def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig):
+    """Pack neighboring lines of one binary plane into a short-radix local exchange."""
+    if (not supports_table_exchange(caps) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
+            or spec.real_boundary != "none" or spec.io_layout not in ("fourstep_row", "fourstep_col")
+            or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
+            or spec.input_axis or spec.output_axis or spec.coalesced_fourstep
+            or not is_power_of_two(spec.n1) or not is_power_of_two(spec.n2)):
+        return
+    n, wave = spec.length, caps.warp_size
+    other = spec.n2 if spec.io_layout == "fourstep_row" else spec.n1
+    if (spec.batch_hint != other or other < 4 * wave or n < 8 * wave
+            or n * spec.complex_bytes > wave * caps.register_file_bytes_per_thread):
+        return
+    limit = min(8, cooperative_register_budget(caps, spec) // (2 * spec.complex_bytes))
+    if limit < 4:
+        return
+    order = cooperative_radices(n, limit)
+    max_width = min(64 // spec.complex_bytes, other,
+                    caps.max_shared_memory_bytes // (2 * n * spec.complex_bytes),
+                    max(order) * caps.max_threads_per_block // n)
+    if max_width < 2:
+        return
+    width = 1 << (max_width.bit_length() - 1)
+    for pack in (width, width // 2):
+        for factors in dict.fromkeys((order, cooperative_radices(n, 4))):
+            warps = _clamp_warps(caps, math.ceil(pack * n / (wave * max(factors))))
+            if pack * n > warps * wave * max(factors):
+                continue
+            yield replace(cfg, stage_radices=factors, inner_pack=pack, num_warps=warps,
+                          block_size=pack * n // min(factors), reverse_fourstep_axis="none",
+                          smem_buffers=1, swizzle_smem=True, use_pfa=False, reuse_fourstep_table=False)
+
+
 def _select_plane_axis_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -5677,6 +5710,10 @@ def select_config(
             cfg = _select_binary_exchange(caps, spec, cfg)
     if mode != "fallback" and spec.io_layout != "contiguous":
         cfg = _balance_cooperative_stages(caps, spec, cfg)
+        # Packing the real pair removes half the complex plane. Reuse
+        # neighboring phase loads with a full sector on either compact axis.
+        if spec.packed_fourstep_axis:
+            cfg = next(_table_fourstep_tiles(caps, spec, cfg), cfg)
     if (not prefer_paired_io and cfg.io_mode == "interleaved_pair"
             and (has_large_exchange_tiles(caps) or spec.kind in PRIME_AXES)):
         cfg = replace(cfg, io_mode="scalar")

@@ -3757,17 +3757,23 @@ def _emit_coop_smem_leaf(
                    and spec.input_axis.transposed == spec.output_axis.transposed
                    and not (spec.input_axis.inner_lines or spec.output_axis.inner_lines)
                    and cfg.real_boundary == "none" and spec.dtype == "complex64")
-    sector_layout = (
+    table_pair = (supports_table_exchange(caps) and cfg.io_layout in ("fourstep_row", "fourstep_col")
+                  and spec.dtype == "complex64" and cfg.real_boundary == "none"
+                  and cfg.swizzle_smem and not indexed and is_power_of_two(n) and cfg.stage_radices
+                  and max(cfg.stage_radices) <= 8 and not spec.coalesced_fourstep)
+    sector_layout = table_pair or (
         (table_plane or supports_sector_stockham(caps) or spec.volume_strips or _wide_plane_columns(caps, spec))
         and cfg.swizzle_smem and not indexed
         and cfg.io_layout == "contiguous" and cfg.stage_radices and is_power_of_two(n)
     )
-    columns = (sector_layout and cfg.real_boundary == "none" and spec.input_axis and spec.output_axis
-               and spec.input_axis.transposed and spec.output_axis.transposed)
+    columns = ((table_pair and cfg.io_layout == "fourstep_row") or (
+        sector_layout and cfg.real_boundary == "none" and spec.input_axis and spec.output_axis
+        and spec.input_axis.transposed and spec.output_axis.transposed
+    ))
 
     # Group a complete digit bank into one shared operation. Separate
     # stores through local pointers otherwise serialize between digits.
-    uniform_bank = (columns and not _wide_plane_columns(caps, spec)
+    uniform_bank = (columns and not table_pair and not _wide_plane_columns(caps, spec)
                     and (spec.volume_strips or n > 16 * caps.warp_size) and buffer_count == 1)
 
     mixed_tile = (spec.resident_stockham_pack and not indexed and caps.supports_smem_swizzle
@@ -3820,7 +3826,7 @@ def _emit_coop_smem_leaf(
             index = f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
         if columns or cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
             return f"({index}) * {pack} + {slot}"
-        if skew_columns or (strided_plane and pack > 1 and (mixed_tile or is_power_of_two(n))):
+        if skew_columns or ((strided_plane or table_pair) and pack > 1 and (mixed_tile or is_power_of_two(n))):
             # Neighboring FFTs occupy different banks when the output
             # interleaves their lanes after reading a slot-major tile.
             bank_skew = min(pitch // pack, max(1, 256 // spec.complex_bytes // pack))
