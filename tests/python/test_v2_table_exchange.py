@@ -288,3 +288,22 @@ def test_fourstep_recovery_pairs(n1, n2, batch):
     expected = np.fft.rfft(signal.astype(np.float64))
     assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 3e-6
     assert np.all(actual[:, (0, -1)].imag == 0.)
+
+
+@pytest.mark.parametrize(("n", "factors"), [(384, (8, 6, 8)), (768, (4, 4, 4, 4, 3)),
+                                           (512, (8, 4, 4, 4))])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_plane_row_order_and_tail(n, factors, inverse):
+    spec = replace(plane(n, 512, False, "inverse" if inverse else "forward"),
+                   resident_stockham_pack=int(bool(n & (n - 1))))
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.stage_radices == factors
+    artifact = generate_kernel(spec, cfg, CAPS)
+    raw = np.random.default_rng(1106).normal(size=n * 2).astype(np.float32)
+    buf = raw.tolist() + [34., -91.]
+    sim.TestV2Slice2Numerical._launch(artifact, spec, buf, buf, (1, 1, 1), 1, n, n)
+    assert buf[-2:] == [34., -91.]
+    x = raw.view(np.complex64).astype(np.complex128)
+    expected = n * np.fft.ifft(x) if inverse else np.fft.fft(x)
+    result = np.asarray(buf[:-2], dtype=np.float32).view(np.complex64)
+    assert np.linalg.norm(result - expected) < 2e-6 * np.linalg.norm(expected)

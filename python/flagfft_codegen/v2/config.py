@@ -3771,7 +3771,18 @@ def _table_mixed_tiles(caps: HardwareCapabilities, spec: TransformSpec):
         if count * width * size > caps.max_shared_memory_bytes or src.lines % count:
             continue
         digits = cooperative_radices(binary, limit)
-        for order in ((*digits, odd), (odd, *digits), cooperative_radices(n, limit)):
+        orders = [(*digits, odd), (odd, *digits), cooperative_radices(n, limit)]
+        if not src.transposed and not spec.volume_strips:
+            # A mixed middle digit can consume all non-wave factors in
+            # one codelet without adding a narrow edge. On a longer row
+            # keep four complex values live in the padded binary banks.
+            middle = n // wave
+            flanks = cooperative_radices(wave, limit)
+            if middle in SUPPORTED_CODELET_RADICES and middle <= limit and len(flanks) >= 2:
+                orders.insert(0, (flanks[0], middle, *flanks[1:]))
+            elif middle > limit:
+                orders.insert(0, (*cooperative_radices(binary, 4), odd))
+        for order in dict.fromkeys(orders):
             work = count * next_power_of_two(n // min(order))
             waves = _clamp_warps(caps, math.ceil(count * width / (wave * max(order))))
             if count * width > waves * wave * max(order):
@@ -3862,24 +3873,32 @@ def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     full = min(sector, caps.max_shared_memory_bytes // (n * spec.complex_bytes),
                caps.max_threads_per_block * max(balanced) // n)
     full = 1 << (max(1, full).bit_length() - 1) if column else 1
-    if column and src.lines % sector:
+    narrow = pack
+    if column and (src.lines % sector or full * n * spec.complex_bytes <= caps.max_shared_memory_bytes // 2):
         pack = full
     short_column = column and n <= 4 * wave
     narrow_first = short_column or (not column and is_power_of_two(n))
     orders = (small, balanced) if narrow_first else (balanced, small)
+    # Replace an isolated radix two with a full register digit at entry.
+    # Preserve a power-of-four tail so the final store needs no padding.
+    register_row = (not column and is_power_of_two(n) and small and small[-1] == 2
+                    and limit >= 8 and n <= wave * limit)
+    if register_row:
+        orders = ((8, *cooperative_radices(n // 8, 4)), *orders)
     if is_power_of_two(n):
         radix = 1 << (limit.bit_length() - 1)
         digits, tail = divmod(n.bit_length() - 1, radix.bit_length() - 1)
         orders += ((radix,) * digits + ((1 << tail,) if tail else ()),)
-    for width in dict.fromkeys((pack, full, max(1, pack // 2), 1)):
+    for width in dict.fromkeys((pack, full, narrow, max(1, narrow // 2), 1)):
         for order in dict.fromkeys(orders):
             if not order:
                 continue
             work = width * next_power_of_two(n // min(order))
-            waves = _clamp_warps(caps, math.ceil(width * n / (max(order) * wave)))
+            digit = min(order) if register_row else max(order)
+            waves = _clamp_warps(caps, math.ceil(width * n / (digit * wave)))
             if width * next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes:
                 continue
-            for registers in ((True, False) if short_column else (False, True)):
+            for registers in ((True, False) if register_row else (False, True)):
                 if registers and (not is_power_of_two(n) or 2 * width * n * spec.complex_bytes
                                   > caps.max_shared_memory_bytes or width * n * spec.complex_bytes
                                   > waves * wave * caps.register_file_bytes_per_thread):
