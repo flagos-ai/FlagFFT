@@ -24,6 +24,8 @@ import math
 import os
 from pathlib import Path
 import statistics
+import subprocess
+import sys
 
 import run_tests as acceptance
 from stockham_resources import ResourceIndex, execution_kernels, plan_cost
@@ -129,6 +131,43 @@ def choose_winner(finalists):
     return min(finalists, key=lambda r: (r["score_us"], r["median_us"], r["cost"]))
 
 
+def fresh_measurement(args, trial):
+    """Build one plan in a new process with no cached modules or other trial plans."""
+    path = args.out / f"fresh-{trial['id']}"
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("FLAGFFT_V2_OPT_") and k != "FLAGFFT_V2_AXIS_LOG"}
+    subprocess.run([
+        sys.executable, str(Path(__file__).resolve()), "--out", str(path),
+        "--library", str(args.library), "--llvm-bin", str(args.llvm_bin),
+        "--shape", *map(str, args.shape), "--api", args.api, "--direction", args.direction,
+        "--batch", str(args.batch), "--warmup", str(args.warmup), "--pilot", str(args.pilot),
+        "--iters", str(args.iters), "--budget", "1", "--single-layout", trial["layout"],
+        "--single-choices", json.dumps(trial["choices"]),
+    ], env=env, check=True)
+    result = json.loads((path / "report.json").read_text())
+    measured = result["trials"][0]
+    if (not measured["accuracy"]["passed"] or measured["choices"] != trial["choices"]
+            or measured["layout"] != trial["layout"] or measured["plan"] != trial["plan"]):
+        raise RuntimeError("fresh process did not reproduce the selected plan")
+    return measured["score_us"]
+
+
+def confirm_selection(args, report):
+    """Only promote a challenger if it also beats the control in a fresh process."""
+    selected = report["winner"]
+    if not selected:
+        return
+    control, candidate = report["trials"][0], report["trials"][selected]
+    if "score_us" not in control:
+        raise RuntimeError("the analytic control did not pass validation")
+    report["provisional_winner"] = selected
+    for trial in (control, candidate):
+        trial["fresh_us"] = fresh_measurement(args, trial)
+    if candidate["fresh_us"] >= control["fresh_us"]:
+        report["winner"] = 0
+        report["replay"] = replay(control["layout"], control["choices"])
+
+
 def search(args, engine, index):
     trials, plans, snapshots = [], {}, {}
     log_path = args.out / "axes.jsonl"
@@ -172,7 +211,7 @@ def search(args, engine, index):
         print(rid, layout, record.get("cost"), record.get("pilot_us", record.get("rejected")), flush=True)
         return record
 
-    base = trial("auto", {})
+    base = trial(args.single_layout or "auto", json.loads(args.single_choices or "{}"))
     if len(args.shape) == 2 and args.api == "c2c" and args.budget > 1:
         trial("transpose", {})
     if base["id"] in snapshots:
@@ -209,8 +248,7 @@ def search(args, engine, index):
     report = dict(api=args.api, shape=args.shape, batch=args.batch, direction=args.direction,
                   seed=engine.seed, warmup=args.warmup, pilot=args.pilot, iterations=args.iters,
                   trials=trials, winner=winner["id"], replay=replay(winner["layout"], winner["choices"]))
-    (args.out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
-    print("winner", report["winner"], winner["median_us"], "us", flush=True)
+    return report
 
 
 def main():
@@ -226,7 +264,11 @@ def main():
     parser.add_argument("--warmup", type=int, default=10)
     parser.add_argument("--pilot", type=int, default=21)
     parser.add_argument("--iters", type=int, default=80)
+    parser.add_argument("--single-layout", choices=["auto", "columns", "transpose"], help=argparse.SUPPRESS)
+    parser.add_argument("--single-choices", help=argparse.SUPPRESS)
     args = parser.parse_args()
+    if (args.single_layout is None) != (args.single_choices is None) or (args.single_layout and args.budget != 1):
+        parser.error("single-plan workers require one layout, one mapping and a budget of one")
     args.shape = tuple(args.shape)
     if args.direction is None:
         args.direction = "inverse" if args.api == "c2r" else "forward"
@@ -247,9 +289,15 @@ def main():
     try:
         import torch
         with torch.cuda.stream(engine.stream):
-            search(args, engine, ResourceIndex(cache, args.llvm_bin.resolve()))
+            report = search(args, engine, ResourceIndex(cache, args.llvm_bin.resolve()))
     finally:
         engine.close()
+    if not args.single_layout:
+        (args.out / "shortlist.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+        confirm_selection(args, report)
+    (args.out / "report.json").write_text(json.dumps(report, indent=2, allow_nan=False))
+    winner = report["trials"][report["winner"]]
+    print("winner", winner["id"], winner["median_us"], "us", flush=True)
 
 
 if __name__ == "__main__":

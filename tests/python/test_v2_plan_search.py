@@ -117,3 +117,39 @@ def test_consider_isolated_and_interleaved_timing():
              dict(pilot_us=51, samples_us=[60, 56, 58], cost=(1,))]
     assert choose_winner(plans) is plans[1]
     assert [r["score_us"] for r in plans] == [90, 55, 58]
+
+
+@pytest.mark.parametrize("fresh, winner", [(20.1, 1), (21.0, 0), (40.0, 0)])
+def test_recheck_in_fresh_process(monkeypatch, fresh, winner):
+    import tune_stockham_plan as tuner
+
+    control = dict(id=0, layout="auto", choices={}, score_us=21.0)
+    candidate = dict(id=1, layout="columns", choices={"axis": "tile"}, score_us=20.0)
+    reports = [tuner.replay(r["layout"], r["choices"]) for r in (control, candidate)]
+    report = dict(winner=1, trials=[control, candidate], replay=reports[1])
+    observed = []
+
+    def measure(args, trial):
+        observed.append(trial["id"])
+        return (21.0, fresh)[trial["id"]]
+
+    monkeypatch.setattr(tuner, "fresh_measurement", measure)
+    tuner.confirm_selection(None, report)
+    assert observed == [0, 1]
+    assert report["winner"] == winner
+    assert report["provisional_winner"] == 1
+    assert report["replay"] == reports[winner]
+    assert [r["fresh_us"] for r in report["trials"]] == [21.0, fresh]
+
+
+def test_do_not_publish_unverified_plan(monkeypatch):
+    import tune_stockham_plan as tuner
+
+    report = dict(winner=1, trials=[dict(id=0, score_us=23.0), dict(id=1, score_us=18.0)])
+
+    def invalid_plan(args, trial):
+        raise RuntimeError("mismatched plan")
+
+    monkeypatch.setattr(tuner, "fresh_measurement", invalid_plan)
+    with pytest.raises(RuntimeError, match="mismatched plan"):
+        tuner.confirm_selection(None, report)
