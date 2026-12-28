@@ -3735,11 +3735,11 @@ def _select_plane_axis_config(
     if cfg.exchange != "global_stage":
         tile = next(_table_exchange_tiles(caps, spec), None)
         if tile is not None:
-            if _can_tile_plane_access(caps, spec, tile):
-                if not src.transposed:
-                    return replace(tile, packed_smem=True)
-                if tile.stage_radices[-1] < max(tile.stage_radices):
-                    return replace(tile, stripe_output=True)
+            # A paired local access preserves the row lane order. Splitting
+            # the last column digit changes the global write schedule and
+            # is sensitive to the enclosing plan. Measure that separately.
+            if not src.transposed and _can_tile_plane_access(caps, spec, tile):
+                return replace(tile, packed_smem=True)
             return tile
     real_axis = _packed_scalar_axis(spec)
     if real_axis and (

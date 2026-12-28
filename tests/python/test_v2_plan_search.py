@@ -11,7 +11,7 @@ from flagfft_codegen.v2.config import AxisLayout, HardwareCapabilities, Transfor
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
 from stockham_resources import execution_kernels, parse_kernel_notes, plan_cost
-from tune_stockham_plan import confirmation_order
+from tune_stockham_plan import choose_winner, confirmation_order
 
 
 CAPS = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536)
@@ -98,3 +98,22 @@ def test_plan_parse_and_finalists():
     trials = [dict(id=i, pilot_us=time, cost=cost) for i, (time, cost) in enumerate(
         [(31, 1), (21, 4), (20, 4), (20.1, 4), (21.5, 2), (23, 1)])] + [dict(id=6, rejected="spill")]
     assert confirmation_order(trials) == [0, 4, 2, 3, 1]
+
+
+def test_column_stripes_require_plan_measurement():
+    layout = AxisLayout(512, 512, 512 * 1024, True)
+    spec = TransformSpec("leaf_c2c", 1024, input_axis=layout, output_axis=layout, batch_hint=512)
+    choices = plan_axis_candidates(CAPS, spec, "slice4")
+    assert not choices[0].stripe_output
+    assert any(tile.stripe_output for tile in choices[1:])
+    rows = plan_axis_candidates(CAPS, axis(False), "slice4")
+    assert rows[0].packed_smem and not rows[0].stripe_output
+    assert any(not tile.packed_smem for tile in rows[1:])
+
+
+def test_consider_isolated_and_interleaved_timing():
+    plans = [dict(pilot_us=90, samples_us=[51, 50, 52], cost=(1,)),
+             dict(pilot_us=54, samples_us=[56, 55, 54], cost=(2,)),
+             dict(pilot_us=51, samples_us=[60, 56, 58], cost=(1,))]
+    assert choose_winner(plans) is plans[1]
+    assert [r["score_us"] for r in plans] == [90, 55, 58]

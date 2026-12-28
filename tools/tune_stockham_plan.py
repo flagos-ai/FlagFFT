@@ -121,6 +121,14 @@ def confirmation_order(trials):
     return list(dict.fromkeys(ids))
 
 
+def choose_winner(finalists):
+    """Protect against a fast interleaved result masking a slow standalone run."""
+    for trial in finalists:
+        trial["median_us"] = statistics.median(trial["samples_us"])
+        trial["score_us"] = max(trial["pilot_us"], trial["median_us"])
+    return min(finalists, key=lambda r: (r["score_us"], r["median_us"], r["cost"]))
+
+
 def search(args, engine, index):
     trials, plans, snapshots = [], {}, {}
     log_path = args.out / "axes.jsonl"
@@ -197,9 +205,7 @@ def search(args, engine, index):
             value = engine.run(plans[rid])
             if iteration >= 0:
                 trials[rid]["samples_us"].append(value)
-    for rid in ids:
-        trials[rid]["median_us"] = statistics.median(trials[rid]["samples_us"])
-    winner = min((trials[rid] for rid in ids), key=lambda r: (r["median_us"], r["cost"]))
+    winner = choose_winner([trials[rid] for rid in ids])
     report = dict(api=args.api, shape=args.shape, batch=args.batch, direction=args.direction,
                   seed=engine.seed, warmup=args.warmup, pilot=args.pilot, iterations=args.iters,
                   trials=trials, winner=winner["id"], replay=replay(winner["layout"], winner["choices"]))
