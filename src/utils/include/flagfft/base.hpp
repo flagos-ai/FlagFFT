@@ -44,6 +44,13 @@ namespace flagfft {
 inline constexpr double kPi = 3.14159265358979323846264338327950288;
 
 bool env_flag_enabled(const char *value);
+
+// A per-launch timer records events and synchronizes the stream, which
+// requires ordinary launches and cannot be part of a graph capture.
+inline bool kernel_profiling_enabled() {
+  static const bool profile = env_flag_enabled(std::getenv("FLAGFFT_PROFILE_KERNELS"));
+  return profile;
+}
 bool contains(const std::vector<int64_t> &values, int64_t value);
 int64_t product(const std::vector<int64_t> &values);
 std::string join_ints(const std::vector<int64_t> &values);

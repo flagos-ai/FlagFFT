@@ -365,6 +365,12 @@ def test_simt_rank_two_fusion_register_budget_and_exchange_capabilities(tmp_path
     source.write_text("""
 #include "v2/plane_layout.hpp"
 using flagfft::v2::allows_simt_plane_fusion;
+using flagfft::v2::prefer_independent_volume_axes;
+static_assert(prefer_independent_volume_axes(32768, 40, 1, 65536, 80));
+static_assert(prefer_independent_volume_axes(65536, 40, 1, 65536, 80));
+static_assert(!prefer_independent_volume_axes(32768, 40, 3, 65536, 80));
+static_assert(!prefer_independent_volume_axes(65536, 41, 1, 65536, 80));
+static_assert(!prefer_independent_volume_axes(16384, 8, 1, 65536, 80));
 using flagfft::v2::prefer_split_simt_volume;
 static_assert(prefer_split_simt_volume(32768, 32, 16384, 32));
 static_assert(prefer_split_simt_volume(32768, 32, 16384, 64));
@@ -763,6 +769,166 @@ def test_stockham_register_permutation_on_padded_planes(order, mode, io):
                                expected, rtol=6e-6, atol=8e-5)
     assert np.all(got[:, count:] == 353.0)
     assert dest.buf[-2:] == [353.0, 353.0]
+
+
+@pytest.mark.parametrize("odd", [3, 5, 7])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("gather", [False, True])
+def test_volume_butterflies_across_padded_banks_and_inner_spectra(odd, direction, gather):
+    n, width = odd * 32, 11
+    caps = HardwareCapabilities(warp_size=32, supports_tle_smem=False, supports_wave_gather=gather,
+                                supports_packed_u64_io=True, register_file_bytes_per_thread=128)
+    axis = AxisLayout(width, width, width * n, True)
+    spec = TransformSpec("leaf_c2c", n, direction=direction, input_axis=axis, output_axis=axis,
+                         batch_hint=width, volume_strips=True)
+    cfg = select_config(caps, spec, mode="slice4")
+    if gather:
+        assert cfg.algorithm == "wave_dif" and cfg.wave_radix == odd
+    else:
+        assert cfg.algorithm == "stockham_reg" and cfg.stage_radices[-1] == odd
+    assert cfg.leaf_pack > 1 and width % cfg.leaf_pack
+    kernel = generate_kernel(spec, cfg, caps)
+    signal = np.random.default_rng(7).normal(size=(n, width, 2)).astype(np.float32)
+    source = _SimPointer(signal.ravel().tolist())
+    dest = _SimPointer([353.0] * (signal.size + 2))
+    roots = _SimPointer(_build_roots_flat(n, direction))
+    grid = (math.ceil(width / cfg.leaf_pack), 1, 1)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, grid, source, dest, roots, width, 0, 0)
+    result = np.asarray(dest.buf[:-2]).reshape(signal.shape)
+    x = signal[..., 0] + 1j * signal[..., 1]
+    expected = np.fft.fft(x, axis=0) if direction == "forward" else n * np.fft.ifft(x, axis=0)
+    np.testing.assert_allclose(result[..., 0] + 1j * result[..., 1], expected, rtol=6e-6, atol=8e-5)
+    assert dest.buf[-2:] == [353.0, 353.0]
+
+
+@pytest.mark.parametrize("dtype", ["complex64", "complex128"])
+def test_volume_sector_exchange_fits_four_resident_column_strips(dtype):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_smem_swizzle=True,
+                                supports_packed_u64_io=True, supports_wave_gather=True,
+                                max_shared_memory_bytes=64 * 1024)
+    n, bins = 2 * caps.warp_size, caps.warp_size + 1
+    axis = AxisLayout(bins, bins, bins * n, True)
+    spec = TransformSpec("leaf_c2c", n, batch_hint=n * bins, input_axis=axis, output_axis=axis,
+                         dtype=dtype, volume_strips=True)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.exchange == "tle_smem" and cfg.smem_buffers == 1
+    assert cfg.batch_pack * spec.complex_bytes == 64
+    assert cfg.batch_pack * n * spec.complex_bytes <= caps.max_shared_memory_bytes // 4
+    assert "tl.join" in generate_kernel(spec, cfg, caps).source
+    aligned = AxisLayout(n, n, n * n, True)
+    wide = select_config(caps, replace(spec, input_axis=aligned, output_axis=aligned), mode="slice4")
+    assert wide.exchange == "register_permute" and wide.batch_pack * spec.complex_bytes == 64
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_compact_volume_columns_use_one_wave_across_pitched_batches(direction):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_wave_gather=True,
+                                supports_smem_swizzle=True, register_file_bytes_per_thread=128)
+    n, bins, groups = caps.warp_size, 5, 3
+    layout = AxisLayout(bins, bins, bins * n, True)
+    spec = TransformSpec("leaf_c2c", n, direction, "complex128", input_axis=layout, output_axis=layout,
+                         batch_hint=groups * bins, volume_strips=True, subwave_columns=True)
+    x = np.random.default_rng(11).normal(size=(groups, n, bins, 2)).view(np.complex128)[..., 0]
+    output = [-197.0] * (2 * x.size + 2)
+    cfg = launch(spec, x.ravel().view(np.float64).tolist(), output, bins * groups, caps)
+    assert cfg.algorithm == "wave_dif" and cfg.num_warps == 1
+    assert cfg.batch_pack * n // cfg.wave_radix == caps.warp_size
+    expected = np.fft.fft(x, axis=1) if direction == "forward" else np.fft.ifft(x, axis=1) * n
+    np.testing.assert_allclose(np.asarray(output[:-2]).view(np.complex128), expected.ravel(), atol=2e-12)
+    assert output[-2:] == [-197.0, -197.0]
+
+
+@pytest.mark.parametrize("wave,gather,n", [(32, False, 48), (32, True, 48), (64, True, 64)])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_volume_strips_cross_odd_compact_groups_and_partial_batches(wave, gather, n, inverse):
+    bins, groups, batches = 5, 3, 3
+    count = bins * groups * batches
+    grouped = AxisLayout(bins * groups, bins, n * bins * groups, True, bins, n * bins)
+    compact = AxisLayout(bins * groups, bins * groups, n * bins * groups, True)
+    src, dst = (compact, grouped) if inverse else (grouped, compact)
+    caps = HardwareCapabilities(warp_size=wave, supports_tle_smem=wave > 32, supports_wave_gather=gather,
+                                supports_smem_swizzle=True, register_file_bytes_per_thread=128)
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", direction="inverse" if inverse else "forward",
+                         input_axis=src, output_axis=dst, batch_hint=count, volume_strips=True)
+    data = np.random.default_rng(27).normal(size=(batches, groups, n, bins, 2))
+    signal = data[..., 0] + 1j * data[..., 1]
+    signal_in = signal.swapaxes(1, 2) if inverse else signal
+    dest = [353.0] * (2 * n * count + 2)
+    cfg = launch(spec, signal_in.copy().ravel().view(np.float64).tolist(), dest, count, caps)
+    assert cfg.batch_pack > 1 and bins % cfg.batch_pack and count % cfg.batch_pack
+    target = n * np.fft.ifft(signal, axis=2) if inverse else np.fft.fft(signal, axis=2).swapaxes(1, 2)
+    np.testing.assert_allclose(np.asarray(dest[:-2]).view(np.complex128), target.ravel(), atol=1e-12)
+    assert dest[-2:] == [353.0, 353.0]
+
+
+@pytest.mark.parametrize("forward", [False, True])
+@pytest.mark.parametrize("binary", [32, 64])
+def test_volume_mixed_axis_pitched_real_endpoints(forward, binary):
+    length, count = 3 * binary, 7
+    width, pitch = length // 2 + 1, length + 4
+    spectrum = AxisLayout(count, width, count * width)
+    samples = AxisLayout(count, pitch, count * pitch)
+    caps = HardwareCapabilities(warp_size=32, supports_wave_gather=False, supports_tle_smem=False,
+                                register_file_bytes_per_thread=128)
+    spec = TransformSpec("leaf_c2c", length if forward else length // 2,
+                         direction="forward" if forward else "inverse", dtype="complex128",
+                         input_axis=samples if forward else spectrum, output_axis=spectrum if forward else samples,
+                         real_boundary="packed_r2c_direct" if forward else "packed_c2r",
+                         batch_hint=count, volume_strips=True)
+    x = np.random.default_rng(41).normal(size=(count, length))
+    bins = np.fft.rfft(x)
+    data = np.pad(x, ((0, 0), (0, pitch - length))).ravel() if forward else bins.ravel().view(np.float64)
+    result = [-482.0] * (2 * count * width + 2 if forward else count * pitch)
+    cfg = launch(spec, data.tolist(), result, count, caps)
+    if forward or spec.length > 2 * caps.warp_size:
+        assert cfg.algorithm == "stockham_reg"
+    else:
+        assert cfg.algorithm == "ct2d_register"
+    if forward:
+        np.testing.assert_allclose(np.asarray(result[:-2]).view(np.complex128), bins.ravel(), atol=1e-12)
+        assert result[-2:] == [-482.0, -482.0]
+    else:
+        got = np.asarray(result).reshape(count, pitch)
+        np.testing.assert_allclose(got[:, :length], x * length, atol=2e-12)
+        assert np.all(got[:, length:] == -482.0)
+
+
+@pytest.mark.parametrize("n,boundary", [(32, "packed_r2c"), (64, "packed_r2c"), (96, "packed_r2c_direct")])
+def test_volume_folded_output_writes_dc_and_nyquist_once(n, boundary):
+    count = 5
+    width = n if boundary == "packed_r2c_direct" else 2 * n
+    bins = width // 2 + 1
+    src = AxisLayout(count, width, width * count)
+    dst = AxisLayout(count, bins, bins * count)
+    spec = TransformSpec("leaf_c2c", n, dtype="complex128", input_axis=src, output_axis=dst,
+                         batch_hint=count, volume_strips=True, real_boundary=boundary)
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
+    x = np.random.default_rng(49).normal(size=(count, width))
+    out = [-362.0] * (count * 2 * bins + 2)
+    cfg = launch(spec, x.ravel().tolist(), out, count, caps)
+    assert cfg.algorithm == "wave_dif"
+    np.testing.assert_allclose(np.asarray(out[:-2]).view(np.complex128).reshape(count, bins),
+                               np.fft.rfft(x), atol=2e-12)
+    assert out[-2:] == [-362.0, -362.0]
+
+
+@pytest.mark.parametrize("lanes", [16, 32, 64])
+def test_packed_volume_inverse_subwave(lanes):
+    n, count = 2 * lanes, 9
+    axis = AxisLayout(count, n + 1, count * (n + 1))
+    pitch = 2 * n + 2
+    spec = TransformSpec("leaf_c2c", n, direction="inverse", dtype="complex128", batch_hint=count,
+                         real_boundary="packed_c2r", input_axis=axis, output_axis=AxisLayout(count, pitch, count * pitch),
+                         volume_strips=True)
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=True)
+    x = np.random.default_rng(43).normal(size=(count, n * 2))
+    data = np.fft.rfft(x).ravel().view(np.float64).tolist()
+    result = [-413.0] * (count * pitch)
+    cfg = launch(spec, data, result, count, caps)
+    assert cfg.algorithm == "wave_dif"
+    got = np.asarray(result).reshape(count, pitch)
+    np.testing.assert_allclose(got[:, :2 * n], x * (2 * n), atol=2e-12)
+    assert np.all(got[:, 2 * n:] == -413.0)
 
 
 @pytest.mark.parametrize("slabs", [2, 4])
@@ -1634,3 +1800,297 @@ def test_fused_real_plane_respects_row_pitch(padded):
                           batch, rows * pitch, rows * width)
     actual = np.asarray(dst.buf).view(np.complex128).reshape(batch, rows, width)
     np.testing.assert_allclose(actual, np.fft.rfft2(signal, axes=(-2, -1)), atol=2e-11)
+
+
+@pytest.mark.parametrize("dtype,boundary,factors,warps", [
+    ("complex64", "packed_r2c", (8, 5, 4, 8), 8),
+    ("complex64", "packed_c2r", (8, 4, 5, 8), 8),
+    ("complex128", "none", (5, 8, 6, 8), 8),
+    ("complex64", "none", (8, 8, 6, 4), 16),
+])
+def test_sector_resident_rows_limit_live_exchange(dtype, boundary, factors, warps):
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    spec = TransformSpec("leaf_c2c", math.prod(factors), dtype=dtype, real_boundary=boundary,
+                         direction="inverse" if boundary == "packed_c2r" else "forward",
+                         resident_stockham_pack=1, factors=factors, batch_hint=73)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.num_warps == warps
+    assert cfg.stage_radices == factors
+    assert cfg.smem_buffers == 1
+    assert generate_kernel(spec, cfg, caps).batch_per_block == 1
+
+
+def test_dense_wide_complex_banks_and_isolated_phase_budget():
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=48, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, supports_wave_gather=True,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=65536)
+    for factors in ((6, 6, 8, 5), (8, 8, 6, 5)):
+        spec = TransformSpec("leaf_c2c", math.prod(factors), dtype="complex128", factors=factors,
+                             batch_hint=75, resident_stockham_pack=1)
+        cfg = select_config(caps, spec, mode="slice4")
+        assert (cfg.algorithm, cfg.num_warps) == ("coop_smem", 4)
+        assert cfg.stage_radices == factors
+        assert generate_kernel(spec, cfg, caps).batch_per_block == 1
+    single = TransformSpec("leaf_c2c", 1024, batch_hint=1)
+    assert select_config(caps, single, mode="slice4").twiddle_mode == "table"
+    assert select_config(caps, replace(single, batch_hint=96), mode="slice4").twiddle_mode == "recurrence"
+    wave = replace(caps, supports_fast_trig=True, register_file_bytes_per_thread=256)
+    tile = TransformSpec("leaf_c2c", 8 * wave.warp_size, batch_hint=wave.multiprocessor_count)
+    cfg = select_config(wave, tile, mode="slice4")
+    assert (cfg.algorithm, cfg.twiddle_mode) == ("stockham_reg", "fast_trig")
+    assert generate_kernel(tile, cfg, wave).batch_per_block == 1
+
+
+@pytest.mark.parametrize("length,other,batch,dtype", [
+    (512, 1024, 1, "complex128"),
+    (540, 800, 28, "complex128"),
+    (1024, 1024, 15, "complex64"),
+])
+def test_cooperative_stage_order_uses_final_radices(length, other, batch, dtype):
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    row = TransformSpec("leaf_c2c", length, n1=length, n2=other, io_layout="fourstep_row",
+                        batch_hint=batch * other, single_outer_batch=(batch == 1), dtype=dtype)
+    cfg = select_config(caps, row, mode="slice4")
+    assert cfg.reverse_fourstep_axis == "row"
+    assert generate_kernel(row, cfg, caps).source
+    if length == other:
+        col = replace(row, io_layout="fourstep_col")
+        cfg = select_config(caps, col, mode="slice4")
+        assert cfg.reverse_fourstep_axis == "column"
+        assert generate_kernel(col, cfg, caps).source
+
+
+def test_dense_register_phases_share_a_seed_across_lines():
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=96, supports_tle_smem=False,
+                                register_file_bytes_per_thread=256, supports_wave_gather=False,
+                                supports_fast_trig=False, max_shared_memory_bytes=65536)
+    row = TransformSpec("leaf_c2c", 512, n1=512, n2=1024, io_layout="fourstep_row",
+                        batch_hint=1024 * 48, dtype="complex128")
+    cfg = select_config(caps, row, mode="slice4")
+    assert cfg.algorithm == "stockham_reg"
+    assert cfg.fourstep_twiddle == "recurrence"
+    assert generate_kernel(row, cfg, caps).source
+    sparse = replace(row, batch_hint=1024, single_outer_batch=True)
+    assert select_config(caps, sparse, mode="slice4").fourstep_twiddle == "table"
+
+
+@pytest.mark.parametrize("length", [300, 360, 450])
+@pytest.mark.parametrize("direction,edge", [("forward", "packed_r2c"), ("inverse", "packed_c2r")])
+def test_sector_real_reflection_reserves_partner_vector(direction, edge, length):
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True)
+    spec = TransformSpec("leaf_c2c", length, real_boundary=edge, direction=direction)
+    cfg = select_config(caps, spec, mode="slice4")
+    if length == 450:
+        # This factorization would need four full waves for a stage.
+        assert not cfg.stage_radices
+        return
+    assert len(cfg.stage_radices) == 3
+    assert max(cfg.stage_radices) * spec.complex_bytes * 2 <= caps.register_file_bytes_per_thread
+    assert math.prod(cfg.stage_radices) == length
+    assert generate_kernel(spec, cfg, caps).batch_per_block == 1
+
+@pytest.mark.parametrize("factors", [(8, 8, 5, 8), (8, 9, 8, 4), (8, 8, 8, 6), (8, 8, 5, 12)])
+def test_dense_binary_exterior_butterflies(factors):
+    caps = HardwareCapabilities(register_file_bytes_per_thread=256, max_shared_memory_bytes=160 * 1024,
+                                supports_fast_trig=True, supports_tle_smem=True, multiprocessor_count=72)
+    n = math.prod(factors)
+    spec = TransformSpec("leaf_c2c", n, resident_stockham_pack=1, factors=factors, batch_hint=73)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.stage_radices == (16, n // 256, 16)
+    assert cfg.twiddle_mode == "fast_trig"
+    assert cfg.num_warps * caps.warp_size == cfg.block_size == 256
+    assert generate_kernel(spec, cfg, caps).batch_per_block == 1
+    assert select_config(caps, replace(spec, batch_hint=1)).stage_radices == factors
+    assert select_config(caps, replace(spec, cooperative_register_budget=128)).stage_radices == factors
+    assert select_config(caps, replace(spec, real_boundary="packed_r2c")).stage_radices == factors
+
+
+@pytest.mark.parametrize("layout", ["fourstep_row", "fourstep_col"])
+def test_dense_binary_fourstep_threads_cover_the_live_butterflies(layout):
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=12, supports_tle_smem=True,
+                                register_file_bytes_per_thread=256, supports_wave_gather=True,
+                                supports_fast_trig=True, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=131072)
+    spec = TransformSpec("leaf_c2c", 256, n1=256, n2=256, io_layout=layout,
+                         batch_hint=256 * 40)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.algorithm == "stockham_reg"
+    assert cfg.num_warps * caps.warp_size == cfg.block_size
+    assert cfg.inner_pack == 16
+    assert generate_kernel(spec, cfg, caps).source
+    single = replace(spec, batch_hint=256)
+    narrow = select_config(caps, single, mode="slice4")
+    assert narrow.num_warps < cfg.num_warps
+
+
+def test_wide_shared_exchange_limits_phase_traffic():
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=60, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, supports_wave_gather=True,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=65536)
+    large = TransformSpec("leaf_c2c", 1024, n1=1024, n2=512, io_layout="fourstep_row", batch_hint=512)
+    cfg = select_config(caps, large, mode="slice4")
+    assert cfg.fourstep_twiddle == "recurrence"
+    assert not cfg.reuse_fourstep_table
+    assert generate_kernel(large, cfg, caps).fourstep_twiddle_group_size
+    small = replace(large, n2=128, batch_hint=128)
+    assert select_config(caps, small, mode="slice4").fourstep_twiddle == "table"
+    row = TransformSpec("leaf_c2c", 256, n1=256, n2=320, io_layout="fourstep_row",
+                        dtype="complex128", batch_hint=320 * 28)
+    col = replace(row, io_layout="fourstep_col", length=320, batch_hint=256 * 28)
+    assert select_config(caps, row, mode="slice4").fourstep_twiddle == "recurrence"
+    assert select_config(caps, col, mode="slice4").reverse_fourstep_axis == "column"
+
+
+@pytest.mark.parametrize("axis,other", [(320, 256), (450, 450), (480, 450), (540, 800), (600, 675), (675, 600)])
+@pytest.mark.parametrize("layout", ["fourstep_row", "fourstep_col"])
+def test_mixed_stage_width_does_not_allocate_a_thread_for_each_padded_lane(axis, other, layout):
+    caps = HardwareCapabilities(warp_size=32, multiprocessor_count=64, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, supports_wave_gather=False,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=98304)
+    n1, n2 = (axis, other) if layout == "fourstep_row" else (other, axis)
+    spec = TransformSpec("leaf_c2c", axis, n1=n1, n2=n2, dtype="complex128",
+                         io_layout=layout, batch_hint=other * 24)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert len(cfg.stage_radices) == 3 and math.prod(cfg.stage_radices) == axis
+    assert cfg.block_size <= 2 * cfg.num_warps * caps.warp_size
+    assert cfg.inner_pack * axis * spec.complex_bytes <= caps.max_shared_memory_bytes
+    assert not cfg.use_pfa and cfg.smem_buffers == 1
+    assert generate_kernel(spec, cfg, caps).source
+
+
+def test_sparse_indexed_exchange_bounds_total_gather_traffic():
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=104, supports_tle_smem=False,
+                                register_file_bytes_per_thread=256, supports_wave_gather=False,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=65536)
+    spec = TransformSpec("leaf_c2c", 12 * 9 * 8, "forward", factors=(12, 9, 8),
+                         real_boundary="packed_r2c", dtype="complex128", batch_hint=1, resident_stockham_pack=1)
+    assert select_config(caps, spec, mode="slice3").stage_radices == spec.factors
+    assert select_config(caps, replace(spec, batch_hint=96), mode="slice3").stage_radices == (6, 6, 6, 4)
+
+
+@pytest.mark.parametrize("length,initial,expected,boundary,waves", [
+    (1440, (12, 12, 10), (8, 6, 6, 5), "none", 4),
+    (720, (5, 12, 12), (6, 6, 5, 4), "packed_c2r", 2),
+    (960, (12, 10, 8), (8, 6, 5, 4), "packed_r2c", 2),
+])
+def test_indexed_exchange_limits_live_butterflies(length, initial, expected, boundary, waves):
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=104, supports_tle_smem=False,
+                                register_file_bytes_per_thread=256, supports_wave_gather=False,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=65536)
+    direction = "inverse" if boundary == "packed_c2r" else "forward"
+    spec = TransformSpec("leaf_c2c", length, direction, factors=initial, real_boundary=boundary,
+                         dtype="complex128", batch_hint=96, resident_stockham_pack=1)
+    cfg = select_config(caps, spec, mode="slice3")
+    assert cfg.stage_radices == expected and cfg.num_warps == waves
+    assert generate_kernel(spec, cfg, caps).source
+    sparse = select_config(caps, replace(spec, batch_hint=1), mode="slice3")
+    assert sparse.stage_radices == (initial if boundary == "none" else expected)
+    if boundary != "none":
+        assert sparse.num_warps == waves
+        assert sparse.smem_buffers == cfg.smem_buffers
+
+
+@pytest.mark.parametrize("other", [160, 200, 224])
+def test_large_mixed_half_spectrum_uses_both_lane_banks(other):
+    caps = HardwareCapabilities(warp_size=32, multiprocessor_count=64, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, supports_wave_gather=False,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=98304)
+    col = TransformSpec("leaf_c2c", 256, n1=other, n2=256, dtype="complex128", packed_fourstep_axis=True,
+                        io_layout="fourstep_col", batch_hint=other * 14)
+    cfg = select_config(caps, col, mode="slice4")
+    assert cfg.stage_radices == (8, 4, 8)
+    assert cfg.inner_pack <= 4 and cfg.num_warps <= 4
+    assert not cfg.swizzle_smem and not cfg.reuse_fourstep_table
+    assert generate_kernel(col, cfg, caps).kernel_name
+    pure = replace(col, n1=256, batch_hint=256 * 14)
+    assert select_config(caps, pure, mode="slice4").stage_radices != cfg.stage_radices
+
+
+def test_imbalanced_packed_real_stages_keep_wide_lane_bank_interior():
+    caps = HardwareCapabilities(warp_size=32, multiprocessor_count=64, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, supports_wave_gather=False,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=98304)
+    for layout in ("fourstep_row", "fourstep_col"):
+        spec = TransformSpec("leaf_c2c", 450, n1=450, n2=450, io_layout=layout,
+                             dtype="complex128", packed_fourstep_axis=True, batch_hint=450 * 15)
+        cfg = select_config(caps, spec, mode="slice4")
+        assert cfg.stage_radices == (10, 5, 9)
+        assert generate_kernel(spec, cfg, caps).kernel_name
+        plain = replace(spec, packed_fourstep_axis=False)
+        assert select_config(caps, plain, mode="slice4").stage_radices == (10, 9, 5)
+
+
+@pytest.mark.parametrize("outer,inner", [(200, 240), (192, 288), (375, 400)])
+def test_dense_half_spectrum_mixed_rows_use_bounded_butterflies(outer, inner):
+    caps = HardwareCapabilities(warp_size=32, multiprocessor_count=64, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, supports_wave_gather=False,
+                                supports_fast_trig=False, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=98304)
+    for layout, m in (("fourstep_row", outer), ("fourstep_col", inner)):
+        spec = TransformSpec("leaf_c2c", m, n1=outer, n2=inner, io_layout=layout,
+                             dtype="complex128", packed_fourstep_axis=True, batch_hint=outer * inner // m * 15)
+        cfg = select_config(caps, spec, mode="slice4")
+        if m % 2:
+            assert len(cfg.stage_radices) == 4
+            assert max(cfg.stage_radices) <= 8
+            assert cfg.block_size == cfg.num_warps * caps.warp_size
+        else:
+            assert len(cfg.stage_radices) == 3
+        assert math.prod(cfg.stage_radices) == m
+        assert cfg.block_size <= 2 * caps.warp_size * cfg.num_warps
+        assert generate_kernel(spec, cfg, caps).kernel_name
+
+
+def test_asymmetric_binary_and_balanced_mixed_exchange():
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=60, supports_tle_smem=True,
+                                register_file_bytes_per_thread=256, supports_wave_gather=True,
+                                supports_fast_trig=True, supports_packed_u64_io=True,
+                                max_shared_memory_bytes=131072)
+    binary = TransformSpec("leaf_c2c", 256, n1=256, n2=512, io_layout="fourstep_row",
+                           batch_hint=512 * 48)
+    cfg = select_config(caps, binary, mode="slice4")
+    assert cfg.algorithm == "stockham_reg"
+    assert cfg.num_warps * caps.warp_size < cfg.block_size
+    for left, right in ((336, 432), (560, 640), (420, 525)):
+        row = replace(binary, length=left, n1=left, n2=right, batch_hint=right * 48)
+        col = replace(row, length=right, io_layout="fourstep_col", batch_hint=left * 48)
+        rc = select_config(caps, row, mode="slice4")
+        cc = select_config(caps, col, mode="slice4")
+        assert rc.fourstep_twiddle == "recurrence"
+        assert not rc.reuse_fourstep_table
+        assert rc.reverse_fourstep_axis == cc.reverse_fourstep_axis == "none"
+        assert generate_kernel(row, rc, caps).fourstep_twiddle_group_size
+        assert generate_kernel(col, cc, caps).source
+    narrow = replace(binary, length=324, n1=324, n2=320, batch_hint=320 * 48)
+    assert select_config(caps, narrow, mode="slice4").fourstep_twiddle == "fast_trig"
+
+
+@pytest.mark.parametrize("factors, dtype, boundary, digits", [
+    ((10, 10, 6), "complex64", "none", (6, 5, 5, 4)),
+    ((10, 10, 6), "complex64", "packed_r2c_direct", (6, 5, 5, 4)),
+    ((12, 12, 10), "complex64", "packed_r2c", (8, 6, 5, 6)),
+    ((10, 12, 12), "complex64", "packed_c2r", (8, 6, 6, 5)),
+    ((4, 5, 6, 6), "complex128", "packed_c2r", (6, 6, 5, 4)),
+])
+def test_indexed_resident_butterfly_pairs(factors, dtype, boundary, digits):
+    caps = HardwareCapabilities(warp_size=32, multiprocessor_count=60, supports_tle_smem=False,
+                                supports_wave_gather=False, register_file_bytes_per_thread=128,
+                                max_shared_memory_bytes=65536)
+    spec = TransformSpec("leaf_c2c", math.prod(factors), dtype=dtype, real_boundary=boundary,
+                         direction="inverse" if boundary == "packed_c2r" else "forward",
+                         resident_stockham_pack=1, factors=factors, batch_hint=83)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.exchange == "indexed_smem" and cfg.stage_radices == digits
+    assert cfg.block_size == 2 * caps.warp_size * cfg.num_warps
+    assert generate_kernel(spec, cfg, caps).batch_per_block == 1
+    assert select_config(caps, replace(spec, batch_hint=1), mode="slice4").stage_radices == factors

@@ -2346,6 +2346,393 @@ class TestV2Slice2Numerical(unittest.TestCase):
                 expected = complex(math.cos(phase), math.sin(phase))
                 self.assertLess(abs(complex(*dst[offset:offset + 2]) - expected), 2e-6)
 
+    def test_equal_footprint_prefers_flat_codelets(self):
+        from flagfft_codegen.v2.config import choose_ct2d_split, SUPPORTED_CODELET_RADICES
+        for n in (90, 150, 180):
+            a, b = choose_ct2d_split(n)
+            self.assertEqual(a * b, n)
+            self.assertIn(a, SUPPORTED_CODELET_RADICES)
+            self.assertIn(b, SUPPORTED_CODELET_RADICES)
+
+    def test_equal_footprint_odd_digits_save_inter_axis_phase(self):
+        from flagfft_codegen.v2.config import choose_ct2d_split
+
+        for n in (75, 135, 225):
+            a, b = choose_ct2d_split(n)
+            self.assertEqual(a * b, n)
+            if n == 225:
+                # A coprime pair would double the register footprint.
+                self.assertEqual((a, b), (15, 15))
+            else:
+                self.assertEqual(math.gcd(a, b), 1)
+
+    def test_ct2d_single_column_grid_prefers_two_native_digits(self):
+        from dataclasses import replace
+        for n in (75, 135):
+            single = TransformSpec("leaf_c2c", n, n1=256, n2=n,
+                                   io_layout="fourstep_col", batch_hint=256)
+            self.assertGreater(math.gcd(*single.ct2d_split()), 1)
+            self.assertEqual(math.gcd(*replace(single, batch_hint=1024).ct2d_split()), 1)
+
+    def test_dense_scalar_exchange_stays_within_register_budget(self):
+        from dataclasses import replace
+        from flagfft_codegen.v2.config import _fourstep_register_tile_fits
+        caps = HardwareCapabilities(warp_size=32, supports_wave_gather=False, supports_tle_smem=False,
+                                    supports_fast_trig=False, register_file_bytes_per_thread=128,
+                                    multiprocessor_count=64, max_shared_memory_bytes=48 * 1024)
+        for rows, columns in ((30, 48), (20, 36), (28, 60)):
+            spec = TransformSpec("leaf_c2c", rows, n1=rows, n2=columns, dtype="complex128",
+                                 io_layout="fourstep_row", batch_hint=columns * 96)
+            full = select_config(caps, spec, mode="slice4")
+            single = select_config(caps, replace(spec, batch_hint=columns), mode="slice4")
+            self.assertGreater(full.inner_pack, single.inner_pack)
+            self.assertLessEqual(full.num_warps, 8)
+            self.assertTrue(_fourstep_register_tile_fits(caps, spec, full))
+            self.assertTrue(generate_kernel(spec, full, caps).source)
+
+    def test_short_packed_real_widens_underfilled_wave(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_fast_trig=True,
+                                    supports_wave_gather=True, supports_packed_u64_io=True,
+                                    register_file_bytes_per_thread=256, multiprocessor_count=16,
+                                    max_shared_memory_bytes=128 * 1024)
+        for half in (60, 72, 90):
+            n = 2 * half
+            row = [v.real for v in _random_complex_batch(1, n)[0]]
+            data = row + [0.0, 0.0, 71.0, -71.0]
+            for direction, boundary in (("forward", "packed_r2c"), ("inverse", "packed_c2r")):
+                spec = TransformSpec("leaf_c2c", half, direction, "complex64", batch_hint=40,
+                                     real_boundary=boundary)
+                cfg = select_config(caps, spec, mode="slice2")
+                self.assertEqual(math.prod(cfg.stage_radices), half)
+                self.assertLessEqual(max(cfg.stage_radices), 6)
+                self.assertEqual(cfg.block_size, caps.warp_size // 2)
+                art = generate_kernel(spec, cfg, caps)
+                if direction == "forward":
+                    self._launch(art, spec, data, data, (1, 1, 1), 1, n + 4, half + 2)
+                    spectrum = _unpack_complex_flat(data, 1, half + 1, half + 2)
+                    expected = _naive_dft_1d(row, direction)[:half + 1]
+                    self.assertLess(_max_rel_error(spectrum, [expected]), 3e-5)
+                else:
+                    self._launch(art, spec, data, data, (1, 1, 1), 1, half + 2, n + 4)
+                    self.assertLess(_max_rel_error([data[:n]], [[x * n for x in row]]), 3e-5)
+                self.assertEqual(data[-2:], [71.0, -71.0])
+
+    def test_short_table_real_codelets_inplace(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_wave_gather=True,
+                                    supports_fp64=True, register_file_bytes_per_thread=128,
+                                    multiprocessor_count=60, max_shared_memory_bytes=64 * 1024)
+        half = 3 * 5 * 6
+        n, pitch = 2 * half, 2 * half + 4
+        for hint, count in ((1, 1), (40, 3)):
+            rows = [[x.real for x in row] for row in _random_complex_batch(count, n)]
+            data = [v for row in rows for v in row + [0., 0., 77., -77.]]
+            for direction, boundary in (("forward", "packed_r2c"), ("inverse", "packed_c2r")):
+                spec = TransformSpec("leaf_c2c", half, direction, "complex128", batch_hint=hint,
+                                     real_boundary=boundary)
+                cfg = select_config(caps, spec, mode="slice2")
+                self.assertEqual(cfg.stage_radices, (3, 5, 6) if cfg.batch_pack == 1 else (6, 5, 3))
+                self.assertLessEqual(cfg.block_size * cfg.batch_pack, caps.warp_size)
+                art = generate_kernel(spec, cfg, caps)
+                grid = (math.ceil(count / cfg.batch_pack), 1, 1)
+                if direction == "forward":
+                    self._launch(art, spec, data, data, grid, count, pitch, pitch // 2)
+                    expected = [_naive_dft_1d(row, direction)[:half + 1] for row in rows]
+                    actual = _unpack_complex_flat(data, count, half + 1, pitch // 2)
+                else:
+                    self._launch(art, spec, data, data, grid, count, pitch // 2, pitch)
+                    expected = [[n * v for v in row] for row in rows]
+                    actual = [data[i:i + n] for i in range(0, len(data), pitch)]
+                self.assertLess(_max_rel_error(actual, expected), 1e-9)
+                for i in range(0, len(data), pitch):
+                    self.assertEqual(data[i + n + 2:i + pitch], [77., -77.])
+
+    def test_sparse_resident_real_limits_live_reflected_values(self):
+        caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_fast_trig=True,
+                                    supports_wave_gather=True, supports_packed_u64_io=True,
+                                    register_file_bytes_per_thread=256, max_shared_memory_bytes=64 * 1024)
+        factors = (10, 6, 5)
+        m = math.prod(factors)
+        n = 2 * m
+        row = [z.real for z in _random_complex_batch(1, n)[0]]
+        data = row + [0., 0., -11., 11.]
+        for direction, boundary in (("forward", "packed_r2c"), ("inverse", "packed_c2r")):
+            spec = TransformSpec("leaf_c2c", m, direction, "complex64", factors=factors, batch_hint=1,
+                                 resident_stockham_pack=1, real_boundary=boundary)
+            cfg = select_config(caps, spec)
+            self.assertEqual(cfg.stage_radices, (5, 5, 4, 3) if direction == "forward" else factors)
+            self.assertEqual(select_config(caps, dataclasses.replace(spec, batch_hint=8)).stage_radices, factors)
+            art = generate_kernel(spec, cfg, caps)
+            if direction == "forward":
+                self._launch(art, spec, data, data, (1, 1, 1), 1, n + 4, m + 2)
+                expected = _naive_dft_1d(row, direction)[:m + 1]
+                self.assertLess(_max_rel_error(_unpack_complex_flat(data, 1, m + 1, m + 2), [expected]), 3e-5)
+            else:
+                self._launch(art, spec, data, data, (1, 1, 1), 1, m + 2, n + 4)
+                self.assertLess(_max_rel_error([data[:n]], [[x * n for x in row]]), 3e-5)
+            self.assertEqual(data[-2:], [-11., 11.])
+
+    def test_padded_mixed_real_pair_ownership(self):
+        for explicit, dtype, factors in ((True, "complex64", (8, 8, 5)), (True, "complex64", (10, 6, 6)),
+                                         (False, "complex64", (12, 6, 5)), (False, "complex128", (8, 8, 5))):
+            caps = HardwareCapabilities(warp_size=64, supports_fp64=not explicit, supports_tle_smem=explicit,
+                                        max_shared_memory_bytes=128 * 1024)
+            half = math.prod(factors)
+            n, batch = 2 * half, 2
+            spec = TransformSpec("leaf_c2c", half, dtype=dtype, real_boundary="packed_r2c", factors=factors,
+                                 resident_stockham_pack=1, batch_hint=batch)
+            art = generate_kernel(spec, select_config(caps, spec), caps)
+            self.assertIn("_paired_output", art.kernel_name)
+            self.assertIn(f"(idx < {half // 2 + 1})", art.source)
+            rows = [[x.real for x in row] for row in _random_complex_batch(batch, n)]
+            expected = [_naive_dft_1d(row, "forward")[:half + 1] for row in rows]
+            pitch = n + 4
+            data = [word for row in rows for word in row + [0.0, 0.0, -99.0, 99.0]]
+            self._launch(art, spec, data, data, (batch, 1, 1), batch, pitch, pitch // 2)
+            result = _unpack_complex_flat(data, batch, half + 1, pitch // 2)
+            self.assertLess(_max_rel_error(result, expected), 3e-5)
+            for end in range(pitch, len(data) + 1, pitch):
+                self.assertEqual(data[end - 2:end], [-99.0, 99.0])
+
+    def test_mixed_column_exchange_masks_padded_digits_and_plane_tails(self):
+        # A non-binary codelet between two vectorized banks keeps the
+        # lane mask independent of the Hermitian row and its plane gap.
+        n, width, pitch, pack = 320, 3, 5, 2
+        planes = 3
+        count = planes * width
+        stride = n * pitch + 1
+        axis = AxisLayout(width, pitch, stride, transposed=True)
+        for explicit, direction in itertools.product((True, False), ("forward", "inverse")):
+            alias = direction == "inverse"
+            caps = HardwareCapabilities(
+                warp_size=32 if explicit else 64, supports_tle_smem=explicit, supports_wave_gather=False,
+                max_shared_memory_bytes=65536, register_file_bytes_per_thread=256,
+            )
+            spec = TransformSpec(
+                "leaf_c2c", n, direction, "complex128", factors=(8, 5, 8), batch_hint=count,
+                resident_stockham_pack=pack, mixed_plane_columns=True, input_axis=axis, output_axis=axis,
+            )
+            kernel = generate_kernel(spec, select_config(caps, spec), caps)
+            if explicit:
+                self.assertIn("tl.reshape(tl.load(", kernel.source)
+            else:
+                self.assertIn("tl.gather(", kernel.source)
+            src = [0.0] * (2 * planes * stride)
+            dst = src if alias else [0.0] * len(src)
+            for line in range(count):
+                base = line // width * stride + line % width
+                src[2 * (base + (line + 1) * pitch)] = 1.0
+            self._launch(kernel, spec, src, dst, ((count + pack - 1) // pack, 1, 1), count, pitch, pitch)
+            for row, k in itertools.product(range(planes), range(n)):
+                base = row * stride + k * pitch
+                for col in range(width):
+                    phase = math.tau * k * (row * width + col + 1) / n
+                    expected = complex(math.cos(phase), math.sin(phase))
+                    if direction == "forward":
+                        expected = expected.conjugate()
+                    pos = 2 * (base + col)
+                    self.assertLess(abs(complex(*dst[pos:pos + 2]) - expected), 1e-11)
+                self.assertEqual(dst[2 * (base + width):2 * (base + pitch)], [0.0] * (2 * (pitch - width)))
+
+    def test_cooperative_binary_spectrum_roundtrip_preserves_spectrum_padding(self):
+        caps = HardwareCapabilities(
+            warp_size=32, supports_fp64=True, supports_tle_smem=True, supports_wave_gather=True,
+            supports_fast_trig=True, supports_smem_swizzle=True, supports_packed_u64_io=True,
+            max_shared_memory_bytes=163840, register_file_bytes_per_thread=256,
+        )
+        half, rows, batch = 256, 5, 3
+        pitch, bins = 2 * half + 2, half + 1
+        time = AxisLayout(rows, pitch, rows * pitch)
+        spectrum = AxisLayout(rows, bins + 1, (bins + 1) * rows)
+        count = rows * batch
+        src = [0.0] * (batch * time.plane_pitch)
+        scratch = [0.0] * (batch * spectrum.plane_pitch * 2)
+        dst = [0.0] * len(src)
+        for row in range(count):
+            src[pitch * row + row] = 1.0 - 0.25 * row
+        for inverse in (False, True):
+            axis, out = (spectrum, time) if inverse else (time, spectrum)
+            spec = TransformSpec(
+                "leaf_c2c", half, "inverse" if inverse else "forward", "complex128",
+                factors=(2,) * (half.bit_length() - 1), batch_hint=count, real_plane_edge=True,
+                real_boundary="packed_c2r" if inverse else "packed_r2c", input_axis=axis, output_axis=out,
+            )
+            plan = select_config(caps, spec, mode="slice4")
+            kernel = generate_kernel(spec, plan, caps)
+            grid = ((count + plan.batch_pack - 1) // plan.batch_pack, 1, 1)
+            source, target = (scratch, dst) if inverse else (src, scratch)
+            self._launch(kernel, spec, source, target, grid, count, axis.row_pitch, out.row_pitch)
+        for i, x in enumerate(src):
+            self.assertLess(abs(dst[i] - 2 * half * x), 5e-10)
+        for row in range(count):
+            pos = 2 * (row * spectrum.row_pitch + bins)
+            self.assertEqual(scratch[pos:pos + 2], [0.0, 0.0])
+
+    def test_reflected_natural_rows_mask_the_padded_upper_half(self):
+        caps = HardwareCapabilities(
+            warp_size=64, supports_fast_trig=True, supports_tle_smem=True, supports_wave_gather=True,
+            supports_smem_swizzle=True, supports_packed_u64_io=True,
+            max_shared_memory_bytes=131072, register_file_bytes_per_thread=256,
+        )
+        half, width, planes = 384, 3, 2
+        time_pitch, freq_pitch = 2 * half + 2, half + 1
+        source = AxisLayout(width, time_pitch, time_pitch * width)
+        target = AxisLayout(width, freq_pitch, freq_pitch * width)
+        spec = TransformSpec(
+            "leaf_c2c", half, "forward", "complex64", factors=(8, 8, 6), batch_hint=width * planes,
+            real_plane_edge=True, real_boundary="packed_r2c", resident_stockham_pack=4,
+            input_axis=source, output_axis=target,
+        )
+        cfg = select_config(caps, spec)
+        kernel = generate_kernel(spec, cfg, caps)
+        self.assertIn("_paired_output", kernel.kernel_name)
+        count = width * planes
+        data = [0.0] * (time_pitch * count)
+        for i in range(count):
+            data[time_pitch * i + i + 3] = i + 1
+        self._launch(kernel, spec, data, data, (2, 1, 1), count, time_pitch, freq_pitch)
+        for i, j in itertools.product(range(count), range(half + 1)):
+            phase = -math.pi * (i + 3) * j / half
+            expect = (i + 1) * complex(math.cos(phase), math.sin(phase))
+            idx = time_pitch * i + 2 * j
+            self.assertLess(abs(complex(*data[idx:idx + 2]) - expect), 2e-5)
+
+    def test_natural_plane_row_keeps_the_register_tile_inside_the_wave_budget(self):
+        caps = HardwareCapabilities(
+            warp_size=64, supports_tle_smem=True, supports_wave_gather=True,
+            supports_fast_trig=True, supports_smem_swizzle=True, supports_packed_u64_io=True,
+            max_shared_memory_bytes=131072, register_file_bytes_per_thread=256,
+        )
+        n, rows = 512, 5
+        pitch = n + 2
+        axis = AxisLayout(rows, pitch, rows * pitch)
+        spec = TransformSpec(
+            "leaf_c2c", n, "forward", "complex64", batch_hint=rows,
+            natural_plane_row=True, input_axis=axis, output_axis=axis,
+        )
+        cfg = select_config(caps, spec, mode="slice4")
+        self.assertEqual(cfg.algorithm, "stockham_reg")
+        self.assertGreater(cfg.batch_pack, 1)
+        kernel = generate_kernel(spec, cfg, caps)
+        data = [0.0] * (2 * axis.plane_pitch)
+        for j in range(rows):
+            data[2 * (j * pitch + j + 1)] = 1
+        grid = ((rows + cfg.batch_pack - 1) // cfg.batch_pack, 1, 1)
+        self._launch(kernel, spec, data, data, grid, rows, pitch, pitch)
+        for j, k in itertools.product(range(rows), range(n)):
+            phase = -math.tau * k * (j + 1) / n
+            offset = 2 * (j * pitch + k)
+            expected = complex(math.cos(phase), math.sin(phase))
+            self.assertLess(abs(complex(*data[offset:offset + 2]) - expected), 1e-5)
+        for j in range(rows):
+            self.assertEqual(data[2 * (j * pitch + n):2 * (j + 1) * pitch], [0.0] * 4)
+
+    def test_odd_codelets_share_a_wave_between_pitched_terminal_lines(self):
+        caps = HardwareCapabilities(
+            warp_size=64, supports_tle_smem=True, supports_wave_gather=True,
+            supports_fast_trig=True, supports_smem_swizzle=True, supports_packed_u64_io=True,
+            max_shared_memory_bytes=131072, register_file_bytes_per_thread=256,
+        )
+        rows = 7
+        for n in (80, 96, 144, 240):
+            src_axis = AxisLayout(rows, rows, rows * n, transposed=True)
+            dst_axis = AxisLayout(rows, rows + 1, (rows + 1) * n, transposed=True)
+            spec = TransformSpec(
+                "leaf_c2c", n, "inverse", "complex64", batch_hint=rows,
+                compact_plane_axis=True, input_axis=src_axis, output_axis=dst_axis,
+            )
+            cfg = select_config(caps, spec, mode="slice4")
+            self.assertEqual(cfg.algorithm, "wave_dif")
+            self.assertGreater(cfg.batch_pack, 1)
+            kernel = generate_kernel(spec, cfg, caps)
+            src = [0.0] * (2 * src_axis.plane_pitch)
+            dst = [0.0] * (2 * dst_axis.plane_pitch)
+            for j in range(rows):
+                src[2 * (j + (j + 1) * rows)] = 1
+            grid = ((rows + cfg.batch_pack - 1) // cfg.batch_pack, 1, 1)
+            self._launch(kernel, spec, src, dst, grid, rows, src_axis.row_pitch, dst_axis.row_pitch)
+            for k, j in itertools.product(range(n), range(rows)):
+                phase = math.tau * k * (j + 1) / n
+                idx = 2 * (k * dst_axis.row_pitch + j)
+                expected = complex(math.cos(phase), math.sin(phase))
+                self.assertLess(abs(complex(*dst[idx:idx + 2]) - expected), 1.0e-5)
+
+    def test_wide_plane_columns_keep_masks_across_a_plane_boundary(self):
+        caps = HardwareCapabilities(
+            warp_size=64, supports_tle_smem=True, supports_wave_gather=True,
+            supports_fast_trig=True, supports_smem_swizzle=True, supports_packed_u64_io=True,
+            max_shared_memory_bytes=131072, register_file_bytes_per_thread=256,
+        )
+        width, planes = 9, 3
+        count = width * planes
+        for n, digits, inverse in ((512, (), False), (384, (8, 8, 6), True), (896, (16, 8, 7), False)):
+            src_axis = AxisLayout(width, width, n * width + 1, transposed=True)
+            dst_axis = AxisLayout(width, width + 3, n * (width + 3), transposed=True)
+            spec = TransformSpec(
+                "leaf_c2c", n, "inverse" if inverse else "forward", "complex64",
+                batch_hint=count, factors=digits or (8, 8, 8),
+                resident_stockham_pack=4 if digits else 0,
+                mixed_plane_columns=True, input_axis=src_axis, output_axis=dst_axis,
+            )
+            cfg = select_config(caps, spec)
+            self.assertGreater(cfg.batch_pack, 1)
+            self.assertGreater(cfg.num_warps, 1)
+            self.assertNotEqual(count % cfg.batch_pack, 0)
+            kernel = generate_kernel(spec, cfg, caps)
+            src = [0.0] * (2 * planes * src_axis.plane_pitch)
+            dst = [0.0] * (2 * planes * dst_axis.plane_pitch)
+            for row, col in itertools.product(range(planes), range(width)):
+                digit = row * width + col + 1
+                i = row * src_axis.plane_pitch + col + digit * src_axis.row_pitch
+                src[2 * i:2 * i + 2] = [1.0, -0.25]
+            grid = ((count + cfg.batch_pack - 1) // cfg.batch_pack, 1, 1)
+            self._launch(kernel, spec, src, dst, grid, count, src_axis.row_pitch, dst_axis.row_pitch)
+            for row, k in itertools.product(range(planes), range(n)):
+                base = row * dst_axis.plane_pitch + k * dst_axis.row_pitch
+                for col in range(width):
+                    phase = (1 if inverse else -1) * math.tau * k * (row * width + col + 1) / n
+                    expected = complex(1, -0.25) * complex(math.cos(phase), math.sin(phase))
+                    pos = 2 * (base + col)
+                    self.assertLess(abs(complex(*dst[pos:pos + 2]) - expected), 1e-5)
+                self.assertEqual(dst[2 * (base + width):2 * (base + dst_axis.row_pitch)], [0.0] * 6)
+
+    def test_sector_columns_span_odd_rows_and_a_partial_last_tile(self):
+        length, planes = 256, 3
+        for explicit, width, dtype in ((True, 13, "complex64"), (False, 13, "complex64"), (True, 8, "complex128")):
+            pitch = width + 2
+            count = width * planes
+            stride = length * pitch + 1
+            column = AxisLayout(width, pitch, stride, transposed=True)
+            caps = HardwareCapabilities(
+                warp_size=32 if explicit else 64, supports_tle_smem=explicit, supports_wave_gather=explicit,
+                supports_fast_trig=explicit, supports_smem_swizzle=explicit, supports_packed_u64_io=True,
+                max_shared_memory_bytes=65536, register_file_bytes_per_thread=256,
+            )
+            spec = TransformSpec(
+                "leaf_c2c", length, "forward", dtype, factors=(8, 8, 4), batch_hint=count,
+                mixed_plane_columns=True, input_axis=column, output_axis=column,
+            )
+            cfg = select_config(caps, spec)
+            pack = cfg.batch_pack
+            self.assertGreater(pack, 1)
+            if width % pack:
+                self.assertGreater(count % pack, 0)
+            if dtype == "complex128":
+                self.assertLessEqual(2 * max(cfg.stage_radices) * spec.complex_bytes,
+                                     caps.register_file_bytes_per_thread)
+            kernel = generate_kernel(spec, cfg, caps)
+            src = [0.0] * (2 * planes * stride)
+            dst = [0.0] * len(src)
+            for line in range(count):
+                base = line // width * stride + line % width
+                src[2 * (base + (line + 3) * pitch)] = 1.0
+            grid = ((count + pack - 1) // pack, 1, 1)
+            self._launch(kernel, spec, src, dst, grid, count, pitch, pitch)
+            for line, k in itertools.product(range(count), range(length)):
+                offset = 2 * (line // width * stride + line % width + pitch * k)
+                phase = -math.tau * k * (line + 3) / length
+                expected = complex(math.cos(phase), math.sin(phase))
+                self.assertLess(abs(complex(*dst[offset:offset + 2]) - expected), 1e-5)
+
     def test_resident_mixed_real_exchanges(self):
         # Exercise a non-binary digit at either end, including padding in
         # both the producer lane bank and the reflected Hermitian gather.

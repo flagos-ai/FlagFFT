@@ -51,7 +51,6 @@ from .config import (
     OptimizationConfig,
     TransformSpec,
     TwiddleMode,
-    choose_ct2d_split,
     cooperative_pfa_active,
     cooperative_radix_limit,
     cooperative_radices,
@@ -67,6 +66,7 @@ from .config import (
     real_band_factors,
     short_pitched_real_axis,
     supports_sector_stockham,
+    _wide_plane_columns,
     tensor_axes,
     validate_config,
     vector_ct_factors,
@@ -74,6 +74,7 @@ from .config import (
     vector_padded_columns,
     vector_volume_axis,
 )
+from .vector_axis import emit_vector_axis_fft
 from .prime import _axis_address, emit_prime, emit_prime_pair_unpack
 from .primitives import (
     arg_signature,
@@ -926,7 +927,7 @@ def _emit_wave_dif_leaf(
     groups = cfg.num_warps if grouped_inverse or grouped_band else 1
     radix //= groups
     # Place adjacent strided lines beside each other in the wave.
-    adjacent_lines = w < caps.warp_size and pack > 1 and any(
+    adjacent_lines = (w < caps.warp_size or spec.volume_strips) and pack > 1 and any(
         endpoint and endpoint.transposed for endpoint in (spec.input_axis, spec.output_axis)
     )
     axis = 0 if adjacent_lines else 1
@@ -1281,7 +1282,7 @@ def _emit_wave_dif_leaf(
             )
         return name, "\n".join(lines) + "\n", params, (radix if radix <= 16 else radix // 2,)
 
-    if io.coalesces_output() and not adjacent_lines and cfg.reorder_output_in_wave:
+    if io.coalesces_output() and not adjacent_lines and cfg.reorder_output_in_wave and is_power_of_two(radix):
         for component in ("r", "i"):
             bank = _join_register_bank([f"{component}{q}" for q in range(radix)])
             matrix = f"tl.reshape({bank}, ({pack}, {n}))"
@@ -1352,6 +1353,7 @@ def _emit_dif_register_stages(
     lines: list[str], spec: TransformSpec, cfg: OptimizationConfig,
     *, autosort: bool = False, root_offset: int = 0,
     trailing: int = 1, rotate: bool = False, slices: bool = False, expanded_roots: bool = False,
+    direct_bands: bool = False,
 ) -> None:
     """Apply radix-4 DIF, optionally inserting each new frequency digit first."""
     n = spec.length
@@ -1359,6 +1361,8 @@ def _emit_dif_register_stages(
     sign = _sign(spec.direction)
     factors = _power2_radix4_factors(n)
     use_table = cfg.twiddle_mode in ("table", "table_recurrence")
+    if direct_bands:
+        assert slices and expanded_roots and factors[0] == 4 and len(factors) > 1
     groups = 1
     for stage_idx, radix in enumerate(factors):
         if radix == 4:
@@ -1367,6 +1371,8 @@ def _emit_dif_register_stages(
             if slices:
                 lanes = quarter * trailing
                 for component, c in (("real", "r"), ("imag", "i")):
+                    if direct_bands and stage_idx == 0:
+                        continue
                     lines.append(f"    _p = tl.reshape({component}, ({bg}, {4 * lanes}))")
                     for digit, var in enumerate("abcd"):
                         lines.append(f"    {var}{c} = tl.reshape(dsa.extract_slice(_p, [0, {digit * lanes}], "
@@ -1506,6 +1512,8 @@ def _emit_dif_register_stages(
                             )
                         )
                         lines.append(f"    y{m}r, y{m}i = _cmul(y{m}r, y{m}i, _w{m}r, _w{m}i)")
+            if direct_bands and quarter == 1:
+                return
             jr = _radix_join_expr(["y0r", "y1r", "y2r", "y3r"], 4)
             ji = _radix_join_expr(["y0i", "y1i", "y2i", "y3i"], 4)
             if slices:
@@ -1540,6 +1548,15 @@ def _emit_dif_register_stages(
                 )
         elif slices:
             for component in ("real", "imag"):
+                if direct_bands:
+                    tag = "r" if component == "real" else "i"
+                    lines += [
+                        f"    _p = tl.reshape({component}, ({groups}, {2 * trailing}))",
+                        f"    _a = tl.reshape(dsa.extract_slice(_p, [0, 0], [{groups}, {trailing}], [1, 1]), ({groups * trailing},))",
+                        f"    _b = tl.reshape(dsa.extract_slice(_p, [0, {trailing}], [{groups}, {trailing}], [1, 1]), ({groups * trailing},))",
+                        f"    y0{tag}, y1{tag} = _a + _b, _a - _b",
+                    ]
+                    continue
                 if expanded_roots:
                     lines.extend([
                         f"    _p = tl.reshape({component}, ({groups}, {2 * trailing}))",
@@ -2993,7 +3010,7 @@ def _split_register_columns(
 def _emit_ct2d_register_leaf(
     spec: TransformSpec, cfg: OptimizationConfig, caps: HardwareCapabilities,
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
-    split = choose_ct2d_split(spec.length)
+    split = spec.ct2d_split()
     assert split is not None  # checked by validate_config
     a, b = split
     pa, pb = next_power_of_two(a), next_power_of_two(b)
@@ -3219,8 +3236,14 @@ def _emit_stockham_register_stages(
     )
 
     compact_tail = _uses_compact_stockham_tail(spec, cfg, caps)
+    # The odd high digit occupies a padded bank through the binary stages.
+    # It is split off before the final codelet, so padding never contributes
+    # to any valid lane and the roots still use the true transform period.
+    padded = next_power_of_two(n)
 
     def lane_block(radix, stage):
+        if n != padded:
+            return padded // next_power_of_two(radix)
         if compact_tail and stage + 1 == len(factors):
             return n // radix
         if caps.warp_size > 32:
@@ -3290,12 +3313,16 @@ def _emit_stockham_register_stages(
         pads = len(bit_axes)
         # Split the most significant group digit into the next codelet axis.
         # Move producer padding aside so it can be dropped as a whole bank.
+        bank_radix = next_power_of_two(next_radix)
+        if padded != n:
+            groups = padded // (radix * span * bank_radix)
+            pads, bit_axes = 0, ()
         if interleaved:
-            shape = (*bit_axes, next_radix, groups, span, pack, radix)
+            shape = (*bit_axes, bank_radix, groups, span, pack, radix)
             group, inner, slot, digit, next_digit = pads + 1, pads + 2, pads + 3, pads + 4, pads
             padding = tuple(range(pads))
         else:
-            shape = (pack, *bit_axes, next_radix, groups, span, radix)
+            shape = (pack, *bit_axes, bank_radix, groups, span, radix)
             group, inner, slot, digit, next_digit = pads + 2, pads + 3, 0, pads + 4, pads + 1
             padding = tuple(range(1, pads + 1))
         lane_axes = (group, digit, inner)
@@ -3310,11 +3337,11 @@ def _emit_stockham_register_stages(
             if last:
                 lines.append(f"    {bank} = tl.reshape(_bank, ({pack}, {n}))")
             else:
-                next_lanes = n // next_radix
-                layout = (next_lanes, pack, next_radix) if interleaved else (pack, next_lanes, next_radix)
+                next_lanes = padded // bank_radix
+                layout = (next_lanes, pack, bank_radix) if interleaved else (pack, next_lanes, bank_radix)
                 lines.append(f"    _bank = tl.reshape(_bank, {layout})")
                 prefix = "r" if bank == "real" else "i"
-                next_values = [f"{prefix}{d}" for d in range(next_radix)]
+                next_values = [f"{prefix}{d}" for d in range(bank_radix)]
                 _emit_padded_bank_split(lines, "_bank", next_values, pack=pack, lanes=next_lanes,
                                         block=lane_block(next_radix, stage + 1), interleaved=interleaved)
         span *= radix
@@ -3369,7 +3396,15 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
         ])
 
     def load(block, lanes, reals, imags):
-        setup("slot", f" & (k < {lanes})" if block != lanes else "")
+        if not is_power_of_two(n):
+            # Stockham consumes the high group digits first. Insert the
+            # padding at the low group digit that will be consumed last.
+            tail = factors[-1]
+            bank = next_power_of_two(tail)
+            setup("slot", f" & (k % {bank} < {tail})")
+            lines.append(f"    k = (k // {bank}) * {tail} + k % {bank}")
+        else:
+            setup("slot", f" & (k < {lanes})" if block != lanes else "")
         for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
             io.load(f"k + {digit * lanes}", "valid", r, i, f"_in_{digit}")
         if cfg.num_warps > 1 and cfg.io_layout == "contiguous":
@@ -3653,6 +3688,26 @@ def _emit_coop_smem_leaf(
     )
     if resident_real and cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem":
         reflected_pair = True
+    # One lane owns k and n-k. An even mixed axis leaves a partially
+    # occupied final wave, so limit the producer to the live half-band.
+    mixed_pair = (
+        spec.resident_stockham_pack == 1 and not is_power_of_two(n)
+        and n % 2 == 0 and cfg.io_layout == "contiguous" and not (spec.input_axis or spec.output_axis)
+        and cfg.real_boundary == "packed_r2c" and cfg.real_pair_exchange == "smem"
+        and (cfg.io_mode == "packed_u64" or (indexed and cfg.io_mode == "interleaved_pair"))
+        and caps.warp_size > 32
+    )
+    # A packed natural plane row can emit the conjugate bin beside
+    # its peer. Mask the padded tail independently of the plane pitch.
+    folded_plane = (
+        spec.real_plane_edge and cfg.real_boundary == "packed_r2c" and not indexed
+        and n % 2 == 0 and n >= 4 * caps.warp_size and caps.warp_size > 1
+        and caps.supports_tle_smem and caps.supports_wave_gather and caps.supports_fast_trig
+        and cfg.real_pair_exchange == "smem"
+        and spec.input_axis and spec.output_axis and not spec.output_axis.transposed
+        and not spec.input_axis.transposed and cfg.io_layout == "contiguous"
+    )
+    reflected_pair = reflected_pair or mixed_pair or folded_plane
     if reflected_pair:
         layout += "_paired_output"
     if resident_real:
@@ -3697,7 +3752,7 @@ def _emit_coop_smem_leaf(
     ) and cfg.io_layout == "contiguous"
 
     sector_layout = (
-        supports_sector_stockham(caps) and cfg.swizzle_smem and not indexed
+        (supports_sector_stockham(caps) or spec.volume_strips or _wide_plane_columns(caps, spec)) and cfg.swizzle_smem and not indexed
         and cfg.io_layout == "contiguous" and cfg.stage_radices and is_power_of_two(n)
     )
     columns = (sector_layout and cfg.real_boundary == "none" and spec.input_axis and spec.output_axis
@@ -3705,12 +3760,23 @@ def _emit_coop_smem_leaf(
 
     # Group a complete digit bank into one shared operation. Separate
     # stores through local pointers otherwise serialize between digits.
-    joint_bank = columns and n > 16 * caps.warp_size and buffer_count == 1
+    uniform_bank = (columns and not _wide_plane_columns(caps, spec)
+                    and (spec.volume_strips or n > 16 * caps.warp_size) and buffer_count == 1)
 
     mixed_tile = (spec.resident_stockham_pack and not indexed and caps.supports_smem_swizzle
                   and cfg.io_layout == "contiguous" and not is_power_of_two(n))
 
-    mixed_banks = 256 // spec.complex_bytes
+    # A column tile owns adjacent frequencies. Keep the column digit
+    # contiguous through shared exchange as well as on both global edges.
+    mixed_columns = (mixed_tile and spec.mixed_plane_columns and pack > 1
+                     and spec.input_axis and spec.input_axis.transposed
+                     and spec.output_axis and spec.output_axis.transposed)
+    columns = columns or mixed_columns or (
+        indexed and spec.mixed_plane_columns and pack > 1 and spec.input_axis and spec.input_axis.transposed
+        and spec.output_axis and spec.output_axis.transposed
+    )
+
+    mixed_banks = 256 // spec.complex_bytes // (pack if mixed_columns else 1)
 
     def shared_index(index: str, span: int, radix: int, slot="slot") -> str:
         if mixed_tile:
@@ -3862,6 +3928,9 @@ def _emit_coop_smem_leaf(
                 source = f"_gather_{component}"
                 lines.append(f"    {source} = tl.reshape({source}, {dims})")
                 _split_register_bank(lines, source, [f"{component}{d}" for d in range(digits)])
+        # A binary bank fits a single tensor access. In a mixed tile
+        # the padded lanes must be masked independently of the digits.
+        joint_bank = uniform_bank or (mixed_columns and not _wide_plane_columns(caps, spec) and is_power_of_two(radix))
         if joint_bank and not first:
             prev = factors[stage - 1]
             lines.append(f"    _offset = k[:, None] + tl.arange(0, {radix})[None, :] * {m}")
@@ -3869,7 +3938,8 @@ def _emit_coop_smem_leaf(
             dims = (pack * lanes, *((2,) * (radix.bit_length() - 1)))
             for c in "ri":
                 ptr = smem_ptr(f"smem_0_{c}", addr)
-                lines.append(f"    _bank = tl.reshape(tl.load({ptr}), {dims})")
+                guard = ", mask=mask[:, None], other=0.0" if mixed_columns else ""
+                lines.append(f"    _bank = tl.reshape(tl.load({ptr}{guard}), {dims})")
                 _split_register_bank(lines, "_bank", [f"{c}{q}" for q in range(radix)])
         # Keep only the base root and the current power in large FP64
         # butterflies. Exact table entries bound the short dependency chains.
@@ -4003,7 +4073,8 @@ def _emit_coop_smem_leaf(
             for c in "ri":
                 ptr = smem_ptr(f"smem_0_{c}", addr)
                 bank = _join_register_bank([f"{c}{q}" for q in range(radix)])
-                lines.append(f"    tl.store({ptr}, tl.reshape({bank}, ({pack * lanes}, {radix})))")
+                guard = ", mask=mask[:, None]" if mixed_columns else ""
+                lines.append(f"    tl.store({ptr}, tl.reshape({bank}, ({pack * lanes}, {radix})){guard})")
         if stripes > 1:
             lines[stripe_start:] = [f"    for stripe in tl.static_range({stripes}):",
                                     *("    " + line for line in lines[stripe_start:])]
@@ -4034,19 +4105,28 @@ def _emit_coop_smem_leaf(
             strided_output = False
         slot = f"lane % {pack}" if strided_output else f"lane // {width}"
         idx = f"lane // {pack}" if strided_output else f"lane % {width}"
-        if reflected_pair:
+        if reflected_pair and not indexed:
             # The midpoint is its own peer. Process it with the lower half
             # and leave DC and Nyquist to the co-located zero-frequency lane.
             idx = f"({idx}) + 1"
+        live = n // 2 + 1 if mixed_pair else n
         lines.extend([
             f"    lane = tl.arange(0, {pack * width})",
             f"    slot = {slot}",
             f"    idx = {idx}",
             f"    batch = tl.program_id(0).to(tl.int64) * {pack} + slot",
-            f"    mask = idx < {n}" if uniform_batch else f"    mask = (batch < nbatch) & (idx < {n})",
+            f"    mask = idx < {live}" if uniform_batch else f"    mask = (batch < nbatch) & (idx < {live})",
         ])
+        if folded_plane:
+            lines.append(f"    mask = mask & (idx <= {n // 2})")
         lines.extend(io.bases("batch"))
-        for k, index in (("z", "idx"), ("p", f"({n} - idx) % {n}")):
+        if mixed_pair and indexed:
+            # A non-binary even length leaves room for DC in the padded
+            # half-width tile. The DC lane reads itself and emits Nyquist.
+            peer = f"tl.where(idx == 0, 0, {n} - idx)"
+        else:
+            peer = f"({n} - idx)" if mixed_pair else f"({n} - idx) % {n}"
+        for k, index in (("z", "idx"), ("p", peer)):
             if indexed:
                 _emit_indexed_stockham_exchange(lines, n, pack, factors[-1], span // factors[-1],
                                                  previous_interleaved, index, "slot", f"idx < {n}")
@@ -4058,7 +4138,7 @@ def _emit_coop_smem_leaf(
                 lines.append(f"    {k}{component} = tl.load({ptr}, mask=mask, other=0.0)")
         io.store("idx", "mask", "zr", "zi", "_out", row="batch", peer=("pr", "pi"),
                  reflected_pair=reflected_pair)
-        if reflected_pair:
+        if reflected_pair and not indexed:
             src = shared_index("idx * 0", span // factors[-1], factors[-1])
             for component in "ri":
                 ptr = smem_ptr(f"smem_{(len(factors) - 1) % buffer_count}_{component}", src)
@@ -4136,6 +4216,14 @@ def _emit_vector_power_axis(spec, cfg):
         name += f"_padded{pitch}_g{pack}_expanded"
     if pad:
         name += f"_pad{pad}"
+    if spec.vector_dif_keep_bands:
+        name += "_bands"
+    # A padded middle pass owns independent bands in both planes.
+    # Carry the terminal butterfly directly to the destination, without
+    # constructing and then splitting a full intermediate tensor.
+    bands = pad and prefix > 1 and not spec.vector_dif_keep_bands
+    if bands:
+        name += "_bands_io"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
@@ -4144,7 +4232,17 @@ def _emit_vector_power_axis(spec, cfg):
         f"    digit = tl.arange(0, {radix})[:, None]",
         f"    lane = tl.arange(0, {lanes})[None, :]",
     ]
-    if prefix == 1:
+    if bands:
+        lines += [
+            f"    digit = tl.arange(0, {radix // 4})[:, None]",
+            f"    src = digit * {samples + pad} + tile * {lanes} + lane",
+            f"    src_base = in_ptr + 2 * batch * {pitch} + src",
+        ]
+        for d, tag in enumerate("abcd"):
+            offset = d * (radix // 4) * (samples + pad)
+            for component, pos in (("r", offset), ("i", offset + pitch)):
+                lines.append(f"    {tag}{component} = tl.reshape(tl.load(src_base + {pos}), ({points // 4},))")
+    elif prefix == 1:
         lines += [
             f"    src = 2 * (batch * in_dist + digit * {samples} + tile * {lanes})",
             f"    raw = tl.load(in_ptr + src + tl.arange(0, {2 * lanes})[None, :])",
@@ -4166,11 +4264,26 @@ def _emit_vector_power_axis(spec, cfg):
         if not fused_phase:
             lines.append(f"    roots_ptr += {2 * n}")
     fft = replace(spec, length=radix, n1=0, n2=0, vector_dif_layout="",
-                  vector_dif_plane_pitch=0, vector_dif_batch_group=1, vector_dif_row_padding=0)
+                  vector_dif_plane_pitch=0, vector_dif_batch_group=1, vector_dif_row_padding=0,
+                  vector_dif_keep_bands=False)
     _emit_dif_register_stages(lines, fft, cfg, autosort=True, trailing=lanes, slices=True,
                               root_offset=2 * n if fused_phase and prefix == 1 else 0,
-                              expanded_roots=fused_phase)
-    if prefix * radix == n:
+                              expanded_roots=fused_phase, direct_bands=bands)
+    if bands:
+        terminal = _power2_radix4_factors(radix)[-1]
+        rows = radix // terminal
+        lines += [
+            f"    group = tile // {prefix // lanes}",
+            f"    band = tile % {prefix // lanes} * {lanes} + lane",
+            f"    dest_row = tl.arange(0, {rows})[:, None]",
+            f"    dst = 2 * batch * {pitch} + (group * {radix} + dest_row) * {prefix} + band",
+            f"    dst += group * {pad}",
+        ]
+        for d in range(terminal):
+            start = d * rows * prefix
+            for component, pos in (("r", start), ("i", start + pitch)):
+                lines.append(f"    tl.store(out_ptr + dst + {pos}, tl.reshape(y{d}{component}, ({rows}, {lanes})))")
+    elif prefix * radix == n:
         # Rank-two stores let each FFT digit write a contiguous frequency band.
         chunk = min(4 * lanes, points)
         rows = chunk // lanes
@@ -4197,6 +4310,14 @@ def _emit_vector_power_axis(spec, cfg):
         lines += [
             f"    tl.store(out_ptr + 2 * batch * {pitch} + dst, xr)",
             f"    tl.store(out_ptr + 2 * batch * {pitch} + {pitch} + dst, xi)",
+        ]
+    elif spec.vector_dif_keep_bands:
+        # Read a complete digit for these lanes, then replace just its
+        # input locations. All other programs own disjoint lane ranges.
+        lines += [
+            f"    dst = 2 * batch * {pitch} + src",
+            f"    tl.store(out_ptr + dst, tl.reshape(real, ({radix}, {lanes})))",
+            f"    tl.store(out_ptr + dst + {pitch}, tl.reshape(imag, ({radix}, {lanes})))",
         ]
     elif prefix < lanes:
         # Rotate the new radix between sample and prefix axes before storing.
@@ -4244,6 +4365,8 @@ def _emit_vector_dif_matrix_suffix(spec, cfg):
     pack = spec.vector_dif_batch_group
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     name = f"v2_vector_dif_{spec.direction}_n{n}_r{radix}_p{prefix}_matrix_{pitch}_g{pack}"
+    if spec.vector_dif_keep_bands:
+        name += "_bands"
     if spec.vector_dif_previous_radix == 1 or spec.vector_dif_wide or (spec.vector_dif_row_padding and rows == radix):
         return _emit_split_terminal(spec, cfg, name, params)
     lines = [
@@ -4254,7 +4377,8 @@ def _emit_vector_dif_matrix_suffix(spec, cfg):
         f"    digit = band // {previous // columns}",
         f"    col = band * {columns} + tl.arange(0, {columns})[None, :]",
         f"    k = tl.arange(0, {reduction})[:, None]",
-        f"    index = k * {prefix + spec.vector_dif_row_padding} + col",
+        (f"    index = k * {previous} + col + digit * {(radix - 1) * previous + spec.vector_dif_row_padding}"
+         if spec.vector_dif_keep_bands else f"    index = k * {prefix + spec.vector_dif_row_padding} + col"),
         f"    matrix = (digit * {tiles} + freq_tile) * {4 * rows * reduction}",
         f"    coefficient = matrix + tl.arange(0, {2 * rows})[:, None] * {2 * reduction} + tl.arange(0, {reduction})[None, :]",
         "    lhs_r = tl.load(roots_ptr + coefficient)",
@@ -4565,10 +4689,90 @@ def _emit_vector_dif_sample_major_head(spec, cfg, name, params):
     stride = 2 * rows
     pack = spec.vector_dif_batch_group
     name += "_sample_major"
+    if spec.vector_dif_stacked and stride <= 64:
+        name += "_slabs_rect" if spec.vector_dif_sample_group else "_slabs"
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         f"    start = tl.program_id(0) * {lanes}",
     ]
+    if spec.vector_dif_stacked and stride <= 64:
+        # A full pair of projections fits alongside the sample tile.
+        # Store the two components in adjacent, naturally aligned rows.
+        extent = 2 * stride
+        sample_pitch = stride if spec.vector_dif_sample_group else extent
+        imag_offset = pitch if spec.vector_dif_sample_group else stride
+        lines += [
+            f"    reduction = tl.arange(0, {extent})",
+            f"    basis = tl.load(roots_ptr + reduction[:, None] * {extent} + reduction[None, :])",
+            f"    sample = (start + tl.arange(0, {lanes}))[:, None]",
+            f"    freq = tl.arange(0, {stride})[None, :]",
+            f"    active = sample < {samples}",
+            f"    phase = roots_ptr + {extent ** 2} + sample * {stride} + freq",
+            f"    wr = tl.load(phase, active, 0.)",
+            f"    wi = tl.load(phase + {pitch}, active, 0.)",
+        ]
+        body = [
+            f"    src = in_ptr + batch * {2 * n}",
+            f"    block = tl.make_block_ptr(base=src, shape=({radix}, {2 * samples}), "
+            f"strides=({2 * samples}, 1), offsets=(0, 2 * start), "
+            f"block_shape=({stride}, {2 * lanes}), order=(1, 0))",
+            '    raw = tl.load(block, boundary_check=(0, 1), padding_option="zero")',
+            f"    lhs = tl.reshape(tl.trans(raw), ({lanes}, {extent}))",
+            '    value = tl.dot(lhs, basis, input_precision="ieee")',
+            f"    re = dsa.extract_slice(value, [0, 0], [{lanes}, {stride}], [1, 1])",
+            f"    im = dsa.extract_slice(value, [0, {stride}], [{lanes}, {stride}], [1, 1])",
+            "    re, im = _cmul(re, im, wr, wi)",
+            f"    dst = out_ptr + 2 * batch * {pitch} + sample * {sample_pitch} + freq",
+            "    tl.store(dst, re, active)",
+            f"    tl.store(dst + {imag_offset}, im, active)",
+        ]
+        if spec.vector_dif_sample_group:
+            # Let the dot transpose the input directly. Consecutive rows
+            # correspond to the real and imaginary samples at the same
+            # position; the second half of the basis supplies the sine.
+            forward_real = spec.vector_real_boundary and spec.direction == "forward"
+            inverse_real = spec.vector_real_boundary and spec.direction == "inverse"
+            if spec.vector_real_boundary:
+                name += "_real"
+                lines[1] = f"def {name}({', '.join(params)}):"
+            reduction = stride // 2 if inverse_real else radix
+            words = 1 if forward_real else 2
+            lines[3:5] = [f"    basis = tl.load({_matrix_block('roots_ptr', reduction, extent, extent)})"]
+            body = [
+                f"    src = in_ptr + batch * in_dist * {words}",
+                f"    block = tl.make_block_ptr(base=src, shape=({reduction}, {words * samples}), "
+                f"strides=({words * samples}, 1), offsets=(0, {words} * start), "
+                f"block_shape=({reduction}, {words * lanes}), order=(1, 0))",
+                '    raw = tl.load(block, boundary_check=(1,), padding_option="zero")',
+                '    value = tl.dot(tl.trans(raw), basis, input_precision="ieee")',
+                f"    planes = tl.reshape(value, ({lanes}, {2 * words * stride}))",
+            ]
+            if inverse_real:
+                # Include the Nyquist sample in the spare row of the
+                # reduction. An endpoint carries half an interior weight.
+                body = [
+                    f"    src = in_ptr + batch * in_dist * 2",
+                    f"    word = 2 * start + tl.arange(0, {2 * lanes})[None, :]",
+                    f"    pos = tl.arange(0, {reduction})[:, None] * {2 * samples} + word",
+                    f"    raw = tl.load(src + pos, (word < {2 * samples}) & (pos <= {n}), 0.)",
+                    f"    raw = tl.where((pos == 0) | (pos == {n}), raw, tl.where(pos == 1, 0., 2. * raw))",
+                    '    value = tl.dot(tl.trans(raw), basis, input_precision="ieee")',
+                    f"    planes = tl.reshape(value, ({lanes}, {4 * stride}))",
+                ]
+            for part, tag in enumerate(("cr", "sr", "ci", "si")[:2 * words]):
+                body.append(f"    {tag} = dsa.extract_slice(planes, [0, {part * stride}],"
+                            f" [{lanes}, {stride}], [1, 1])")
+            if forward_real:
+                body.append("    re, im = _cmul(cr, sr, wr, wi)")
+            else:
+                body.append("    re, im = _cmul(cr - si, ci + sr, wr, wi)")
+            body += [
+                f"    dst = out_ptr + 2 * batch * {pitch} + sample * {stride} + freq",
+                "    tl.store(dst, re, active)",
+                f"    tl.store(dst + {pitch}, im, active)",
+            ]
+        _emit_dif_batch_loop(lines, body, pack)
+        return name, "\n".join(lines) + "\n", params, ()
     if spec.vector_dif_stacked:
         # The last sample tile can be short. Limit only that dimension,
         # keeping the dot reduction equal to the true first radix.
@@ -5059,6 +5263,8 @@ def _emit_split_terminal(spec, cfg, name, params):
     first = lanes if binary else spec.n1
     half, width = radix // 2, next_power_of_two(radix)
     strip = min(half, 2048 // lanes)
+    if binary and spec.vector_dif_keep_bands:
+        strip = 1 << (strip.bit_length() - 1)
     # The vector producer keeps separate planes. The matrix producer
     # stacks real and imaginary rows within each frequency digit.
     plane_step = pitch if binary else spec.vector_dif_previous_radix * lanes
@@ -5078,7 +5284,15 @@ def _emit_split_terminal(spec, cfg, name, params):
         # Several column tiles share the phase of one middle frequency.
         lines.append(f"    band = group // {prefix // spec.vector_dif_previous_radix // lanes}")
         bank = "band"
-    body = [f"    src = in_ptr + 2 * batch * {pitch} + group * {lanes}"]
+    # The retained layout keeps all samples for a middle digit in one
+    # strip. Within each strip adjacent columns cover the original prefix.
+    if spec.vector_dif_keep_bands:
+        sample_step = prefix // spec.vector_dif_previous_radix
+        extra = (radix - 1) * sample_step + spec.vector_dif_row_padding
+        column = f"group * {lanes} + {bank} * {extra}"
+    else:
+        column = f"group * {lanes}"
+    body = [f"    src = in_ptr + 2 * batch * {pitch} + {column}"]
     for part in range(2):
         for plane in range(2):
             offset = part * width * width + plane * (width // 2)
@@ -5097,9 +5311,9 @@ def _emit_split_terminal(spec, cfg, name, params):
     start = 0
     pick = "pick"
     while start < half:
-        # The two-axis case has no padded output. Decompose its final
+        # Vector producers use dense output. Decompose the final
         # partial strip into full transfers without a masked gather.
-        if direct and start + strip > half:
+        if binary and start + strip > half:
             strip = 1 << ((half - start).bit_length() - 1)
             slot, pick = f"slot{start}", f"pick{start}"
             lines += [
@@ -5123,6 +5337,89 @@ def _emit_split_terminal(spec, cfg, name, params):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_grouped_mixed_band(spec, cfg, name, params):
+    """Consume full complex columns on the middle and terminal matrix axes."""
+    radix, first, prefix = spec.stage_radix, spec.n1, spec.stage_span
+    remaining = spec.length // (prefix * radix)
+    tail = remaining == 1
+    height = cfg.tile_size if tail else radix
+    pitch, pack = spec.vector_dif_plane_pitch, spec.vector_dif_batch_group
+    stride = next_power_of_two(first)
+    cols = stride if tail else stride * spec.vector_dif_sample_group
+    index = f"group * {2 * height * 2 * radix}" if tail else "0"
+    real_inverse = spec.vector_real_boundary and spec.direction == "inverse"
+    if spec.vector_real_boundary:
+        name += "_real"
+    outputs = height if real_inverse else 2 * height
+    coeff = _matrix_block(f"roots_ptr + {index}", outputs, 2 * radix, 2 * radix)
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    group = tl.program_id(0)",
+        f"    weight = tl.load({coeff})",
+    ]
+    column = 2 * radix * stride if tail else cols
+    source = _matrix_block("src", 2 * radix, cols, remaining * stride)
+    body = [
+        f"    base = 2 * batch * {pitch}",
+        f"    src = in_ptr + base + group * {column}",
+        f"    x = tl.load({source})",
+        '    value = tl.dot(weight, x, input_precision="ieee")',
+    ]
+    if not tail:
+        target = _matrix_block("dst", 2 * radix, cols, remaining * stride)
+        body += [
+            f"    dst = out_ptr + base + group * {cols}",
+            f"    tl.store({target}, value)",
+        ]
+    elif real_inverse:
+        body += [
+            f"    dst = out_ptr + batch * out_dist + group * {first}",
+            f"    target = tl.make_block_ptr(base=dst, shape=({radix}, {first}),"
+            f" strides=({prefix}, 1), offsets=(0, 0),"
+            f" block_shape=({height}, {stride}), order=(1, 0))",
+            "    tl.store(target, value, boundary_check=(0, 1))",
+        ]
+    elif spec.vector_real_boundary:
+        # Store only complete rows as a rectangle. Giving a masked
+        # whole plane to the backend can read and write past its column
+        # group during an unaligned run. The last row is split explicitly.
+        full = radix // 2
+        groups, partial = divmod(spec.length // 2 + 1 - full * prefix, first)
+        body += [
+            f"    re = dsa.extract_slice(value, [0, 0], [{height}, {stride}], [1, 1])",
+            f"    im = dsa.extract_slice(value, [{height}, 0], [{height}, {stride}], [1, 1])",
+            f"    y = tl.reshape(tl.join(re, im), ({height}, {2 * stride}))",
+            f"    dst = out_ptr + 2 * (batch * out_dist + group * {first})",
+            f"    target = tl.make_block_ptr(base=dst, shape=({full}, {2 * first}),"
+            f" strides=({2 * prefix}, 1), offsets=(0, 0),"
+            f" block_shape=({height}, {2 * stride}), order=(1, 0))",
+            "    tl.store(target, y, boundary_check=(0, 1))",
+        ]
+        for branch, width in ((f"group < {groups}", groups and first), (f"group == {groups}", partial)):
+            if width:
+                body += [
+                    f"    if {branch}:",
+                    f"        last = dsa.extract_slice(y, [{full}, 0], [1, {2 * stride}], [1, 1])",
+                    f"        ptr = tl.make_block_ptr(base=dst + {2 * full * prefix}, shape=(1, {2 * width}),"
+                    f" strides=({2 * prefix}, 1), offsets=(0, 0),"
+                    f" block_shape=(1, {2 * stride}), order=(1, 0))",
+                    "        tl.store(ptr, last, boundary_check=(1,))",
+                ]
+    else:
+        body += [
+            f"    re = dsa.extract_slice(value, [0, 0], [{height}, {stride}], [1, 1])",
+            f"    im = dsa.extract_slice(value, [{height}, 0], [{height}, {stride}], [1, 1])",
+            f"    y = tl.reshape(tl.join(re, im), ({height}, {2 * stride}))",
+            f"    dst = out_ptr + 2 * (batch * out_dist + group * {first})",
+            f"    target = tl.make_block_ptr(base=dst, shape=({radix}, {2 * first}),"
+            f" strides=({2 * prefix}, 1), offsets=(0, 0),"
+            f" block_shape=({height}, {2 * stride}), order=(1, 0))",
+            "    tl.store(target, y, boundary_check=(0, 1))",
+        ]
+    _emit_dif_batch_loop(lines, body, pack)
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_vector_dif_mixed_chain(spec, cfg):
     """Apply successive DIF digits down planar, power-of-two pitched bands."""
     n, first, radix, prefix = spec.length, spec.n1, spec.stage_radix, spec.stage_span
@@ -5138,8 +5435,12 @@ def _emit_vector_dif_mixed_chain(spec, cfg):
         name += "_aligned"
     if spec.vector_dif_stacked:
         name += "_stacked"
+        if spec.vector_dif_sample_group:
+            name += f"_cols{spec.vector_dif_sample_group}"
         if prefix == 1:
             return _emit_vector_dif_sample_major_head(spec, cfg, name, params)
+        if spec.vector_dif_sample_group:
+            return _emit_grouped_mixed_band(spec, cfg, name, params)
         # A small terminal already fits one efficient matrix tile.
         if tail and radix > 32 and radix % 2 == 0:
             return _emit_split_terminal(spec, cfg, name, params)
@@ -5816,18 +6117,73 @@ def _matrix_dft_shape(spec):
     return 2 * n, 2 * n, 2, 2
 
 
+def _emit_dense_line_product(spec, cfg):
+    """Tile the live reduction along the coefficient table's row stride."""
+    inputs, outputs, input_scale, output_scale = _matrix_dft_shape(spec)
+    rows, columns = cfg.batch_pack, cfg.tile_size
+    stride = next_power_of_two(outputs)
+    tiles = (outputs + columns - 1) // columns
+    name = (f"v2_matrix_dft_{spec.direction}_n{spec.length}_{spec.real_boundary}"
+            f"_r{rows}_c{columns}_line_blocks")
+    params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    block = tl.program_id(0)",
+        f"    first = block // {tiles} * {rows}",
+        f"    column = block % {tiles} * {columns}",
+        f"    src = in_ptr + first.to(tl.int64) * in_dist * {input_scale}",
+        f"    dst = out_ptr + first.to(tl.int64) * out_dist * {output_scale}",
+    ]
+    # A padded final reduction still fits the power-of-two basis table.
+    step = min(next_power_of_two(inputs), 512 if rows <= 16 and columns <= 32 else 256)
+    for offset in range(0, inputs, step):
+        k = min(step, (inputs - offset + 15) // 16 * 16)
+        acc = "acc=result, " if offset else ""
+        lines += [
+            f"    x = tl.make_block_ptr(base=src, shape=(nbatch - first, {inputs}),"
+            f" strides=(in_dist * {input_scale}, 1), offsets=(0, {offset}),"
+            f" block_shape=({rows}, {k}), order=(1, 0))",
+            '    lhs = tl.load(x, boundary_check=(0, 1), padding_option="zero")',
+        ]
+        if stride % columns:
+            lines += [
+                f"    table = tl.make_block_ptr(base=roots_ptr + {offset * stride}, shape=({k}, {stride}),"
+                f" strides=({stride}, 1), offsets=(0, column), block_shape=({k}, {columns}), order=(1, 0))",
+                '    rhs = tl.load(table, boundary_check=(1,), padding_option="zero")',
+            ]
+        else:
+            lines += [
+                f"    table = roots_ptr + {offset * stride} + column",
+                f"    rhs = tl.load({_matrix_block('table', k, columns, stride)})",
+            ]
+        lines.append(f'    result = tl.dot(lhs, rhs, {acc}input_precision="ieee")')
+    lines += [
+        f"    target = tl.make_block_ptr(base=dst, shape=(nbatch - first, {outputs}),"
+        f" strides=(out_dist * {output_scale}, 1), offsets=(0, column),"
+        f" block_shape=({rows}, {columns}), order=(1, 0))",
+        "    tl.store(target, result, boundary_check=(0, 1))",
+    ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_matrix_dft(spec, cfg):
+    if spec.matrix_dft_line and cfg.tile_size <= next_power_of_two(_matrix_dft_shape(spec)[1]):
+        return _emit_dense_line_product(spec, cfg)
     inputs, outputs, input_scale, output_scale = _matrix_dft_shape(spec)
     reduction = next_power_of_two(inputs)
     stride = next_power_of_two(outputs)
     rows, columns = cfg.batch_pack, cfg.tile_size
-    tiles = max(1, stride // columns) if spec.real_boundary == "none" and not spec.output_axis else (
-        outputs + columns - 1) // columns
+    # A transposed plane can supply its own padded grid. For contiguous
+    # lines only schedule tiles that project at least one live column.
+    grid_words = stride if spec.input_axis and not spec.output_axis else outputs
+    tiles = (grid_words + columns - 1) // columns
     name = (f"v2_matrix_dft_{spec.direction}_n{spec.length}_{spec.real_boundary}"
             f"_r{rows}_c{columns}")
     axis = spec.input_axis
     if axis:
         name += "_transposed"
+    if spec.matrix_dft_line:
+        name += "_line"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
@@ -5875,10 +6231,13 @@ def _emit_matrix_dft(spec, cfg):
                 f"    lhs = tl.load(in_ptr + row[:, None] * in_dist * {input_scale} + j[None, :],"
                 f" (row[:, None] < nbatch) & (j[None, :] < {inputs}), 0.0)"
             )
-        lines += [
-            f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :], col[None, :] < {stride}, 0.0)",
-            '    partial = tl.dot(lhs, rhs, input_precision="ieee")',
-        ]
+        lines.append(f"    rhs = tl.load(roots_ptr + j[:, None] * {stride} + col[None, :],"
+                     f" col[None, :] < {stride}, 0.0)")
+        if spec.matrix_dft_line:
+            accumulator = "acc=result, " if offset else ""
+            lines.append(f'    result = tl.dot(lhs, rhs, {accumulator}input_precision="ieee")')
+            continue
+        lines.append('    partial = tl.dot(lhs, rhs, input_precision="ieee")')
         if offset == 0:
             lines.append("    result = partial")
         else:
@@ -6030,6 +6389,179 @@ def _emit_matrix_half_finish(spec, cfg, name, params):
     return name, "\n".join(lines) + "\n", params, ()
 
 
+def _emit_complex_line_panels(spec, cfg, name, params):
+    """Apply the first DFT to interleaved components without a source permutation."""
+    a, b = spec.n1, spec.n2
+    pa, pb = next_power_of_two(a), (b + 15) // 16 * 16
+    name += "_complex_panels"
+    phase = 2 * pa * pa
+    finish = phase + 2 * pa * pb
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(2).to(tl.int64)",
+        "    if batch >= nbatch:", "        return",
+        f"    base = batch * {2 * a * b}",
+        f"    src = tl.make_block_ptr(base=in_ptr + base, shape=({a}, {2 * b}),"
+        f" strides=({2 * b}, 1), offsets=(0, 0), block_shape=({a}, {2 * pb}), order=(1, 0))",
+        '    x = tl.load(src, boundary_check=(1,), padding_option="zero")',
+        f"    weight = {_matrix_block('roots_ptr', a, 2 * pa, 2 * pa)}",
+        '    first = tl.dot(tl.trans(x), tl.load(weight), input_precision="ieee")',
+        f"    parts = tl.reshape(first, ({pb}, {4 * pa}))",
+    ]
+    for j,tag in enumerate(("cr", "sr", "ci", "si")):
+        lines.append(f"    {tag} = dsa.extract_slice(parts, [0, {j * pa}], [{pb}, {pa}], [1, 1])")
+    lines += [
+        f"    pr = tl.load({_matrix_block('roots_ptr + ' + str(phase), pb, pa, pa)})",
+        f"    pi = tl.load({_matrix_block('roots_ptr + ' + str(phase + pa * pb), pb, pa, pa)})",
+        "    ar, ai = _cmul(cr - si, ci + sr, pr, pi)",
+        f"    basis = {_matrix_block('roots_ptr + ' + str(finish), 2 * pb, pb, pb)}",
+        f"    pair = {_matrix_block('roots_ptr + ' + str(finish + 2 * pb * pb), 2 * pb, pb, pb)}",
+        '    value = tl.dot(tl.load(basis), ar, input_precision="ieee")',
+        '    value = tl.dot(tl.load(pair), ai, acc=value, input_precision="ieee")',
+    ]
+    height = 16
+    for begin in range(0, b, height):
+        lines += [
+            f"    lo = dsa.extract_slice(value, [{begin}, 0], [{height}, {pa}], [1, 1])",
+            f"    hi = dsa.extract_slice(value, [{begin + pb}, 0], [{height}, {pa}], [1, 1])",
+            f"    out = tl.reshape(tl.join(lo, hi), ({height}, {2 * pa}))",
+            f"    dst = tl.make_block_ptr(base=out_ptr + base, shape=({b}, {2 * a}),"
+            f" strides=({2 * a}, 1), offsets=({begin}, 0), block_shape=({height}, {2 * pa}), order=(1, 0))",
+            "    tl.store(dst, out, boundary_check=(0, 1))",
+        ]
+    if spec.matrix_fourstep_batch_group > 1:
+        pack = spec.matrix_fourstep_batch_group
+        lines[2:] = [
+            f"    begin = tl.program_id(2).to(tl.int64) * {pack}",
+            "    batch = begin",
+            f"    while batch < tl.minimum(begin + {pack}, nbatch):",
+            *("    " + row for row in lines[5:]),
+            "        batch += 1",
+        ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
+def _emit_matrix_line_tile(spec, cfg, name, params):
+    """Process stripes of samples and frequencies on the two matrix axes.
+
+    Store the rotated intermediate as two [v, r] planes. Neither projection
+    needs a global transpose. A real inverse only reads half the first axis.
+    """
+    a, b = spec.n1, spec.n2
+    pa, pb = next_power_of_two(a), next_power_of_two(b)
+    real_in = spec.real_boundary == "packed_r2c_direct"
+    real_out = spec.real_boundary == "packed_c2r"
+    if spec.matrix_fourstep_stage == "line" and not (real_in or real_out):
+        return _emit_complex_line_panels(spec, cfg, name, params)
+    bank = pa if real_out else 2 * pa
+    name += "_line_tile_planar"
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    batch = tl.program_id(2).to(tl.int64)",
+        "    if batch >= nbatch:", "        return",
+    ]
+    fused = spec.matrix_fourstep_stage == "line"
+    if spec.matrix_fourstep_stage != "finish":
+        stripe = cfg.block_size
+        rows = a // 2 if real_out else a
+        padded = pa // 2 if real_out else pa
+        scale = 1 if real_in else 2
+        reduction = padded * scale
+        distance = spec.length + 2 if real_out else scale * spec.length
+        lines += [
+            f"    u = tl.arange(0, {padded})",
+            f"    start = tl.program_id(1) * {stripe}",
+            f"    word = start * {scale} + tl.arange(0, {stripe * scale})",
+            f"    src = in_ptr + batch * {distance}",
+            f"    x = tl.load(src + u[:, None] * {scale * b} + word[None, :],"
+            f" (u[:, None] < {rows}) & (word[None, :] < {scale * b}), 0.0)",
+        ]
+        if real_out:
+            # The projection doubles the interior Hermitian bins. Keep
+            # DC real and add the Nyquist contribution after the first dot.
+            lines += [
+                "    x = tl.where((u[:, None] == 0) & (word[None, :] < 2),"
+                " tl.where(word[None, :] == 0, x * 0.5, 0.0), x)",
+                f"    nyquist = tl.load(src + {spec.length})",
+            ]
+        if real_in:
+            lines.append("    lhs = tl.trans(x)")
+        else:
+            lines.append(f"    lhs = tl.reshape(tl.trans(x), ({stripe}, {reduction}))")
+        lines += [
+            f"    j = tl.arange(0, {reduction})",
+            f"    col = tl.arange(0, {bank})",
+            f"    basis = roots_ptr + j[:, None] * {bank} + col[None, :]",
+            '    real = tl.dot(lhs, tl.load(basis), input_precision="ieee")',
+            f"    shifted = tl.load(basis + {reduction * bank})",
+            '    imag = tl.dot(lhs, shifted, input_precision="ieee")',
+            f"    v = start + tl.arange(0, {stripe})",
+            f"    r = tl.arange(0, {bank})",
+            f"    pos = v[:, None] * {bank} + r[None, :]",
+            f"    ph = roots_ptr + {reduction * 2 * bank} + pos",
+            "    wr = tl.load(ph)",
+            f"    wi = tl.load(ph + {pb * bank})",
+            "    real, imag = _cmul(real, imag, wr, wi)",
+        ]
+        if real_out:
+            lines += [
+                "    term = tl.where(r % 2 == 0, nyquist, -nyquist)",
+                "    real += tl.where(v[:, None] == 0, term[None, :], 0.0)",
+            ]
+        if not fused:
+            lines += [
+                f"    dst = out_ptr + batch * {2 * pb * bank} + pos",
+                "    tl.store(dst, real)",
+                f"    tl.store(dst + {pb * bank}, imag)",
+            ]
+    if spec.matrix_fourstep_stage != "mix":
+        components = 1 if real_out else 2
+        stripe = pb if fused else cfg.tile_size // components
+        lines += [
+            f"    start = tl.program_id(0) * {stripe}",
+            f"    col = start + tl.arange(0, {stripe})",
+            f"    r = tl.arange(0, {bank})",
+        ]
+        if fused:
+            # Reuse the two rotated planes directly, keeping the full
+            # intermediate in local memory across the matrix reductions.
+            offset = (reduction + pb) * 2 * bank
+            lines += [
+                f"    j = tl.arange(0, {pb})",
+                f"    basis = roots_ptr + {offset} + j[:, None] * {pb} + col[None, :]",
+                '    result = tl.dot(tl.trans(tl.load(basis)), real, input_precision="ieee")',
+                f"    sin = tl.load(basis + {pb * pb})",
+                '    result = tl.dot(tl.trans(sin), imag, acc=result, input_precision="ieee")',
+            ]
+        else:
+            lines += [
+                f"    j = tl.arange(0, {2 * pb})",
+                f"    basis = roots_ptr + j[:, None] * {pb} + col[None, :]",
+                f"    lhs = tl.load(in_ptr + batch * {2 * pb * bank} + j[:, None] * {bank} + r[None, :])",
+                '    result = tl.dot(tl.trans(tl.load(basis)), lhs, input_precision="ieee")',
+            ]
+        full = b // 2 if real_in else b
+        lines += [
+            f"    s = start + tl.arange(0, {stripe})",
+            f"    word = tl.arange(0, {components * pa})",
+            f"    offset = s[:, None] * {components * a} + word[None, :]",
+            f"    dst = out_ptr + batch * {components * spec.output_axis.row_pitch}",
+            f"    tl.store(dst + offset, result, (s[:, None] < {full}) & (word[None, :] < {components * a}))",
+        ]
+        # One independent vector owns the partial final row. A triangular
+        # store mask spanning the batch boundary would race with the next row.
+        if real_in:
+            words = 2 * (spec.length // 2 + 1 - full * a)
+            span = next_power_of_two(words)
+            lines += [
+                f"    if tl.program_id(0) == {full // stripe}:",
+                f"        edge = dsa.extract_slice(result, [{full % stripe}, 0], [1, {span}], [1, 1])",
+                f"        last = tl.arange(0, {span})",
+                f"        tl.store(dst + {2 * full * a} + last, tl.reshape(edge, ({span},)), last < {words})",
+            ]
+    return name, "\n".join(lines) + "\n", params, ()
+
+
 def _emit_matrix_fourstep(spec, cfg):
     a, b = spec.n1, spec.n2
     pa, pb = next_power_of_two(a), next_power_of_two(b)
@@ -6086,13 +6618,15 @@ def _emit_matrix_fourstep(spec, cfg):
     if spec.matrix_fourstep_split_hermitian_input:
         name += "_split_input"
     params = ["in_ptr", "out_ptr"]
-    if stage in ("mix", "finish", "short_axis"):
+    if stage in ("mix", "finish", "line", "short_axis"):
         params.append("roots_ptr")
     params += ["nbatch", "in_dist", "out_dist"]
     lines = [
         "@triton.jit", f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:", "        return",
     ]
+    if spec.matrix_fourstep_line_tile:
+        return _emit_matrix_line_tile(spec, cfg, name, params)
     if stage == "short_axis":
         axis, rows, tile = spec.output_axis, cfg.block_size, cfg.tile_size
         lines += [
@@ -6595,15 +7129,18 @@ def _emit_four_step_twiddle_transpose(
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_table_rotation(rows, cols, tile):
+def _emit_table_rotation(spec, rows, cols, tile):
+    src_pitch = spec.input_axis.row_pitch if spec.input_axis else cols
+    dst_pitch = spec.output_axis.row_pitch if spec.output_axis else rows
     row_tiles = (rows + tile - 1) // tile
     col_tiles = (cols + tile - 1) // tile
     words = 2 * tile * tile
-    index_type = "int32" if 2 * (rows + tile) * (cols + tile) < 2**31 else "int64"
+    span = max((rows + tile) * (src_pitch + tile), (cols + tile) * (dst_pitch + tile))
+    index_type = "int32" if 2 * span < 2**31 else "int64"
     name = f"v2_table_rotation_{rows}x{cols}_t{tile}"
     params = ["in_ptr", "out_ptr", "roots_ptr", "nbatch", "in_dist", "out_dist"]
     adjust = ""
-    if cols < tile:
+    if cols < tile and src_pitch == cols:
         # The tile spans whole short rows. Compact the gather indices once
         # and read one contiguous range per iteration, including the tail.
         adjust = f"    index = index - (index // {2 * tile}) * {2 * (tile - cols)}\n"
@@ -6614,7 +7151,7 @@ def _emit_table_rotation(rows, cols, tile):
     else:
         load = f"""        src_row = tile_row * {tile} + row
         src_word = tile_col * {2 * tile} + word
-        values = tl.load(in_ptr + 2 * batch * in_dist + src_row * {2 * cols} + src_word,
+        values = tl.load(in_ptr + 2 * batch * in_dist + src_row * {2 * src_pitch} + src_word,
                          (batch < nbatch) & (src_row < {rows}) & (src_word < {2 * cols}), 0.)"""
     body = f"""@triton.jit
 def {name}({', '.join(params)}):
@@ -6632,7 +7169,7 @@ def {name}({', '.join(params)}):
         rotated = tl.reshape(tl.gather(tl.reshape(values, ({words},)), index, 0), ({tile}, {2 * tile}))
         dst_row = tile_col * {tile} + row
         dst_word = tile_row * {2 * tile} + word
-        tl.store(out_ptr + 2 * batch * out_dist + dst_row * {2 * rows} + dst_word, rotated,
+        tl.store(out_ptr + 2 * batch * out_dist + dst_row * {2 * dst_pitch} + dst_word, rotated,
                  (batch < nbatch) & (dst_row < {cols}) & (dst_word < {2 * rows}))
         tile_id += tl.num_programs(0)
 """
@@ -6652,7 +7189,7 @@ def _emit_transpose3d(
             return _emit_cyclic_transpose(spec, cfg, n0, n2, slices=n1)
         rows, cols = (n0 * n1, n2) if perm == "201" else (n0, n1 * n2)
         if spec.vector_table_rotation:
-            return _emit_table_rotation(rows, cols, cfg.tile_size)
+            return _emit_table_rotation(spec, rows, cols, cfg.tile_size)
         return _emit_cyclic_transpose(spec, cfg, rows, cols, vector=cfg.io_mode == "vector_interleaved")
     p0, p1, p2 = int(perm[0]), int(perm[1]), int(perm[2])
     dims = (n0, n1, n2)
@@ -7870,7 +8407,10 @@ def generate_kernel(
         else:
             kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions, slabs)
     elif spec.kind == "leaf_c2c":
-        if cfg.algorithm in VECTOR_LEAVES:
+        if cfg.algorithm == "vector_axis":
+            kernel_name, body, params, radices = emit_vector_axis_fft(
+                spec, cfg, _emit_dif_register_stages, _vector_root_elements)
+        elif cfg.algorithm in VECTOR_LEAVES:
             kernel_name, body, params, radices = _emit_vector_leaf(spec, cfg)
             vector_expanded_roots = _vector_ct_expanded_roots(spec, cfg) or (
                 cfg.algorithm == "vector_radix4" and spec.vector_structured_axis and spec.vector_expanded_roots
@@ -7924,8 +8464,9 @@ def generate_kernel(
         elif spec.matrix_dft:
             kernel_name, body, params, radices = _emit_matrix_dft(spec, cfg)
             _, words, _, _ = _matrix_dft_shape(spec)
-            grid_words = next_power_of_two(words) if spec.real_boundary == "none" and not spec.output_axis else words
-            partitions = (grid_words + cfg.tile_size - 1) // cfg.tile_size
+            if spec.input_axis and not spec.output_axis:
+                words = next_power_of_two(words)
+            partitions = (words + cfg.tile_size - 1) // cfg.tile_size
         else:
             kernel_name, body, params, radices = _emit_direct_dft(spec, cfg)
             if spec.frequency_tile:
@@ -8092,7 +8633,7 @@ def generate_kernel(
             or spec.vector_dif_layout in ("matrix_chain", "matrix_suffix")
             or spec.vector_dif_layout == "mixed_chain"
         ),
-        single_buffer=(spec.vector_dif_layout in ("matrix_suffix", "matrix_chain")
+        single_buffer=(spec.matrix_fourstep_line_tile or spec.vector_dif_layout in ("matrix_suffix", "matrix_chain")
                        or spec.vector_dif_layout == "mixed_chain"
                        and not (spec.stage_span == 1 and spec.n2 and spec.batch_hint > 1)
                        and not spec.vector_dif_out_of_place_half

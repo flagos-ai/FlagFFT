@@ -403,6 +403,33 @@ def test_populated_direct_prime_uses_one_dense_row_per_cta(boundary, direction, 
     assert sparse.algorithm == "direct"
 
 
+@pytest.mark.parametrize("phase", ["prepare", "finish"])
+def test_split_prime_projection_sizes_waves_for_one_direction(phase):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, multiprocessor_count=16,
+                                register_file_bytes_per_thread=256, max_threads_per_block=1024,
+                                max_shared_memory_bytes=131072, supports_fast_trig=True)
+    for n in (2131, 3301, 4091):
+        spec = TransformSpec("prime_leaf", n, conv_length=8192, batch_hint=32, prime_phase=phase)
+        cfg = select_config(caps, spec, mode="slice3")
+        assert (cfg.algorithm, cfg.num_warps) == ("stockham_reg", 8)
+        assert select_config(replace(caps, register_file_bytes_per_thread=128),
+                             spec, mode="slice3").num_warps == 16
+    single = TransformSpec("prime_leaf", 499, conv_length=1024, batch_hint=40)
+    assert select_config(caps, single, mode="slice3").num_warps == 4
+
+
+@pytest.mark.parametrize("length", [37, 43, 53, 61])
+@pytest.mark.parametrize("io", ["complex", "real_forward", "real_inverse"])
+def test_full_wave_direct_prime_sizes_dense_register_tile(length, io):
+    caps = HardwareCapabilities(warp_size=64, multiprocessor_count=16, register_file_bytes_per_thread=256)
+    direction = "inverse" if io == "real_inverse" else "forward"
+    spec = TransformSpec("prime_direct", length, direction, prime_io=io)
+    for batch in (1, 29, 76):
+        cfg = select_config(caps, replace(spec, batch_hint=batch), mode="slice3")
+        assert (cfg.algorithm, cfg.twiddle_mode, cfg.num_warps, cfg.batch_pack) == ("dense_direct", "table", 4, 1)
+    assert select_config(replace(caps, warp_size=32), spec, mode="slice3").algorithm == "direct"
+
+
 @pytest.mark.parametrize("aliased", [False, True])
 def test_dense_prime_direct_reduction_includes_inplace_barrier(aliased):
     n, batch = 23, 8
@@ -442,6 +469,29 @@ def test_bluestein_stockham_register_uses_natural_frequency_order():
                           roots(m), fp64(chirp), fp64(np.fft.fft(conv) / m), fp64([]), 1, n, n)
     np.testing.assert_allclose(np.asarray(memory.buf).view(np.complex128),
                                np.fft.fft(signal), atol=4e-12)
+
+
+def test_plane_prime_columns_require_parallel_lines_and_two_live_tiles():
+    caps = HardwareCapabilities(
+        warp_size=64, supports_tle_smem=True, supports_wave_gather=True, supports_packed_u64_io=True,
+        multiprocessor_count=4, register_file_bytes_per_thread=256, max_shared_memory_bytes=131072,
+    )
+    n, width, pad = 401, 67, 3
+    pitch = width + pad
+    spectrum = AxisLayout(width, pitch, n * pitch, transposed=True)
+    natural = AxisLayout(width, n, width * n)
+    spec = TransformSpec(
+        "prime_leaf", n, dtype="complex64", conv_length=1024, input_axis=natural, output_axis=spectrum,
+        batch_hint=width, plane_prime_columns=True,
+    )
+    for src, dst in ((natural, spectrum), (spectrum, natural), (spectrum, spectrum)):
+        pitched = replace(spec, input_axis=src, output_axis=dst)
+        cfg = select_config(caps, pitched, mode="slice4")
+        assert cfg.prime_digit_order and cfg.batch_pack * spec.complex_bytes == 16
+        live = 2 * cfg.batch_pack * spec.conv_length * spec.complex_bytes
+        assert live <= caps.warp_size * cfg.num_warps * caps.register_file_bytes_per_thread
+        assert not select_config(caps, replace(pitched, plane_prime_columns=False), mode="slice4").prime_digit_order
+        assert not select_config(caps, replace(pitched, batch_hint=1), mode="slice4").prime_digit_order
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])

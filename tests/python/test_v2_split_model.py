@@ -76,6 +76,38 @@ int main() {
   caps["warp_size"] = 64;
   profile = caps.dump();
   assert(fused_fourstep_split(663000, 16, 64).row == 0);
+  {
+    auto device = caps;
+    device["max_dynamic_shared_memory"] = 65536;
+    device["multiprocessor_count"] = 104;
+    const auto packed_row = resident_stockham_axis(480, 450, 1, 16, device, true);
+    const auto full_grid = resident_stockham_axis(480, 450, 8, 16, device, true);
+    assert(packed_row.pack == 4 && full_grid.pack == 4);
+    assert(packed_row.factors.front() < full_grid.factors.front());
+    const auto sparse = [&](int64_t n) {
+      return resident_fourstep_split(n, 16, 1, device, 1, ResidentFourStepPolicy::SparseRows);
+    };
+    for (int n : {625 * 625, 625 * 648, 648 * 648}) {
+      const auto pair = sparse(n);
+      assert(pair.resident_stockham && pair.row * pair.col == n);
+      assert(std::min(pair.row, pair.col) >= 4 * 104);
+    }
+    assert(!sparse(420 * 442).row);  // large prime butterflies
+    device["multiprocessor_count"] = 180;
+    assert(!sparse(625 * 648).row);  // a partial wave of blocks
+    device["multiprocessor_count"] = 104;
+    const FourStepSplit resident{80, 512, 0, 0, false, 0, true};
+    const auto turned = register_mixed_pair(resident, 16, 28, device);
+    assert(turned.row == resident.col && turned.col == resident.row && !turned.resident_stockham);
+    assert(register_mixed_pair(resident, 16, 28, device, true).row == resident.col);
+    const FourStepSplit wide{15 * 16, 512, 0, 0, false, 0, true};
+    assert(register_mixed_pair(wide, 16, 26, device).row == wide.col);
+    assert(!register_mixed_pair(wide, 16, 26, device, true).row);
+    assert(!register_mixed_pair(resident, 16, 1, device).row);
+    assert(!register_mixed_pair(resident, 8, 28, device).row);
+    device["max_dynamic_shared_memory"] = 65535;
+    assert(!register_mixed_pair(resident, 16, 28, device).row);
+  }
   // A tile can fit the CTA while its scalar codelet expansion exceeds
   // a wide register-only wave's budget. A smaller decomposition remains
   // available when the individual axis codelets fit.
@@ -117,6 +149,62 @@ int main() {
   assert(fused_fourstep_split(331500, 16, 64, true).row == 0);
   caps["register_file_bytes_per_thread"] = 256;
 
+  {
+    auto coop = caps;
+    coop["warp_size"] = 32;
+    coop["max_dynamic_shared_memory"] = 131072;
+    coop["multiprocessor_count"] = 108;
+    coop["supports_tle_smem"] = true;
+    coop["supports_fast_trig"] = true;
+    coop["supports_wave_gather"] = true;
+    coop["supports_smem_swizzle"] = true;
+    coop["supports_fp64"] = true;
+    coop["supports_packed_u64_io"] = true;
+    profile = coop.dump();
+    for (int d : {448, 480, 544, 576, 608, 640, 672, 768}) {
+      const auto orig = choose_balanced_four_step_split(d*d, true, 16, 32, false, &coop);
+      if (orig.first % 32 || orig.second % 32) continue;
+      const auto one = fused_fourstep_split(d*d, 16, 1);
+      assert(one.row * one.col == d*d && one.row + one.col <= orig.first + orig.second + 32);
+    }
+    for (int n : {216000, 405000, 432000}) {
+      const auto orig = choose_balanced_four_step_split(n, true, 16, 32, false, &coop);
+      const auto one = fused_fourstep_split(n, 16, 1);
+      const auto many = fused_fourstep_split(n, 16, 32);
+      assert(one.row * one.col == n && one.row % 4 == 0 && one.col % 2 == 0);
+      assert(one.row <= 512 && one.col <= 864 && one.col <= 2 * one.row);
+      assert(many.row == orig.first && many.col == orig.second);
+    }
+  }
+  {
+    auto wide = caps;
+    wide["warp_size"] = 64;
+    wide["max_dynamic_shared_memory"] = 131072;
+    wide["register_file_bytes_per_thread"] = 256;
+    wide["max_threads_per_block"] = 1024;
+    wide["multiprocessor_count"] = 16;
+    wide["supports_tle_smem"] = true;
+    wide["supports_wave_gather"] = true;
+    wide["supports_fast_trig"] = true;
+    wide["supports_packed_u64_io"] = true;
+    profile = wide.dump();
+    for (int n : {405000, 432000}) {
+      const auto orig = choose_balanced_four_step_split(n, true, 8, 32, false, &wide);
+      const auto actual = fused_fourstep_split(n, 8, 25);
+      assert(actual.row * actual.col == n);
+      assert(flagfft::ceil_power_of_two(actual.row) < flagfft::ceil_power_of_two(orig.first));
+      assert(flagfft::ceil_power_of_two(actual.col) <= flagfft::ceil_power_of_two(orig.second));
+      const auto col = cooperative_axis_cost(actual.col, actual.col, 32);
+      assert(col.stages == 2);
+      assert(col.smallest_radix == col.largest_radix);
+      const auto isolated = fused_fourstep_split(n, 8, 1);
+      assert(isolated.row == orig.first && isolated.col == orig.second);
+    }
+    // Do not widen the other edge beyond its original tile.
+    const auto coupled = fused_fourstep_split(384 * 512, 8, 36);
+    assert(coupled.row == 384 && coupled.col == 512);
+  }
+
   caps["warp_size"] = 1;
   caps["max_dynamic_shared_memory"] = 196608;
   profile = caps.dump();
@@ -142,6 +230,9 @@ int main() {
   caps["register_file_bytes_per_thread"] = 255;
   assert(!wide_cta_leaf(8192, 8, 64, caps));
 
+  {
+    assert(register_ct_split(90).first == 6 && register_ct_split(90).second == 15);
+  }
   for (int wave : {32,64}) {
     caps["warp_size"] = wave;
     const auto length = wave * 256;
@@ -390,3 +481,48 @@ def test_resident_real_exchange_padded_rows(direction):
     simulator.TestV2Slice2Numerical._launch(kernel, spec, src, dst, (2, 1, 1), 1, *pitches)
     np.testing.assert_allclose(dst[:-6], expected.ravel(), rtol=2e-5, atol=0.03 if inverse else 0.0003)
     np.testing.assert_array_equal(dst[-6:], 999.0)
+
+
+@pytest.mark.parametrize("factors,expected,boundary", [
+    ((10, 10, 6), (8, 5, 15), "none"),
+    ((10, 8, 8, 4), (8, 4, 8, 10), "none"),
+    ((12, 8, 6, 5), (5, 6, 8, 12), "none"),
+    ((12, 12, 10), (6, 5, 6, 8), "packed_r2c"),
+    ((10, 12, 12), (6, 5, 6, 8), "packed_c2r"),
+])
+def test_full_indexed_line_banks(factors, expected, boundary):
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, supports_tle_smem=False,
+                                supports_packed_u64_io=True, multiprocessor_count=96,
+                                max_shared_memory_bytes=65536, register_file_bytes_per_thread=256)
+    n = math.prod(factors)
+    inverse = boundary == "packed_c2r"
+    spec = TransformSpec("leaf_c2c", n, "inverse" if inverse else "forward", factors=factors,
+                         resident_stockham_pack=1, batch_hint=caps.multiprocessor_count,
+                         real_boundary=boundary, preflight_launch=True)
+    cfg = select_config(caps, spec)
+    assert cfg.stage_radices == expected and cfg.exchange == "indexed_smem"
+    kernel = generate_kernel(spec, cfg, caps)
+    x = np.random.default_rng(614).normal(size=2 * n)
+    if boundary == "none":
+        source, result, pitch = x, np.fft.fft(x.view(np.complex128)).view(np.float64), n + 2
+    elif inverse:
+        source, result, pitch = np.fft.rfft(x).view(np.float64), x * (2 * n), n + 2
+    else:
+        source, result, pitch = x, np.fft.rfft(x).view(np.float64), 2 * n + 4
+    data = source.tolist() + [979.] * (2 * n + 4 - source.size)
+    target = 2 * n + 4 if inverse else n + 2
+    simulator.TestV2Slice2Numerical._launch(kernel, spec, data, data, (1, 1, 1), 1, pitch, target)
+    np.testing.assert_allclose(data[:result.size], result, rtol=3e-5, atol=.02 if inverse else .0005)
+    np.testing.assert_array_equal(data[-2:], 979.)
+
+
+def test_full_real_input_retains_narrow_exchange():
+    caps = HardwareCapabilities(warp_size=64, supports_wave_gather=False, supports_tle_smem=False,
+                                supports_packed_u64_io=True, multiprocessor_count=96,
+                                max_shared_memory_bytes=65536, register_file_bytes_per_thread=256)
+    factors = (10, 10, 6)
+    spec = TransformSpec("leaf_c2c", math.prod(factors), "forward", factors=factors,
+                         resident_stockham_pack=1, batch_hint=72,
+                         real_boundary="packed_r2c_direct", preflight_launch=True)
+    cfg = select_config(caps, spec)
+    assert cfg.exchange == "indexed_smem" and cfg.num_warps == 2

@@ -320,7 +320,7 @@ void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream,
 #endif
   // Diagnostic timings synchronise each launch and must not be used as
   // end-to-end benchmark results. Disabled unless explicitly requested.
-  static const bool profile = env_flag_enabled(std::getenv("FLAGFFT_PROFILE_KERNELS"));
+  const bool profile = kernel_profiling_enabled();
   std::optional<adaptor::EventTimer> timer;
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
   const jit_witness::Call witness;
