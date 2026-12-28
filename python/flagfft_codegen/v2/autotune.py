@@ -125,7 +125,7 @@ def load_autotuned_config(
     if not isinstance(entry, dict) or entry.get("identity") != identity:
         return None
     raw = entry.get("config")
-    optional = {"stage_radices", "prime_digit_order"}
+    optional = {"stage_radices", "prime_digit_order", "packed_smem", "stripe_output"}
     required = {field.name for field in fields(OptimizationConfig)} - optional
     if not isinstance(raw, dict) or not required <= raw.keys() <= required | optional:
         return None

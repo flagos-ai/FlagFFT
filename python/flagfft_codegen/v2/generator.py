@@ -3614,6 +3614,10 @@ def _emit_coop_smem_leaf(
         layout += "_crt"
     if cfg.swizzle_smem:
         layout += "_swizzle"
+    if cfg.packed_smem:
+        layout += "_packed_local"
+    if cfg.stripe_output:
+        layout += "_striped"
     fold_banks = (
         cfg.swizzle_smem and cfg.io_layout == "contiguous" and n > MAX_POWER2_LEAF_LENGTH
         and not (spec.input_axis or spec.output_axis) and caps.warp_size > 32
@@ -3744,6 +3748,9 @@ def _emit_coop_smem_leaf(
         lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
     io = _LeafIO(spec, cfg, lines)
     for buf in range(buffer_count):
+        if cfg.packed_smem:
+            lines.append(emit_smem_alloc(f"smem_{buf}", allocation_size, "tl.uint64"))
+            continue
         for component in ("r", "i"):
             lines.append(emit_smem_alloc(f"smem_{buf}_{component}", allocation_size, spec.real_dtype_str))
 
@@ -3867,7 +3874,7 @@ def _emit_coop_smem_leaf(
         m = n // radix
         # Hold the same lane count across a short initial or terminal
         # codelet. The stripes only read or only write the shared tile.
-        stripe_edge = (fold_banks and last) or (wide_real_stripes and (first or last))
+        stripe_edge = ((fold_banks or cfg.stripe_output) and last) or (wide_real_stripes and (first or last))
         lanes = n // max(factors) if stripe_edge else next_power_of_two(m)
         stripes = m // lanes if stripe_edge else 1
         stripe_start = len(lines)
@@ -3972,9 +3979,17 @@ def _emit_coop_smem_leaf(
                 prev_radix = factors[stage - 1]
                 src_index = (transposed_index("k", str(d)) if transpose_row else
                              shared_index(src, span // prev_radix, prev_radix))
-                for component in ("r", "i"):
-                    ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
-                    lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
+                if cfg.packed_smem:
+                    ptr = smem_ptr("smem_0", src_index)
+                    lines.extend([
+                        f"    _local = tl.load({ptr}, mask=mask, other=0)",
+                        f"    r{d} = tl.cast(tl.cast(_local, tl.uint32), tl.float32, bitcast=True)",
+                        f"    i{d} = tl.cast(tl.cast(_local >> 32, tl.uint32), tl.float32, bitcast=True)",
+                    ])
+                else:
+                    for component in ("r", "i"):
+                        ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
+                        lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
             if resident_real and last and d > 0:
                 # Row FFTs produced scratch[j2, k1]. Each lane owns k1
                 # and finishes the column FFT in registers after rotation.
@@ -4077,9 +4092,17 @@ def _emit_coop_smem_leaf(
                              peer=peer, may_store_dc=(d == 0), phase_prepared=phase_prepared)
             elif not indexed and not joint_bank:
                 dst_index = transposed_index(str(d), "k") if transpose_row else shared_index(index, span, radix)
-                for component in ("r", "i"):
-                    ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
-                    lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
+                if cfg.packed_smem:
+                    ptr = smem_ptr("smem_0", dst_index)
+                    lines.extend([
+                        f"    _lo = tl.cast(tl.cast(r{d}, tl.uint32, bitcast=True), tl.uint64)",
+                        f"    _hi = tl.cast(tl.cast(i{d}, tl.uint32, bitcast=True), tl.uint64)",
+                        f"    tl.store({ptr}, _lo | (_hi << 32), mask=mask)",
+                    ])
+                else:
+                    for component in ("r", "i"):
+                        ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
+                        lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
         if joint_bank and not last:
             lines.append(f"    _offset = dst[:, None] + tl.arange(0, {radix})[None, :] * {span}")
             addr = shared_index("_offset", span, radix, "slot[:, None]")

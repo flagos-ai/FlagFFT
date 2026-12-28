@@ -25,7 +25,7 @@ def plane(n, lines, col, direction="forward"):
 def test_short_butterflies(n, column, direction):
     spec = plane(n, 768, column, direction)
     cfg = select_config(CAPS, spec, mode="slice4")
-    assert cfg == next(_table_exchange_tiles(CAPS, spec))
+    assert replace(cfg, packed_smem=False, stripe_output=False) == next(_table_exchange_tiles(CAPS, spec))
     assert max(cfg.stage_radices) <= 8
     assert (cfg.batch_pack > 1) == column
     assert cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
@@ -78,3 +78,21 @@ def test_packed_fourstep_short_digits(direction, side):
     plain = select_config(CAPS, replace(spec, packed_fourstep_axis=False), mode="slice2")
     assert plain != cfg
     assert select_config(CAPS, replace(spec, batch_hint=1024), mode="slice2") != cfg
+
+
+@pytest.mark.parametrize("column", [True, False])
+def test_single_buffer_pair_access_and_stripes(column):
+    spec = plane(1024, 512, column)
+    base = next(_table_exchange_tiles(CAPS, spec))
+    cfg = replace(base, packed_smem=True, stripe_output=column)
+    validate_config(CAPS, spec, cfg)
+    kernel = generate_kernel(spec, cfg, CAPS)
+    assert "dtype=tl.uint64" in kernel.source and "_packed_local" in kernel.kernel_name
+    assert ("for stripe in tl.static_range(2)" in kernel.source) == column
+    assert cfg.fingerprint != base.fingerprint
+    for change in [dict(smem_buffers=2), dict(io_mode="scalar")]:
+        with pytest.raises(ValueError, match="binary plane"):
+            validate_config(CAPS, spec, replace(cfg, **change))
+    if not column:
+        with pytest.raises(ValueError, match="output stripes"):
+            validate_config(CAPS, spec, replace(cfg, stripe_output=True))

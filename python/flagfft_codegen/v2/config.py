@@ -1035,6 +1035,8 @@ class OptimizationConfig:
     real_pair_exchange: Literal["smem", "wave"] = "smem"
 
     stage_radices: tuple[int, ...] = ()
+    packed_smem: bool = False
+    stripe_output: bool = False
 
     def __post_init__(self) -> None:
         # JSON cache and CLI overrides represent tuples as arrays.
@@ -1070,6 +1072,9 @@ class OptimizationConfig:
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
+        for field in ("packed_smem", "stripe_output"):
+            if not result[field]:
+                del result[field]
         if self.stage_radices:
             result["stage_radices"] = list(self.stage_radices)
         else:
@@ -1269,6 +1274,12 @@ def validate_config(
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
+    if cfg.packed_smem or cfg.stripe_output:
+        if not _can_tile_plane_access(caps, spec, cfg):
+            raise ValueError("packed or striped exchange requires an aligned binary plane tile")
+        if cfg.stripe_output and (not spec.output_axis.transposed or not cfg.swizzle_smem
+                                  or cfg.stage_radices[-1] >= max(cfg.stage_radices)):
+            raise ValueError("output stripes need a shorter final radix on grouped columns")
     if spec.vector_axis_fft or cfg.algorithm == "vector_axis":
         if cfg != _vector_axis_config(caps, spec):
             raise ValueError("vector axis requires the resource-bounded tile")
@@ -3612,6 +3623,17 @@ def supports_table_exchange(caps: HardwareCapabilities) -> bool:
             and caps.supports_smem_swizzle and caps.supports_packed_u64_io and not caps.supports_fast_trig)
 
 
+def _can_tile_plane_access(caps, spec, cfg):
+    src, dst = spec.input_axis, spec.output_axis
+    return (supports_table_exchange(caps) and spec.dtype == "complex64" and spec.kind == "leaf_c2c"
+            and cfg.algorithm == "coop_smem" and cfg.exchange == "tle_smem" and cfg.smem_buffers == 1
+            and cfg.io_mode == "packed_u64" and cfg.io_layout == "contiguous" and cfg.real_boundary == "none"
+            and src and dst and src.transposed == dst.transposed and not (src.inner_lines or dst.inner_lines)
+            and not (spec.resident_stockham_pack or spec.volume_strips or spec.volume_rotation or spec.dense_volume_axis)
+            and cfg.stage_radices and is_power_of_two(spec.length) and max(cfg.stage_radices) <= 8
+            and 4 * caps.warp_size <= spec.length <= 16 * caps.warp_size)
+
+
 def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     """Keep one butterfly and its rotation temporaries within the lane budget."""
     n, wave = spec.length, caps.warp_size
@@ -3713,6 +3735,11 @@ def _select_plane_axis_config(
     if cfg.exchange != "global_stage":
         tile = next(_table_exchange_tiles(caps, spec), None)
         if tile is not None:
+            if _can_tile_plane_access(caps, spec, tile):
+                if not src.transposed:
+                    return replace(tile, packed_smem=True)
+                if tile.stage_radices[-1] < max(tile.stage_radices):
+                    return replace(tile, stripe_output=True)
             return tile
     real_axis = _packed_scalar_axis(spec)
     if real_axis and (
@@ -6765,6 +6792,10 @@ def plan_axis_candidates(
         return [base]
 
     def proposals():
+        if _can_tile_plane_access(caps, spec, base):
+            yield replace(base, packed_smem=not base.packed_smem)
+            if spec.output_axis.transposed and base.stage_radices[-1] < max(base.stage_radices):
+                yield replace(base, stripe_output=not base.stripe_output)
         # Spend the first few trials on distinct sources of resource pressure.
         tiles = [*_table_exchange_tiles(caps, spec), *_table_fourstep_tiles(caps, spec, base)]
         for key in ("stage_radices", "leaf_pack", "algorithm"):
