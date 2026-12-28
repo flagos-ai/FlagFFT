@@ -85,7 +85,9 @@ def test_packed_fourstep_short_digits(direction, side):
         assert {"table", "recurrence"} <= {
             c.fourstep_twiddle for c in plan_axis_candidates(CAPS, spec, "slice2")
         }
-    assert select_config(CAPS, replace(spec, batch_hint=1024), mode="slice2") != cfg
+    assert select_config(CAPS, replace(spec, batch_hint=1024), mode="slice2") == cfg
+    assert select_config(CAPS, replace(spec, batch_hint=513), mode="slice2") != cfg
+    assert select_config(CAPS, replace(spec, batch_hint=1024, packed_fourstep_axis=False), mode="slice2") != cfg
 
 
 @pytest.mark.parametrize("column", [True, False])
@@ -248,9 +250,9 @@ def test_mixed_columns_with_padding(n, width, volume, inverse):
     assert np.linalg.norm(output[:, :width] - expected) < 2e-6 * np.linalg.norm(expected)
 
 
-@pytest.mark.parametrize(("n1", "n2"), [(256, 512), (512, 1024)])
-def test_fourstep_recovery_pairs(n1, n2):
-    spec = TransformSpec("leaf_c2c", n2, n1=n1, n2=n2, io_layout="fourstep_col", batch_hint=n1,
+@pytest.mark.parametrize(("n1", "n2", "batch"), [(256, 512, 1), (512, 1024, 1), (256, 256, 3)])
+def test_fourstep_recovery_pairs(n1, n2, batch):
+    spec = TransformSpec("leaf_c2c", n2, n1=n1, n2=n2, io_layout="fourstep_col", batch_hint=batch * n1,
                          packed_fourstep_axis=True, fused_packed_forward_col=True)
     candidates = plan_axis_candidates(CAPS, spec, "slice2")
     cfg = candidates[0]
@@ -264,24 +266,25 @@ def test_fourstep_recovery_pairs(n1, n2):
     # A reduced number of strips exercises DC, Nyquist and the partial
     # tile in the simulator without running the whole device-sized grid.
     n1 = 2 * cfg.inner_pack
-    spec = replace(spec, n1=n1, batch_hint=n1)
+    spec = replace(spec, n1=n1, batch_hint=batch * n1)
     g = generate_kernel(spec, cfg, CAPS)
     half = n1 * n2
-    signal = np.random.default_rng(76).normal(size=2 * half).astype(np.float32)
-    row = np.fft.fft(signal.view(np.complex64).reshape(n1, n2), axis=0)
+    signal = np.random.default_rng(76).normal(size=(batch, 2 * half)).astype(np.float32)
+    row = np.fft.fft(signal.view(np.complex64).reshape(batch, n1, n2), axis=1)
     row *= np.exp((-2j * np.pi / half) * np.outer(np.arange(n1), np.arange(n2)))
 
     def ptr(x):
         return sim._SimPointer(np.ascontiguousarray(x, dtype=np.complex64).view(np.float32).ravel().tolist(), "f32")
 
-    out = [np.nan] * (2 * half + 2) + [33., -17.]
+    out = [np.nan] * (batch * (2 * half + 2)) + [33., -17.]
     sim._run_simulated_kernel(
-        g.source, g.kernel_name, (n1 // cfg.inner_pack + 1, 1, 1), ptr(row), sim._SimPointer(out, "f32"),
-        ptr(np.exp((-2j * np.pi / n2) * np.arange(n2))), ptr(np.exp((-1j * np.pi / half) * np.arange(half))),
+        g.source, g.kernel_name, (n1 // cfg.inner_pack + 1, batch, 1), ptr(row), sim._SimPointer(out, "f32"),
+        ptr(np.exp((-2j * np.pi / n2) * np.arange(n2))),
+        ptr(np.exp(-1j * np.pi * np.r_[np.arange(n1) / half, np.arange(n2) / n2])),
         n1 + 2, half, half + 1,
     )
     assert out[-2:] == [33., -17.]
-    actual = np.asarray(out[:-2], dtype=np.float32).view(np.complex64)
+    actual = np.asarray(out[:-2], dtype=np.float32).view(np.complex64).reshape(batch, -1)
     expected = np.fft.rfft(signal.astype(np.float64))
     assert np.linalg.norm(actual - expected) / np.linalg.norm(expected) < 3e-6
-    assert actual[0].imag == actual[-1].imag == 0.
+    assert np.all(actual[:, (0, -1)].imag == 0.)

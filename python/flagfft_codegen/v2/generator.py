@@ -3593,6 +3593,11 @@ def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) 
         "    no_borrow = (lower == 0) & (k == 0)",
         f"    write = (lower <= {n1 // 2}) & ((slot < {pack // 2}) | ((lower > 0) & (lower < {n1 // 2})))",
     ])
+    # W_(2M)^(b + n1*(k + d*lanes)) = W_(2M)^b * W_(2*n2)^k * W_(2r)^d.
+    # Use one exact anchor per lane and fixed rotations for the register digit.
+    io._load_phase("twiddle_ptr", "batch", None, "_lr", "_li")
+    io._load_phase("twiddle_ptr", f"{n1} + k", None, "_hr", "_hi")
+    lines.append("    _ar, _ai = _cmul(_lr, _li, _hr, _hi)")
     for d in range(radix):
         for c in ("r", "i"):
             tile = f"tl.reshape({c}{d}, ({total // wave}, {wave}))"
@@ -3601,7 +3606,14 @@ def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) 
         for c in ("r", "i"):
             lines.append(f"    b{c} = tl.where(no_borrow, p{c}{(-d) % radix}, p{c}{radix - 1 - d})")
         lines.append(f"    freq = batch + (k + {lanes * d}) * {n1}")
-        io._load_phase("twiddle_ptr", "freq", "write", "_wr", "_wi")
+        if d == 0:
+            lines.append("    _wr, _wi = _ar, _ai")
+        elif 2 * d == radix:
+            lines.append("    _wr, _wi = _ai, -_ar")
+        else:
+            angle = -math.pi * d / radix
+            wr, wi = _fmt_float(math.cos(angle)), _fmt_float(math.sin(angle))
+            lines.append(f"    _wr, _wi = _cmul(_ar, _ai, {wr}, {wi})")
         lines.extend([
             f"    _dr, _di = _cmul(r{d} - br, i{d} + bi, _wr, _wi)",
             f"    _xr = 0.5 * (r{d} + br + _di)",

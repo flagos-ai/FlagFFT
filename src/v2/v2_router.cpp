@@ -855,6 +855,23 @@ ConstantTable build_root_table(int64_t length, const std::string &direction,
   return upload_table(host, init);
 }
 
+// Split a half-spectrum phase into the column residue and the row
+// digit. The final butterfly rotates its register digits by constants.
+ConstantTable build_recovery_roots(int64_t n1, int64_t n2, adaptor::Stream *init) {
+  std::vector<float> host;
+  host.reserve(2 * (n1 + n2));
+  const auto append = [&](int64_t count, int64_t half_period) {
+    const auto scale = -kPi / static_cast<double>(half_period);
+    for (int64_t k = 0; k < count; ++k) {
+      host.push_back(static_cast<float>(std::cos(scale * k)));
+      host.push_back(static_cast<float>(std::sin(scale * k)));
+    }
+  };
+  append(n1, n1 * n2);
+  append(n2, n2);
+  return upload_table(host, init);
+}
+
 template <typename Scalar>
 ConstantTable build_tensor_roots(const V2CompiledKernel &kernel, const std::string &direction,
                                     adaptor::Stream *init) {
@@ -4730,10 +4747,10 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   // at the column stores. Reserve room for two resident column tiles.
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
-  bool fused_packed_forward = packed && io == FourStepIO::RealForward && batch == 1 &&
+  bool fused_packed_forward = packed && io == FourStepIO::RealForward &&
       !endpoints && !split_column && !column_prepare && !resident_stockham && !preflight &&
       dtype == "complex64" && supports_table_exchange(caps) && autotune_mode_v2() == "off" &&
-      is_pow2(n1) && is_pow2(n2) && n1 >= 4 * wave && n2 >= 8 * wave &&
+      is_pow2(n1) && is_pow2(n2) && n1 >= 4 * wave && n2 >= 4 * wave &&
       n2 <= wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
       n2 <= local_bytes / (4 * elem_bytes);
   const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&
@@ -4892,7 +4909,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   std::optional<V2FusedFourStepNode::PackedBoundary> boundary;
   ConstantTable recovery_roots;
   if (fused_packed_forward) {
-    recovery_roots = build_root_table(2 * n1 * n2, direction, dtype, n1 * n2, init);
+    recovery_roots = build_recovery_roots(n1, n2, init);
   } else if (packed && !fused_packed_inverse) {
     const int64_t half = n1 * n2;
     json spec = {{"kind", inverse ? "packed_c2r_preprocess" : "packed_r2c_postprocess"},

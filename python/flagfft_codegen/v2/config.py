@@ -1326,8 +1326,9 @@ def validate_config(
         raise ValueError("resident real FourStep needs a packed shared row tile and one column codelet")
     if spec.fused_packed_forward_col and (
         not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
-        or spec.direction != "forward" or not spec.packed_fourstep_axis or spec.batch_hint != spec.n1
-        or spec.input_axis or spec.output_axis or spec.real_boundary != "none" or spec.coalesced_fourstep or spec.single_outer_batch
+        or spec.direction != "forward" or not spec.packed_fourstep_axis or spec.n1 <= 0
+        or spec.batch_hint < spec.n1 or spec.batch_hint % spec.n1 or spec.single_outer_batch
+        or spec.input_axis or spec.output_axis or spec.real_boundary != "none" or spec.coalesced_fourstep
         or spec.io_layout != "fourstep_col" or cfg.io_layout != spec.io_layout or spec.length != spec.n2
         or not is_power_of_two(spec.n1) or not is_power_of_two(spec.n2)
         or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
@@ -3903,7 +3904,11 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         return
     n, wave = spec.length, caps.warp_size
     other = spec.n2 if spec.io_layout == "fourstep_row" else spec.n1
-    if (spec.batch_hint != other or other < 4 * wave or n < 8 * wave
+    # Packed real planes use one grid dimension per outer transform.
+    # Smaller row tiles still coalesce several pairs at every phase load.
+    packed = spec.packed_fourstep_axis
+    if (other < 4 * wave or n < (4 if packed else 8) * wave
+            or (spec.batch_hint != other and not (packed and spec.batch_hint > 0 and spec.batch_hint % other == 0))
             or n * spec.complex_bytes > wave * caps.register_file_bytes_per_thread):
         return
     limit = min(8, cooperative_register_budget(caps, spec) // (2 * spec.complex_bytes))
