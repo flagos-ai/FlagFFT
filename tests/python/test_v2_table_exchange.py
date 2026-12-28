@@ -142,3 +142,77 @@ def test_real_sector_tail_and_volume_candidates():
         validate_config(CAPS, aligned, cfg)
     assert all(c.batch_pack <= 8 for c in plan_axis_candidates(CAPS, replace(aligned, dense_volume_axis=False,
                                volume_strips=False), "slice4"))
+
+
+@pytest.mark.parametrize(("n", "batch"), [(64, 1), (256, 8), (512, 3), (1024, 8), (2048, 1)])
+def test_sparse_rotation_search(n, batch):
+    spec = TransformSpec("leaf_c2c", n, batch_hint=batch)
+    caps = replace(CAPS, multiprocessor_count=64)
+    configs = plan_axis_candidates(caps, spec, mode="slice4")
+    assert configs[0].twiddle_mode in ("table", "table_recurrence")
+    assert len(configs) > 1
+    if configs[0].algorithm == "wave_dif":
+        assert "compute" in {cfg.twiddle_mode for cfg in configs}
+    for cfg in configs:
+        generate_kernel(spec, cfg, caps)
+
+
+@pytest.mark.parametrize(("n", "m", "direction"), [
+    (503, 1024, "forward"), (983, 2048, "inverse"), (2011, 4096, "forward"),
+])
+def test_mirrored_prime_inplace(n, m, direction):
+    caps = replace(CAPS, multiprocessor_count=64)
+    spec = TransformSpec("prime_leaf", n, conv_length=m, direction=direction, batch_hint=1)
+    tiles = plan_axis_candidates(caps, spec, mode="slice3")
+    assert len(tiles) > 1
+    assert all(max(t.stage_radices) <= 8 and t.smem_buffers == 1 for t in tiles)
+    assert len({t.num_warps for t in tiles}) > 1
+    for change in (dict(smem_buffers=2), dict(stage_radices=(8, 8)), dict(batch_pack=2)):
+        with pytest.raises(ValueError):
+            validate_config(caps, spec, replace(tiles[0], **change))
+    for bad in (replace(caps, supports_packed_u64_io=False), replace(caps, supports_fast_trig=True)):
+        with pytest.raises(ValueError):
+            validate_config(bad, spec, tiles[0])
+    rng = np.random.default_rng(n)
+    data = rng.normal(size=n) + 1j * rng.normal(size=n)
+    inverse = direction == "inverse"
+    sign = 1 if inverse else -1
+    chirp = np.exp(sign * 1j * np.pi * (np.arange(n)**2 % (2 * n)) / n)
+    padded = np.zeros(m, dtype=np.complex128)
+    padded[:n], padded[1-n:] = chirp.conj(), chirp[:0:-1].conj()
+    expected = n * np.fft.ifft(data) if inverse else np.fft.fft(data)
+
+    def ptr(x):
+        return sim._SimPointer(np.asarray(x, dtype=np.complex64).view(np.float32).tolist())
+
+    kernel = generate_kernel(spec, tiles[0], caps)
+    memory = ptr(data)
+    sim._run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), memory, memory,
+                              ptr(np.exp(-2j * np.pi * np.arange(m) / m)), ptr(chirp),
+                              ptr(np.fft.fft(padded) / m), ptr([]), 1, n, n)
+    actual = np.asarray(memory.buf, dtype=np.float32).view(np.complex64)
+    assert np.linalg.norm(actual - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize(("n", "width", "volume"), [(192, 64, True), (768, 64, False), (320, 32, True)])
+@pytest.mark.parametrize("inverse", [False, True])
+def test_mixed_columns_with_padding(n, width, volume, inverse):
+    axis = AxisLayout(width, width + 8, n * (width + 8), True)
+    spec = TransformSpec("leaf_c2c", n, input_axis=axis, output_axis=axis, batch_hint=width,
+                         direction="inverse" if inverse else "forward", volume_strips=volume,
+                         resident_stockham_pack=0 if volume else 4)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.batch_pack > 1 and max(cfg.stage_radices) <= 8
+    for candidate in plan_axis_candidates(CAPS, spec, mode="slice4"):
+        validate_config(CAPS, spec, candidate)
+        generate_kernel(spec, candidate, CAPS)
+    rng = np.random.default_rng(n)
+    x = rng.normal(size=(n, width)) + 1j * rng.normal(size=(n, width))
+    buf = np.pad(x.astype(np.complex64), ((0, 0), (0, 8)), constant_values=57).view(np.float32).ravel().tolist()
+    artifact = generate_kernel(spec, cfg, CAPS)
+    grid = (width // cfg.batch_pack, 1, 1)
+    sim.TestV2Slice2Numerical._launch(artifact, spec, buf, buf, grid, width, axis.row_pitch, axis.row_pitch)
+    output = np.asarray(buf, dtype=np.float32).view(np.complex64).reshape(n, axis.row_pitch)
+    assert np.all(output[:, width:] == 57)
+    expected = n * np.fft.ifft(x, axis=0) if inverse else np.fft.fft(x, axis=0)
+    assert np.linalg.norm(output[:, :width] - expected) < 2e-6 * np.linalg.norm(expected)

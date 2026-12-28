@@ -3795,12 +3795,17 @@ def _emit_coop_smem_leaf(
                     and (n > 16 * caps.warp_size or (spec.volume_strips and not table_strip))
                     and buffer_count == 1)
 
-    mixed_tile = (spec.resident_stockham_pack and not indexed and caps.supports_smem_swizzle
+    table_mixed = (supports_table_exchange(caps) and (spec.volume_strips or spec.resident_stockham_pack)
+                   and spec.dtype == "complex64" and cfg.real_boundary == "none"
+                   and cfg.stage_radices and max(cfg.stage_radices) <= 8
+                   and spec.input_axis and spec.output_axis
+                   and spec.input_axis.transposed == spec.output_axis.transposed)
+    mixed_tile = ((spec.resident_stockham_pack or table_mixed) and not indexed and caps.supports_smem_swizzle
                   and cfg.io_layout == "contiguous" and not is_power_of_two(n))
 
     # A column tile owns adjacent frequencies. Keep the column digit
     # contiguous through shared exchange as well as on both global edges.
-    mixed_columns = (mixed_tile and spec.mixed_plane_columns and pack > 1
+    mixed_columns = (mixed_tile and (spec.mixed_plane_columns or table_mixed) and pack > 1
                      and spec.input_axis and spec.input_axis.transposed
                      and spec.output_axis and spec.output_axis.transposed)
     columns = columns or mixed_columns or (
@@ -3962,7 +3967,8 @@ def _emit_coop_smem_leaf(
                 _split_register_bank(lines, source, [f"{component}{d}" for d in range(digits)])
         # A binary bank fits a single tensor access. In a mixed tile
         # the padded lanes must be masked independently of the digits.
-        joint_bank = uniform_bank or (mixed_columns and not _wide_plane_columns(caps, spec) and is_power_of_two(radix))
+        joint_bank = uniform_bank or (mixed_columns and not table_mixed and not _wide_plane_columns(caps, spec)
+                                      and is_power_of_two(radix))
         if joint_bank and not first:
             prev = factors[stage - 1]
             lines.append(f"    _offset = k[:, None] + tl.arange(0, {radix})[None, :] * {m}")

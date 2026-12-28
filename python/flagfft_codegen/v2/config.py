@@ -1415,7 +1415,11 @@ def validate_config(
         )
     ):
         raise ValueError("vector_interleaved requires a supported FP32 vector FFT")
-    if cfg.stage_radices and (
+    paired_prime = (spec.kind == "prime_leaf" and cfg.algorithm == "coop_smem"
+                    and cfg.twiddle_mode == "table_recurrence")
+    if paired_prime and cfg not in _table_prime_tiles(caps, spec):
+        raise ValueError("unsupported paired Stockham convolution tile")
+    if cfg.stage_radices and not paired_prime and (
         (cfg.algorithm == "coop_smem" and (
             spec.kind != "leaf_c2c"
             or (cfg.exchange == "indexed_smem" and (
@@ -1469,7 +1473,7 @@ def validate_config(
         if cfg.twiddle_mode not in ("fast_trig", "table"):
             raise ValueError("packed FourStep boundaries require fast_trig or table phases")
 
-    if cfg.twiddle_mode == "table_recurrence" and not (
+    if cfg.twiddle_mode == "table_recurrence" and not paired_prime and not (
         (spec.kind == "leaf_c2c" and cfg.algorithm in ("coop_smem", "dif_register", *VECTOR_LEAVES))
         or (spec.kind in ("leaf_c2c", "prime_leaf", "prime_rader", *PRIME_AXES) and cfg.algorithm == "stockham_reg")
     ):
@@ -1769,6 +1773,40 @@ def has_large_exchange_tiles(caps: HardwareCapabilities) -> bool:
             and caps.supports_packed_u64_io and caps.max_shared_memory_bytes >= 8 * caps.warp_size**2 * 16)
 
 
+def _table_prime_tiles(caps: HardwareCapabilities, spec: TransformSpec):
+    """Mirror the two convolution sweeps and retain the product in registers."""
+    if (not supports_table_exchange(caps) or spec.kind != "prime_leaf" or spec.prime_phase != "both"
+            or spec.input_axis or spec.output_axis or spec.dtype != "complex64" or spec.prime_real_pair
+            or spec.batch_hint >= caps.multiprocessor_count or spec.io_layout != "contiguous"):
+        return
+    n, wave = spec.prime_axis, caps.warp_size
+    size = n * spec.complex_bytes
+    wave_bytes = wave * caps.register_file_bytes_per_thread
+    if (not is_power_of_two(n) or size < wave_bytes or 2 * size > caps.max_shared_memory_bytes
+            or n > MAX_POWER2_LEAF_LENGTH):
+        return
+    limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
+    if limit < 4:
+        return
+    # A full final codelet avoids doubling the lane count at the spectral
+    # product. Smaller convolutions can spread radix-four work over the
+    # same minimum number of waves as a register-limited pair.
+    wide = cooperative_radices(n, limit)
+    small = cooperative_radices(n, 4)
+    middle = (*wide[:-2], wide[-1], wide[-2]) if len(wide) > 1 else wide
+    choices = (small, middle, wide) if size <= wave_bytes else (middle, wide, small)
+    for factors in dict.fromkeys(choices):
+        waves = _clamp_warps(caps, math.ceil(n / (wave * max(factors))))
+        for count in dict.fromkeys((waves, 2 * waves)):
+            if count not in caps.legal_num_warps() or 2 * size > count * wave_bytes:
+                continue
+            yield OptimizationConfig(
+                algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", stage_radices=factors,
+                block_size=n // min(factors), num_warps=count, smem_buffers=1, swizzle_smem=True,
+            )
+
+
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:
     limit = max(2, min(16, caps.register_file_bytes_per_thread // spec.complex_bytes))
     if spec.kind in PRIME_AXES and has_large_exchange_tiles(caps):
@@ -1955,6 +1993,8 @@ def _validate_prime_config(
         phase_modes = ("table", "compute") if direct and spec.dtype == "complex64" else ("table",)
     if cfg.algorithm == "stockham_reg":
         phase_modes = ("table", "table_recurrence", "recurrence")
+    if spec.kind == "prime_leaf" and cfg.algorithm == "coop_smem" and cfg.stage_radices:
+        phase_modes = ("table_recurrence",)
     if (cfg.algorithm, cfg.exchange) not in choices or cfg.twiddle_mode not in phase_modes:
         raise ValueError("invalid Prime FFT engine or phase representation")
     if cfg.reverse_fourstep_axis != "none" or cfg.reorder_output_in_wave or cfg.wave_radix:
@@ -1980,7 +2020,7 @@ def _validate_prime_config(
     elif cfg.algorithm == "coop_smem":
         if not caps.supports_tle_smem or not caps.is_simt or cfg.smem_buffers not in (1, 2):
             raise ValueError("prime cooperative FFTs require one or two CTA shared buffers")
-        radix = max(prime_cooperative_radices(caps, spec))
+        radix = max(cfg.stage_radices or prime_cooperative_radices(caps, spec))
         register_bytes = threads * radix * spec.complex_bytes
         shared_bytes = cfg.smem_buffers * cfg.batch_pack * next_power_of_two(axis) * spec.complex_bytes
     else:
@@ -3645,6 +3685,10 @@ def _table_real_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             or n > MAX_POWER2_LEAF_LENGTH or 2 * n * spec.complex_bytes > caps.max_shared_memory_bytes):
         return
     src, dst = spec.input_axis, spec.output_axis
+    # A standalone leaf with room for two radix-16 register banks
+    # already has a wave-local pair or a register DIF cutover.
+    if not (src or dst) and caps.register_file_bytes_per_thread >= 2 * 16 * spec.complex_bytes:
+        return
     if src or dst:
         scalar = _packed_scalar_axis(spec)
         if (not src or not dst or src.transposed or dst.transposed or src.inner_lines or dst.inner_lines
@@ -3669,6 +3713,47 @@ def _table_real_tiles(caps: HardwareCapabilities, spec: TransformSpec):
                 twiddle_mode="table_recurrence", stage_radices=factors, block_size=n // min(factors),
                 num_warps=waves, smem_buffers=1, swizzle_smem=True, real_boundary=spec.real_boundary,
                 num_stages=caps.preferred_num_stages,
+            )
+
+
+def _table_mixed_tiles(caps: HardwareCapabilities, spec: TransformSpec):
+    """Keep the odd codelet at the edge of a padded binary exchange."""
+    src, dst = spec.input_axis, spec.output_axis
+    n, size, wave = spec.length, spec.complex_bytes, caps.warp_size
+    if (not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
+            or spec.io_layout != "contiguous" or spec.real_boundary != "none" or spec.completion_signal
+            or not (spec.volume_strips or spec.resident_stockham_pack)
+            or not src or not dst or src.transposed != dst.transposed or src.lines != dst.lines
+            or src.inner_lines or dst.inner_lines
+            or n % wave or not wave < n <= 16 * wave or is_power_of_two(n)):
+        return
+    limit = min(8, cooperative_register_budget(caps, spec) // (2 * size))
+    binary = n & -n
+    odd = n // binary
+    if limit < 4 or odd > limit or odd not in SUPPORTED_CODELET_RADICES:
+        return
+    width = next_power_of_two(n)
+    if not src.transposed and not spec.volume_strips:
+        target = 1
+    else:
+        target = min(wave // 2, caps.max_shared_memory_bytes // (2 * width * size),
+                     caps.max_threads_per_block * limit // width)
+    if target < 1:
+        return
+    pack = math.gcd(src.lines, 1 << (target.bit_length() - 1))
+    for count in dict.fromkeys((pack, max(1, pack // 2), pack * 2)):
+        if count * width * size > caps.max_shared_memory_bytes or src.lines % count:
+            continue
+        digits = cooperative_radices(binary, limit)
+        for order in ((*digits, odd), (odd, *digits), cooperative_radices(n, limit)):
+            work = count * next_power_of_two(n // min(order))
+            waves = _clamp_warps(caps, math.ceil(count * width / (wave * max(order))))
+            if count * width > waves * wave * max(order):
+                continue
+            yield OptimizationConfig(
+                algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", stage_radices=order, batch_pack=count,
+                block_size=work, num_warps=waves, smem_buffers=1, num_stages=caps.preferred_num_stages,
             )
 
 
@@ -4596,6 +4681,49 @@ def _dense_volume_axis_config(caps: HardwareCapabilities, spec: TransformSpec) -
     )
 
 
+def _table_sparse_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig):
+    """Share cached phase loads across lanes on sparse table-driven CTAs."""
+    n, wave = spec.length, caps.warp_size
+    if (not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
+            or spec.io_layout != "contiguous" or spec.input_axis or spec.output_axis
+            or spec.real_boundary != "none" or spec.batch_hint >= caps.multiprocessor_count
+            or spec.disjoint_complex_bands or spec.completion_signal or spec.resident_stockham_pack
+            or cfg.io_mode != "packed_u64" or not is_power_of_two(n) or n < wave):
+        return
+    footprint = n * spec.complex_bytes
+    lane_budget = wave * caps.register_file_bytes_per_thread
+    if cfg.algorithm == "wave_dif":
+        for twiddle in ("table", "compute"):
+            yield replace(cfg, twiddle_mode=twiddle)
+        return
+    if (cfg.algorithm not in ("dif_register", "stockham_reg", "coop_smem")
+            or footprint > 2 * lane_budget or 2 * footprint > caps.max_shared_memory_bytes):
+        return
+    if footprint < lane_budget and cfg.algorithm == "dif_register":
+        yield replace(cfg, twiddle_mode="table_recurrence")
+        yield replace(cfg, twiddle_mode="table")
+        return
+    # A narrow butterfly avoids overfilling a resident wave. Spread a
+    # longer FFT over more waves before increasing the register tile.
+    limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
+    if limit < 4:
+        return
+    compact = footprint <= lane_budget
+    for radix in dict.fromkeys((4, limit) if compact else (limit, 4)):
+        factors = cooperative_radices(n, radix)
+        waves = _clamp_warps(caps, math.ceil(n / (min(factors) * wave)))
+        if 2 * footprint > waves * lane_budget:
+            continue
+        for registers in (compact, not compact):
+            yield OptimizationConfig(
+                algorithm="stockham_reg" if registers else "coop_smem",
+                exchange="register_permute" if registers else "tle_smem",
+                io_mode="packed_u64", twiddle_mode="table_recurrence", stage_radices=factors,
+                block_size=n // min(factors), num_warps=waves, smem_buffers=1,
+                num_stages=caps.preferred_num_stages,
+            )
+
+
 def _select_dense_standalone_cooperative(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
@@ -5227,7 +5355,7 @@ def select_config(
             validate_config(caps, spec, cfg)
             return cfg
     if spec.resident_stockham_pack:
-        cfg = _resident_stockham_config(caps, spec)
+        cfg = next(_table_mixed_tiles(caps, spec), None) or _resident_stockham_config(caps, spec)
         if overrides and overrides.get("io_mode") == "scalar":
             cfg = replace(cfg, io_mode="scalar")
         validate_config(caps, spec, cfg)
@@ -5737,7 +5865,8 @@ def select_config(
     elif spec.kind == "completion_wait":
         cfg = replace(fallback_config(caps, spec), num_warps=1, block_size=caps.warp_size)
     elif spec.kind in PRIME_KERNELS:
-        cfg = _select_prime_config(caps, spec)
+        tile = next(_table_prime_tiles(caps, spec), None) if mode != "fallback" else None
+        cfg = tile or _select_prime_config(caps, spec)
     elif mode == "fallback":
         cfg = fallback_config(caps, spec)
     else:
@@ -5777,13 +5906,15 @@ def select_config(
                     break
         if spec.kind == "leaf_c2c":
             cfg = _select_dense_standalone_cooperative(caps, spec, cfg)
+            cfg = next(_table_sparse_tiles(caps, spec, cfg), cfg)
             cfg = _select_paired_real_tail(caps, spec, cfg)
             if cfg.algorithm in ("dif_register", "stockham_reg", "coop_smem"):
                 cfg = next(_table_real_tiles(caps, spec), cfg)
             if spec.dense_volume_axis:
                 cfg = _dense_volume_axis_config(caps, spec)
             elif spec.volume_strips:
-                cfg = next(_table_volume_tiles(caps, spec), None) or _volume_strip_config(caps, spec, cfg)
+                cfg = (next(_table_volume_tiles(caps, spec), None)
+                       or next(_table_mixed_tiles(caps, spec), None) or _volume_strip_config(caps, spec, cfg))
             else:
                 cfg = _select_sector_stockham(caps, spec, cfg)
     if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
@@ -6704,10 +6835,16 @@ def enumerate_configs(
         if spec.kind == "prime_leaf" and base.algorithm == "coop_smem":
             # Keep the search in the resident cooperative engine. A register
             # convolution can spill heavily even when its tile is legal.
-            shared = [replace(base, smem_buffers=3 - base.smem_buffers)]
+            # The mirrored pair aliases one buffer by construction. Keep
+            # the ordinary engine available for double buffering.
+            ordinary = replace(base, stage_radices=(), twiddle_mode="table")
+            shared = [replace(ordinary, smem_buffers=3 - base.smem_buffers)]
+            if base.stage_radices:
+                cooperative.extend(_table_prime_tiles(caps, spec))
+                shared.append(ordinary)
             if caps.supports_smem_swizzle:
                 shared.extend(replace(cfg, swizzle_smem=not base.swizzle_smem)
-                              for cfg in (base, shared[0]))
+                              for cfg in (ordinary, shared[0]))
             shared.extend(replace(shared[0], num_warps=count) for count in warps
                           if count != base.num_warps)
         elif spec.kind == "prime_leaf" and caps.is_simt and caps.supports_tle_smem:
@@ -6874,6 +7011,13 @@ def plan_axis_candidates(
 ) -> list[OptimizationConfig]:
     """Legal alternatives for replay in the owning plan, including its fixed endpoints."""
     base = select_config(caps, spec, mode=mode)
+    if spec.kind == "prime_leaf" and mode != "fallback":
+        tiles = [base]
+        for cfg in _table_prime_tiles(caps, spec):
+            if cfg not in tiles and len(tiles) < max_candidates:
+                validate_config(caps, spec, cfg)
+                tiles.append(cfg)
+        return tiles
     if (mode == "fallback" or not supports_table_exchange(caps) or spec.dtype != "complex64"
             or spec.kind != "leaf_c2c" or spec.coalesced_fourstep or spec.vector_axis_fft
             or base.algorithm not in ("coop_smem", "stockham_reg", "wave_dif", "dif_register")):
@@ -6885,9 +7029,10 @@ def plan_axis_candidates(
             if spec.output_axis.transposed and base.stage_radices[-1] < max(base.stage_radices):
                 yield replace(base, stripe_output=not base.stripe_output)
         # Spend the first few trials on distinct sources of resource pressure.
-        tiles = [*_table_real_tiles(caps, spec), *_table_volume_tiles(caps, spec),
+        tiles = [*_table_sparse_tiles(caps, spec, base), *_table_real_tiles(caps, spec),
+                 *_table_volume_tiles(caps, spec), *_table_mixed_tiles(caps, spec),
                  *_table_exchange_tiles(caps, spec), *_table_fourstep_tiles(caps, spec, base)]
-        for key in ("stage_radices", "leaf_pack", "algorithm"):
+        for key in ("stage_radices", "leaf_pack", "algorithm", "twiddle_mode"):
             other = next((tile for tile in tiles if getattr(tile, key) != getattr(base, key)), None)
             if other:
                 yield other

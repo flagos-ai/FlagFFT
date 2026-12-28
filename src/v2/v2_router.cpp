@@ -2622,6 +2622,30 @@ std::shared_ptr<V2PrimeNode> compile_prime(
   if (m != 0 && !adaptor::supports_ordered_memory()) {
     throw PrimeCapacityError("Prime convolution requires stream-ordered device memory");
   }
+  // If Rader needs an odd codelet wider than a live pair, try a
+  // resident binary convolution before committing to that exchange.
+  if (stages.empty() && !endpoints && m <= kMaxPower2LeafLength && dtype == "complex64") {
+    const auto caps = json::parse(adaptor::device_capabilities_json());
+    const auto wave = caps.value("warp_size", int64_t{1});
+    const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
+    if (supports_table_exchange(caps) && desc.batch < caps.value("multiprocessor_count", int64_t{1})
+        && m * elem_bytes >= wave * registers &&
+        2 * m * elem_bytes <= caps.value("max_dynamic_shared_memory", int64_t{0})) {
+      auto residue = n - 1;
+      const auto limit = std::min<int64_t>(8, registers / (2 * elem_bytes));
+      for (int64_t digit = 2; digit <= limit; ++digit) {
+        while (residue > 1 && residue % digit == 0) residue /= digit;
+      }
+      if (residue > 1) {
+        spec["conv_length"] = m;
+        try {
+          stages.push_back(compile("prime_leaf"));
+        } catch (const PrimeCapacityError &) {
+          // The ordinary convolution choices still apply.
+        }
+      }
+    }
+  }
   if (stages.empty() && m <= kMaxPower2LeafLength && is_prime_length(n)) {
     // Rader halves the convolution extent when N-1 fits the cooperative
     // codelets. Bluestein remains the general leaf for the other lengths.
@@ -10534,7 +10558,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         (full_sector || (is_pow2(n0) && n0 >= 4 * wave && n0 <= local_bytes / (4 * sector_bytes)));
     const bool table_plane = (!real || (binary_row && n1 >= 8 * wave)) &&
         elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
-        is_pow2(n0) && n0 >= 4 * wave && n0 <= local_bytes / sector_bytes &&
+        (is_pow2(n0) || (!real && natural_row && n0 % wave == 0 &&
+         compact_mixed_axis(n0, elem_bytes, caps, 1, MixedAxisAccess::Aligned).pack)) &&
+        n0 >= 4 * wave && n0 <= local_bytes / sector_bytes &&
         n1 >= 4 * wave && n1 % wave == 0 && n1 <= wave_registers / elem_bytes && has_single_cta_leaf(n1);
     const auto *layout_option = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
     const std::string_view order = layout_option ? layout_option : "auto";

@@ -1838,7 +1838,9 @@ def test_dense_wide_complex_banks_and_isolated_phase_budget():
         assert cfg.stage_radices == factors
         assert generate_kernel(spec, cfg, caps).batch_per_block == 1
     single = TransformSpec("leaf_c2c", 1024, batch_hint=1)
-    assert select_config(caps, single, mode="slice4").twiddle_mode == "table"
+    isolated = select_config(caps, single, mode="slice4")
+    assert (isolated.algorithm, isolated.twiddle_mode) == ("stockham_reg", "table_recurrence")
+    assert isolated.stage_radices == (4,) * 5
     assert select_config(caps, replace(single, batch_hint=96), mode="slice4").twiddle_mode == "recurrence"
     wave = replace(caps, supports_fast_trig=True, register_file_bytes_per_thread=256)
     tile = TransformSpec("leaf_c2c", 8 * wave.warp_size, batch_hint=wave.multiprocessor_count)

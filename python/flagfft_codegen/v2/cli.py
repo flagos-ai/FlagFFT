@@ -108,7 +108,7 @@ def _plan_axis(spec, caps, mode, merged, autotune):
     """Replay only locally enumerated tiles for this generator, target and exact axis."""
     choices = os.environ.get("FLAGFFT_V2_OPT_AXIS_CONFIGS")
     trace = os.environ.get("FLAGFFT_V2_AXIS_LOG")
-    if not (choices or trace) or mode == "fallback" or spec.kind != "leaf_c2c":
+    if not (choices or trace) or mode == "fallback" or spec.kind not in ("leaf_c2c", "prime_leaf"):
         return None
     if merged or autotune != "off":
         raise ValueError("whole-plan tuning requires AUTOTUNE=off and no kernel overrides")

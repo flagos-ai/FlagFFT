@@ -776,6 +776,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     if cfg.algorithm == "wave_dif":
         return _emit_wave_column(spec, cfg, caps, name)
     if cfg.algorithm == "coop_smem":
+        if cfg.stage_radices:
+            name += "_paired_" + "x".join(map(str, cfg.stage_radices))
         return _emit_cooperative(spec, cfg, caps, name)
     if cfg.algorithm == "stockham_reg" and spec.kind in ("prime_leaf", "prime_rader"):
         tag = "x".join(map(str, cfg.stage_radices))
@@ -884,7 +886,7 @@ def _emit_cooperative(spec, cfg, caps, name):
     prepare = spec.kind == "bluestein_prepare_row"
     pointwise = spec.kind == "bluestein_pointwise_col"
     axis, pack = spec.prime_axis, cfg.batch_pack
-    radices = prime_cooperative_radices(caps, spec)
+    radices = cfg.stage_radices or prime_cooperative_radices(caps, spec)
     shared_size = next_power_of_two(axis) * pack
     boundary_ptr = "permutation_ptr" if rader else "chirp_ptr"
     params = ["in_ptr", "out_ptr", "roots_ptr", boundary_ptr, "b_ptr", "tw_ptr",
@@ -914,6 +916,10 @@ def _emit_cooperative(spec, cfg, caps, name):
                     and (caps.warp_size >= 64 or has_large_exchange_tiles(caps))):
                 _emit_reversed_cooperative_column(lines, spec, cfg, radices)
                 return name, "\n".join(lines) + "\n", params, radices
+    if spec.kind == "prime_leaf" and cfg.stage_radices:
+        lines.append("    batch = tl.program_id(0).to(tl.int64)")
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+        return name, "\n".join(lines) + "\n", params, radices
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
             and spec.prime_io == "complex" and pack == 1 and cfg.smem_buffers == 1
             and (caps.warp_size > 32 or supports_sector_stockham(caps))
@@ -1056,6 +1062,14 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
     """Undo the forward Stockham stages in reverse order around the spectrum."""
     axis = spec.prime_axis
     leaf = spec.kind == "prime_leaf"
+
+    def phase(d, step):
+        if d == 1 or cfg.twiddle_mode != "table_recurrence":
+            _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+        else:
+            a, b = d // 2, d - d // 2
+            lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
+
     spans = [1]
     for radix in radices[:-1]:
         spans.append(spans[-1] * radix)
@@ -1096,7 +1110,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
                 load_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
             if d and span > 1:
                 step = d * axis // (span * radix)
-                _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+                phase(d, step)
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, wi{d})")
         lines.extend(emit_codelet_call("    ", radix, "forward", real, imag))
         last = stage == len(radices) - 1
@@ -1133,7 +1147,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
             if d and span > 1:
                 step = d * axis // (span * radix)
                 if not last:
-                    _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+                    phase(d, step)
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, -wi{d})")
             if stage:
                 store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
