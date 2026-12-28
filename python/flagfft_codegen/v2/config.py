@@ -1279,11 +1279,13 @@ def validate_config(
     if cfg.packed_register_exchange and (
         not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
         or cfg.algorithm != "stockham_reg" or cfg.io_layout != "contiguous" or cfg.io_mode != "packed_u64"
-        or spec.input_axis or spec.output_axis or spec.completion_signal or spec.real_boundary != "none"
-        or cfg.real_boundary != "none" or cfg.leaf_pack != 1 or not is_power_of_two(spec.length)
+        or spec.completion_signal or cfg.real_boundary != spec.real_boundary
+        or spec.real_boundary not in ("none", "packed_r2c", "packed_c2r")
+        or any(axis and (axis.transposed or axis.inner_lines) for axis in (spec.input_axis, spec.output_axis))
+        or cfg.leaf_pack != 1 or not is_power_of_two(spec.length)
         or 2 * spec.length * spec.complex_bytes > caps.max_shared_memory_bytes
     ):
-        raise ValueError("packed register exchange needs a standalone binary complex row")
+        raise ValueError("packed register exchange needs one binary row with contiguous elements")
     if cfg.packed_smem or cfg.stripe_output:
         if not _can_tile_plane_access(caps, spec, cfg):
             raise ValueError("packed or striped exchange requires an aligned binary plane tile")
@@ -3699,6 +3701,30 @@ def _can_tile_plane_access(caps, spec, cfg):
             and 4 * caps.warp_size <= spec.length <= 16 * caps.warp_size)
 
 
+def _table_register_rows(caps: HardwareCapabilities, spec: TransformSpec):
+    n, wave = spec.length, caps.warp_size
+    footprint = n * spec.complex_bytes
+    lane_budget = wave * caps.register_file_bytes_per_thread
+    # A complete complex value can be permuted as one integer without
+    # rounding. Match each stage's lane count to its own radix, starting
+    # with the short digit so the terminal store has a full register bank.
+    limit = min(8, cooperative_register_budget(caps, spec) // (2 * spec.complex_bytes))
+    if (limit >= 4 and n >= 4 * wave and n <= MAX_POWER2_LEAF_LENGTH
+            and 2 * footprint <= caps.max_shared_memory_bytes):
+        narrow = cooperative_radices(n, 4)
+        wide = footprint > lane_budget or (narrow[-1] == 2 and n <= wave * limit
+                                           and spec.real_boundary != "packed_c2r")
+        factors = tuple(reversed(cooperative_radices(n, limit))) if wide else narrow
+        waves = _clamp_warps(caps, math.ceil(n / (max(factors) * wave)))
+        if n <= waves * wave * max(factors) and 2 * footprint <= waves * lane_budget:
+            yield OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", stage_radices=factors, packed_register_exchange=True,
+                block_size=n // min(factors), num_warps=waves, smem_buffers=1, real_boundary=spec.real_boundary,
+                num_stages=caps.preferred_num_stages,
+            )
+
+
 def _table_real_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     """Give a lane the two reflected real bins on either side of a radix-two edge."""
     n, wave = spec.length, caps.warp_size
@@ -3722,6 +3748,8 @@ def _table_real_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
     if limit < 4:
         return
+    if not spec.completion_signal:
+        yield from _table_register_rows(caps, spec)
     # Real recovery needs both reflected values in addition to the
     # complex butterfly. Use the narrow codelet first. A full grid of
     # inverse rows can instead finish a complete digit within one wave.
@@ -3868,6 +3896,9 @@ def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     balanced = cooperative_radices(n, limit)
     if not balanced:
         return
+    if (not column and is_power_of_two(n) and not spec.completion_signal
+            and n * spec.complex_bytes == wave * caps.register_file_bytes_per_thread):
+        yield from _table_register_rows(caps, spec)
     small = cooperative_radices(n, 4)
     # Strip adjacent transforms on the strided edges. Leave a full grid
     # of row CTAs and bound the implicit scratch of a register permutation.
@@ -4772,23 +4803,7 @@ def _table_sparse_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: Op
         return
     footprint = n * spec.complex_bytes
     lane_budget = wave * caps.register_file_bytes_per_thread
-    # A complete complex value can be permuted as one integer without
-    # rounding. Match each stage's lane count to its own radix, starting
-    # with the short digit so the terminal store has a full register bank.
-    limit = min(8, cooperative_register_budget(caps, spec) // (2 * spec.complex_bytes))
-    if (limit >= 4 and n >= 4 * wave and n <= MAX_POWER2_LEAF_LENGTH
-            and 2 * footprint <= caps.max_shared_memory_bytes):
-        narrow = cooperative_radices(n, 4)
-        wide = footprint > lane_budget or (narrow[-1] == 2 and n <= wave * limit)
-        factors = tuple(reversed(cooperative_radices(n, limit))) if wide else narrow
-        waves = _clamp_warps(caps, math.ceil(n / (max(factors) * wave)))
-        if n <= waves * wave * max(factors) and 2 * footprint <= waves * lane_budget:
-            yield OptimizationConfig(
-                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
-                twiddle_mode="table_recurrence", stage_radices=factors, packed_register_exchange=True,
-                block_size=n // min(factors), num_warps=waves, smem_buffers=1,
-                num_stages=caps.preferred_num_stages,
-            )
+    yield from _table_register_rows(caps, spec)
     if cfg.algorithm == "wave_dif":
         for twiddle in ("table", "compute"):
             yield replace(cfg, twiddle_mode=twiddle)

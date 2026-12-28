@@ -3453,10 +3453,39 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
             else:
                 io.store(index, "valid", r, i, f"_out_{digit}", phase_prepared=rolling_phase)
 
+    def recover(block, lanes, reals, imags):
+        # Each low frequency writes its own bin and its reflection.
+        # For k=0 the reflected register digit has no borrow. The one
+        # remaining self-conjugate input supplies the middle output bin.
+        setup("slot", "")
+        radix = len(reals)
+        lines.append(f"    peer = ({lanes} - k) % {lanes}")
+        io._real_phase("k")
+        lines.append("    _ak, _bk = _wr, _wi")
+        for d in range(radix // 2):
+            r, i = reals[radix - 1 - d], imags[radix - 1 - d]
+            lines.extend([
+                f"    mirror = tl.cast(tl.cast({r}, tl.uint32, bitcast=True), tl.uint64)"
+                f" | (tl.cast(tl.cast({i}, tl.uint32, bitcast=True), tl.uint64) << 32)",
+                "    vp = tl.gather(mirror, peer, axis=0)",
+                f"    pr = tl.where(k == 0, {reals[-d]}, tl.cast(tl.cast(vp, tl.uint32), tl.float32, bitcast=True))",
+                f"    pi = tl.where(k == 0, {imags[-d]},"
+                " tl.cast(tl.cast(vp >> 32, tl.uint32), tl.float32, bitcast=True))",
+            ])
+            if d:
+                t = -math.pi * d / radix
+                lines.append(f"    _wr, _wi = _cmul(_ak, _bk, {_fmt_float(math.cos(t))}, {_fmt_float(math.sin(t))})")
+            io.store(f"k + {d * lanes}", "valid", reals[d], imags[d], f"_out{d}",
+                     peer=("pr", "pi"), reflected_pair=True, may_store_dc=d == 0, phase_prepared=True)
+        lines.extend(emit_complex_store(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr", idx_expr=f"out_base + k + {n//2}",
+            mask_expr="valid & (k == 0)", r_expr=reals[radix // 2], i_expr="-" + imags[radix // 2],
+        ))
+
     packed_forward = cfg.real_boundary == "packed_r2c"
-    _emit_stockham_register_stages(lines, spec, cfg, caps, load=load,
-                                   store=None if packed_forward else store)
-    if packed_forward:
+    final = (recover if cfg.packed_register_exchange else None) if packed_forward else store
+    _emit_stockham_register_stages(lines, spec, cfg, caps, load=load, store=final)
+    if final is None:
         setup(f"tl.arange(0, {pack})[:, None]", "")
         lines.append(f"    idx = tl.arange(0, {n})[None, :]")
         peer = _gather_register_hermitian(io, caps, f"({n} - idx) % {n}")
