@@ -163,12 +163,14 @@ def test_sparse_rotation_search(n, batch):
         generate_kernel(spec, cfg, caps)
 
 
-@pytest.mark.parametrize(("n", "m", "direction"), [
-    (503, 1024, "forward"), (983, 2048, "inverse"), (2011, 4096, "forward"),
+@pytest.mark.parametrize(("n", "m", "direction", "real"), [
+    (503, 1024, "forward", False), (983, 2048, "inverse", False), (2011, 4096, "forward", False),
+    (661, 2048, "forward", True), (1301, 4096, "inverse", True),
 ])
-def test_mirrored_prime_inplace(n, m, direction):
+def test_mirrored_prime_inplace(n, m, direction, real):
     caps = replace(CAPS, multiprocessor_count=64)
-    spec = TransformSpec("prime_leaf", n, conv_length=m, direction=direction, batch_hint=1)
+    io = f"real_{direction}" if real else "complex"
+    spec = TransformSpec("prime_leaf", n, conv_length=m, direction=direction, batch_hint=1, prime_io=io)
     tiles = plan_axis_candidates(caps, spec, mode="slice3")
     assert len(tiles) > 1
     assert all(max(t.stage_radices) <= 8 and t.smem_buffers == 1 for t in tiles)
@@ -193,10 +195,25 @@ def test_mirrored_prime_inplace(n, m, direction):
 
     kernel = generate_kernel(spec, tiles[0], caps)
     memory = ptr(data)
+    src_stride = dst_stride = n
+    if real:
+        half = n // 2 + 1
+        if inverse:
+            src_stride, dst_stride = half, 2 * half
+            # The imaginary component at DC is deliberately nonzero.
+            memory = ptr(data[:half])
+            expected = n * np.fft.irfft(data[:half], n=n)
+        else:
+            src_stride, dst_stride = 2 * half, half
+            memory = sim._SimPointer(np.pad(data.real.astype(np.float32), (0, 2 * half - n)).tolist())
+            expected = np.fft.rfft(data.real)
+    memory.buf.extend([57., 73.])
     sim._run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1), memory, memory,
                               ptr(np.exp(-2j * np.pi * np.arange(m) / m)), ptr(chirp),
-                              ptr(np.fft.fft(padded) / m), ptr([]), 1, n, n)
-    actual = np.asarray(memory.buf, dtype=np.float32).view(np.complex64)
+                              ptr(np.fft.fft(padded) / m), ptr([]), 1, src_stride, dst_stride)
+    assert memory.buf[-2:] == [57., 73.]
+    output = np.asarray(memory.buf[:-2], dtype=np.float32)
+    actual = output[:n] if real and inverse else output.view(np.complex64)
     assert np.linalg.norm(actual - expected) < 2e-6 * np.linalg.norm(expected)
 
 

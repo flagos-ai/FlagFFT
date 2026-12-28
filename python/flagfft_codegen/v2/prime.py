@@ -914,18 +914,18 @@ def _emit_cooperative(spec, cfg, caps, name):
             # Keep the last butterfly in registers across the spectral product.
             if (cfg.smem_buffers == 1 and cfg.swizzle_smem
                     and (caps.warp_size >= 64 or has_large_exchange_tiles(caps))):
-                _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+                _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
                 return name, "\n".join(lines) + "\n", params, radices
     if spec.kind == "prime_leaf" and cfg.stage_radices:
         lines.append("    batch = tl.program_id(0).to(tl.int64)")
-        _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
         return name, "\n".join(lines) + "\n", params, radices
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
             and spec.prime_io == "complex" and pack == 1 and cfg.smem_buffers == 1
             and (caps.warp_size > 32 or supports_sector_stockham(caps))
             and caps.supports_fast_trig and cfg.swizzle_smem):
         lines.append("    batch = tl.program_id(0).to(tl.int64)")
-        _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
         return name, "\n".join(lines) + "\n", params, radices
     if rader:
         if pack > 1:
@@ -1058,7 +1058,7 @@ def _emit_cooperative(spec, cfg, caps, name):
     return name, "\n".join(lines) + "\n", params, radices
 
 
-def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
+def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
     """Undo the forward Stockham stages in reverse order around the spectrum."""
     axis = spec.prime_axis
     leaf = spec.kind == "prime_leaf"
@@ -1074,7 +1074,19 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
     for radix in radices[:-1]:
         spans.append(spans[-1] * radix)
 
+    paired = leaf and bool(cfg.stage_radices)
+
     def exchange(index, span, radix):
+        if paired:
+            # The producer inserts a digit above the contiguous low
+            # bits. Fold high bits into just those vacant banks. Both
+            # sweeps use this bijection, leaving full strips untouched.
+            banks = caps.warp_size // 2
+            groups = min(radix, banks // span)
+            if groups <= 1:
+                return f"({index})"
+            stride = max(banks, span * radix)
+            return f"(({index}) ^ (((({index}) // {stride}) % {groups}) * {span}))"
         return f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
 
     def load_shared(index, r, i):
@@ -1099,7 +1111,11 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
         real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"k + {rows * d}"
-            if stage == 0 and leaf:
+            if stage == 0 and paired and d * rows >= spec.length:
+                # A complete digit lies in the implicit zero padding.
+                lines.append(f"    {r} = tl.full(({rows},), 0., tl.float32)")
+                lines.append(f"    {i} = {r}")
+            elif stage == 0 and leaf:
                 mask = f"(batch < nbatch) & (({index}) < {spec.length})"
                 _load_input(lines, spec, cfg, f"({index})", mask)
                 _load(lines, spec, cfg, "chirp_ptr", index, mask, "hr", "hi")
@@ -1152,6 +1168,8 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
             if stage:
                 store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
             elif leaf:
+                if paired and d * rows >= spec.length:
+                    continue
                 _load(lines, spec, cfg, "chirp_ptr", index, f"({index}) < {spec.length}", "hr", "hi")
                 lines.append(f"    real, imag = _cmul({r}, {i}, hr, hi)")
                 _store_output(lines, spec, cfg, f"({index})", "batch < nbatch")
