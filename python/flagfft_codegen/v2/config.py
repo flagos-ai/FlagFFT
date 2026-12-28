@@ -3606,12 +3606,81 @@ def vector_volume_axis(spec: TransformSpec) -> bool:
             and columns.plane_pitch % VECTOR_DIF_SECTOR_WORDS == 0 and rows.lines % VECTOR_DIF_SECTOR_WORDS == 0)
 
 
+def supports_table_exchange(caps: HardwareCapabilities) -> bool:
+    """Wide waves with explicit local storage and table-driven complex rotations."""
+    return (caps.warp_size > 32 and caps.supports_tle_smem and caps.supports_wave_gather
+            and caps.supports_smem_swizzle and caps.supports_packed_u64_io and not caps.supports_fast_trig)
+
+
+def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
+    """Keep one butterfly and its rotation temporaries within the lane budget."""
+    n, wave = spec.length, caps.warp_size
+    if (not supports_table_exchange(caps) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
+            or spec.real_boundary != "none" or spec.io_layout != "contiguous"
+            or spec.resident_stockham_pack or spec.volume_strips or spec.dense_volume_axis
+            or spec.volume_rotation or n < 4 * wave or n > MAX_POWER2_LEAF_LENGTH
+            or n % wave or next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes):
+        return
+    src, dst = spec.input_axis, spec.output_axis
+    if (not src or not dst or src.transposed != dst.transposed or src.inner_lines or dst.inner_lines
+            or src.lines != dst.lines or src.lines < 4 * wave):
+        return
+    column = src.transposed
+    limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
+    if limit < 4 or (column and not is_power_of_two(n)):
+        return
+    balanced = cooperative_radices(n, limit)
+    if not balanced:
+        return
+    small = cooperative_radices(n, 4)
+    # Strip adjacent transforms on the strided edges. Leave a full grid
+    # of row CTAs and bound the implicit scratch of a register permutation.
+    sector = 64 // spec.complex_bytes
+    pack_limit = min(sector, caps.max_shared_memory_bytes // (2 * n * spec.complex_bytes),
+                     caps.max_threads_per_block * 4 // n)
+    pack = math.gcd(src.lines, 1 << (max(1, pack_limit).bit_length() - 1)) if column else 1
+    if column:
+        pack = min(pack, sector // 2, 1 << ((n // (2 * wave)).bit_length() - 1))
+    short_column = column and n <= 4 * wave
+    narrow_first = short_column or (not column and is_power_of_two(n))
+    orders = (small, balanced) if narrow_first else (balanced, small)
+    if is_power_of_two(n):
+        radix = 1 << (limit.bit_length() - 1)
+        digits, tail = divmod(n.bit_length() - 1, radix.bit_length() - 1)
+        orders += ((radix,) * digits + ((1 << tail,) if tail else ()),)
+    for width in dict.fromkeys((pack, max(1, pack // 2), 1)):
+        for order in dict.fromkeys(orders):
+            if not order:
+                continue
+            work = width * next_power_of_two(n // min(order))
+            waves = _clamp_warps(caps, math.ceil(width * n / (max(order) * wave)))
+            if width * next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes:
+                continue
+            for registers in ((True, False) if short_column else (False, True)):
+                if registers and (not is_power_of_two(n) or 2 * width * n * spec.complex_bytes
+                                  > caps.max_shared_memory_bytes or width * n * spec.complex_bytes
+                                  > waves * wave * caps.register_file_bytes_per_thread):
+                    continue
+                yield OptimizationConfig(
+                    algorithm="stockham_reg" if registers else "coop_smem",
+                    exchange="register_permute" if registers else "tle_smem",
+                    io_mode="packed_u64", twiddle_mode="table_recurrence", stage_radices=order,
+                    batch_pack=width, block_size=work, num_warps=waves, smem_buffers=1,
+                    swizzle_smem=not registers and column,
+                    num_stages=caps.preferred_num_stages,
+                )
+
+
 def _select_plane_axis_config(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
     src, dst = spec.input_axis, spec.output_axis
     if spec.io_layout != "contiguous":
         return cfg
+    if cfg.exchange != "global_stage":
+        tile = next(_table_exchange_tiles(caps, spec), None)
+        if tile is not None:
+            return tile
     real_axis = _packed_scalar_axis(spec)
     if real_axis and (
         real_axis.transposed or real_axis.row_pitch % 2 or real_axis.plane_pitch % 2
@@ -4390,6 +4459,24 @@ def _select_dense_standalone_cooperative(
     caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
 ) -> OptimizationConfig:
     wave = caps.warp_size
+    # Keep a complete complex transform in one CTA. A long register DIF
+    # underfills the block and repeatedly shuffles full scalar vectors.
+    # Spread one short codelet per lane across the resident waves instead.
+    size = spec.length * spec.complex_bytes
+    wave_bytes = wave * caps.register_file_bytes_per_thread
+    if (supports_table_exchange(caps) and cfg.algorithm == "dif_register" and cfg.io_mode == "packed_u64"
+            and spec.io_layout == "contiguous" and spec.real_boundary == "none"
+            and not (spec.input_axis or spec.output_axis) and is_power_of_two(spec.length)
+            and 2 * wave_bytes < size <= caps.max_shared_memory_bytes // 2
+            and spec.batch_hint < caps.multiprocessor_count):
+        radix = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
+        if radix >= 4:
+            order = cooperative_radices(spec.length, radix)
+            warps = _clamp_warps(caps, math.ceil(spec.length / (wave * max(order))))
+            if 2 * size <= warps * wave_bytes:
+                return replace(cfg, algorithm="stockham_reg", twiddle_mode="table_recurrence",
+                               num_warps=warps, batch_pack=1, stage_radices=order,
+                               block_size=spec.length // min(order), smem_buffers=1)
     if (cfg.algorithm != "coop_smem" or cfg.io_mode != "packed_u64" or wave < 64
             or not caps.supports_fast_trig
             or spec.io_layout != "contiguous" or spec.input_axis or spec.output_axis
@@ -4911,6 +4998,15 @@ def _resident_stockham_config(caps: HardwareCapabilities, spec: TransformSpec) -
             # thread register budget for the pair of working banks.
             work_threads = min(work_threads, pack * next_power_of_two(spec.length) // 8)
         threads = min(512, max(2 * caps.warp_size, work_threads, next_power_of_two(required)))
+    if (compact and supports_table_exchange(caps) and spec.dtype == "complex64"
+            and spec.real_boundary == "none" and pack == 1 and work <= caps.warp_size
+            and spec.input_axis and spec.output_axis and not spec.input_axis.transposed
+            and not spec.output_axis.transposed and spec.batch_hint >= caps.multiprocessor_count
+            and 2 * next_power_of_two(spec.length) * spec.complex_bytes
+            <= caps.warp_size * cooperative_register_budget(caps, spec)):
+        # Every butterfly fits a single wave, including the narrowest
+        # padded digit. Avoid a cross-wave barrier for each local store.
+        threads = caps.warp_size
     # Only a packed half transform performs the extra partner exchange.
     if tuned_exchange and spec.real_boundary in ("packed_r2c", "packed_c2r"):
         threads = max(threads, min(4 * caps.warp_size, work))

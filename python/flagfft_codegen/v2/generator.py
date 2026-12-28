@@ -66,6 +66,7 @@ from .config import (
     real_band_factors,
     short_pitched_real_axis,
     supports_sector_stockham,
+    supports_table_exchange,
     _wide_plane_columns,
     tensor_axes,
     validate_config,
@@ -3751,8 +3752,14 @@ def _emit_coop_smem_leaf(
         (spec.output_axis and spec.output_axis.transposed)
     ) and cfg.io_layout == "contiguous"
 
+    table_plane = (supports_table_exchange(caps) and spec.input_axis and spec.output_axis
+                   and not spec.volume_strips and n <= 16 * caps.warp_size
+                   and spec.input_axis.transposed == spec.output_axis.transposed
+                   and not (spec.input_axis.inner_lines or spec.output_axis.inner_lines)
+                   and cfg.real_boundary == "none" and spec.dtype == "complex64")
     sector_layout = (
-        (supports_sector_stockham(caps) or spec.volume_strips or _wide_plane_columns(caps, spec)) and cfg.swizzle_smem and not indexed
+        (table_plane or supports_sector_stockham(caps) or spec.volume_strips or _wide_plane_columns(caps, spec))
+        and cfg.swizzle_smem and not indexed
         and cfg.io_layout == "contiguous" and cfg.stage_radices and is_power_of_two(n)
     )
     columns = (sector_layout and cfg.real_boundary == "none" and spec.input_axis and spec.output_axis

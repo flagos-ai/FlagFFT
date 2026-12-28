@@ -207,6 +207,14 @@ bool wide_plane_exchange(const json &caps) {
       caps.value("supports_wave_gather", false);
 }
 
+// Table-driven butterflies can use a natural row producer when an entire
+// sector of adjacent columns fits in a single local exchange buffer.
+bool supports_table_exchange(const json &caps) {
+  return caps.value("warp_size", 0) > 32 && caps.value("supports_tle_smem", false) &&
+      caps.value("supports_wave_gather", false) && caps.value("supports_smem_swizzle", false) &&
+      caps.value("supports_packed_u64_io", false) && !caps.value("supports_fast_trig", false);
+}
+
 bool wide_register_only_exchange(const json &caps) {
   return caps.value("warp_size", int64_t{32}) > 32 &&
       !caps.value("supports_tle_smem", false) && !caps.value("supports_wave_gather", false);
@@ -459,6 +467,8 @@ std::string env_overrides_fingerprint() {
   static constexpr const char *kEnvKeys[] = {
       "FLAGFFT_V2_OPT_ALGORITHM",
       "FLAGFFT_V2_OPT_STAGE_RADICES",
+      "FLAGFFT_V2_OPT_AXIS_CONFIGS",
+      "FLAGFFT_V2_OPT_PLANE_LAYOUT",
       "FLAGFFT_V2_OPT_EXCHANGE",
       "FLAGFFT_V2_OPT_IO_MODE",
       "FLAGFFT_V2_OPT_TWIDDLE_MODE",
@@ -10517,7 +10527,16 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // Cover the odd spectrum tail with a masked partial sector.
     const bool wide_columns = wide_tile && width >= 2 * cores && (natural_row || mixed_edge) &&
         (full_sector || (is_pow2(n0) && n0 >= 4 * wave && n0 <= local_bytes / (4 * sector_bytes)));
-    const bool direct_columns = packed_columns || indexed_columns || wide_columns ||
+    const bool table_plane = !real && elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
+        is_pow2(n0) && n0 >= 4 * wave && n0 <= local_bytes / sector_bytes &&
+        n1 >= 4 * wave && n1 % wave == 0 && n1 <= wave_registers / elem_bytes && has_single_cta_leaf(n1);
+    const auto *layout_option = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
+    const std::string_view order = layout_option ? layout_option : "auto";
+    if (order != "auto" && order != "columns" && order != "transpose") {
+      throw PlanRejected("FLAGFFT_V2_OPT_PLANE_LAYOUT must be auto, columns or transpose");
+    }
+    const bool table_columns = table_plane && order != "transpose";
+    const bool direct_columns = table_columns || packed_columns || indexed_columns || wide_columns ||
         (is_pow2(n0) && n0 >= 4 * wave && (paired_binary || paired_spectrum || sector_spectrum ||
          (!padded_rotation && n0 <= local_bytes / 64 && (mixed_columns || dense_binary))));
     const bool transposed = !direct_columns && (transpose_inverse || fuse_short_rotation ||
@@ -12854,7 +12873,14 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
       return std::nullopt;
     }
   }
-  if (simt && desc.rank == 2 &&
+  // Two live planes reserve space for register permutations lowered to
+  // local storage. Only trade grid width for a launch on a sparse batch.
+  const auto *tensor_option = std::getenv("FLAGFFT_V2_OPT_FUSED_TENSOR");
+  const bool sparse_local_plane = tensor_option && std::string_view(tensor_option) == "local" &&
+      desc.rank == 2 && elem_bytes == sizeof(uint64_t) &&
+      supports_table_exchange(caps) && plane <= bytes / (2 * elem_bytes) &&
+      desc.batch < caps.value("multiprocessor_count", int64_t{1}) / 4;
+  if (simt && desc.rank == 2 && !sparse_local_plane &&
       !allows_simt_plane_fusion(plane, elem_bytes, warp, reg_bytes_per_thread,
                                 caps.value("supports_wave_gather", false),
                                 caps.value("supports_tle_smem", false))) {
@@ -13001,8 +13027,8 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
     if (desc.rank == 2 || desc.rank == 3) {
       const char *tensor = std::getenv("FLAGFFT_V2_OPT_FUSED_TENSOR");
       const std::string_view tensor_setting = tensor ? tensor : "1";
-      if (tensor_setting != "0" && tensor_setting != "1" && tensor_setting != "plane") {
-        throw PlanRejected("FLAGFFT_V2_OPT_FUSED_TENSOR must be 0, 1, or plane");
+      if (tensor_setting != "0" && tensor_setting != "1" && tensor_setting != "plane" && tensor_setting != "local") {
+        throw PlanRejected("FLAGFFT_V2_OPT_FUSED_TENSOR must be 0, 1, plane or local");
       }
       const char *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
       if (replay && std::string_view(replay) != "0" && std::string_view(replay) != "1") {
