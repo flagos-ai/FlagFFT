@@ -106,17 +106,23 @@ def test_single_buffer_pair_access_and_stripes(column):
             validate_config(CAPS, spec, replace(cfg, stripe_output=True))
 
 
-@pytest.mark.parametrize("half", [256, 512, 2048])
-@pytest.mark.parametrize("inverse", [True, False])
-def test_paired_edge_matches_numpy_inplace(half, inverse):
+@pytest.mark.parametrize("half", [256, 512, 1024, 2048])
+@pytest.mark.parametrize(("inverse", "force_pair"), [(False, False), (True, False), (True, True)])
+def test_paired_edge_matches_numpy_inplace(half, inverse, force_pair):
     n, batch = half * 2, 2
     spec = TransformSpec("leaf_c2c", half, direction="inverse" if inverse else "forward",
                          real_boundary="packed_c2r" if inverse else "packed_r2c", batch_hint=batch)
-    cfg = select_config(CAPS, spec, mode="slice2")
-    assert cfg.algorithm == "coop_smem" and cfg.stage_radices[0 if inverse else -1] == 2
-    assert max(cfg.stage_radices) <= 8 and cfg.smem_buffers == cfg.batch_pack == 1
+    tiles = plan_axis_candidates(CAPS, spec, mode="slice2")
+    cfg = next(c for c in tiles if c.stage_radices[0] == 2) if force_pair else tiles[0]
+    assert cfg.algorithm == "coop_smem" and max(cfg.stage_radices) == 4
+    assert cfg.smem_buffers == cfg.batch_pack == 1
     artifact = generate_kernel(spec, cfg, CAPS)
-    assert ("_paired_input" if inverse else "_paired_tail") in artifact.kernel_name
+    if not inverse:
+        assert cfg.stage_radices[-1] == 2 and "_paired_tail" in artifact.kernel_name
+    else:
+        paired = force_pair or half * spec.complex_bytes > CAPS.warp_size * CAPS.register_file_bytes_per_thread
+        assert (cfg.stage_radices[0] == 2) == paired
+        assert ("_paired_input" in artifact.kernel_name) == paired
     x = np.random.default_rng(541).normal(size=(batch, n)).astype(np.float32)
     spectrum = np.fft.rfft(x.astype(np.float64)).astype(np.complex64).view(np.float32)
     buf = (spectrum if inverse else np.pad(x, ((0, 0), (0, 2)))).ravel().tolist() + [57., 73.]

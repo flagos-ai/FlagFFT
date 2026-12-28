@@ -3697,14 +3697,24 @@ def _table_real_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
     if limit < 4:
         return
-    # Pair the terminal forward digit or the initial inverse digit. The
-    # inverse produces two packed inputs with a single rotation load.
-    for radix in dict.fromkeys((limit, 4)):
+    # Real recovery needs both reflected values in addition to the
+    # complex butterfly. Use the narrow codelet first. A full grid of
+    # inverse rows can instead finish a complete digit within one wave.
+    inverse = spec.real_boundary == "packed_c2r"
+    one_wave = n == limit * wave and spec.batch_hint >= caps.multiprocessor_count
+    order = (limit, 4) if inverse and one_wave else (4, limit)
+    for radix in dict.fromkeys(order):
         digits = cooperative_radices(n // 2, radix)
         if not digits:
             continue
-        paired = (2, *digits) if spec.real_boundary == "packed_c2r" else (*digits, 2)
-        for factors in (paired, cooperative_radices(n, radix)):
+        paired = (2, *digits) if inverse else (*digits, 2)
+        natural = cooperative_radices(n, radix)
+        # A leading radix two pays off when it replaces a partial
+        # terminal digit and the live tile spans more than one wave.
+        rotate = (inverse and natural[-1] == 2 and
+                  n * spec.complex_bytes > wave * caps.register_file_bytes_per_thread)
+        choices = (paired, natural) if not inverse or rotate else (natural, paired)
+        for factors in dict.fromkeys(choices):
             waves = _clamp_warps(caps, math.ceil(n / (wave * max(factors))))
             if n > waves * wave * max(factors):
                 continue
