@@ -108,7 +108,7 @@ def test_single_buffer_pair_access_and_stripes(column):
             validate_config(CAPS, spec, replace(cfg, stripe_output=True))
 
 
-@pytest.mark.parametrize("half", [256, 512, 1024, 2048])
+@pytest.mark.parametrize("half", [256, 512, 1024, 2048, 4096])
 @pytest.mark.parametrize(("inverse", "force_pair"), [(False, False), (True, False), (True, True)])
 def test_paired_edge_matches_numpy_inplace(half, inverse, force_pair):
     n, batch = half * 2, 2

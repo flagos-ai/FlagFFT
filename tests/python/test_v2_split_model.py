@@ -45,6 +45,22 @@ int main() {
   using namespace flagfft::v2;
   json caps{{"warp_size",32},{"max_threads_per_block",1024},{"supports_tle_smem",true},
             {"max_dynamic_shared_memory",49152},{"register_file_bytes_per_thread",128}};
+  auto table = caps;
+  table.update(json{{"warp_size",64},{"multiprocessor_count",80},{"supports_wave_gather",true},
+                    {"supports_packed_u64_io",true},{"supports_smem_swizzle",true},
+                    {"max_dynamic_shared_memory",65536}});
+  const auto half = table["max_dynamic_shared_memory"].get<int64_t>() / (2 * sizeof(uint64_t));
+  assert(prefer_packed_table_leaf(half, 8, 1, table));
+  assert(prefer_packed_table_leaf(half, 8, 4, table));
+  assert(!prefer_packed_table_leaf(half, 8, 80, table));
+  assert(!prefer_packed_table_leaf(half - 1, 8, 1, table));
+  assert(!prefer_packed_table_leaf(half, 16, 1, table));
+  for (const auto& limit : {json{{"max_dynamic_shared_memory",65535}}, json{{"max_threads_per_block",256}},
+                            json{{"register_file_bytes_per_thread",32}}, json{{"supports_fast_trig",true}}}) {
+    auto smaller = table;
+    smaller.update(limit);
+    assert(!prefer_packed_table_leaf(half, 8, 1, smaller));
+  }
   profile = caps.dump();
   const auto cost = cooperative_axis_cost(850, 850, 32);
   assert(cost.stages == 3 && cost.lanes == 256 && cost.largest_radix == 17);

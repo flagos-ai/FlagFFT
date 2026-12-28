@@ -5311,6 +5311,23 @@ bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json
   return fits;
 }
 
+// A sparse real transform can use its half-length Stockham leaf even
+// when the full length exceeds the normal leaf bound. Account for both
+// the live butterfly and its reflection before skipping the split.
+bool prefer_packed_table_leaf(int64_t length, int64_t bytes, int64_t batch, const json &caps) {
+  if (bytes != sizeof(uint64_t) || !supports_table_exchange(caps) || !is_pow2(length) ||
+      length > kMaxPower2LeafLength || batch >= caps.value("multiprocessor_count", int64_t{1})) return false;
+  const auto wave = caps.value("warp_size", int64_t{1});
+  const auto waves = std::bit_floor(static_cast<uint64_t>(
+      std::clamp(caps.value("max_threads_per_block", int64_t{1}) / wave, int64_t{1}, int64_t{16})));
+  const auto threads = wave * static_cast<int64_t>(waves);
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
+  const auto radix = std::min<int64_t>(8, registers / (2 * bytes));
+  return radix >= 4 && length <= radix * threads &&
+      length <= std::min(local, threads * registers) / (2 * bytes);
+}
+
 bool prefer_wide_wave_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
                            FourStepIO io) {
   const auto tiles = io == FourStepIO::Complex ? 1 : 2;
@@ -5430,7 +5447,9 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       if (trace_planning()) plan_event("resident real FourStep unavailable: %s", error.what());
     }
   }
-  if (n % 2 == 0 && real_dist % 2 == 0 && prefer_wide_wave_leaf(n / 2, elem_bytes, desc.batch, device, io)) {
+  if (n % 2 == 0 && real_dist % 2 == 0 &&
+      (prefer_packed_table_leaf(n / 2, elem_bytes, desc.batch, device) ||
+       prefer_wide_wave_leaf(n / 2, elem_bytes, desc.batch, device, io))) {
     try {
       return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
     } catch (const std::runtime_error &error) {
