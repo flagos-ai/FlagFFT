@@ -1,0 +1,100 @@
+"""Host checks for legal per-axis replay, resource gates and whole-plan selection."""
+
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from flagfft_codegen.v2.cli import _resolve_config
+from flagfft_codegen.v2.config import AxisLayout, HardwareCapabilities, TransformSpec, plan_axis_candidates
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tools"))
+from stockham_resources import execution_kernels, parse_kernel_notes, plan_cost
+from tune_stockham_plan import confirmation_order
+
+
+CAPS = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536)
+
+
+def axis(col):
+    axis = AxisLayout(512, 512, 512 ** 2, col)
+    return TransformSpec("leaf_c2c", 512, input_axis=axis, output_axis=axis, batch_hint=512)
+
+
+def test_axis_keys_are_specific_and_only_replay_legal_tiles(monkeypatch, tmp_path):
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "off")
+    log = tmp_path / "axes.jsonl"
+    monkeypatch.setenv("FLAGFFT_V2_AXIS_LOG", str(log))
+
+    def config(col):
+        return _resolve_config(axis(col), CAPS, tmp_path, "slice4", {}, False)[0]
+
+    a, b = config(False), config(True)
+    row, column = map(json.loads, log.read_text().splitlines())
+    assert row["key"] != column["key"]
+    assert a.fingerprint == row["selected"]
+    assert b.fingerprint == column["selected"]
+    target = next(k for k in column["tiles"] if k != column["selected"])
+    monkeypatch.setenv("FLAGFFT_V2_OPT_AXIS_CONFIGS", json.dumps({column["key"]: target}))
+    assert config(True).fingerprint == target
+    assert config(False) == a
+    monkeypatch.setenv("FLAGFFT_V2_OPT_AXIS_CONFIGS", json.dumps({column["key"]: "missing"}))
+    with pytest.raises(ValueError, match="not legal"):
+        config(True)
+    monkeypatch.setenv("FLAGFFT_V2_OPT_AXIS_CONFIGS", "[]")
+    with pytest.raises(ValueError, match="must map"):
+        config(True)
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "online")
+    with pytest.raises(ValueError, match="AUTOTUNE=off"):
+        config(True)
+
+
+def test_candidate_diversity():
+    choices = plan_axis_candidates(CAPS, axis(True), "slice4")
+    assert len({cfg.num_warps for cfg in choices}) > 1
+    assert len({cfg.batch_pack for cfg in choices}) > 1
+    assert len({cfg.stage_radices for cfg in choices}) > 1
+    assert len(choices) == len(set(choices))
+
+
+NOTES = """
+    .name: axis
+    .vgpr_count: 32
+    .sgpr_count: 22
+    .private_segment_fixed_size: 0
+    .group_segment_fixed_size: 0
+    .sgpr_spill_count: 0
+    .vgpr_spill_count: 0
+    .wavefront_size: 64
+"""
+
+
+@pytest.mark.parametrize("notes", [NOTES + NOTES, NOTES.split(".wavefront_size")[0],
+                                  NOTES.replace("axis", "other")])
+def test_require_one_complete_entry(notes):
+    with pytest.raises(ValueError):
+        parse_kernel_notes(notes, "axis")
+
+
+@pytest.mark.parametrize("field, bad", [("private_segment_fixed_size", 4), ("vgpr_spill_count", 1),
+                                         ("sgpr_spill_count", 1), ("wavefront_size", 32),
+                                         ("lds_bytes", 65537), ("threads", 2048)])
+def test_resource_gates_cover_every_kernel(field, bad):
+    kernel = dict(parse_kernel_notes(NOTES, "axis"), kernel="axis", lds_bytes=8192, threads=64, barriers=2)
+    limits = vars(CAPS)
+    assert plan_cost([kernel, dict(kernel, vgpr_count=33)], limits) == (3, 8192, 44, 4)
+    with pytest.raises(ValueError):
+        plan_cost([kernel, dict(kernel, **{field: bad})], limits)
+
+
+def test_plan_parse_and_finalists():
+    description = ("-- Forward execution --\nrow=[kernel=a, alg=fft,warps=8], col=[kernel=b, warps=1]\n"
+                   "-- Inverse execution --\nrow=[kernel=c, warps=2]")
+    assert execution_kernels(description, "forward") == [("a", 8), ("b", 1)]
+    assert execution_kernels(description, "inverse") == [("c", 2)]
+    with pytest.raises(ValueError):
+        execution_kernels(description.replace("warps=8", "missing"), "forward")
+    trials = [dict(id=i, pilot_us=time, cost=cost) for i, (time, cost) in enumerate(
+        [(31, 1), (21, 4), (20, 4), (20.1, 4), (21.5, 2), (23, 1)])] + [dict(id=6, rejected="spill")]
+    assert confirmation_order(trials) == [0, 4, 2, 3, 1]

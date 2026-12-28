@@ -34,13 +34,13 @@ from typing import Any
 
 from ..artifacts import write_text_atomic
 from .autotune import (
-    autotune_identity, autotune_limits_from_env, autotune_mode_from_env,
+    _key, autotune_identity, autotune_limits_from_env, autotune_mode_from_env,
     load_autotuned_config, save_autotuned_config,
 )
 from .capabilities import HardwareCapabilities, capabilities_from_device
 from .config import (
     PRIME_KERNELS, AxisLayout, OptimizationConfig, PrimeCapacityError,
-    TransformSpec, enumerate_configs, select_config,
+    TransformSpec, enumerate_configs, plan_axis_candidates, select_config,
 )
 from .generator import GeneratedKernelV2, generate_kernel
 
@@ -104,12 +104,45 @@ def _trace_plan(event: str, **fields: Any) -> None:
             pass  # Diagnostics must not invalidate a successful compilation.
 
 
+def _plan_axis(spec, caps, mode, merged, autotune):
+    """Replay only locally enumerated tiles for this generator, target and exact axis."""
+    choices = os.environ.get("FLAGFFT_V2_OPT_AXIS_CONFIGS")
+    trace = os.environ.get("FLAGFFT_V2_AXIS_LOG")
+    if not (choices or trace) or mode == "fallback" or spec.kind != "leaf_c2c":
+        return None
+    if merged or autotune != "off":
+        raise ValueError("whole-plan tuning requires AUTOTUNE=off and no kernel overrides")
+    requested = json.loads(choices or "{}")
+    if not isinstance(requested, dict) or not all(isinstance(v, str) for v in requested.values()):
+        raise ValueError("FLAGFFT_V2_OPT_AXIS_CONFIGS must map axis fingerprints to tile fingerprints")
+    identity = autotune_identity(caps, spec, mode)
+    key = _key(identity)
+    candidates = plan_axis_candidates(caps, spec, mode)
+    tiles = {cfg.fingerprint: cfg for cfg in candidates}
+    selected = requested.get(key, candidates[0].fingerprint)
+    if selected not in tiles:
+        raise ValueError("requested axis tile is not legal for this transform")
+    if trace:
+        record = dict(key=key, identity=identity, selected=selected, tiles={
+            fingerprint: cfg.to_dict() for fingerprint, cfg in tiles.items()
+        }, max_shared_memory_bytes=caps.max_shared_memory_bytes,
+            register_file_bytes_per_thread=caps.register_file_bytes_per_thread,
+            max_threads_per_block=caps.max_threads_per_block, warp_size=caps.warp_size)
+        with open(trace, "a", encoding="utf-8") as output:
+            output.write(json.dumps(record, separators=(",", ":")) + "\n")
+    return tiles[selected]
+
+
 def _resolve_config(spec, caps, out_dir, mode, overrides, prepare):
     autotune = autotune_mode_from_env()
     max_candidates, budget_ms = autotune_limits_from_env()
     merged = _parse_env_overrides() if mode != "fallback" else {}
     if mode != "fallback" and overrides:
         merged.update(overrides)
+    if not overrides:
+        tile = _plan_axis(spec, caps, mode, merged, autotune)
+        if tile is not None:
+            return tile, False, None
     eligible = not (spec.disjoint_real_bands or spec.disjoint_complex_bands or spec.coalesced_fourstep) and (
         spec.kind in ("leaf_c2c", "fused_tensor", *PRIME_KERNELS) or spec.tiled_transpose
     )

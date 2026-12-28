@@ -6752,3 +6752,46 @@ def enumerate_configs(
             if len(candidates) == max_candidates:
                 return candidates
     return candidates
+
+
+def plan_axis_candidates(
+    caps: HardwareCapabilities, spec: TransformSpec, mode: str, *, max_candidates: int = 16,
+) -> list[OptimizationConfig]:
+    """Legal alternatives for replay in the owning plan, including its fixed endpoints."""
+    base = select_config(caps, spec, mode=mode)
+    if (mode == "fallback" or not supports_table_exchange(caps) or spec.dtype != "complex64"
+            or spec.kind != "leaf_c2c" or spec.coalesced_fourstep or spec.vector_axis_fft
+            or base.algorithm not in ("coop_smem", "stockham_reg", "wave_dif", "dif_register")):
+        return [base]
+
+    def proposals():
+        # Spend the first few trials on distinct sources of resource pressure.
+        tiles = [*_table_exchange_tiles(caps, spec), *_table_fourstep_tiles(caps, spec, base)]
+        for key in ("stage_radices", "leaf_pack", "algorithm"):
+            other = next((tile for tile in tiles if getattr(tile, key) != getattr(base, key)), None)
+            if other:
+                yield other
+        if base.algorithm in ("coop_smem", "stockham_reg"):
+            for waves in (base.num_warps * 2, base.num_warps // 2):
+                if 0 < waves <= caps.max_warps_per_block:
+                    yield replace(base, num_warps=waves)
+            if base.algorithm == "coop_smem" and is_power_of_two(spec.length):
+                yield replace(base, swizzle_smem=not base.swizzle_smem)
+            if base.io_layout == "fourstep_row" and base.fourstep_twiddle == "table":
+                yield replace(base, fourstep_twiddle="recurrence", reuse_fourstep_table=False)
+        yield from tiles
+        if not tiles and not spec.resident_stockham_pack:
+            yield from enumerate_configs(caps, spec, mode=mode, max_candidates=8)
+
+    candidates = [base]
+    for cfg in proposals():
+        if len(candidates) >= max_candidates:
+            break
+        if cfg in candidates or not _fourstep_register_tile_fits(caps, spec, cfg):
+            continue
+        try:
+            validate_config(caps, spec, cfg)
+        except ValueError:
+            continue
+        candidates.append(cfg)
+    return candidates
