@@ -778,7 +778,9 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     if cfg.algorithm == "coop_smem":
         if cfg.stage_radices:
             name += "_paired_" + "x".join(map(str, cfg.stage_radices))
-        return _emit_cooperative(spec, cfg, caps, name)
+        if cfg.packed_register_exchange:
+            name += "_packed_exchange"
+        return _emit_cooperative(spec, cfg, caps, name, split_bank, join_bank)
     if cfg.algorithm == "stockham_reg" and spec.kind in ("prime_leaf", "prime_rader"):
         tag = "x".join(map(str, cfg.stage_radices))
         if spec.kind == "prime_rader":
@@ -879,7 +881,7 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     return name, ("" if prepare else _INVERSE4) + "\n".join(lines) + "\n", params, ()
 
 
-def _emit_cooperative(spec, cfg, caps, name):
+def _emit_cooperative(spec, cfg, caps, name, split_bank, join_bank):
     """Stockham codelets exchange natural-order axis stages in one CTA."""
     rader = spec.kind == "prime_rader"
     leaf = spec.kind in ("prime_leaf", "prime_rader")
@@ -896,9 +898,12 @@ def _emit_cooperative(spec, cfg, caps, name):
         f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
         "        return",
-        emit_smem_alloc("tile_r", shared_size, spec.real_dtype_str),
-        emit_smem_alloc("tile_i", shared_size, spec.real_dtype_str),
     ]
+    if not cfg.packed_register_exchange:
+        lines.extend([
+            emit_smem_alloc("tile_r", shared_size, spec.real_dtype_str),
+            emit_smem_alloc("tile_i", shared_size, spec.real_dtype_str),
+        ])
     if cfg.smem_buffers == 2:
         lines.extend([
             emit_smem_alloc("tile_r_alt", shared_size, spec.real_dtype_str),
@@ -918,7 +923,8 @@ def _emit_cooperative(spec, cfg, caps, name):
                 return name, "\n".join(lines) + "\n", params, radices
     if spec.kind == "prime_leaf" and cfg.stage_radices:
         lines.append("    batch = tl.program_id(0).to(tl.int64)")
-        _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
+        banks = (split_bank, join_bank) if cfg.packed_register_exchange else None
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, banks)
         return name, "\n".join(lines) + "\n", params, radices
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
             and spec.prime_io == "complex" and pack == 1 and cfg.smem_buffers == 1
@@ -1058,7 +1064,7 @@ def _emit_cooperative(spec, cfg, caps, name):
     return name, "\n".join(lines) + "\n", params, radices
 
 
-def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
+def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_banks=None):
     """Undo the forward Stockham stages in reverse order around the spectrum."""
     axis = spec.prime_axis
     leaf = spec.kind == "prime_leaf"
@@ -1075,6 +1081,31 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
         spans.append(spans[-1] * radix)
 
     paired = leaf and bool(cfg.stage_radices)
+
+    def permute(stage, inverse):
+        # The forward map takes [next digit, group, low bits, digit]
+        # to [group, digit, low bits, next digit]. The return sweep
+        # inverts this exact map, including across unequal radices.
+        split_bank, join_bank = register_banks
+        src, dst = radices[stage:stage + 2]
+        span = spans[stage]
+        groups = axis // (span * src * dst)
+        shape, order = (dst, groups, span, src), (1, 3, 2, 0)
+        if inverse:
+            shape, order = (groups, src, span, dst), (3, 0, 2, 1)
+            src, dst = dst, src
+        for d in range(src):
+            lines.append(f"    v{d} = tl.cast(tl.cast(r{d}, tl.uint32, bitcast=True), tl.uint64)"
+                         f" | (tl.cast(tl.cast(i{d}, tl.uint32, bitcast=True), tl.uint64) << 32)")
+        values = join_bank([f"v{d}" for d in range(src)])
+        out = (axis // dst, *(2,) * (dst.bit_length() - 1))
+        lines.append(f"    _bank = tl.reshape(tl.permute(tl.reshape({values}, {shape}), {order}), {out})")
+        split_bank(lines, "_bank", [f"v{d}" for d in range(dst)])
+        for d in range(dst):
+            lines.extend([
+                f"    r{d} = tl.cast(tl.cast(v{d}, tl.uint32), tl.float32, bitcast=True)",
+                f"    i{d} = tl.cast(tl.cast(v{d} >> 32, tl.uint32), tl.float32, bitcast=True)",
+            ])
 
     def exchange(index, span, radix):
         if paired:
@@ -1122,7 +1153,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
                 lines.append(f"    {r}, {i} = _cmul(real, imag, hr, hi)")
             elif stage == 0:
                 _load(lines, spec, cfg, "in_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
-            else:
+            elif not register_banks:
                 load_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
             if d and span > 1:
                 step = d * axis // (span * radix)
@@ -1130,17 +1161,23 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, wi{d})")
         lines.extend(emit_codelet_call("    ", radix, "forward", real, imag))
         last = stage == len(radices) - 1
-        if stage:
+        if not stage and register_banks:
+            lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+                          "        tl.debug_barrier()"])
+        if stage and not register_banks:
             lines.append(emit_smem_barrier())
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"start + {span * d}"
             if last:
                 _load(lines, spec, cfg, "b_ptr", index if leaf else f"base + {index}", None, "br", "bi")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
-            else:
+            elif not register_banks:
                 store_shared(exchange(index, span, radix), r, i)
         if not last:
-            lines.append(emit_smem_barrier())
+            if register_banks:
+                permute(stage, False)
+            else:
+                lines.append(emit_smem_barrier())
 
     for stage in reversed(range(len(radices))):
         span, radix = spans[stage], radices[stage]
@@ -1153,10 +1190,11 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
                 f"    j = k % {span}",
                 f"    start = {radix} * k - {radix - 1} * j",
             ])
-            for d, (r, i) in enumerate(zip(real, imag)):
-                load_shared(exchange(f"start + {span * d}", span, radix), r, i)
+            if not register_banks:
+                for d, (r, i) in enumerate(zip(real, imag)):
+                    load_shared(exchange(f"start + {span * d}", span, radix), r, i)
         lines.extend(emit_codelet_call("    ", radix, "inverse", real, imag))
-        if stage and not last:
+        if stage and not last and not register_banks:
             lines.append(emit_smem_barrier())
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"k + {rows * d}"
@@ -1166,7 +1204,8 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
                     phase(d, step)
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, -wi{d})")
             if stage:
-                store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+                if not register_banks:
+                    store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
             elif leaf:
                 if paired and d * rows >= spec.length:
                     continue
@@ -1178,4 +1217,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps):
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, -wi)")
                 _store(lines, spec, cfg, "out_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
         if stage:
-            lines.append(emit_smem_barrier())
+            if register_banks:
+                permute(stage - 1, True)
+            else:
+                lines.append(emit_smem_barrier())

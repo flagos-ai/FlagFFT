@@ -1276,7 +1276,9 @@ def validate_config(
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
-    if cfg.packed_register_exchange and (
+    paired_prime = (spec.kind == "prime_leaf" and cfg.algorithm == "coop_smem"
+                    and cfg.twiddle_mode == "table_recurrence")
+    if cfg.packed_register_exchange and not paired_prime and (
         not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
         or cfg.algorithm != "stockham_reg" or cfg.io_layout != "contiguous" or cfg.io_mode != "packed_u64"
         or spec.completion_signal or cfg.real_boundary != spec.real_boundary
@@ -1442,8 +1444,6 @@ def validate_config(
         )
     ):
         raise ValueError("vector_interleaved requires a supported FP32 vector FFT")
-    paired_prime = (spec.kind == "prime_leaf" and cfg.algorithm == "coop_smem"
-                    and cfg.twiddle_mode == "table_recurrence")
     if paired_prime and cfg not in _table_prime_tiles(caps, spec):
         raise ValueError("unsupported paired Stockham convolution tile")
     if cfg.stage_radices and not paired_prime and (
@@ -1827,11 +1827,15 @@ def _table_prime_tiles(caps: HardwareCapabilities, spec: TransformSpec):
         for count in dict.fromkeys((waves, 2 * waves)):
             if count not in caps.legal_num_warps() or 2 * size > count * wave_bytes:
                 continue
-            yield OptimizationConfig(
+            tile = OptimizationConfig(
                 algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64",
                 twiddle_mode="table_recurrence", stage_radices=factors,
                 block_size=n // min(factors), num_warps=count, smem_buffers=1, swizzle_smem=True,
             )
+            # Offer the same codelets with a compiler-managed layout and
+            # with an explicit shared tile for whole-plan comparisons.
+            yield replace(tile, packed_register_exchange=True)
+            yield tile
 
 
 def prime_cooperative_radices(caps: HardwareCapabilities, spec: TransformSpec) -> tuple[int, ...]:

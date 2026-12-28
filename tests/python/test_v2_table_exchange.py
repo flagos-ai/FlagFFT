@@ -176,7 +176,8 @@ def test_sparse_rotation_search(n, batch):
     (503, 1024, "forward", False), (983, 2048, "inverse", False), (2011, 4096, "forward", False),
     (661, 2048, "forward", True), (1301, 4096, "inverse", True),
 ])
-def test_mirrored_prime_inplace(n, m, direction, real):
+@pytest.mark.parametrize("packed", [True, False])
+def test_mirrored_prime_inplace(n, m, direction, real, packed):
     caps = replace(CAPS, multiprocessor_count=64)
     io = f"real_{direction}" if real else "complex"
     spec = TransformSpec("prime_leaf", n, conv_length=m, direction=direction, batch_hint=1, prime_io=io)
@@ -202,7 +203,12 @@ def test_mirrored_prime_inplace(n, m, direction, real):
     def ptr(x):
         return sim._SimPointer(np.asarray(x, dtype=np.complex64).view(np.float32).tolist())
 
-    kernel = generate_kernel(spec, tiles[0], caps)
+    assert tiles[0].packed_register_exchange
+    cfg = replace(tiles[0], packed_register_exchange=packed)
+    assert cfg in tiles
+    kernel = generate_kernel(spec, cfg, caps)
+    assert ("_packed_exchange" in kernel.kernel_name) == packed
+    assert ("tle.gpu.alloc" in kernel.source) != packed
     memory = ptr(data)
     src_stride = dst_stride = n
     if real:
