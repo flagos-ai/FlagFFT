@@ -4594,7 +4594,8 @@ def _mixed_phase_order(caps, spec, order, limit):
     return (*digits, last)
 
 
-def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig):
+def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig,
+                          *, balance_rows=True):
     """Pack neighboring lines of one smooth plane into a short-radix local exchange."""
     if (not prefers_axis_exchange(caps, spec) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
             or spec.real_boundary != "none" or spec.io_layout not in ("fourstep_row", "fourstep_col")
@@ -4678,6 +4679,26 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
             digits = list(order)
             digits.remove(high)
             preferred = (*digits, high)
+    # A dense binary row can trade registers for one more resident wave.
+    # Keep a full grid after widening and leave room for two local tiles.
+    if (balance_rows and wave > 32 and caps.supports_wave_gather and caps.supports_smem_swizzle
+            and spec.io_layout == "fourstep_row" and is_power_of_two(n)
+            and spec.batch_hint > other and not spec.single_outer_batch and not spec.completion_signal
+            and spec.batch_hint >= width * caps.multiprocessor_count):
+        if (spec.fused_packed_inverse_row and len(order) == 2 and len(compact) == 3
+                and spec.batch_hint >= 2 * width * caps.multiprocessor_count
+                and 2 * width <= other and other % (2 * width) == 0
+                and 4 * width * n * spec.complex_bytes <= caps.max_shared_memory_bytes
+                and 2 * width * n // min(compact) <= caps.max_threads_per_block):
+            # Hermitian recovery reads two inputs per digit. Split the
+            # first butterfly before increasing the contiguous line count.
+            width *= 2
+            preferred = compact
+        elif (not spec.packed_fourstep_axis and len(order) == 3 and order[0] > order[1] == order[2]
+              and len(compact) > len(order) and n <= 2 * wave):
+            # Finish with the largest digit so the twiddle and store use
+            # the same physical lanes without an extra binary exchange.
+            preferred = (*order[1:], order[0])
     widths = (width, width // 2, 2 * width)
     if spec.fused_packed_forward_col and not caps.supports_wave_gather:
         widths += (width // 4,)
@@ -7926,6 +7947,13 @@ def plan_axis_candidates(
         return [base]
 
     def proposals():
+        if (spec.io_layout == "fourstep_row" and is_power_of_two(spec.length)
+                and spec.batch_hint > spec.n2 and base.stage_radices and base.algorithm == "coop_smem"):
+            # Measure the ordinary lane bank before varying phase generation.
+            first = next(_table_fourstep_tiles(caps, spec, base), None)
+            ordinary = next(_table_fourstep_tiles(caps, spec, base, balance_rows=False), None)
+            if first and ordinary and first != ordinary and _linear_exchange(caps, spec, first) == base:
+                yield _linear_exchange(caps, spec, ordinary)
         if (spec.fused_packed_inverse_row and base.reverse_fourstep_axis == "row"
                 and base.fourstep_twiddle == "recurrence" and base.inner_pack >= 2):
             ordinary = replace(base, fourstep_twiddle="table", reverse_fourstep_axis="none",

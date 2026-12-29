@@ -1137,3 +1137,26 @@ def test_mixed_phase_reuses_terminal_lanes(n, other, batch):
     kernel = generate_kernel(spec, row, CAPS)
     assert kernel.fourstep_twiddle_stride * row.stage_radices[-1] == n
     assert not kernel.fourstep_twiddle_crt_step
+
+
+@pytest.mark.parametrize("lines", [96, 128, 192, 256])
+@pytest.mark.parametrize("inverse_real", [False, True])
+def test_dense_fourstep_row_banks(lines, inverse_real):
+    n = CAPS.warp_size if inverse_real else 2 * CAPS.warp_size
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=lines, io_layout="fourstep_row",
+                         direction="inverse", packed_fourstep_axis=inverse_real,
+                         fused_packed_inverse_row=inverse_real, batch_hint=lines * 64)
+    tile, ordinary = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=2)
+    assert tile.stage_radices == ((4, 4, 4) if inverse_real else (4, 4, 8))
+    assert ordinary.stage_radices == ((8, 8) if inverse_real else (4, 4, 4, 2))
+    assert tile.inner_pack == ordinary.inner_pack * (2 if inverse_real else 1)
+    for cfg in (tile, ordinary):
+        validate_config(CAPS, spec, cfg)
+        generate_kernel(spec, cfg, CAPS)
+    assert tile.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
+    assert 2 * tile.inner_pack * n * spec.complex_bytes <= CAPS.max_shared_memory_bytes
+    sparse = select_config(CAPS, replace(spec, batch_hint=lines), mode="slice2")
+    assert sparse.stage_radices != tile.stage_radices
+    if inverse_real:
+        limited = replace(CAPS, max_threads_per_block=2 * CAPS.warp_size)
+        assert select_config(limited, spec, mode="slice2").inner_pack == ordinary.inner_pack
