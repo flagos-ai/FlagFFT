@@ -1206,6 +1206,27 @@ def test_inverse_column_over_budget_keeps_composite(length):
 @pytest.mark.parametrize("inverse", (False, True))
 def test_paired_real_fourstep_odd_tail(n1, n2, gather, wave, inverse):
     caps = replace(CAPS, warp_size=wave, supports_wave_gather=gather, multiprocessor_count=4)
+    _check_real_pair(n1, n2, caps, inverse)
+
+
+def test_short_wave_real_pair_mirror():
+    caps = replace(CAPS, warp_size=32, register_file_bytes_per_thread=256, multiprocessor_count=4,
+                   supports_grouped_volume_exchange=False, supports_fp64=False)
+    _check_real_pair(3 * 17, 3 * 19, caps, False)
+    spec = TransformSpec("leaf_c2c", 221, n1=187, n2=221, io_layout="fourstep_col",
+                         batch_hint=187 * 32, paired_real_fourstep=True)
+    cfg = select_config(caps, spec, mode="slice2")
+    with pytest.raises(ValueError, match="dense single-bank"):
+        select_config(caps, replace(spec, length=143, n2=143), mode="slice2")
+    for changes in (dict(supports_wave_gather=False), dict(register_file_bytes_per_thread=128),
+                    dict(supports_packed_u64_io=False), dict(supports_tle_smem=False)):
+        with pytest.raises(ValueError):
+            validate_config(replace(caps, **changes), spec, cfg)
+    with pytest.raises(ValueError):
+        validate_config(caps, replace(spec, direction="inverse"), cfg)
+
+
+def _check_real_pair(n1, n2, caps, inverse):
     n = n1 * n2
     batch, bins = 4, n // 2 + 1
     rng = np.random.default_rng(677)
@@ -1226,7 +1247,7 @@ def test_paired_real_fourstep_odd_tail(n1, n2, gather, wave, inverse):
         cfg = select_config(caps, spec, mode="slice2")
         kernel = generate_kernel(spec, cfg, caps)
         assert "_real_pair" in kernel.kernel_name
-        if not gather:
+        if not caps.supports_wave_gather:
             assert "tl.gather" not in kernel.source
         tile = cfg.inner_pack
         count = n1 + 1 if column and not inverse else other

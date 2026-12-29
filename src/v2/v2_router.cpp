@@ -4865,6 +4865,27 @@ struct FourStepSplit {
   bool real_pairs = false;
 };
 
+// Pairing halves the grid. On short waves, keep both odd axes in two
+// single-bank stages and reserve one wave of complex values per lane
+// for the vertical FFT or the final butterfly and its reflected partner.
+bool short_wave_real_pairs(const json &caps, const FourStepSplit &split, int64_t pairs) {
+  const auto wave = caps.value("warp_size", int64_t{0});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
+  const auto cores = caps.value("multiprocessor_count", int64_t{0});
+  if (wave > 32 || !supports_local_exchange(caps) || cores < 1 ||
+      wave * int64_t{sizeof(uint64_t)} > registers || split.split_column ||
+      split.column_prepare || split.resident_stockham || std::min(split.row, split.col) < wave ||
+      pairs < ceil_div(8 * cores, std::min(split.row, split.col))) return false;
+  for (const auto axis : {split.row, split.col}) {
+    const auto cost = cooperative_axis_cost(axis, axis, wave);
+    // A subwave first digit packs multiple strips per lane. The mirror
+    // needs one strip per lane and two terminal digits in the bank.
+    if (cost.stages != 2 || cost.nested_prime_work || cost.largest_radix <= wave / 2 ||
+        cost.largest_radix > wave || 2 * cost.smallest_radix > wave) return false;
+  }
+  return true;
+}
+
 // A radix-count optimum can still leave only one strided line per
 // workgroup. Seek a split whose padded axes each admit at least two
 // neighboring lines and two resident workgroups. The smaller producer
@@ -5855,10 +5876,13 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
       device.value("register_file_bytes_per_thread", int64_t{128}) / (4 * elem_bytes);
   if (desc.rank == 1 && n % 2 && desc.batch % 2 == 0 && dtype == "complex64" &&
       split.row && split.col && !split.split_column && !split.column_prepare && !split.resident_stockham &&
-      autotune_mode_v2() == "off" && prefers_local_axis(device) &&
-      (!short_static_exchange(device) || std::min(split.row, split.col) > line_budget) &&
-      desc.batch / 2 >= ceil_div(8 * device.value("multiprocessor_count", int64_t{1}),
-                                 std::min(split.row, split.col))) {
+      autotune_mode_v2() == "off" &&
+      ((prefers_local_axis(device) &&
+        (!short_static_exchange(device) || std::min(split.row, split.col) > line_budget) &&
+        desc.batch / 2 >= ceil_div(8 * device.value("multiprocessor_count", int64_t{1}),
+                                   std::min(split.row, split.col))) ||
+       (!inverse && device.value("supports_wave_gather", false) &&
+        short_wave_real_pairs(device, split, desc.batch / 2)))) {
     try {
       auto paired = split;
       paired.real_pairs = true;
@@ -10475,7 +10499,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // A pair of real rows shares an odd-length complex transform. Fuse
     // spectrum separation with the short in-register column FFT so that
     // no unpack workspace or additional pass is needed.
-    if (real && !signal && !forced && wave > 32 && prefers_local_volume(caps) &&
+    const bool short_columns = wave <= 32 && supports_local_exchange(caps) &&
+        n0 <= wave && wave <= register_bytes / elem_bytes;
+    if (real && !signal && !forced && ((wave > 32 && prefers_local_volume(caps)) || short_columns) &&
         dtype == "complex64" && is_pow2(n0) && n0 >= 2 && n0 <= register_bytes / int64_t{sizeof(float)} &&
         n1 % 2 && n1 > kMaxPower2LeafLength && !factorize_v2(n1).empty() &&
         autotune_mode_v2() == "off" && (real_width == n1 || real_width == 2 * width) &&
@@ -10485,7 +10511,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       const auto bytes = PlaneSide::checked_product(elements, elem_bytes);
       const auto &samples = inverse ? sides.output : sides.input;
       const auto split = fused_fourstep_split(n1, elem_bytes, PlaneSide::checked_product(pairs, desc.batch));
-      if (split.row && bytes <= slot_budget / 2 && samples.batch_pitch == n0 * real_width) {
+      if (split.row && bytes <= slot_budget / 2 && samples.batch_pitch == n0 * real_width &&
+          (!short_columns || short_wave_real_pairs(caps, split, pairs))) {
         const AxisPitch rows{pairs, 2 * real_width, n0 * real_width, false, 0, 0, 0, real_width};
         const AxisPitch scratch{pairs, n1, elements, false};
         const AxisPitch pencils{width, n1, elements, true, 0, 0, 0, n1};
@@ -13435,9 +13462,13 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
                                                           const std::string &dtype, const json &caps) {
   const auto wave = caps.value("warp_size", int64_t{32});
   const bool vector = wave == 1 && !caps.value("supports_packed_u64_io", true);
-  const bool local_pair = wave > 32 && prefers_local_volume(caps);
-  if (desc.rank != 3 || dtype != "complex64" || !(vector || local_pair) ||
-      !adaptor::supports_ordered_memory()) return std::nullopt;
+  if (desc.rank != 3 || dtype != "complex64") return std::nullopt;
+  // The inverse writes the two real planes separately. Keep a full
+  // wave of contiguous interior bins on each side of the chirp.
+  const bool inverse_planes = wave <= 32 && desc.real_output && supports_local_exchange(caps) &&
+      !is_pow2(desc.n[1]) && desc.n[2] / 2 >= wave;
+  const bool local_pair = (wave > 32 && prefers_local_volume(caps)) || inverse_planes;
+  if (!(vector || local_pair) || !adaptor::supports_ordered_memory()) return std::nullopt;
   // Leave the chirp on its natural axis. One CTA can instead combine
   // the outer and real axes, with the middle index selecting a plane.
   const bool across = local_pair && !is_pow2(desc.n[1]) && desc.n[1] > kPrimeDirectLimit &&

@@ -59,6 +59,27 @@ def test_compact_tensor_pair(direction, padded, h, w, paired):
 @pytest.mark.parametrize("padded", [False, True])
 @pytest.mark.parametrize("h,w", [(16, 32), (16, 64)])
 def test_interleaved_tensor_pair(direction, padded, h, w):
+    _check_interleaved_pair(CAPS, direction, padded, h, w)
+
+
+@pytest.mark.parametrize("padded", [False, True])
+def test_short_wave_inverse_plane_stores(padded):
+    caps = replace(CAPS, warp_size=32, register_file_bytes_per_thread=256,
+                   supports_grouped_volume_exchange=False, supports_wave_gather=False)
+    _check_interleaved_pair(caps, "inverse", padded, 16, 64)
+    spec = TransformSpec("fused_tensor", 1024, n0=1, n1=16, n2=64, batch_hint=9, tensor_plane_columns=3,
+                         direction="inverse", tensor_real_inverse=True, tight_real_plane=True)
+    for other in (replace(spec, direction="forward", tensor_real_forward=True, tensor_real_inverse=False),
+                  replace(spec, length=512, n2=32)):
+        with pytest.raises(ValueError):
+            select_config(caps, other, mode="slice4")
+    direct = select_config(caps, replace(spec, tensor_plane_columns=0), mode="slice4")
+    assert direct.batch_pack == 1
+    with pytest.raises(ValueError):
+        select_config(replace(caps, register_file_bytes_per_thread=128), spec, mode="slice4")
+
+
+def _check_interleaved_pair(caps, direction, padded, h, w):
     inverse = direction == "inverse"
     count = 9
     pitch = w + 2 * padded
@@ -66,11 +87,11 @@ def test_interleaved_tensor_pair(direction, padded, h, w):
     spec = TransformSpec("fused_tensor", h * w, n0=1, n1=h, n2=w, batch_hint=count, tensor_plane_columns=3,
                          direction=direction, tensor_real_forward=not inverse, tensor_real_inverse=inverse,
                          tight_real_plane=True)
-    cfg = select_config(CAPS, spec, mode="slice4")
+    cfg = select_config(caps, spec, mode="slice4")
     assert cfg.batch_pack == 2
     with pytest.raises(ValueError, match="does not fit a SIMT fused tile"):
-        select_config(replace(CAPS, supports_tle_smem=False), spec, mode="slice4")
-    art = generate_kernel(spec, cfg, CAPS)
+        select_config(replace(caps, supports_tle_smem=False), spec, mode="slice4")
+    art = generate_kernel(spec, cfg, caps)
     assert art.batch_per_block == 2 and art.blocks_per_transform == 1
     x = np.random.default_rng(812).normal(size=(count, h, pitch))
     x[:, :, w:] = -13
