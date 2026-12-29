@@ -283,22 +283,25 @@ def test_aligned_column_pairs_and_masked_tail(direction):
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-@pytest.mark.parametrize("bins", [33, 65])
-def test_compact_volume_column_tradeoff(direction, bins):
+@pytest.mark.parametrize("waves,bins", [(32, 33), (32, 65), (4, 129)])
+def test_compact_volume_column_tradeoff(direction, waves, bins):
     from flagfft_codegen.v2.config import AxisLayout, validate_config
 
-    n = 32 * CAPS.warp_size
+    n = waves * CAPS.warp_size
     axis = AxisLayout(bins, bins, n * bins, True)
-    spec = TransformSpec("leaf_c2c", n, direction=direction, volume_strips=True, batch_hint=128 * bins,
+    spec = TransformSpec("leaf_c2c", n, direction=direction, volume_strips=True, batch_hint=n * bins,
                          input_axis=axis, output_axis=axis)
     cfg = select_config(CAPS, spec, mode="slice4")
+    if waves == 4:
+        assert not select_config(CAPS, replace(spec, batch_hint=bins), mode="slice4").linear_smem
+        assert not select_config(CAPS, replace(spec, volume_strips=False), mode="slice4").linear_smem
     assert cfg.linear_smem and cfg.stage_radices[0] == cfg.stage_radices[-1] == max(cfg.stage_radices)
     assert cfg.stage_radices[1] == min(cfg.stage_radices)
-    assert cfg.leaf_pack * n * spec.complex_bytes == CAPS.max_shared_memory_bytes
+    resident = 2 if waves == 4 else 1
+    assert resident * cfg.leaf_pack * n * spec.complex_bytes == CAPS.max_shared_memory_bytes
     validate_config(CAPS, spec, cfg)
     art = generate_kernel(spec, cfg, CAPS)
-    # The first digit occupies a short strip. Later digits grow to a
-    # half wave. Exercise both exchanges and a masked final block.
+    # Exercise the internal exchanges and a masked final block.
     active = cfg.leaf_pack + 1
     data = np.random.default_rng(bins).normal(size=(n, bins, 2)).astype(np.float32).view(np.complex64)[..., 0]
     buf = _SimPointer(data.ravel().view(np.float32).tolist())

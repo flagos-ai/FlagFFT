@@ -68,6 +68,7 @@ from .config import (
     short_pitched_real_axis,
     supports_sector_stockham,
     paired_volume_rows,
+    compact_pencil_exchange,
     interleave_spectrum_columns,
     prefers_axis_exchange,
     _prefer_mixed_plane_pack,
@@ -4360,6 +4361,8 @@ def _emit_coop_smem_leaf(
         capacity = pack * next_power_of_two(n) // max(factors)
         if cfg.packed_smem:
             group = min(2 * caps.warp_size, capacity)
+        elif compact_pencil_exchange(caps, spec, cfg):
+            group = min(caps.warp_size // 2, capacity)
         elif (cfg.io_layout == "contiguous" and n * spec.complex_bytes >
               caps.warp_size * caps.register_file_bytes_per_thread and
               (spec.input_axis.lines * spec.complex_bytes % 64 == 0 or interleave_spectrum_columns(caps, spec))):

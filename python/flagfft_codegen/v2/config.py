@@ -4009,6 +4009,21 @@ def _can_pack_mixed_columns(caps, spec, cfg):
             and cfg.stage_radices and max(cfg.stage_radices) <= 8 and cfg.batch_pack > 1)
 
 
+def compact_pencil_exchange(caps, spec, cfg):
+    """Two resident strips across a compact half spectrum."""
+    src = spec.input_axis
+    order = cfg.stage_radices
+    return (spec.volume_strips and not spec.volume_rotation and not spec.completion_signal
+            and caps.warp_size > 32 and caps.supports_grouped_volume_exchange
+            and spec.io_layout == "contiguous" and src and src.transposed and src == spec.output_axis
+            and not (src.inner_lines or src.valid_inner_lines or src.slice_shift or src.real_pair_stride)
+            and src.lines == src.row_pitch < spec.length and src.row_pitch % 2 == 1
+            and src.plane_pitch == spec.length * src.row_pitch and spec.batch_hint > src.lines
+            and spec.length <= 4 * caps.warp_size and is_power_of_two(spec.length)
+            and len(order) == 3 and order.count(max(order)) == 2
+            and 2 * cfg.leaf_pack * spec.length * spec.complex_bytes == caps.max_shared_memory_bytes)
+
+
 def _can_linear_exchange(caps, spec, cfg):
     """A producer writes all its digits in lane order, including padding."""
     n = spec.length
@@ -4016,7 +4031,8 @@ def _can_linear_exchange(caps, spec, cfg):
             or spec.real_boundary != "none" or cfg.real_boundary != "none" or cfg.io_mode != "packed_u64"
             or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.smem_buffers != 1
             or cfg.pfa_active(spec, caps) or cfg.stripe_output or cfg.leaf_pack < 2
-            or (spec.volume_strips and n * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread)
+            or (spec.volume_strips and n * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
+                and not compact_pencil_exchange(caps, spec, cfg))
             or cfg.io_layout != spec.io_layout or spec.coalesced_fourstep
             or not 2 * caps.warp_size <= n <= (32 if spec.io_layout == "contiguous" else 16) * caps.warp_size
             or len(cfg.stage_radices) < 2 or max(cfg.stage_radices) > 8
@@ -4146,6 +4162,10 @@ def _linear_exchange(caps, spec, cfg):
     if not is_power_of_two(spec.length):
         return replace(cfg, linear_smem=True, packed_smem=bool(_can_pack_mixed_columns(caps, spec, cfg)))
     n, wave, size = spec.length, caps.warp_size, spec.complex_bytes
+    if compact_pencil_exchange(caps, spec, cfg):
+        # Keep the wide digits on both global edges of a partial row.
+        wide = max(order)
+        return replace(cfg, linear_smem=True, stage_radices=(wide, min(order), wide))
     if n <= 4 * wave:
         return cfg
     # A compact spectrum can start each row on a different pair of
