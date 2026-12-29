@@ -12505,7 +12505,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       prefers_local_volume(caps) && elem_bytes == sizeof(uint64_t) &&
       smem > 0 && volume_units > 0 && vol_bytes / smem > 8 * volume_units && n2 / 2 <= 4 * wave &&
       std::max(n0, n1) <= smem / (4 * elem_bytes);
-  const bool strip_grid = !resident_inverse && (!rotate_columns || streamed_spectrum) && !shared_mixed &&
+  const bool prefer_strips = !wide_register_only_exchange(caps) ||
+      prefer_register_volume_strips(n0, n1, wave, wave * (registers / threads), smem,
+                                    sector_bytes, desc.real_output && !mixed_axes);
+  const bool strip_grid = prefer_strips && !resident_inverse && (!rotate_columns || streamed_spectrum) &&
+      !shared_mixed &&
       mode == "off" && (!signal || short_columns || small_grid) && wave >= 16 && volume_units > 0 &&
       caps.value("supports_packed_u64_io", false) && smem > 0 &&
       std::min(n0, w2) >= sector_bytes / elem_bytes && std::min(plane_01, plane_20) >= 4 * volume_units &&

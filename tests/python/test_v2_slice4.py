@@ -366,6 +366,17 @@ def test_simt_rank_two_fusion_register_budget_and_exchange_capabilities(tmp_path
 #include "v2/plane_layout.hpp"
 using flagfft::v2::allows_simt_plane_fusion;
 using flagfft::v2::prefer_independent_volume_axes;
+using flagfft::v2::prefer_register_volume_strips;
+// Two resident tiles, with a second sector for paired inverse columns.
+static_assert(prefer_register_volume_strips(64, 512, 64, 16384, 65536, 64, false));
+static_assert(!prefer_register_volume_strips(64, 512, 64, 16384, 65536, 64, true));
+static_assert(prefer_register_volume_strips(64, 512, 64, 16384, 131072, 64, true));
+static_assert(!prefer_register_volume_strips(128, 2048, 64, 16384, 65536, 64, false));
+static_assert(!prefer_register_volume_strips(64, 1024, 64, 16384, 65536, 64, false));
+// A short middle sector can be double-buffered by a single wave.
+static_assert(!prefer_register_volume_strips(96, 128, 64, 16384, 65536, 64, false));
+static_assert(prefer_register_volume_strips(64, 128, 64, 16384, 65536, 64, false));
+static_assert(prefer_register_volume_strips(96, 128, 64, 8192, 65536, 64, false));
 static_assert(prefer_independent_volume_axes(32768, 40, 1, 65536, 80));
 static_assert(prefer_independent_volume_axes(65536, 40, 1, 65536, 80));
 static_assert(!prefer_independent_volume_axes(32768, 40, 3, 65536, 80));
