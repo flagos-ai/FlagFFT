@@ -561,9 +561,17 @@ def test_lane_major_exchange_preserves_padding_and_tail(n, lines, direction):
                          batch_hint=lines, resident_stockham_pack=1 if mixed else 0)
     cfg = select_config(caps, spec, mode="slice4")
     assert cfg.linear_smem
+    if n <= 16 * caps.warp_size:
+        assert cfg.packed_smem and "tl.permute" in generate_kernel(spec, cfg, caps).source
+        choices = plan_axis_candidates(caps, spec, "slice4")
+        assert any(t.linear_smem and not t.packed_smem for t in choices)
     assert cfg.fingerprint != replace(cfg, linear_smem=False).fingerprint
+    other = replace(caps, supports_fast_trig=True)
+    if cfg.packed_smem:
+        with pytest.raises(ValueError, match="packed or striped"):
+            validate_config(other, spec, cfg)
     with pytest.raises(ValueError, match="linear exchange"):
-        validate_config(replace(caps, supports_fast_trig=True), spec, cfg)
+        validate_config(other, spec, replace(cfg, packed_smem=False))
     kernel = generate_kernel(spec, cfg, caps)
     active = min(lines, cfg.leaf_pack + 1)
     x = np.random.default_rng(n).normal(size=(n, pitch, 2)).astype(np.float32).view(np.complex64)[..., 0]

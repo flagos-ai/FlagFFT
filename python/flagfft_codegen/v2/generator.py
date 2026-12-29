@@ -3687,15 +3687,18 @@ def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) 
             ))
 
 
-def _linear_read_index(src, span, radix, pack, lanes, interleaved):
+def _linear_read_index(src, span, radix, pack, lanes, interleaved, group):
     """Undo Stockham digit insertion and address the original producing lane."""
     step = span // radix
     butterfly = f"((({src}) // {span}) * {step} + ({src}) % {step})"
     lane = f"({butterfly} * {pack} + slot)" if interleaved else f"(slot * {lanes} + {butterfly})"
-    return f"({lane} * {radix} + (({src}) // {step}) % {radix})"
+    digit = f"((({src}) // {step}) % {radix})"
+    if group > 1:
+        return f"(({lane} // {group} * {radix} + {digit}) * {group} + {lane} % {group})"
+    return f"({lane} * {radix} + {digit})"
 
 
-def _emit_linear_bank(lines, radix, extent, packed):
+def _emit_linear_bank(lines, radix, extent, packed, group):
     # The padded bank has one writer per word. Invalid butterflies own
     # only padding and no later valid butterfly consumes those values.
     if packed:
@@ -3708,6 +3711,10 @@ def _emit_linear_bank(lines, radix, extent, packed):
     for c in ("v" if packed else "ri"):
         ptr = smem_ptr("smem_0" if packed else f"smem_0_{c}", f"tl.arange(0, {extent})")
         bank = _join_register_bank([f"{c}{q}" for q in range(radix)])
+        if group > 1:
+            # Keep neighboring producers of each packed digit contiguous.
+            shape = (extent // (group * radix), group, radix)
+            bank = f"tl.permute(tl.reshape({bank}, {shape}), (0, 2, 1))"
         lines.append(f"    tl.store({ptr}, tl.reshape({bank}, ({extent},)))")
 
 
@@ -4007,6 +4014,11 @@ def _emit_coop_smem_leaf(
         batch_bound = "nbatch"
     group_outer = _fourstep_outer_pack(spec, cfg) > 1
     span = 1
+    # One lane group fits two waves. Short banks use all their lanes.
+    group = 1
+    if cfg.linear_smem and cfg.packed_smem:
+        capacity = min(2 * caps.warp_size, pack * next_power_of_two(n) // max(factors))
+        group = 1 << (capacity.bit_length() - 1)
     previous_interleaved = False
     # CRT coefficients reconstruct natural frequency order after the
     # two independent, coprime DFTs.
@@ -4152,7 +4164,7 @@ def _emit_coop_smem_leaf(
                              shared_index(src, span // prev_radix, prev_radix))
                 if cfg.linear_smem:
                     src_index = _linear_read_index(src, span, prev_radix, pack,
-                                                   next_power_of_two(n // prev_radix), previous_interleaved)
+                                                   next_power_of_two(n // prev_radix), previous_interleaved, group)
                 if cfg.packed_smem:
                     ptr = smem_ptr("smem_0", src_index)
                     lines.extend([
@@ -4281,7 +4293,7 @@ def _emit_coop_smem_leaf(
                         ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                         lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
         if cfg.linear_smem and not last:
-            _emit_linear_bank(lines, radix, pack * lanes * radix, cfg.packed_smem)
+            _emit_linear_bank(lines, radix, pack * lanes * radix, cfg.packed_smem, group)
         if joint_bank and not last:
             lines.append(f"    _offset = dst[:, None] + tl.arange(0, {radix})[None, :] * {span}")
             addr = shared_index("_offset", span, radix, "slot[:, None]")

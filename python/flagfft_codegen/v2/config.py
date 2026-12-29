@@ -3869,8 +3869,10 @@ def _linear_exchange(caps, spec, cfg):
     if not _can_linear_exchange(caps, spec, cfg):
         return cfg
     order = cfg.stage_radices
-    if spec.io_layout != "contiguous" or not is_power_of_two(spec.length):
+    if spec.io_layout != "contiguous":
         return replace(cfg, linear_smem=True, packed_smem=False)
+    if not is_power_of_two(spec.length):
+        return replace(cfg, linear_smem=True, packed_smem=bool(_can_pack_mixed_columns(caps, spec, cfg)))
     n, wave, size = spec.length, caps.warp_size, spec.complex_bytes
     if n <= 4 * wave:
         return cfg
@@ -3878,6 +3880,7 @@ def _linear_exchange(caps, spec, cfg):
         # Place the widest codelet on both global edges.
         order = (*order[:1], *order[2:], order[1])
     pack = cfg.batch_pack
+    cfg = replace(cfg, packed_smem=bool(_can_tile_plane_access(caps, spec, cfg)))
     # Grow a sub-sector tile only for a short grid of independent lines.
     # Wider planes already amortize a second resident tile.
     if (pack * size < 64 and spec.input_axis.lines < n
