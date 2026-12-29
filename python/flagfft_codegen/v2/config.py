@@ -1414,11 +1414,17 @@ def _vector_axis_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opti
                               real_boundary=spec.real_boundary, use_pfa=not bands, num_warps=1, num_stages=1)
 
 
+def _short_wave_real_pairs(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
+    """Reserve a full wave of complex values for each lane's live register bank."""
+    return (caps.warp_size <= 32 and supports_axis_exchange(caps, spec)
+            and caps.warp_size * spec.complex_bytes <= caps.register_file_bytes_per_thread)
+
+
 def _validate_real_pair_axis(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig) -> None:
     """Each physical Four-Step plane represents two independent odd real sequences."""
     row = spec.io_layout == "fourstep_row"
     inner = spec.n2 if row else spec.n1
-    if (not supports_local_exchange(caps) or caps.warp_size <= 32 or spec.dtype != "complex64"
+    if (not supports_local_exchange(caps) or spec.dtype != "complex64"
             or spec.kind != "leaf_c2c" or spec.io_layout not in ("fourstep_row", "fourstep_col")
             or spec.length != (spec.n1 if row else spec.n2) or min(spec.n1, spec.n2) <= 1
             or (spec.n1 * spec.n2) % 2 == 0 or spec.batch_hint < inner or spec.batch_hint % inner
@@ -1438,6 +1444,10 @@ def _validate_real_pair_axis(caps: HardwareCapabilities, spec: TransformSpec, cf
             or next_power_of_two(spec.length // min(digits)) * cfg.inner_pack > cfg.num_warps * caps.warp_size
             or spec.batch_hint < 2 * cfg.inner_pack * caps.multiprocessor_count):
         raise ValueError("paired real FourStep needs dense single-bank butterfly groups")
+    if caps.warp_size <= 32 and (not _short_wave_real_pairs(caps, spec) or not caps.supports_wave_gather
+                                 or spec.direction != "forward" or max(digits) > caps.warp_size
+                                 or 2 * digits[-1] > caps.warp_size):
+        raise ValueError("paired real FourStep needs room for both mirror partners")
     if not row and spec.direction == "forward":
         if (cfg.use_pfa or (caps.supports_wave_gather and (
                 not is_power_of_two(caps.warp_size) or caps.warp_size % cfg.inner_pack
@@ -1461,7 +1471,8 @@ def validate_config(
         if not axis or not axis.real_pair_stride:
             continue
         if (spec.kind != "leaf_c2c" or spec.dtype != "complex64" or cfg.real_boundary != "none"
-                or caps.warp_size <= 32 or not prefers_axis_exchange(caps, spec)
+                or not ((caps.warp_size > 32 and prefers_axis_exchange(caps, spec))
+                        or (_short_wave_real_pairs(caps, spec) and (not axis.transposed or spec.length <= caps.warp_size)))
                 or axis.inner_lines or axis.valid_inner_lines or axis.real_pair_stride < 1):
             raise ValueError("incompatible paired real rows")
         if axis.transposed:
