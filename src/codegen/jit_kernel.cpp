@@ -407,9 +407,22 @@ void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream,
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
     dispatched_function = reinterpret_cast<std::uintptr_t>(prepared.function);
 #endif
+#if defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+    // A stripped LOG(INFO) in the bundled launcher still constructs an
+    // ostream. Use the same prepared module, launch dimensions and dynamic
+    // shared memory without materializing that stream on each submission.
+    const auto status = hipModuleLaunchKernel(
+        prepared.function, static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
+        static_cast<unsigned int>(grid_z), static_cast<unsigned int>(num_warps) * triton_jit::DefaultBackend::WARP_SIZE,
+        1, 1, prepared.options.shared_memory, reinterpret_cast<triton_jit::DefaultStreamType>(stream), args, nullptr);
+    if (status != hipSuccess) {
+      throw std::runtime_error(std::string("HCU kernel launch failed: ") + hipGetErrorString(status));
+    }
+#else
     prepared.launch(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
         static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
         static_cast<unsigned int>(grid_z), static_cast<unsigned int>(num_warps), args);
+#endif
   } else {
     function->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
         static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
