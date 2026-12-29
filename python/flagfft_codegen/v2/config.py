@@ -4356,6 +4356,52 @@ def _table_bank_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             )
 
 
+def _balance_mixed_banks(caps, spec, cfg, *, include_dense=False):
+    """Bound live values in mixed, unpitched Four-Step butterflies."""
+    if (spec.io_layout not in ("fourstep_row", "fourstep_col") or spec.kind != "leaf_c2c"
+            or spec.dtype != "complex64" or spec.real_boundary != "none"
+            or spec.input_axis or spec.output_axis or spec.coalesced_fourstep or spec.packed_fourstep_axis
+            or spec.completion_signal or spec.single_outer_batch or cfg.stage_radices
+            or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
+            or cfg.swizzle_smem or cfg.smem_buffers != 1 or cfg.inner_pack < 2
+            or cfg.reverse_fourstep_axis != "none" or is_power_of_two(spec.length)
+            or caps.warp_size <= 32 or not prefers_axis_exchange(caps, spec)):
+        return cfg
+    n, pack, wave = spec.length, cfg.inner_pack, caps.warp_size
+    other = spec.n2 if spec.io_layout == "fourstep_row" else spec.n1
+    limit = cooperative_radix_limit(caps, spec)
+    budget = cooperative_register_budget(caps, spec) // spec.complex_bytes
+    original = cooperative_radices(n, limit, fused=True)
+    if (not original or max(original) <= budget or not other or spec.batch_hint % other
+            or pack * next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes // 2):
+        return cfg
+    # A large composite can expand to a whole set of simultaneously
+    # live temporaries. Factor it again using just native butterflies.
+    order = cooperative_radices(n, min(limit, budget)) or original
+    if len(order) != 3 or not all(r in SUPPORTED_CODELET_RADICES for r in order):
+        return cfg
+    # A compact strip admits four resident blocks. At high grid
+    # occupancy a third pass through LDS can cost more than the extra
+    # registers. Likewise, keep an irreducible digit's existing lanes.
+    compact = 4 * pack * next_power_of_two(n) * spec.complex_bytes <= caps.max_shared_memory_bytes
+    if (not include_dense and (compact or order == original)
+            and spec.batch_hint >= 4 * pack * caps.multiprocessor_count):
+        return cfg
+    low = next_power_of_two(n // max(order))
+    high = next_power_of_two(n // min(order))
+    work = pack * max(low, high // 2)
+    warps = _clamp_warps(caps, math.ceil(work / wave))
+    if work > warps * wave or warps <= cfg.num_warps:
+        return cfg
+    if spec.io_layout == "fourstep_row":
+        # The terminal digit must share physical lanes with the phase.
+        last = min(r for r in order if pack * (n // r) <= warps * wave)
+        digits = list(order)
+        digits.remove(last)
+        order = (*digits, last)
+    return replace(cfg, stage_radices=order, block_size=pack * high, num_warps=warps)
+
+
 def _mixed_phase_order(caps, spec, order, limit):
     """Keep the final butterfly and the inter-axis rotation in the same lanes."""
     n = spec.length
@@ -6625,6 +6671,8 @@ def select_config(
         cfg = replace(cfg, **filtered)
 
     if not overrides:
+        if mode != "fallback":
+            cfg = _balance_mixed_banks(caps, spec, cfg)
         cfg = _linear_exchange(caps, spec, cfg)
     validate_config(caps, spec, cfg)
     if not _fourstep_register_tile_fits(caps, spec, cfg):
@@ -7696,6 +7744,22 @@ def plan_axis_candidates(
         return [base]
 
     def proposals():
+        if base.io_layout in ("fourstep_row", "fourstep_col") and not base.stage_radices:
+            mixed = _balance_mixed_banks(caps, spec, base, include_dense=True)
+            if mixed != base:
+                yield mixed
+        if (base.io_layout in ("fourstep_row", "fourstep_col") and base.algorithm == "coop_smem"
+                and caps.warp_size > 32 and len(base.stage_radices) == 3
+                and not spec.packed_fourstep_axis and not is_power_of_two(spec.length)
+                and max(base.stage_radices) > 8 and base.use_pfa):
+            # Compare the pre-rebalancing layout with the same endpoints.
+            try:
+                original = select_config(caps, spec, mode=mode, overrides={"stage_radices": ()})
+            except ValueError:
+                pass
+            else:
+                if _balance_mixed_banks(caps, spec, original) == base:
+                    yield original
         if base.packed_register_exchange:
             yield replace(base, packed_register_exchange=False)
             if spec.volume_strips and spec.input_axis and not spec.input_axis.transposed:

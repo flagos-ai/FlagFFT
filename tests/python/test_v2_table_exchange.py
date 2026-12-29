@@ -922,8 +922,13 @@ def test_mixed_fourstep_phase_lane_ownership(n, direction):
     assert phase.num_warps <= short.num_warps
     for cfg in (phase, short):
         validate_config(CAPS, spec, cfg)
+    _check_fourstep_producer(spec, phase)
+
+
+def _check_fourstep_producer(spec, phase):
     # The cross-axis phase is part of the producer, including the
     # masked tail. Shrink only the number of columns for simulation.
+    n, direction = spec.length, spec.direction
     width = phase.inner_pack + 1
     spec = replace(spec, n2=width, batch_hint=width)
     kernel = generate_kernel(spec, phase, CAPS)
@@ -940,6 +945,7 @@ def test_mixed_fourstep_phase_lane_ownership(n, direction):
     actual = np.asarray(dst[:-2], np.float32).view(np.complex64).reshape(y.shape)
     assert np.linalg.norm(actual - y) < 2e-6 * np.linalg.norm(y)
 
+
 @pytest.mark.parametrize("n2", [176, 208, 364, 650])
 def test_paired_column_respects_register_budget(n2):
     n1 = 15 * 17
@@ -951,3 +957,42 @@ def test_paired_column_respects_register_budget(n2):
     assert generate_kernel(spec, col, CAPS).arg_names[2:4] == ("roots_ptr", "twiddle_ptr")
     with pytest.raises(ValueError):
         select_config(CAPS, replace(spec, cooperative_register_budget=8 * spec.complex_bytes), mode="slice2")
+
+
+@pytest.mark.parametrize(("n", "other"), [(594, 935), (660, 792), (780, 777), (884, 650)])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_large_mixed_bank_ownership(n, other, direction):
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=other, io_layout="fourstep_row",
+                         direction=direction, batch_hint=other)
+    cfg, native = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=2)
+    assert cfg.num_warps > native.num_warps and not native.stage_radices
+    assert len(cfg.stage_radices) == 3
+    assert cfg.inner_pack * (n // cfg.stage_radices[-1]) <= CAPS.warp_size * cfg.num_warps
+    assert cfg.block_size <= 2 * CAPS.warp_size * cfg.num_warps
+    assert cfg.fourstep_twiddle == native.fourstep_twiddle
+    assert select_config(CAPS, spec, mode="slice2", overrides=native.to_dict()) == native
+    assert select_config(CAPS, spec, mode="slice2", overrides=cfg.to_dict()) == cfg
+    assert generate_kernel(spec, cfg, CAPS).signature
+    _check_fourstep_producer(spec, cfg)
+
+
+@pytest.mark.parametrize(("n", "other"), [(850, 780), (935, 594)])
+def test_mixed_irreducible_column_parallelism(n, other):
+    spec = TransformSpec("leaf_c2c", n, n1=other, n2=n, io_layout="fourstep_col", batch_hint=other)
+    sparse, original = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=2)
+    dense = select_config(CAPS, replace(spec, batch_hint=64 * other), mode="slice2")
+    assert sparse.num_warps > original.num_warps == dense.num_warps
+    assert not dense.stage_radices and max(sparse.stage_radices) > CAPS.register_file_bytes_per_thread // 8
+    for cfg in (sparse, original, dense):
+        validate_config(CAPS, spec, cfg)
+
+
+@pytest.mark.parametrize("n", [330, 390, 396, 462])
+def test_compact_mixed_banks_keep_dense_incumbent(n):
+    other = 507
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=other, io_layout="fourstep_row", batch_hint=other)
+    sparse, original = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=2)
+    dense, trial = plan_axis_candidates(CAPS, replace(spec, batch_hint=64 * other), "slice2", max_candidates=2)
+    assert dense.num_warps == original.num_warps < sparse.num_warps == trial.num_warps
+    assert not dense.stage_radices and sparse.stage_radices == trial.stage_radices
+    assert 4 * dense.inner_pack * n * spec.complex_bytes <= CAPS.max_shared_memory_bytes
