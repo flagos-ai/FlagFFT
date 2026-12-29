@@ -10141,7 +10141,20 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                               caps.value("multiprocessor_count", int64_t{1});
   const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
   const bool forced = force_graph && std::string_view(force_graph) == "1";
-  const bool probe_graph = adaptor::supports_graph_replay() && adaptor::CudaGraph::can_probe_ordered_replay() &&
+  // A small dense plane fits one or two samples per wave lane on
+  // each axis. Each column consumes its whole input before writing.
+  // Keep consecutive launches on the stream without graph counters
+  // or a private plane for the disjoint case.
+  const auto *layout_setting = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
+  const bool dense_strip = !desc.real_output && dtype == "complex64" && wave > 32 &&
+      prefers_local_volume(caps) && caps.value("supports_wave_gather", false) &&
+      static_axis_submission(caps, forced, replay_setting) && desc.batch <= dispatch_bound / plane &&
+      (!layout_setting || std::string_view(layout_setting) == "auto") &&
+      is_pow2(n0) && is_pow2(n1) && std::min(n0, n1) >= wave && std::max(n0, n1) <= 2 * wave &&
+      layout.input.row_pitch == n1 && layout.output.row_pitch == width &&
+      layout.input.batch_pitch == n0 * n1 && layout.output.batch_pitch == plane;
+  const bool probe_graph = !dense_strip && adaptor::supports_graph_replay() &&
+      adaptor::CudaGraph::can_probe_ordered_replay() &&
       (forced || (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / plane));
   const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
   auto storage = std::make_shared<Slice4Storage>(slots);
@@ -10862,7 +10875,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       throw PlanRejected("FLAGFFT_V2_OPT_PLANE_LAYOUT must be auto, columns or transpose");
     }
     const bool table_columns = table_plane && order != "transpose";
-    const bool direct_columns = table_columns || packed_columns || indexed_columns || wide_columns ||
+    const bool direct_columns = dense_strip || table_columns || packed_columns || indexed_columns || wide_columns ||
         (is_pow2(n0) && n0 >= 4 * wave && (paired_binary || paired_spectrum || sector_spectrum ||
          (!padded_rotation && n0 <= local_bytes / 64 && (mixed_columns || dense_binary))));
     const bool transposed = !direct_columns && (transpose_inverse || fuse_short_rotation ||
@@ -10903,11 +10916,11 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         padded_width <= slot_budget / elem_bytes / n0;
     // A resident column CTA owns both the input and output of all
     // its transforms. Keep the scratch path for aliased user buffers.
-    const bool share_plane = dual_bank && table_columns && !outer_first && !transposed && !signal &&
+    const bool share_plane = dense_strip || (dual_bank && table_columns && !outer_first && !transposed && !signal &&
         n1 > wave_registers / elem_bytes && (desc.real_input || n0 <= wave_registers / elem_bytes) &&
         !desc.real_output && static_axis_submission(caps, forced, replay_setting) && order == "auto" &&
         sides.output.row_pitch == width && sides.output.batch_pitch == n0 * width &&
-        is_pow2(n0) && is_pow2(n1) && has_single_cta_leaf(n0);
+        is_pow2(n0) && is_pow2(n1) && has_single_cta_leaf(n0));
     const auto intermediate_pitch = share_plane ? width : transposed ? rotation_pitch :
         ((aligned_inverse || aligned_forward) ? padded_width : plain_pitch);
     const auto intermediate_elements = PlaneSide::checked_product(intermediate_pitch, transposed ? width : n0);
