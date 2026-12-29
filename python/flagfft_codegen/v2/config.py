@@ -3986,6 +3986,37 @@ def _can_linear_exchange(caps, spec, cfg):
                 and (cfg.swizzle_smem if is_power_of_two(n) else spec.resident_stockham_pack))
 
 
+def _pack_short_plane_rows(caps, spec, cfg):
+    """Share two waves across a strip of short, mixed-radix plane rows."""
+    src, dst = spec.input_axis, spec.output_axis
+    wave, size = caps.warp_size, spec.complex_bytes
+    if (not prefers_axis_exchange(caps, spec) or wave <= 32 or spec.kind != "leaf_c2c"
+            or not src or not dst or src.transposed or src.lines != dst.lines
+            or src.inner_lines or dst.inner_lines or src.real_pair_stride or dst.real_pair_stride
+            or spec.volume_strips or spec.volume_rotation or spec.completion_signal
+            or spec.io_layout != "contiguous" or cfg.io_mode != "packed_u64"
+            or spec.dtype != "complex64" or is_power_of_two(spec.length)
+            or not wave // 4 <= spec.length <= wave or src.lines <= wave * wave
+            or cfg.algorithm not in ("ct2d_register", "coop_smem") or cfg.num_warps != 1):
+        return cfg
+    # A row spans at most a wave. Pack a cache line of adjacent
+    # columns at the rotated edge and bound both live register banks.
+    pack = 128 // size
+    waves = 2
+    if (cfg.batch_pack >= pack or waves not in caps.legal_num_warps()
+            or 2 * pack * next_power_of_two(spec.length) * size >
+            waves * wave * caps.register_file_bytes_per_thread):
+        return cfg
+    block = cfg.block_size
+    if cfg.algorithm == "coop_smem":
+        block = block // cfg.batch_pack * pack
+        if (block > caps.max_threads_per_block or
+                cooperative_smem_bytes(spec, pack, len(cfg.stage_radices), cfg.smem_buffers)
+                > caps.max_shared_memory_bytes):
+            return cfg
+    return replace(cfg, batch_pack=pack, num_warps=waves, block_size=block)
+
+
 def _linear_exchange(caps, spec, cfg):
     if not prefers_local_axis(caps) or not _can_linear_exchange(caps, spec, cfg):
         return cfg
@@ -6682,6 +6713,8 @@ def select_config(
 
     if not overrides:
         cfg = _linear_exchange(caps, spec, cfg)
+        if mode != "fallback":
+            cfg = _pack_short_plane_rows(caps, spec, cfg)
     validate_config(caps, spec, cfg)
     if not _fourstep_register_tile_fits(caps, spec, cfg):
         raise ValueError("FourStep register tile exceeds the launch register budget")

@@ -177,3 +177,23 @@ def test_irregular_column_reads_keep_narrow_store(batches):
     assert inv.leaf_pack * n * spec.complex_bytes == CAPS.max_shared_memory_bytes
     validate_config(CAPS, spec, inv)
     generate_kernel(spec, inv, CAPS)
+
+
+@pytest.mark.parametrize("n,boundary", [(24, "packed_r2c"), (24, "packed_c2r"), (48, "none"), (40, "none")])
+def test_mixed_plane_row_pack(n, boundary):
+    from flagfft_codegen.v2.config import AxisLayout, validate_config
+
+    lines = 5 * CAPS.warp_size ** 2 + 1
+    inverse = boundary == "packed_c2r"
+    width = n + (boundary != "none")
+    pitch = 2 * n if boundary == "packed_r2c" else width
+    src = AxisLayout(lines, pitch, lines * pitch)
+    dst = AxisLayout(lines, 2 * n if inverse else lines, lines * (2 * n if inverse else width), not inverse)
+    spec = TransformSpec("leaf_c2c", n, direction="inverse" if inverse else "forward", batch_hint=lines,
+                         input_axis=src, output_axis=dst, real_boundary=boundary)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.batch_pack * spec.complex_bytes == 128 and cfg.num_warps == 2
+    validate_config(CAPS, spec, cfg)
+    generate_kernel(spec, cfg, CAPS)
+    override = select_config(CAPS, spec, mode="slice4", overrides={"num_warps": 1})
+    assert override.num_warps == 1 and override.batch_pack < cfg.batch_pack
