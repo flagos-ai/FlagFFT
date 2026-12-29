@@ -919,3 +919,64 @@ def test_mixed_rader_alignment_siblings():
     assert ":16" not in scalar.signature
     factors = prime_cooperative_radices(caps, spec)
     assert math.prod(factors) == spec.conv_length and factors[-1] % 2 == 1
+
+
+@pytest.mark.parametrize("kind", ["bluestein_prepare_row", "bluestein_finish_row"])
+@pytest.mark.parametrize("batch", [2, 3])
+def test_natural_convolution_rows(kind, batch):
+    # One full group and one incomplete group exercise both rectangular
+    # grid mappings. Neither the input nor the chirp is padded in memory.
+    rows, cols = 512, 16
+    m, n = rows * cols, rows * cols // 2 - 29
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, max_shared_memory_bytes=65536)
+    spec = TransformSpec(kind, n, conv_length=m, n1=rows, n2=cols, batch_hint=batch)
+    kernel = artifact(spec, caps)
+    assert kernel.config.packed_register_exchange and not kernel.config.prime_digit_order
+    rng = np.random.default_rng(121)
+    stride = n + 5
+    data = rng.normal(size=(batch, stride)) + 1j * rng.normal(size=(batch, stride))
+    chirp = np.exp(-1j * np.pi * (np.arange(n) ** 2 % (2 * n)) / n)
+    angle = -2j * np.pi / m
+    twiddle = np.exp(angle * np.outer(np.arange(rows), np.arange(cols)))
+    fft = np.fft.fft(np.pad(data[:, :n] * chirp, ((0, 0), (0, m - n))).reshape(batch, rows, cols), axis=1)
+    prepare = kind == "bluestein_prepare_row"
+    if prepare:
+        source, expected = data, (fft * twiddle).reshape(batch, m)
+    else:
+        source = fft
+        expected = (np.fft.ifft(fft, axis=1) * rows).reshape(batch, m)[:, :n] * chirp
+
+    def pointer(x):
+        return _SimPointer(np.asarray(x, dtype=np.complex64).ravel().view(np.float32).tolist())
+
+    output = pointer(np.full((batch, m if prepare else stride), 199. + 3j))
+    grid = (cols // kernel.config.batch_pack, batch, 1)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, grid, pointer(source), output,
+                          pointer(np.exp(angle * cols * np.arange(rows))), pointer(chirp),
+                          pointer([]), pointer(twiddle), batch, stride, stride)
+    actual = np.asarray(output.buf, dtype=np.float32).view(np.complex64).reshape(batch, -1)
+    np.testing.assert_array_equal(actual[:, expected.shape[1]:], 199. + 3j)
+    np.testing.assert_allclose(actual[:, :expected.shape[1]], expected, rtol=5e-5, atol=5e-4)
+
+
+def test_natural_convolution_rows_respect_capacity_and_endpoints():
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, multiprocessor_count=80,
+                                register_file_bytes_per_thread=128, max_shared_memory_bytes=65536)
+    spec = TransformSpec("bluestein_prepare_row", 400009, conv_length=1 << 20, n1=1024, n2=1024,
+                         batch_hint=64)
+    row, previous = plan_axis_candidates(caps, spec, "slice4", max_candidates=2)
+    assert row.batch_pack * spec.n1 * spec.complex_bytes == caps.max_shared_memory_bytes
+    assert row.num_warps * caps.warp_size == caps.max_threads_per_block
+    assert row.packed_register_exchange and not row.prime_digit_order
+    assert previous == select_config(caps, spec, mode="fallback")
+    assert previous.prime_digit_order
+    for hardware in (replace(caps, warp_size=32), replace(caps, max_shared_memory_bytes=32768),
+                     replace(caps, max_threads_per_block=512), replace(caps, supports_packed_u64_io=False)):
+        assert "_row_stockham_" not in artifact(spec, hardware).kernel_name
+    pitched = replace(spec, input_axis=AxisLayout(64, 64, 64 * spec.length, transposed=True))
+    assert "_row_stockham_" not in artifact(pitched, caps).kernel_name
+    with pytest.raises(ValueError):
+        generate_kernel(pitched, row, caps)
+    column = replace(spec, kind="bluestein_pointwise_col")
+    assert select_config(caps, column, mode="slice4") == select_config(caps, column, mode="fallback")

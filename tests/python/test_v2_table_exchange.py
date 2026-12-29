@@ -720,7 +720,14 @@ def test_long_table_convolution_axis_respects_register_banks(kind):
     spec = TransformSpec(kind, axis * axis // 2 - 3, n1=axis, n2=axis, conv_length=axis * axis,
                          batch_hint=32, prime_io="real_inverse", direction="inverse", prime_real_pair=True)
     cfg = select_config(caps, spec, mode="slice3")
-    assert cfg.prime_digit_order
+    column = kind == "bluestein_pointwise_col"
+    assert cfg.prime_digit_order == column
+    if not column:
+        assert cfg.packed_register_exchange and cfg.stage_radices[-1] == max(cfg.stage_radices)
+        assert cfg.batch_pack * axis * spec.complex_bytes <= caps.max_shared_memory_bytes
+        rows = plan_axis_candidates(caps, spec, "slice3", max_candidates=2)
+        assert rows[0] == cfg and rows[1].prime_digit_order
+        generate_kernel(spec, rows[1], caps)
     assert 2 * cfg.batch_pack * axis * spec.complex_bytes <= (
         cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread
     )

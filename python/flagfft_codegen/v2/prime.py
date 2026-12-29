@@ -22,6 +22,7 @@ from .config import (
     TransformSpec,
     VECTOR_DIF_SECTOR_WORDS,
     has_large_exchange_tiles,
+    natural_bluestein_row,
     next_power_of_two,
     prime_cooperative_radices,
     supports_sector_stockham,
@@ -780,6 +781,85 @@ def _emit_wave_column(spec, cfg, caps, name):
     return name, "\n".join(lines) + "\n", params, (radix,) if radix > 1 else ()
 
 
+def _emit_stockham_convolution_row(spec, cfg, caps, name, stockham_stages):
+    """Keep the contiguous column index as the inner digit across all register exchanges."""
+    n, axis, pack = spec.length, spec.n1, cfg.batch_pack
+    prepare = spec.kind == "bluestein_prepare_row"
+    direction = "forward" if prepare else "inverse"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr", "nbatch", "in_dist", "out_dist"]
+    name += "_row_stockham_" + "x".join(map(str, cfg.stage_radices))
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    col_tile = tl.program_id(0)",
+        "    batch = tl.program_id(1).to(tl.int64)",
+    ]
+    # Interleave a batch group across the row tiles. Adjacent CTAs
+    # then read the same chirp and phase sector for different batches.
+    # A partial batch grid must keep its original rectangular mapping.
+    tiles = spec.n2 // pack
+    group = min(pack, tiles)
+    if group > 1 and spec.batch_hint >= group:
+        lines.extend([
+            f"    if tl.num_programs(1) % {group} == 0:",
+            f"        col_tile = tl.program_id(0) // {group} + (tl.program_id(1) % {group}) * {tiles // group}",
+            f"        batch = batch // {group} * {group} + tl.program_id(0) % {group}",
+        ])
+    lines.extend([
+        "    if batch >= nbatch:",
+        "        return",
+        f"    scratch = batch * {spec.conv_length}",
+    ])
+
+    def load(block, lanes, reals, imags):
+        lines.append(f"    origin = k * {spec.n2} + col_tile * {pack} + slot")
+        for d, (r, i) in enumerate(zip(reals, imags, strict=True)):
+            off = d * lanes * spec.n2
+            # Whole high digits lie in the zero padding of the chirped input.
+            if prepare and off >= n:
+                lines.append(f"    {r} = tl.full(({block * pack},), 0.0, tl.float32)")
+                lines.append(f"    {i} = {r}")
+                continue
+            lines.append(f"    pos = origin + {off}")
+            if prepare:
+                mask = "True" if off + lanes * spec.n2 <= n else f"pos < {n}"
+                _load_input(lines, spec, cfg, "pos", mask)
+                _load(lines, spec, cfg, "chirp_ptr", "pos", mask, "hr", "hi")
+                lines.append(f"    {r}, {i} = _cmul(real, imag, hr, hi)")
+            else:
+                _load(lines, spec, cfg, "in_ptr", "scratch + pos", None, r, i)
+
+    def store(block, lanes, reals, imags):
+        lines.append(f"    origin = k * {spec.n2} + col_tile * {pack} + slot")
+        stop = n // 2 + 1 if spec.prime_io == "real_forward" and not spec.prime_real_pair else n
+        for d, (r, i) in enumerate(zip(reals, imags, strict=True)):
+            off = d * lanes * spec.n2
+            if not prepare and off >= stop:
+                continue
+            lines.append(f"    pos = origin + {off}")
+            if prepare:
+                # Consecutive registers in the final butterfly are separated by
+                # lanes rows. At a fixed column their phases form a geometric
+                # progression with ratio W_M ** (lanes * column). The step is
+                # read from the same table and reused over at most eight digits.
+                if d == 0:
+                    offset = f"{lanes * spec.n2} + col_tile * {pack} + slot"
+                    _load(lines, spec, cfg, "tw_ptr", "pos", None, "wr", "wi")
+                    _load(lines, spec, cfg, "tw_ptr", offset, None, "dr", "di")
+                else:
+                    lines.append("    wr, wi = _cmul(wr, wi, dr, di)")
+                lines.append(f"    real, imag = _cmul({r}, {i}, wr, wi)")
+                _store(lines, spec, cfg, "out_ptr", "scratch + pos", None, "real", "imag")
+            else:
+                _load(lines, spec, cfg, "chirp_ptr", "pos", f"pos < {n}", "hr", "hi")
+                lines.append(f"    real, imag = _cmul({r}, {i}, hr, hi)")
+                _store_output(lines, spec, cfg, "pos", "True")
+
+    axis_spec = TransformSpec("leaf_c2c", axis, direction=direction, dtype=spec.dtype)
+    tile = replace(cfg, io_layout="fourstep_row", inner_pack=pack)
+    stockham_stages(lines, axis_spec, tile, caps, load=load, store=store, conjugate_roots=not prepare)
+    return name, "\n".join(lines) + "\n", params, cfg.stage_radices
+
+
 def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join,
                stockham_stages, split_bank, join_bank):
     """Fuse the prime boundary around whole CTA register FFTs."""
@@ -789,6 +869,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         name += "_paired"
     if spec.prime_phase != "both":
         name += "_" + spec.prime_phase
+    if natural_bluestein_row(spec, cfg):
+        return _emit_stockham_convolution_row(spec, cfg, caps, name, stockham_stages)
     if spec.kind == "prime_direct":
         if cfg.algorithm == "prefetched_direct":
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")

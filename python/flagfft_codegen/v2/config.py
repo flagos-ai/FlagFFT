@@ -487,10 +487,17 @@ def stockham_factor_orders(caps: HardwareCapabilities, spec: TransformSpec) -> t
     return tuple(dict.fromkeys(orders))
 
 
+def natural_bluestein_row(spec, cfg):
+    """The row communicates natural frequencies with the paired column."""
+    return (spec.kind in ("bluestein_prepare_row", "bluestein_finish_row")
+            and cfg.algorithm == "stockham_reg" and not cfg.prime_digit_order)
+
+
 def _packed_stockham_bank(caps, spec, cfg):
     """One complex value per permutation, with at most one padded terminal digit."""
     if spec.kind in PRIME_AXES:
-        return (supports_axis_exchange(caps, spec) and cfg.prime_digit_order and cfg.algorithm == "stockham_reg"
+        return (supports_axis_exchange(caps, spec) and cfg.algorithm == "stockham_reg"
+                and (cfg.prime_digit_order or natural_bluestein_row(spec, cfg))
                 and spec.dtype == "complex64" and cfg.io_mode == "packed_u64"
                 and not (spec.input_axis or spec.output_axis) and is_power_of_two(spec.prime_axis)
                 and cfg.leaf_pack * spec.prime_axis * spec.complex_bytes <= caps.max_shared_memory_bytes)
@@ -541,7 +548,8 @@ def _validate_stockham_register(caps, spec, cfg):
     # The radix stages can reuse registers after consuming a butterfly.
     # Keep the conservative two-tile estimate for analytical selection and
     # let timing decide whether a narrower single-axis CTA spills.
-    live_tiles = 2 if axis > MAX_POWER2_LEAF_LENGTH or cfg.prime_digit_order else 1
+    two_tiles = axis > MAX_POWER2_LEAF_LENGTH or cfg.prime_digit_order or natural_bluestein_row(spec, cfg)
+    live_tiles = 2 if two_tiles else 1
     if spec.kind == "prime_leaf" and spec.prime_phase == "both" and not cfg.prime_digit_order:
         live_tiles = 3
     tile = next_power_of_two(axis) if spec.volume_strips or cfg.packed_register_exchange else axis
@@ -1566,7 +1574,12 @@ def validate_config(
         or cfg.algorithm not in ("stockham_reg", "coop_smem")
     ):
         raise ValueError("stage radices require a supported Stockham transform")
-    if cfg.algorithm == "stockham_reg" and not (spec.kind in ("leaf_c2c", "prime_leaf") or cfg.prime_digit_order):
+    if natural_bluestein_row(spec, cfg):
+        if (not cfg.packed_register_exchange or cfg.twiddle_mode != "table_recurrence"
+                or spec.prime_phase != "both" or spec.volume_prime_axis or caps.warp_size <= 32
+                or max(cfg.stage_radices, default=0) > 8):
+            raise ValueError("natural Bluestein rows require short packed register stages")
+    elif cfg.algorithm == "stockham_reg" and not (spec.kind in ("leaf_c2c", "prime_leaf") or cfg.prime_digit_order):
         raise ValueError("register Stockham requires a leaf or prime convolution")
     if cfg.algorithm in ("dense_direct", "prefetched_direct") and spec.kind != "prime_direct":
         raise ValueError("dense DirectDFT requires a direct prime transform")
@@ -2293,6 +2306,38 @@ def _wide_prime_registers(caps: HardwareCapabilities, spec: TransformSpec) -> Op
         algorithm="stockham_reg", exchange="register_permute", prime_digit_order=True,
         twiddle_mode="table_recurrence", stage_radices=factors, num_warps=warps, batch_pack=pack,
         io_mode=io, block_size=pack * axis // min(factors), packed_register_exchange=packed,
+    )
+
+
+def _stockham_prime_row(caps, spec):
+    """Keep one contiguous sector of a long, unpitched convolution in a CTA."""
+    if (spec.kind not in ("bluestein_prepare_row", "bluestein_finish_row")
+            or spec.dtype != "complex64" or spec.prime_phase != "both"
+            or spec.input_axis or spec.output_axis or spec.volume_prime_axis
+            or caps.warp_size <= 32 or not prefers_axis_exchange(caps, spec)
+            or not is_power_of_two(spec.n1) or not is_power_of_two(spec.n2)):
+        return None
+    axis, wave, word = spec.n1, caps.warp_size, spec.complex_bytes
+    registers = caps.register_file_bytes_per_thread
+    # Allow a data bank plus its coefficient bank. Keep the existing
+    # layout on short axes or if two radix-16 banks already fit.
+    if not 8 * wave <= axis <= MAX_POWER2_LEAF_LENGTH or not 2 * 8 * word <= registers < 2 * 16 * word:
+        return None
+    pack = 64 // word
+    tile = pack * axis * word
+    if spec.n2 < pack or tile > caps.max_shared_memory_bytes:
+        return None
+    warps = _clamp_warps(caps, math.ceil(2 * tile / (wave * registers)))
+    if 2 * tile > warps * wave * registers:
+        return None
+    factors = cooperative_radices(axis, 8)
+    # Finish with the widest butterfly. Its lanes then fit the
+    # physical tile while emitting both the cross phase and the stores.
+    factors = factors[1:] + factors[:1]
+    return OptimizationConfig(
+        algorithm="stockham_reg", exchange="register_permute", packed_register_exchange=True,
+        twiddle_mode="table_recurrence", stage_radices=factors, num_warps=warps, batch_pack=pack,
+        io_mode="packed_u64", block_size=pack * axis // min(factors),
     )
 
 
@@ -6624,7 +6669,8 @@ def select_config(
         cfg = replace(fallback_config(caps, spec), num_warps=1, block_size=caps.warp_size)
     elif spec.kind in PRIME_KERNELS:
         tile = next(_table_prime_tiles(caps, spec), None) if mode != "fallback" else None
-        cfg = tile or _select_prime_config(caps, spec)
+        row = _stockham_prime_row(caps, spec) if mode != "fallback" else None
+        cfg = tile or row or _select_prime_config(caps, spec)
     elif mode == "fallback":
         cfg = fallback_config(caps, spec)
     else:
@@ -7797,9 +7843,14 @@ def plan_axis_candidates(
         validate_config(caps, spec, ordinary)
         return [base, ordinary]
     if (spec.kind in PRIME_AXES and mode != "fallback" and prefers_axis_exchange(caps, spec)
-            and base.prime_digit_order):
+            and (base.prime_digit_order or natural_bluestein_row(spec, base))):
         tiles = [base]
-        if base.packed_register_exchange and max_candidates > 1:
+        if natural_bluestein_row(spec, base) and max_candidates > 1:
+            # Keep the old cooperative/DIF row available with the same ABI.
+            ordinary = _select_prime_config(caps, spec)
+            validate_config(caps, spec, ordinary)
+            tiles.append(ordinary)
+        elif base.packed_register_exchange and max_candidates > 1:
             tiles.append(replace(base, packed_register_exchange=False))
         # The consumer reads a full contiguous column. The producer
         # interleaves adjacent rows instead. Vary each edge independently.
