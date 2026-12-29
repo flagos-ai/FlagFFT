@@ -43,6 +43,29 @@ std::string device_capabilities_json() { return profile; }
 
 int main() {
   using namespace flagfft::v2;
+  {
+    json table{{"warp_size",64},{"max_threads_per_block",1024},{"supports_tle_smem",true},
+               {"max_dynamic_shared_memory",65536},{"register_file_bytes_per_thread",128},
+               {"supports_wave_gather",true},{"supports_smem_swizzle",true},{"supports_packed_u64_io",true}};
+    for (const auto short_axis : {320, 384, 448, 512}) {
+      const int64_t size = short_axis * 4096;
+      const FourStepSplit prior{4096, short_axis, 0, 0};
+      const auto tile = table_fourstep_split(size, 8, prior, table);
+      assert(tile.row * tile.col == size && tile.row <= 1024 && tile.col <= 2048);
+      assert(!table_fourstep_split(size, 8, tile, table).row);
+      assert(!table_fourstep_split(size, 16, prior, table).row);
+      auto narrow = table;
+      narrow["max_dynamic_shared_memory"] = 32768;
+      assert(!table_fourstep_split(size, 8, prior, narrow).row);
+      narrow = table;
+      narrow["supports_smem_swizzle"] = false;
+      assert(!table_fourstep_split(size, 8, prior, narrow).row);
+    }
+    for (const auto short_axis : {640, 768, 896}) {
+      const FourStepSplit prior{short_axis, 4096, 0, 0};
+      assert(!table_fourstep_split(short_axis * 4096, 8, prior, table).row);
+    }
+  }
   json caps{{"warp_size",32},{"max_threads_per_block",1024},{"supports_tle_smem",true},
             {"max_dynamic_shared_memory",49152},{"register_file_bytes_per_thread",128}};
   auto table = caps;

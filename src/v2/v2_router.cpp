@@ -4603,6 +4603,54 @@ struct FourStepSplit {
   bool compact_codelets = false;
 };
 
+// A radix-count optimum can still leave only one strided line per
+// workgroup. Seek a split whose padded axes each admit at least two
+// neighboring lines and two resident workgroups. The smaller producer
+// also shortens the phase recurrence on the strided input edge.
+FourStepSplit table_fourstep_split(int64_t n, int64_t bytes, FourStepSplit split, const json &caps) {
+  if (!supports_table_exchange(caps) || bytes != sizeof(uint64_t) || !split.row || !split.col ||
+      split.split_column || split.column_prepare || split.resident_stockham) return {};
+  const auto wave = caps.value("warp_size", int64_t{1});
+  const auto threads = caps.value("max_threads_per_block", int64_t{0});
+  const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
+  const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+  const auto limit = std::min({local / (4 * bytes), 2 * wave * registers / bytes,
+                               4 * threads, int64_t{kMaxPower2LeafLength}});
+  if (limit < wave || n / limit > limit || ceil_power_of_two(std::max(split.row, split.col)) <= limit)
+    return {};
+  const auto sector = 64 / bytes;
+  auto width = [&](int64_t length) -> int64_t {
+    const auto padded = ceil_power_of_two(length);
+    if (padded > limit || length % sector) return 0;
+    // Each remaining digit must have a short butterfly.
+    for (int64_t digit : {2, 3, 5, 7}) {
+      while (length % digit == 0) length /= digit;
+    }
+    if (length != 1) return 0;
+    const auto pack = std::min({sector, local / (2 * padded * bytes), 8 * threads / padded});
+    return std::bit_floor(static_cast<uint64_t>(pack));
+  };
+  FourStepSplit best{};
+  std::tuple<int64_t, int64_t, int64_t> cost{n, n, n};
+  for (int64_t row = std::max(wave, ceil_div(n, limit)); row <= n / row; ++row) {
+    if (n % row) continue;
+    const auto col = n / row;
+    const auto a = width(row);
+    const auto b = width(col);
+    // The producer also streams the phase recurrence. Keep at
+    // least half a sector contiguous there, even when both axes
+    // could otherwise just fit with a pair of neighboring lines.
+    if (a < sector / 2 || b < 2) continue;
+    const auto score = std::tuple{sector / a + sector / b, ceil_power_of_two(row) +
+                                  ceil_power_of_two(col), col - row};
+    if (score < cost) {
+      best = {row, col, 0, 0};
+      cost = score;
+    }
+  }
+  return best;
+}
+
 enum class ResidentFourStepPolicy { Default, Balanced, ColumnStores, BatchedComplex, SparseStores, SparseRows };
 
 FourStepSplit resident_fourstep_split(int64_t n, int64_t bytes, int64_t batch, const json &caps,
@@ -13319,6 +13367,10 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
           return false;
         }
       };
+      if (autotune_mode_v2() == "off") {
+        const auto tiled = table_fourstep_split(n, elem_bytes, split, caps);
+        if (tiled.row && try_mixed(tiled, "local exchange columns")) return out;
+      }
       if (split.row == 0 && packed_mixed) split = wide_mixed_fourstep_split(n, elem_bytes, desc.batch);
       const auto wave = caps.value("warp_size", int64_t{32});
       const auto registers = caps.value("register_file_bytes_per_thread", int64_t{128});
