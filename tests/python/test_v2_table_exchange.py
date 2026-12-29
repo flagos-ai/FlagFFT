@@ -996,3 +996,40 @@ def test_compact_mixed_banks_keep_dense_incumbent(n):
     assert dense.num_warps == original.num_warps < sparse.num_warps == trial.num_warps
     assert not dense.stage_radices and sparse.stage_radices == trial.stage_radices
     assert 4 * dense.inner_pack * n * spec.complex_bytes <= CAPS.max_shared_memory_bytes
+
+
+@pytest.mark.parametrize("length", [264, 312, 330, 364, 550, 650, 728])
+@pytest.mark.parametrize("batch", [1, 64])
+def test_packed_inverse_column_banks(length, batch):
+    lines = 255
+    spec = TransformSpec("leaf_c2c", length, n1=lines, n2=length, batch_hint=batch * lines,
+                         direction="inverse", io_layout="fourstep_col", packed_fourstep_axis=True)
+    tile, incumbent = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=2)
+    assert len(tile.stage_radices) == 3 and not incumbent.stage_radices
+    assert max(tile.stage_radices) * spec.complex_bytes <= CAPS.register_file_bytes_per_thread
+    assert tile.inner_pack == incumbent.inner_pack and tile.num_warps > incumbent.num_warps
+    for cfg in (tile, incumbent):
+        kernel = generate_kernel(spec, cfg, CAPS)
+        assert kernel.requires_root_table and "twiddle_ptr" not in kernel.arg_names
+        assert select_config(CAPS, spec, mode="slice2", overrides=cfg.to_dict()) == cfg
+    # The producer has already reconstructed the complex half-length FFT.
+    # Exercise a ragged last column strip and a nonsquare output stride.
+    if batch == 1:
+        width = tile.inner_pack + 1
+        spec = replace(spec, n1=width, batch_hint=width)
+        kernel = generate_kernel(spec, tile, CAPS)
+        x = np.random.default_rng(length).normal(size=(width, 2 * length)).astype(np.float32)
+        y = np.fft.ifft(x.view(np.complex64).astype(np.complex128), axis=1).T * length
+        dest = [np.nan] * x.size + [0.125, -7.]
+        sim.TestV2Slice2Numerical._launch(kernel, spec, x.ravel().tolist(), dest, (2, 1, 1),
+                                         width, width * length, width * length)
+        assert dest[-2:] == [0.125, -7.]
+        result = np.asarray(dest[:-2], np.float32).view(np.complex64).reshape(y.shape)
+        assert np.linalg.norm(result - y) < 2e-6 * np.linalg.norm(y)
+
+
+@pytest.mark.parametrize("length", [442, 476, 510])
+def test_inverse_column_over_budget_keeps_composite(length):
+    spec = TransformSpec("leaf_c2c", length, n1=255, n2=length, batch_hint=255 * 64,
+                         direction="inverse", io_layout="fourstep_col", packed_fourstep_axis=True)
+    assert not select_config(CAPS, spec, mode="slice2").stage_radices

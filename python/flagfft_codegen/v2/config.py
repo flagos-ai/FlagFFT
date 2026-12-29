@@ -4358,9 +4358,11 @@ def _table_bank_tiles(caps: HardwareCapabilities, spec: TransformSpec):
 
 def _balance_mixed_banks(caps, spec, cfg, *, include_dense=False):
     """Bound live values in mixed, unpitched Four-Step butterflies."""
+    inverse_tail = spec.packed_fourstep_axis and spec.io_layout == "fourstep_col" and spec.direction == "inverse"
     if (spec.io_layout not in ("fourstep_row", "fourstep_col") or spec.kind != "leaf_c2c"
             or spec.dtype != "complex64" or spec.real_boundary != "none"
-            or spec.input_axis or spec.output_axis or spec.coalesced_fourstep or spec.packed_fourstep_axis
+            or spec.input_axis or spec.output_axis or spec.coalesced_fourstep
+            or (spec.packed_fourstep_axis and not inverse_tail)
             or spec.completion_signal or spec.single_outer_batch or cfg.stage_radices
             or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
             or cfg.swizzle_smem or cfg.smem_buffers != 1 or cfg.inner_pack < 2
@@ -4384,7 +4386,14 @@ def _balance_mixed_banks(caps, spec, cfg, *, include_dense=False):
     # occupancy a third pass through LDS can cost more than the extra
     # registers. Likewise, keep an irreducible digit's existing lanes.
     compact = 4 * pack * next_power_of_two(n) * spec.complex_bytes <= caps.max_shared_memory_bytes
-    if (not include_dense and (compact or order == original)
+    # The inverse real tail streams its packed outputs without a phase
+    # table. It can trade a composite digit for one more local pass
+    # even when four independent strips fit. Leave the input recovery
+    # and its root-table contract alone.
+    if inverse_tail and (len(original) != 2 or max(original) <= max(SUPPORTED_CODELET_RADICES)
+                         or max(order) > budget):
+        return cfg
+    if (not include_dense and not inverse_tail and (compact or order == original)
             and spec.batch_hint >= 4 * pack * caps.multiprocessor_count):
         return cfg
     low = next_power_of_two(n // max(order))
@@ -4399,7 +4408,8 @@ def _balance_mixed_banks(caps, spec, cfg, *, include_dense=False):
         digits = list(order)
         digits.remove(last)
         order = (*digits, last)
-    return replace(cfg, stage_radices=order, block_size=pack * high, num_warps=warps)
+    return replace(cfg, stage_radices=order, block_size=pack * high, num_warps=warps,
+                   use_pfa=cfg.use_pfa and not inverse_tail)
 
 
 def _mixed_phase_order(caps, spec, order, limit):
@@ -7750,8 +7760,10 @@ def plan_axis_candidates(
                 yield mixed
         if (base.io_layout in ("fourstep_row", "fourstep_col") and base.algorithm == "coop_smem"
                 and caps.warp_size > 32 and len(base.stage_radices) == 3
-                and not spec.packed_fourstep_axis and not is_power_of_two(spec.length)
-                and max(base.stage_radices) > 8 and base.use_pfa):
+                and not is_power_of_two(spec.length) and max(base.stage_radices) > 8
+                and ((base.use_pfa and not spec.packed_fourstep_axis)
+                     or (spec.packed_fourstep_axis and spec.direction == "inverse"
+                         and base.io_layout == "fourstep_col"))):
             # Compare the pre-rebalancing layout with the same endpoints.
             try:
                 original = select_config(caps, spec, mode=mode, overrides={"stage_radices": ()})
