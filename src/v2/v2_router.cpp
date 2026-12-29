@@ -10104,9 +10104,20 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   // Two dense transposes share one temporary plane. Use the full plan
   // budget when reserving half for another slot would split a batch.
   const bool dense_complex = !real && std::min(n0, n1) >= 16 * wave;
-  const bool single_slot = (desc.real_output || dense_complex) && wide_register_only_exchange(caps) &&
+  // Grouped wide-wave columns recover the batch from the logical line,
+  // including a strip that straddles two compact spectra. Budget the
+  // padded row, not the user pitch, when deciding whether to share a slot.
+  const bool grouped_inverse = desc.real_output && dtype == "complex64" && wave > 32 &&
+      prefers_local_volume(caps) && is_pow2(n0) && is_pow2(n1) &&
+      has_single_cta_leaf(n0) && has_single_cta_leaf(n1);
+  constexpr int64_t transfer_bytes = 32;
+  const auto sector_bins = transfer_bytes / complex_bytes_for(dtype);
+  const auto padded_width = ceil_div(width, sector_bins) * sector_bins;
+  const bool grouped_slot = grouped_inverse && padded_width <= budget / complex_bytes_for(dtype) / n0 &&
+      needs_single_volume_slot(desc.batch, padded_width * n0 * complex_bytes_for(dtype), budget);
+  const bool single_slot = grouped_slot || ((desc.real_output || dense_complex) && wide_register_only_exchange(caps) &&
       is_pow2(n0) && is_pow2(n1) && n0 >= 16 * wave && n1 > wave &&
-      intermediate <= budget / 2 && needs_single_volume_slot(desc.batch, 2 * intermediate, budget);
+      intermediate <= budget / 2 && needs_single_volume_slot(desc.batch, 2 * intermediate, budget));
   const std::size_t slots = single_slot ? 1 : Slice4Storage::kSlots;
   const auto slot_budget = budget / static_cast<int64_t>(slots);
   if (intermediate > slot_budget) {
@@ -10438,9 +10449,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     };
     // A compact Hermitian row can be odd-sized. Group neighboring bins in
     // each column FFT and write whole sectors into padded matrix input rows.
-    constexpr int64_t transfer_bytes = 32;
-    const auto sector_bins = transfer_bytes / elem_bytes;
-    const auto padded_width = ceil_div(width, sector_bins) * sector_bins;
     if (outer_first && !signal && supports_vector_matrix_fourstep(dtype, caps) &&
         padded_width > width && is_pow2(n0) && n0 >= 2 && n0 <= local_bytes / (12 * transfer_bytes) &&
         spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
@@ -11211,7 +11219,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // When a plane supplies two sector tiles per core, consume the
     // aligned spectrum immediately and reuse the same scratch for the
     // next plane. Smaller grids still batch across planes.
-    if (aligned_inverse && elem_bytes == sizeof(uint64_t) && !wide_columns && !paired_spectrum &&
+    if (aligned_inverse && !(grouped_inverse && table_columns) &&
+        elem_bytes == sizeof(uint64_t) && !wide_columns && !paired_spectrum &&
         width >= 2 * sector_bins * cores && outer.launches == 1 && inner.launches == 1) {
       outer.line_limit = std::min(outer.line_limit, width);
     }

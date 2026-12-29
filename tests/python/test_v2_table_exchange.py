@@ -891,3 +891,26 @@ def test_grouped_volume_needs_independent_qualification():
     assert not (incumbent.algorithm == "coop_smem" and incumbent.leaf_pack > 1
                 and len(incumbent.stage_radices) > 2)
     assert list(_table_exchange_tiles(caps, plane(512, 512, True)))
+
+
+def test_grouped_inverse_planes_cross_compact_and_padded_rows():
+    """A tile can own the last bin of one batch and the first of the next."""
+    n, width, pitch, batches = 256, 257, 260, 3
+    src = AxisLayout(width, width, n * width, True)
+    dst = AxisLayout(width, pitch, n * pitch, True)
+    spec = TransformSpec("leaf_c2c", n, direction="inverse", input_axis=src, output_axis=dst,
+                         batch_hint=batches * width)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert width % cfg.batch_pack and spec.batch_hint % cfg.batch_pack
+    rng = np.random.default_rng(907)
+    x = rng.normal(size=(batches, n, width, 2)).astype(np.float32)
+    inp = x.ravel().tolist()
+    out = [71., -32.] * (batches * n * pitch + 1)
+    kernel = generate_kernel(spec, cfg, CAPS)
+    grid = ((spec.batch_hint + cfg.batch_pack - 1) // cfg.batch_pack, 1, 1)
+    sim.TestV2Slice2Numerical._launch(kernel, spec, inp, out, grid, spec.batch_hint, width, pitch)
+    assert inp == x.ravel().tolist() and out[-2:] == [71., -32.]
+    y = np.asarray(out[:-2], np.float32).view(np.complex64).reshape(batches, n, pitch)
+    assert np.all(y[:, :, width:] == 71 - 32j)
+    expected = n * np.fft.ifft(x.view(np.complex64)[..., 0].astype(np.complex128), axis=1)
+    assert np.linalg.norm(y[:, :, :width] - expected) < 2e-6 * np.linalg.norm(expected)
