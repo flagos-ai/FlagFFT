@@ -156,6 +156,8 @@ struct AxisPitch {
   int64_t inner_lines = 0;
   int64_t group_pitch = 0;
   int64_t valid_inner_lines = 0;
+  // Distance between the two real rows represented by one complex row.
+  int64_t real_pair_stride = 0;
 };
 
 struct AxisEndpoints {

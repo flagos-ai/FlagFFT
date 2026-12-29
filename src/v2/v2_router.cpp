@@ -2537,6 +2537,7 @@ json axis_spec(const AxisPitch &axis) {
     out["inner_lines"] = axis.inner_lines;
     out["group_pitch"] = axis.group_pitch;
   }
+  if (axis.real_pair_stride > 0) out["real_pair_stride"] = axis.real_pair_stride;
   if (axis.valid_inner_lines > 0) out["valid_inner_lines"] = axis.valid_inner_lines;
   return out;
 }
@@ -10159,6 +10160,42 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         PlaneSide::checked_product(n0 + padding, width) <= slot_budget / elem_bytes;
     const auto rotation_pitch = padded_rotation ? n0 + padding : n0;
     const auto &spectrum = outer_first ? sides.input : sides.output;
+    // A pair of real rows shares an odd-length complex transform. Fuse
+    // spectrum separation with the short in-register column FFT so that
+    // no unpack workspace or additional pass is needed.
+    if (real && !signal && !forced && wave > 32 && prefers_local_volume(caps) &&
+        dtype == "complex64" && is_pow2(n0) && n0 >= 2 && n0 <= register_bytes / int64_t{sizeof(float)} &&
+        n1 % 2 && n1 > kMaxPower2LeafLength && !factorize_v2(n1).empty() &&
+        autotune_mode_v2() == "off" && (real_width == n1 || real_width == 2 * width) &&
+        spectrum.row_pitch == width && spectrum.batch_pitch == plane) {
+      const auto pairs = n0 / 2;
+      const auto elements = PlaneSide::checked_product(pairs, n1);
+      const auto bytes = PlaneSide::checked_product(elements, elem_bytes);
+      const auto &samples = inverse ? sides.output : sides.input;
+      const auto split = fused_fourstep_split(n1, elem_bytes, PlaneSide::checked_product(pairs, desc.batch));
+      if (split.row && bytes <= slot_budget / 2 && samples.batch_pitch == n0 * real_width) {
+        const AxisPitch rows{pairs, 2 * real_width, n0 * real_width, false, 0, 0, 0, real_width};
+        const AxisPitch scratch{pairs, n1, elements, false};
+        const AxisPitch pencils{width, n1, elements, true, 0, 0, 0, n1};
+        const auto bins = plane_axis(spectrum, width, true);
+        const auto row_edges = inverse ? AxisEndpoints{scratch, rows} : AxisEndpoints{rows, scratch};
+        const auto col_edges = inverse ? AxisEndpoints{bins, pencils} : AxisEndpoints{pencils, bins};
+        try {
+          auto inner = compile_slice4_axis(n1, row_edges, FourStepIO::Complex, direction, dtype, desc,
+                                           *storage, init, false);
+          auto outer = compile_slice4_axis(n0, col_edges, FourStepIO::Complex, direction, dtype, desc,
+                                           *storage, init, false);
+          if (inner.launches == 2 && outer.launches == 1) {
+            if (inverse) return Slice4Passes(sides, {width, outer}, {pairs, inner}, bytes, desc.batch, slot_budget);
+            return Slice4Passes(sides, {pairs, inner}, {width, outer}, bytes, desc.batch, slot_budget);
+          }
+        } catch (const std::bad_alloc &) {
+          throw;
+        } catch (const std::exception &e) {
+          if (trace_planning()) plan_event("paired plane unavailable: %s", e.what());
+        }
+      }
+    }
     constexpr int64_t transfer_tile = 32;
     const auto plane_rotation = [&](int64_t rows, int64_t cols, int64_t out_pitch, bool split,
                                      const PlaneSide *edge = nullptr) {

@@ -738,6 +738,7 @@ class AxisLayout:
     inner_lines: int = 0
     group_pitch: int = 0
     valid_inner_lines: int = 0
+    real_pair_stride: int = 0
 
     def __post_init__(self) -> None:
         if min(self.lines, self.row_pitch, self.plane_pitch) < 1:
@@ -757,6 +758,8 @@ class AxisLayout:
             f"plane_pitch={self.plane_pitch}", f"transposed={self.transposed}",
             f"inner_lines={self.inner_lines}", f"group_pitch={self.group_pitch}",
         )
+        if self.real_pair_stride:
+            fields += (f"real_pair_stride={self.real_pair_stride}",)
         if include_valid_lines or self.valid_inner_lines:
             fields += (f"valid_inner_lines={self.valid_inner_lines}",)
         return f"AxisLayout({', '.join(fields)})"
@@ -1355,6 +1358,22 @@ def validate_config(
     cfg: OptimizationConfig,
 ) -> None:
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
+    for axis in (spec.input_axis, spec.output_axis):
+        if not axis or not axis.real_pair_stride:
+            continue
+        if (spec.kind != "leaf_c2c" or spec.dtype != "complex64" or cfg.real_boundary != "none"
+                or caps.warp_size <= 32 or not prefers_axis_exchange(caps, spec)
+                or axis.inner_lines or axis.valid_inner_lines or axis.real_pair_stride < 1):
+            raise ValueError("incompatible paired real rows")
+        if axis.transposed:
+            if (cfg.algorithm != "thread_local" or cfg.io_layout != "contiguous" or spec.length % 2
+                    or axis.row_pitch != 2 * axis.lines - 1 or axis.row_pitch != axis.real_pair_stride
+                    or axis.plane_pitch != spec.length // 2 * axis.row_pitch):
+                raise ValueError("paired rows require a dense half spectrum and register columns")
+        elif (cfg.algorithm != "coop_smem" or axis.row_pitch != 2 * axis.real_pair_stride
+              or axis.real_pair_stride < spec.n1 * spec.n2 or (spec.n1 * spec.n2) % 2 != 1
+              or cfg.io_layout not in ("fourstep_row", "fourstep_col")):
+            raise ValueError("unsupported long paired row boundary")
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
     paired_prime = (spec.kind == "prime_leaf" and cfg.algorithm == "coop_smem"
@@ -5957,6 +5976,13 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
+    if (spec.io_layout == "contiguous" and any(a and a.transposed and a.real_pair_stride
+                                                  for a in (spec.input_axis, spec.output_axis))):
+        cfg = OptimizationConfig(algorithm="thread_local", exchange="thread_local", io_mode="packed_u64",
+                                 twiddle_mode="compute", batch_pack=caps.warp_size,
+                                 block_size=caps.warp_size, num_warps=1)
+        validate_config(caps, spec, cfg)
+        return cfg
     if spec.vector_axis_fft:
         return _vector_axis_config(caps, spec)
     if (spec.compact_plane_axis and spec.input_axis and spec.output_axis and caps.warp_size > 32

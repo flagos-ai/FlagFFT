@@ -405,6 +405,12 @@ class _LeafIO:
             mask = f"({mask}) & ({self.row} % {axis.inner_lines or axis.lines} < {axis.valid_inner_lines})"
         idx = self.input_index(index)
         kwargs = dict(io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask)
+        if axis and axis.real_pair_stride and not axis.transposed:
+            lines.extend([
+                f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
+                f"    {i} = tl.load(in_ptr + {idx} + {axis.real_pair_stride}, mask={mask}, other=0.0)",
+            ])
+            return
         if cfg.io_layout == "fourstep_real_row" or cfg.real_boundary == "packed_r2c_direct":
             lines.extend([
                 f"    {r} = tl.load(in_ptr + {idx}, mask={mask}, other=0.0)",
@@ -650,6 +656,11 @@ class _LeafIO:
         else:
             idx = self.output_index(index)
 
+        axis = spec.output_axis
+        if axis and axis.real_pair_stride and not axis.transposed:
+            lines.append(f"    tl.store(out_ptr + {idx}, {r}, mask={mask})")
+            lines.append(f"    tl.store(out_ptr + {idx} + {axis.real_pair_stride}, {i}, mask={mask})")
+            return
         if cfg.io_layout == "fourstep_c2r_col":
             lines.append(f"    tl.store(out_ptr + {idx}, {r}, mask={mask})")
             return
@@ -3122,16 +3133,51 @@ def _emit_thread_local_leaf(
     ]
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
-    for i in range(n):
-        io.load(str(i), "valid", f"ar_{i}", f"ai_{i}", f"_in_p_{i}")
+    separate = spec.input_axis and spec.input_axis.real_pair_stride
+    combine = spec.output_axis and spec.output_axis.real_pair_stride
+    if separate or combine:
+        width = (separate or combine) // 2 + 1
+        lines.append(f"    bin_id = row % {width}")
+        lines.append(f"    reflected = tl.where(bin_id == 0, 0, {2 * width - 1} - 2 * bin_id)")
+
+    if separate:
+        # Recover both horizontal spectra from Z(k) and conj(Z(-k))
+        # before applying the vertical transform.
+        for j in range(0, n, 2):
+            for tag, extra in (("a", ""), ("b", " + reflected")):
+                lines.extend(emit_complex_load(
+                    "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr",
+                    idx_expr=f"in_base + {j // 2 * separate}{extra}", mask_expr="valid",
+                    r_var=tag + "r", i_var=tag + "i"))
+            lines.extend([
+                f"    ar_{j}, ai_{j} = (ar + br) * 0.5, (ai - bi) * 0.5",
+                f"    ar_{j+1}, ai_{j+1} = (ai + bi) * 0.5, (br - ar) * 0.5",
+            ])
+    else:
+        for i in range(n):
+            io.load(str(i), "valid", f"ar_{i}", f"ai_{i}", f"_in_p_{i}")
 
     src_prefix = _emit_register_axis(lines, "a", factors, sign, spec.direction)
-
-    for i in range(n):
-        peer_index = (-i) % n
-        io.store(str(i), "valid", f"{src_prefix}r_{i}", f"{src_prefix}i_{i}", f"_out_{i}",
-                 peer=(f"{src_prefix}r_{peer_index}", f"{src_prefix}i_{peer_index}"),
-                 may_store_dc=(i == 0))
+    if combine:
+        for j in range(0, n, 2):
+            lines.extend([
+                f"    ar, br = {src_prefix}r_{j}, {src_prefix}r_{j+1}",
+                f"    ai = tl.where(bin_id == 0, 0., {src_prefix}i_{j})",
+                f"    bi = tl.where(bin_id == 0, 0., {src_prefix}i_{j+1})",
+            ])
+            for mirror in (False, True):
+                extra = " + reflected" if mirror else ""
+                lines.extend(emit_complex_store(
+                    "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+                    idx_expr=f"out_base + {j // 2 * combine}{extra}",
+                    mask_expr="valid & (bin_id != 0)" if mirror else "valid",
+                    r_expr="ar + bi" if mirror else "ar - bi", i_expr="br - ai" if mirror else "br + ai"))
+    else:
+        for i in range(n):
+            peer_index = (-i) % n
+            io.store(str(i), "valid", f"{src_prefix}r_{i}", f"{src_prefix}i_{i}", f"_out_{i}",
+                     peer=(f"{src_prefix}r_{peer_index}", f"{src_prefix}i_{peer_index}"),
+                     may_store_dc=(i == 0))
     return name, "\n".join(lines) + "\n", params, tuple(sorted(set(factors)))
 
 
