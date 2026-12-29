@@ -4856,12 +4856,19 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   if (recovery == "separate") fused_packed_inverse = false;
   if (recovery == "fused" && local_recovery && inverse) fused_packed_inverse = true;
   const auto register_waves = caps.value("supports_wave_gather", false) ? 1 : 2;
+  // A paired strip produces both mirror columns. Larger codelets
+  // need a populated grid to amortize the extra work at the stores.
+  const auto strip = std::min<int64_t>(64 / elem_bytes,
+      local_bytes / (2 * elem_bytes * ceil_power_of_two(n2)));
+  const bool dense_strips = strip > 1 && batch >= ceil_div(2 * cores * strip, n1);
+  const auto column_limit = (recovery == "fused" || (wave > 32 && dense_strips))
+                              ? 2 * recovery_radix : recovery_radix;
   bool fused_packed_forward = recovery != "separate" && local_recovery && io == FourStepIO::RealForward &&
       (recovery == "fused" || (n1 >= 2 * wave && n2 >= 2 * wave) ||
        (batch > 1 && is_pow2(n1) && is_pow2(n2) && std::min(n1, n2) >= wave)) &&
       ceil_power_of_two(n2) <= register_waves * wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
       ceil_power_of_two(n2) <= local_bytes / (4 * elem_bytes) &&
-      recovery_radix >= 4 && cooperative_axis_cost(n2, n2, recovery_radix).stages < kMaxPower2LeafLength;
+      recovery_radix >= 4 && cooperative_axis_cost(n2, n2, column_limit).stages < kMaxPower2LeafLength;
   if (packed && recovery == "fused" && !(fused_packed_forward || fused_packed_inverse))
     throw PlanRejected("packed recovery fusion is unavailable for this split");
   const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&

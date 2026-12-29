@@ -270,7 +270,8 @@ def test_mixed_columns_with_padding(n, width, volume, inverse):
 
 
 @pytest.mark.parametrize(("n1", "n2", "batch"), [(256, 512, 1), (512, 1024, 1), (256, 256, 3),
-                                                     (192, 384, 1), (160, 320, 2), (240, 400, 1)])
+                                                     (192, 384, 1), (160, 320, 2), (240, 400, 1),
+                                                     (255, 364, 1), (183, 176, 1), (510, 650, 1)])
 @pytest.mark.parametrize("gather", [True, False])
 def test_fourstep_recovery_pairs(n1, n2, batch, gather):
     caps = CAPS if gather else replace(CAPS, warp_size=32, supports_wave_gather=False)
@@ -405,7 +406,7 @@ def test_inverse_fourstep_recovery_phases(n1, pfa):
 
 
 @pytest.mark.parametrize(("n1", "n2", "paired"), [
-    (255, 364, False), (510, 650, False), (187, 256, True), (221, 256, True),
+    (255, 364, True), (510, 650, True), (255, 323, False), (187, 256, True), (221, 256, True),
 ])
 def test_coprime_row_distinguishes_fft_and_recovery_roots(n1, n2, paired):
     row = TransformSpec("leaf_c2c", n1, n1=n1, n2=n2, io_layout="fourstep_row",
@@ -424,7 +425,7 @@ def test_coprime_row_distinguishes_fft_and_recovery_roots(n1, n2, paired):
     col = replace(row, length=n2, direction="forward", io_layout="fourstep_col",
                   batch_hint=3 * n1, fused_packed_forward_col=True)
     if not paired:
-        # A long odd digit has no paired final wave in this layout.
+        # The larger prime digit cannot fit the one-bank register budget.
         with pytest.raises(ValueError, match="paired FourStep"):
             select_config(CAPS, col, mode="slice2")
         col = replace(col, fused_packed_forward_col=False)
@@ -938,3 +939,15 @@ def test_mixed_fourstep_phase_lane_ownership(n, direction):
     assert dst[-2:] == [87., -26.]
     actual = np.asarray(dst[:-2], np.float32).view(np.complex64).reshape(y.shape)
     assert np.linalg.norm(actual - y) < 2e-6 * np.linalg.norm(y)
+
+@pytest.mark.parametrize("n2", [176, 208, 364, 650])
+def test_paired_column_respects_register_budget(n2):
+    n1 = 15 * 17
+    spec = TransformSpec("leaf_c2c", n2, n1=n1, n2=n2, io_layout="fourstep_col", batch_hint=n1 * 17,
+                         packed_fourstep_axis=True, fused_packed_forward_col=True)
+    col = select_config(CAPS, spec, mode="slice2")
+    assert 8 < max(col.stage_radices) <= CAPS.register_file_bytes_per_thread // spec.complex_bytes
+    assert not col.pfa_active(spec, CAPS)
+    assert generate_kernel(spec, col, CAPS).arg_names[2:4] == ("roots_ptr", "twiddle_ptr")
+    with pytest.raises(ValueError):
+        select_config(CAPS, replace(spec, cooperative_register_budget=8 * spec.complex_bytes), mode="slice2")

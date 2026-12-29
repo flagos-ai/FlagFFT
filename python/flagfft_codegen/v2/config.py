@@ -4426,6 +4426,11 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     if limit < 4:
         return
     order = cooperative_radices(n, limit)
+    if not order and spec.fused_packed_forward_col:
+        # A non-binary prime can exceed the two-bank budget. A
+        # factored column still needs only one codelet at a time.
+        ceiling = min(2 * limit, cooperative_register_budget(caps, spec) // spec.complex_bytes)
+        order = cooperative_radices(n, ceiling, fused=True)
     if not order or len(order) < 2:
         return
     short_order = order
