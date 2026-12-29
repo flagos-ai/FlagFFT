@@ -2648,6 +2648,8 @@ json axis_spec(const AxisPitch &axis) {
     out["inner_lines"] = axis.inner_lines;
     out["group_pitch"] = axis.group_pitch;
   }
+  if (axis.slice_shift > 0) out["slice_shift"] = axis.slice_shift;
+  if (axis.real_pair_stride > 0) out["real_pair_stride"] = axis.real_pair_stride;
   if (axis.valid_inner_lines > 0) out["valid_inner_lines"] = axis.valid_inner_lines;
   return out;
 }
@@ -9871,9 +9873,16 @@ void launch_slice4(const Slice4Passes &plan, int64_t batch, adaptor::StreamHandl
 class Slice4TwoDimNode final : public CompiledRawNode {
  public:
   Slice4TwoDimNode(Slice4Passes passes, std::optional<Slice4Passes> inplace, int64_t batch,
-                   std::shared_ptr<Slice4Storage> storage, bool fused_planes = false)
+                   std::shared_ptr<Slice4Storage> storage, bool fused_planes = false,
+                   bool replay_output = false)
       : storage_(std::move(storage)), passes_(std::move(passes)), inplace_(std::move(inplace)),
         batch_(batch), fused_planes_(fused_planes) {
+    // Both kernels can bind directly to the user's stream and buffers.
+    // No completion counter or private scratch survives a replay.
+    if (replay_output && passes_.stage_in_output && passes_.chunk == batch_ &&
+        passes_.passes[0].second.launches == 1 && storage_->tables.empty()) {
+      output_replay_ = std::make_unique<LeafGraphReplay>();
+    }
     for (const auto *plan : {&passes_, inplace_ ? &*inplace_ : &passes_}) {
       storage_->bytes = std::max(storage_->bytes, plan->bytes_per_batch * plan->chunk);
     }
@@ -9882,11 +9891,27 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
+      // A captured binding already passed the layout and alias checks.
+      // A new address or stream must still take the ordinary path.
+      if (output_replay_ && ctx.stream && output_replay_->launch(ctx.stream, input, output)) {
+        return FLAGFFT_SUCCESS;
+      }
       const auto &plan = input == output && inplace_ ? *inplace_ : passes_;
       if (!plan.layout.accepts(input, output, batch_)) return FLAGFFT_NOT_SUPPORTED;
       const auto launch = [&](adaptor::DevicePtr intermediate) {
         launch_slice4(plan, batch_, ctx.stream, input, intermediate, output);
       };
+      // The final CTA owns every bin it overwrites. With no auxiliary
+      // scratch or plan-owned tables there is no workspace to retire.
+      if (plan.stage_in_output && input != output && plan.bytes_per_batch == plan.intermediate_bytes &&
+          storage_->tables.empty() && storage_->submission == Slice4Submission::Direct) {
+        if (output_replay_ && ctx.stream &&
+            output_replay_->submit(ctx.stream, input, output, [&] { launch(output); })) {
+          return FLAGFFT_SUCCESS;
+        }
+        launch(output);
+        return FLAGFFT_SUCCESS;
+      }
       const auto replayable = ctx.stream && input != output && batch_ == plan.chunk;
       const Slice4Replay::Key key{this, input, output};
       const auto blocks = plan.passes[1].second.completion_blocks;
@@ -9946,7 +9971,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         << ", output_row_pitch=" << passes_.layout.output.row_pitch
         << ", input_batch_pitch=" << passes_.layout.input.batch_pitch
         << ", output_batch_pitch=" << passes_.layout.output.batch_pitch
-        << ", replay_available=" << (storage_->submission != Slice4Submission::Direct)
+        << ", replay_available=" << (output_replay_ || storage_->submission != Slice4Submission::Direct)
         << ", graph_workspace_bytes="
         << (storage_->submission == Slice4Submission::CounterGraph
             ? storage_->max_slots * (storage_->bytes + storage_->counter_blocks * sizeof(uint64_t)) : 0);
@@ -9965,6 +9990,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   std::optional<Slice4Passes> inplace_;
   int64_t batch_;
   bool fused_planes_;
+  std::unique_ptr<LeafGraphReplay> output_replay_;
 };
 
 Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batch,
@@ -10332,9 +10358,20 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   // Two dense transposes share one temporary plane. Use the full plan
   // budget when reserving half for another slot would split a batch.
   const bool dense_complex = !real && std::min(n0, n1) >= 16 * wave;
-  const bool single_slot = (desc.real_output || dense_complex) && wide_register_only_exchange(caps) &&
+  // Grouped wide-wave columns recover the batch from the logical line,
+  // including a strip that straddles two compact spectra. Budget the
+  // padded row, not the user pitch, when deciding whether to share a slot.
+  const bool grouped_inverse = desc.real_output && dtype == "complex64" && wave > 32 &&
+      prefers_local_volume(caps) && is_pow2(n0) && is_pow2(n1) &&
+      has_single_cta_leaf(n0) && has_single_cta_leaf(n1);
+  constexpr int64_t transfer_bytes = 32;
+  const auto sector_bins = transfer_bytes / complex_bytes_for(dtype);
+  const auto padded_width = ceil_div(width, sector_bins) * sector_bins;
+  const bool grouped_slot = grouped_inverse && padded_width <= budget / complex_bytes_for(dtype) / n0 &&
+      needs_single_volume_slot(desc.batch, padded_width * n0 * complex_bytes_for(dtype), budget);
+  const bool single_slot = grouped_slot || ((desc.real_output || dense_complex) && wide_register_only_exchange(caps) &&
       is_pow2(n0) && is_pow2(n1) && n0 >= 16 * wave && n1 > wave &&
-      intermediate <= budget / 2 && needs_single_volume_slot(desc.batch, 2 * intermediate, budget);
+      intermediate <= budget / 2 && needs_single_volume_slot(desc.batch, 2 * intermediate, budget));
   const std::size_t slots = single_slot ? 1 : Slice4Storage::kSlots;
   const auto slot_budget = budget / static_cast<int64_t>(slots);
   if (intermediate > slot_budget) {
@@ -10349,7 +10386,20 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
                               caps.value("multiprocessor_count", int64_t{1});
   const char *force_graph = std::getenv("FLAGFFT_V2_FORCE_GRAPH");
   const bool forced = force_graph && std::string_view(force_graph) == "1";
-  const bool probe_graph = adaptor::supports_graph_replay() && adaptor::CudaGraph::can_probe_ordered_replay() &&
+  // A small dense plane fits one or two samples per wave lane on
+  // each axis. Each column consumes its whole input before writing.
+  // Disjoint views can replay both kernels with the output as
+  // intermediate storage, without counters or a private plane.
+  const auto *layout_setting = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
+  const bool dense_strip = !desc.real_output && dtype == "complex64" && wave > 32 &&
+      prefers_local_volume(caps) && caps.value("supports_wave_gather", false) &&
+      static_axis_submission(caps, forced, replay_setting) && desc.batch <= dispatch_bound / plane &&
+      (!layout_setting || std::string_view(layout_setting) == "auto") &&
+      is_pow2(n0) && is_pow2(n1) && std::min(n0, n1) >= wave && std::max(n0, n1) <= 2 * wave &&
+      layout.input.row_pitch == n1 && layout.output.row_pitch == width &&
+      layout.input.batch_pitch == n0 * n1 && layout.output.batch_pitch == plane;
+  const bool probe_graph = !dense_strip && adaptor::supports_graph_replay() &&
+      adaptor::CudaGraph::can_probe_ordered_replay() &&
       (forced || (replay_setting ? std::string_view(replay_setting) == "1" : desc.batch <= dispatch_bound / plane));
   const bool signal = probe_graph && caps.value("multiprocessor_count", 1) > 1;
   auto storage = std::make_shared<Slice4Storage>(slots);
@@ -10376,6 +10426,42 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         PlaneSide::checked_product(n0 + padding, width) <= slot_budget / elem_bytes;
     const auto rotation_pitch = padded_rotation ? n0 + padding : n0;
     const auto &spectrum = outer_first ? sides.input : sides.output;
+    // A pair of real rows shares an odd-length complex transform. Fuse
+    // spectrum separation with the short in-register column FFT so that
+    // no unpack workspace or additional pass is needed.
+    if (real && !signal && !forced && wave > 32 && prefers_local_volume(caps) &&
+        dtype == "complex64" && is_pow2(n0) && n0 >= 2 && n0 <= register_bytes / int64_t{sizeof(float)} &&
+        n1 % 2 && n1 > kMaxPower2LeafLength && !factorize_v2(n1).empty() &&
+        autotune_mode_v2() == "off" && (real_width == n1 || real_width == 2 * width) &&
+        spectrum.row_pitch == width && spectrum.batch_pitch == plane) {
+      const auto pairs = n0 / 2;
+      const auto elements = PlaneSide::checked_product(pairs, n1);
+      const auto bytes = PlaneSide::checked_product(elements, elem_bytes);
+      const auto &samples = inverse ? sides.output : sides.input;
+      const auto split = fused_fourstep_split(n1, elem_bytes, PlaneSide::checked_product(pairs, desc.batch));
+      if (split.row && bytes <= slot_budget / 2 && samples.batch_pitch == n0 * real_width) {
+        const AxisPitch rows{pairs, 2 * real_width, n0 * real_width, false, 0, 0, 0, real_width};
+        const AxisPitch scratch{pairs, n1, elements, false};
+        const AxisPitch pencils{width, n1, elements, true, 0, 0, 0, n1};
+        const auto bins = plane_axis(spectrum, width, true);
+        const auto row_edges = inverse ? AxisEndpoints{scratch, rows} : AxisEndpoints{rows, scratch};
+        const auto col_edges = inverse ? AxisEndpoints{bins, pencils} : AxisEndpoints{pencils, bins};
+        try {
+          auto inner = compile_slice4_axis(n1, row_edges, FourStepIO::Complex, direction, dtype, desc,
+                                           *storage, init, false);
+          auto outer = compile_slice4_axis(n0, col_edges, FourStepIO::Complex, direction, dtype, desc,
+                                           *storage, init, false);
+          if (inner.launches == 2 && outer.launches == 1) {
+            if (inverse) return Slice4Passes(sides, {width, outer}, {pairs, inner}, bytes, desc.batch, slot_budget);
+            return Slice4Passes(sides, {pairs, inner}, {width, outer}, bytes, desc.batch, slot_budget);
+          }
+        } catch (const std::bad_alloc &) {
+          throw;
+        } catch (const std::exception &e) {
+          if (trace_planning()) plan_event("paired plane unavailable: %s", e.what());
+        }
+      }
+    }
     constexpr int64_t transfer_tile = 32;
     const auto plane_rotation = [&](int64_t rows, int64_t cols, int64_t out_pitch, bool split,
                                      const PlaneSide *edge = nullptr) {
@@ -10666,9 +10752,6 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     };
     // A compact Hermitian row can be odd-sized. Group neighboring bins in
     // each column FFT and write whole sectors into padded matrix input rows.
-    constexpr int64_t transfer_bytes = 32;
-    const auto sector_bins = transfer_bytes / elem_bytes;
-    const auto padded_width = ceil_div(width, sector_bins) * sector_bins;
     if (outer_first && !signal && supports_vector_matrix_fourstep(dtype, caps) &&
         padded_width > width && is_pow2(n0) && n0 >= 2 && n0 <= local_bytes / (12 * transfer_bytes) &&
         spectrum.row_pitch == width && spectrum.batch_pitch == plane &&
@@ -11037,7 +11120,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
       throw PlanRejected("FLAGFFT_V2_OPT_PLANE_LAYOUT must be auto, columns or transpose");
     }
     const bool table_columns = table_plane && order != "transpose";
-    const bool direct_columns = table_columns || packed_columns || indexed_columns || wide_columns ||
+    const bool direct_columns = dense_strip || table_columns || packed_columns || indexed_columns || wide_columns ||
         (is_pow2(n0) && n0 >= 4 * wave && (paired_binary || paired_spectrum || sector_spectrum ||
          (!padded_rotation && n0 <= local_bytes / 64 && (mixed_columns || dense_binary))));
     const bool transposed = !direct_columns && (transpose_inverse || fuse_short_rotation ||
@@ -11078,11 +11161,11 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         padded_width <= slot_budget / elem_bytes / n0;
     // A resident column CTA owns both the input and output of all
     // its transforms. Keep the scratch path for aliased user buffers.
-    const bool share_plane = dual_bank && table_columns && !outer_first && !transposed && !signal &&
+    const bool share_plane = dense_strip || (dual_bank && table_columns && !outer_first && !transposed && !signal &&
         n1 > wave_registers / elem_bytes && (desc.real_input || n0 <= wave_registers / elem_bytes) &&
         !desc.real_output && static_axis_submission(caps, forced, replay_setting) && order == "auto" &&
         sides.output.row_pitch == width && sides.output.batch_pitch == n0 * width &&
-        is_pow2(n0) && is_pow2(n1) && has_single_cta_leaf(n0);
+        is_pow2(n0) && is_pow2(n1) && has_single_cta_leaf(n0));
     const auto intermediate_pitch = share_plane ? width : transposed ? rotation_pitch :
         ((aligned_inverse || aligned_forward) ? padded_width : plain_pitch);
     const auto intermediate_elements = PlaneSide::checked_product(intermediate_pitch, transposed ? width : n0);
@@ -11439,7 +11522,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // When a plane supplies two sector tiles per core, consume the
     // aligned spectrum immediately and reuse the same scratch for the
     // next plane. Smaller grids still batch across planes.
-    if (aligned_inverse && elem_bytes == sizeof(uint64_t) && !wide_columns && !paired_spectrum &&
+    if (aligned_inverse && !(grouped_inverse && table_columns) &&
+        elem_bytes == sizeof(uint64_t) && !wide_columns && !paired_spectrum &&
         width >= 2 * sector_bins * cores && outer.launches == 1 && inner.launches == 1) {
       outer.line_limit = std::min(outer.line_limit, width);
     }
@@ -11469,8 +11553,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         inplace.emplace(build_passes(padded, inverse));
       }
     }
+    const bool replay_output = dense_strip && adaptor::CudaGraph::can_probe_ordered_replay();
     return std::make_shared<Slice4TwoDimNode>(build_passes(layout, inverse), std::move(inplace),
-                                            desc.batch, storage);
+                                              desc.batch, storage, false, replay_output);
   };
   V2CompiledPlan result;
   auto forward = desc.real_output ? nullptr : build(false);
@@ -12406,11 +12491,21 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       std::min(n0, n1) >= wave / 2 && n2 >= wave / 2;
   // A compact strip needs space for its own column groups, independent
   // of the number of slices traversed by the complete transform.
-  const bool streamed_spectrum = real && column_grid && !forced && !signal && !mixed_axes &&
+  // Displace each successive slice by two sectors per lane.
+  // This breaks up repeated power-of-two strides for outer pencils.
+  const auto slice_shift = 2 * wave * sector_bytes / elem_bytes;
+  const auto compact_side = [&](const VolumeSide &side) {
+    return side.row_pitch == w2 && side.slice_pitch == plane_12 && side.batch_pitch == vol;
+  };
+  const bool deep_slices = !real && wave > 32 && smem > 0 && plane_12 > smem / elem_bytes &&
+      n0 > wave && std::min(n1, n2) >= wave && compact_side(layout.input) && compact_side(layout.output) &&
+      can_shift_slices(n0, plane_12, w2, slice_shift);
+  const bool streamed_spectrum = (real || (wave > 32 && tall_pencil) || deep_slices) &&
+      column_grid && !forced && !signal && !mixed_axes &&
       prefers_local_volume(caps) && elem_bytes == sizeof(uint64_t) &&
       smem > 0 && volume_units > 0 && vol_bytes / smem > 8 * volume_units && n2 / 2 <= 4 * wave &&
       std::max(n0, n1) <= smem / (4 * elem_bytes);
-  const bool strip_grid = !resident_inverse && !rotate_columns && !shared_mixed &&
+  const bool strip_grid = !resident_inverse && (!rotate_columns || streamed_spectrum) && !shared_mixed &&
       mode == "off" && (!signal || short_columns || small_grid) && wave >= 16 && volume_units > 0 &&
       caps.value("supports_packed_u64_io", false) && smem > 0 &&
       std::min(n0, w2) >= sector_bytes / elem_bytes && std::min(plane_01, plane_20) >= 4 * volume_units &&
@@ -12428,6 +12523,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                      bool columns = false) {
     const auto &in = sides.input;
     const auto &out = sides.output;
+    const bool stagger = columns && strip_grid && streamed_spectrum && deep_slices && !scratch_width &&
+        compact_side(in) && compact_side(out);
+    if (stagger) buffers = 1;
     const auto scratch_volume_bytes = scratch_width
         ? PlaneSide::checked_product(PlaneSide::checked_product(plane_01, scratch_width), elem_bytes)
         : vol_bytes;
@@ -12469,7 +12567,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
           order = PlaneLocalOrder::SlicesFirst;
         }
       }
-      const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1, scratch_width);
+      const auto axes = stagger ? staggered_volume_axes(n0, n1, n2, slice_shift)
+                                : plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1, scratch_width);
+      if (stagger) decomposition = Slice4ThreeDimMode::StridedMidInPlace;
       const auto inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
       return Slice4ThreeDimPasses(sides,
           {axes[0].lines, compile(axes[0].length, axes[0].lines, axes[0].endpoints,
@@ -13077,14 +13177,14 @@ bool use_vector_ct_projection(const FlagFFTPlanDesc &desc, const std::string &dt
 }
 
 std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, const std::string &dtype,
-                                                   const PlaneLayout &layout) {
+                                                   const PlaneLayout &layout, bool interleaved = false) {
   if (desc.rank != 3 || !adaptor::supports_ordered_memory()) return std::nullopt;
   const auto length = layout.input.plane_pitch;
-  const auto n0 = desc.n[0], n1 = desc.n[1], n2 = desc.n[2];
+  const auto n0 = desc.n[interleaved ? 1 : 0], n1 = desc.n[interleaved ? 0 : 1], n2 = desc.n[2];
   const auto plane = n1 * n2;
   const auto bytes = PlaneSide::checked_product(length, complex_bytes_for(dtype));
   const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes) / Slice4Storage::kSlots;
-  if (layout.input.batch_pitch != length || bytes > budget || !has_single_cta_leaf(n0)) {
+  if (layout.input.batch_pitch != length || bytes > budget || (!interleaved && !has_single_cta_leaf(n0))) {
     return std::nullopt;
   }
   auto storage = std::make_shared<Slice4Storage>();
@@ -13104,7 +13204,7 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
     auto kernel = compile_v2_kernel(
         {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
          {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)},
-         {"tensor_volume_plane", !sliced}, {"vector_structured_axis", sliced}},
+         {"tensor_volume_plane", !sliced}, {"tensor_plane_columns", interleaved ? n0 : 0}, {"vector_structured_axis", sliced}},
         desc.device_arch, V2Mode::Slice4);
     auto roots = std::make_shared<ConstantTable>();
     *roots = build_leaf_roots(kernel, plane, direction, dtype, &init);
@@ -13118,13 +13218,18 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
           launch_leaf(kernel, *roots, stream, input, output, count, plane, plane);
         },
         max_lines, 0, 1, name};
-    const AxisEndpoints endpoints{{plane, plane, length, true}, {plane, plane, desc.odist, true}};
+    const AxisPitch columns{n2, n2, n2 * n0, true};
+    const AxisEndpoints endpoints = interleaved ? AxisEndpoints{columns, columns}
+        : AxisEndpoints{{plane, plane, length, true}, {plane, plane, desc.odist, true}};
     auto outer = compile_slice4_axis(n0, endpoints, FourStepIO::Complex, direction, dtype,
-                                     desc, *storage, init, false, false, 0, false,
-                                     sliced && wide_square && is_pow2(n0));
-    return std::make_shared<Slice4TwoDimNode>(
-        Slice4Passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget),
-        std::nullopt, desc.batch, storage, true);
+                                     desc, *storage, init, false, false,
+                                     interleaved ? PlaneSide::checked_product(plane, desc.batch) : 0, false,
+                                     sliced && wide_square && is_pow2(n0), false, false, interleaved);
+    Slice4Passes passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget);
+    passes.stage_in_output = !interleaved && prefers_local_volume(caps) && dtype == "complex64" &&
+        layout.output.batch_pitch == length && is_pow2(n0) && n0 <= caps.value("warp_size", 1) &&
+        passes.passes[1].second.launches == 1 && passes.passes[1].second.scratch_per_line == 0;
+    return std::make_shared<Slice4TwoDimNode>(std::move(passes), std::nullopt, desc.batch, storage, true);
   };
   V2CompiledPlan result;
   result.forward = node("forward");
@@ -13250,61 +13355,95 @@ V2CompiledPlan compile_hermitian_tensor_planes(const FlagFFTPlanDesc &desc, cons
   return result;
 }
 
-std::optional<V2CompiledPlan> compile_vector_real_planes(const FlagFFTPlanDesc &desc,
+std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc &desc,
                                                           const std::string &dtype, const json &caps) {
-  if (desc.rank != 3 || dtype != "complex64" || caps.value("warp_size", int64_t{32}) != 1 ||
-      caps.value("supports_packed_u64_io", true) || !adaptor::supports_ordered_memory() ||
-      !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
-  const auto [n0, n1, n2] = std::array{desc.n[0], desc.n[1], desc.n[2]};
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const bool vector = wave == 1 && !caps.value("supports_packed_u64_io", true);
+  const bool local_pair = wave > 32 && prefers_local_volume(caps);
+  if (desc.rank != 3 || dtype != "complex64" || !(vector || local_pair) ||
+      !adaptor::supports_ordered_memory()) return std::nullopt;
+  // Leave the chirp on its natural axis. One CTA can instead combine
+  // the outer and real axes, with the middle index selecting a plane.
+  const bool across = local_pair && !is_pow2(desc.n[1]) && desc.n[1] > kPrimeDirectLimit &&
+      desc.n[1] <= kMaxPower2LeafLength / 2 && factorize_v2(desc.n[1]).empty();
+  if (!across && !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
+  const auto n0 = desc.n[across ? 1 : 0], n1 = desc.n[across ? 0 : 1], n2 = desc.n[2];
+  if (across && (!is_pow2(n1) || !is_pow2(n2))) return std::nullopt;
   if (n0 < 2 || n1 < 2 || n2 < 2) return std::nullopt;
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto elem_bytes = complex_bytes_for(dtype);
   const auto plane = PlaneSide::checked_product(n1, n2);
-  if (plane > local / (12 * elem_bytes) || n0 > local / (32 * elem_bytes)) return std::nullopt;
+  if (vector && (plane > local / (12 * elem_bytes) || n0 > local / (32 * elem_bytes))) return std::nullopt;
+  // Pair independent slices only while a complex plane fits the register
+  // budget of a wave. Smaller leading dimensions can fuse the whole volume.
+  if (local_pair) {
+    const auto regs = caps.value("register_file_bytes_per_thread", int64_t{128});
+    const auto threads = caps.value("max_threads_per_block", int64_t{1024});
+    const bool one_pass = across ? ceil_power_of_two(2 * n0 - 1) <= local / (2 * elem_bytes)
+                                 : has_single_cta_leaf(n0);
+    if (n0 <= wave / 4 || !one_pass || std::min(n1, n2) < 4 * 4 ||
+        std::max(n1, n2) > 8 * 8 || regs < 16 * elem_bytes ||
+        plane > std::min(local, wave * regs) / elem_bytes || plane / 4 > threads) return std::nullopt;
+  }
   const auto spectrum = PlaneSide::checked_product(n1, n2 / 2 + 1);
   const auto dense = volume_layout(desc, dtype);
   if (dense.input.batch_pitch != dense.input.volume_pitch ||
       dense.output.batch_pitch != dense.output.volume_pitch ||
-      dense.input.slice_pitch != (desc.real_output ? spectrum : plane) ||
-      dense.output.slice_pitch != (desc.real_output ? plane : spectrum)) return std::nullopt;
+      dense.input.slice_pitch != desc.n[1] * (desc.real_output ? n2 / 2 + 1 : n2) ||
+      dense.output.slice_pitch != desc.n[1] * (desc.real_output ? n2 : n2 / 2 + 1)) return std::nullopt;
   const auto side = [](const VolumeSide &volume) {
     return PlaneSide{volume.row_pitch, volume.volume_pitch, volume.batch_pitch, volume.element_bytes};
   };
   const PlaneLayout layout{side(dense.input), side(dense.output)};
   const auto inverse = desc.real_output;
   const char *direction = inverse ? "inverse" : "forward";
-  const auto in_width = inverse ? spectrum : plane;
-  const auto out_width = inverse ? plane : spectrum;
+  const auto bytes = PlaneSide::checked_product(PlaneSide::checked_product(n0, spectrum), elem_bytes);
+  const auto budget = workspace_budget(kVolumeWorkspaceBytes) / Slice4Storage::kSlots;
+  if (local_pair && (bytes > budget || dense.input.row_pitch != (inverse ? n2 / 2 + 1 : n2) ||
+                     dense.output.row_pitch != (inverse ? n2 : n2 / 2 + 1))) return std::nullopt;
   auto storage = std::make_shared<Slice4Storage>();
   adaptor::Stream init;
   auto kernel = compile_v2_kernel(
       {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
        {"n0", 1}, {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)},
        {"tensor_real_forward", !inverse}, {"tensor_real_inverse", inverse},
-       {"vector_structured_axis", true}, {"preflight_launch", true}},
+       {"tensor_plane_columns", across ? n0 : 0}, {"tight_real_plane", local_pair},
+       {"vector_structured_axis", vector}, {"preflight_launch", true}},
       desc.device_arch, V2Mode::Slice4);
   auto roots = std::make_shared<ConstantTable>(build_leaf_roots(kernel, plane, direction, dtype, &init));
   if (roots->owns_uncached_buffer()) {
     storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
   }
   const auto max_lines = std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max());
-  const auto name = "FusedPlane(" + kernel.describe() + ")";
-  Slice4Axis inner{
-      [kernel = std::move(kernel), roots, in_width, out_width](auto stream, auto input, auto, auto output, auto count, auto) {
-        launch_leaf(kernel, *roots, stream, input, output, count, in_width, out_width);
-      },
-      max_lines, 0, 1, name};
-  const AxisPitch columns{spectrum, spectrum, PlaneSide::checked_product(n0, spectrum), true};
+  const auto bins = across ? n2 / 2 + 1 : spectrum;
+  const AxisPitch columns{bins, bins, PlaneSide::checked_product(n0, bins), true};
   auto outer = compile_slice4_axis(n0, {columns, columns}, FourStepIO::Complex, direction, dtype,
-                                   desc, *storage, init, false, false, 0, false,
-                                   n1 == n2 && n2 / 4 * sizeof(float) >= 32 && spectrum % 4 == 0);
-  auto first = inverse ? Slice4Passes::Pass{spectrum, std::move(outer)} : Slice4Passes::Pass{n0, std::move(inner)};
-  auto second = inverse ? Slice4Passes::Pass{n0, std::move(inner)} : Slice4Passes::Pass{spectrum, std::move(outer)};
-  const auto bytes = PlaneSide::checked_product(columns.plane_pitch, elem_bytes);
-  const auto budget = workspace_budget(kVolumeWorkspaceBytes) / Slice4Storage::kSlots;
+                                   desc, *storage, init, false, false,
+                                   across ? PlaneSide::checked_product(spectrum, desc.batch) : 0, false,
+                                   vector && n1 == n2 && n2 / 4 * sizeof(float) >= 32 && spectrum % 4 == 0,
+                                   false, false, across);
+  if (across && (outer.launches != 1 || kernel.kernel->batch_per_block != 2)) return std::nullopt;
+  const auto make_passes = [&](PlaneLayout sides, int64_t distance) {
+    Slice4Axis inner{
+        [kernel, roots, inverse, distance, spectrum](auto stream, auto input, auto, auto output, auto count, auto) {
+          launch_leaf(kernel, *roots, stream, input, output, count,
+                      inverse ? spectrum : distance, inverse ? distance : spectrum);
+        }, max_lines, 0, 1, "FusedPlane(" + kernel.describe() + ")"};
+    if (inverse) return Slice4Passes(sides, {spectrum, outer}, {n0, std::move(inner)}, bytes, desc.batch, budget);
+    Slice4Passes passes(sides, {n0, std::move(inner)}, {spectrum, outer}, bytes, desc.batch, budget);
+    passes.stage_in_output = local_pair && !across && outer.launches == 1 && !outer.scratch_per_line;
+    return passes;
+  };
+  std::optional<Slice4Passes> inplace;
+  if (local_pair) {
+    auto padded = layout;
+    const auto count = PlaneSide::checked_product(2, PlaneSide::checked_product(n0, spectrum));
+    (inverse ? padded.output : padded.input) = PlaneSide{2 * (n2 / 2 + 1), count, count, elem_bytes / 2};
+    inplace.emplace(make_passes(padded, 2 * spectrum));
+  }
   auto node = std::make_shared<Slice4TwoDimNode>(
-      Slice4Passes(layout, std::move(first), std::move(second), bytes, desc.batch, budget),
-      std::nullopt, desc.batch, storage, true);
+      make_passes(layout, plane), std::move(inplace), desc.batch, storage, true);
+  init.sync();
   V2CompiledPlan result;
   if (inverse) result.inverse = std::move(node);
   else result.forward = std::move(node);
@@ -13321,10 +13460,19 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
     const auto cores = caps.value("multiprocessor_count", int64_t{1});
     const auto replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
-    if (dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
-        !caps.value("supports_packed_u64_io", true) && (!replay || std::string_view(replay) != "1") &&
-        is_pow2(n0) && is_pow2(n1) && n0 >= 2 && n1 >= 2 &&
-        n0 <= local / (6 * elem_bytes) / n1 && desc.batch < cores) {
+    const auto wave = caps.value("warp_size", int64_t{32});
+    const bool vector = wave == 1 && !caps.value("supports_packed_u64_io", true) &&
+        n0 <= local / (6 * elem_bytes) / n1;
+    // A dense real matrix needs only half as many complex slots. Leave
+    // one bank free for permutations and the final Hermitian exchange.
+    const auto cols = n1 / 2;
+    const bool folded = (desc.real_input || desc.real_output) && prefers_local_volume(caps) &&
+        wave > 32 && desc.batch < cores / 4 && std::min(n0, cols) >= 4 * 4 && std::max(n0, cols) <= 8 * 8 &&
+        n0 <= local / (2 * elem_bytes) / cols &&
+        n0 * cols / std::min({int64_t{8}, n0 / 4, cols / 4}) <=
+            std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
+    if (dtype == "complex64" && (vector || folded) && (!replay || std::string_view(replay) != "1") &&
+        is_pow2(n0) && is_pow2(n1) && n0 >= 2 && n1 >= 2 && desc.batch < cores) {
       const auto layout = plane_layout(desc, dtype);
       const auto plane = n0 * n1;
       const auto spectrum = n0 * (n1 / 2 + 1);
@@ -13360,7 +13508,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
             {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", dir},
              {"n0", 1}, {"n1", n0}, {"n2", n1}, {"batch_hint", desc.batch},
              {"tensor_real_forward", !inverse}, {"tensor_real_inverse", inverse}, {"tight_real_plane", true},
-             {"vector_structured_axis", true}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice4);
+             {"vector_structured_axis", vector}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice4);
         auto roots = build_standalone_leaf_roots(kernel, plane, dir, dtype);
         auto plan = compile_slice4_2d(desc, dtype, workspace_budget(kFusedFourStepWorkspaceBytes));
         auto &node = inverse ? plan.inverse : plan.forward;
@@ -13374,7 +13522,30 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
     if (!replay || std::string_view(replay) != "1") {
       const auto caps = json::parse(adaptor::device_capabilities_json());
-      if (auto fused = compile_vector_real_planes(desc, dtype, caps)) return fused;
+      if (auto fused = compile_compact_real_planes(desc, dtype, caps)) return fused;
+    }
+  }
+  if (desc.rank == 3 && !desc.real_input && !desc.real_output && !planes_only && !forced &&
+      dtype == "complex64" && desc.inembed == desc.n && desc.onembed == desc.n) {
+    const auto caps = json::parse(adaptor::device_capabilities_json());
+    const auto wave = caps.value("warp_size", int64_t{32});
+    const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+    const auto bytes = complex_bytes_for(dtype);
+    const auto regs = caps.value("register_file_bytes_per_thread", int64_t{128});
+    const bool interleaved = !is_pow2(desc.n[1]) && desc.n[1] > kPrimeDirectLimit &&
+        desc.n[1] <= kMaxPower2LeafLength / 2 && factorize_v2(desc.n[1]).empty();
+    const auto rows = desc.n[0], cols = desc.n[2], outer = desc.n[1];
+    // Fuse the strided plane only if it removes an entire axis launch.
+    // Bound the middle-axis convolution and the live tile independently.
+    if (interleaved && wave > 32 && prefers_local_volume(caps) && outer > wave / 4 &&
+        ceil_power_of_two(2 * outer - 1) <= local / (2 * bytes) &&
+        is_pow2(rows) && is_pow2(cols) && std::min(rows, cols) >= 4 * 4 && std::max(rows, cols) <= 8 * 8 &&
+        rows * cols <= std::min(wave * regs, local / 2) / bytes) {
+      const auto size = PlaneSide::checked_product(rows * cols, outer);
+      if (desc.idist == size && desc.odist == size) {
+        const PlaneSide side{cols, size, size, bytes};
+        if (auto plan = compile_fused_planes(desc, dtype, {side, side}, interleaved)) return plan;
+      }
     }
   }
   auto input_embed = desc.n;
@@ -13391,7 +13562,8 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   if (!forced && prefer_split_vector_plane(desc, dtype, caps)) return std::nullopt;
   const auto warp = caps.value("warp_size", int64_t{32});
   const bool simt = warp >= 16;
-  if (desc.real_output && !wide_register_only_exchange(caps)) return std::nullopt;
+  if (desc.real_output && !wide_register_only_exchange(caps) &&
+      !(dtype == "complex64" && prefers_local_volume(caps) && warp > 32)) return std::nullopt;
   if (!simt && (warp != 1 || caps.value("supports_packed_u64_io", true) ||
                 dtype != "complex64" || planes_only || real)) {
     return std::nullopt;

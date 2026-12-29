@@ -248,6 +248,50 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     """Enumerate resident tiles for a plane or a frequency residue of a volume."""
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
+    if (spec.tensor_volume_plane and spec.tensor_plane_columns and spec.n0 == 0
+            and not (spec.tensor_real_forward or spec.tensor_real_inverse)
+            and spec.dtype == "complex64" and prefers_local_axis(caps)
+            and caps.supports_grouped_volume_exchange and caps.warp_size > 32
+            and min(spec.n1, spec.n2) >= 4**2 and max(spec.n1, spec.n2) <= 8**2
+            and spec.length * spec.complex_bytes <= min(caps.max_shared_memory_bytes // 2,
+                                                        caps.warp_size * caps.register_file_bytes_per_thread)):
+        yield OptimizationConfig(
+            algorithm="fused_tensor", exchange="tle_smem", io_mode="packed_u64",
+            twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
+            batch_pack=1, num_warps=1, smem_buffers=1,
+        )
+    if spec.tensor_volume_plane and spec.tensor_plane_columns:
+        return
+    # Two radix-4/8 digits on each axis. Pair independent real planes
+    # while a full complex tile fits one wave's register budget. Larger
+    # planes interleave adjacent even and odd samples before both FFTs.
+    if (spec.n0 == 1 and spec.tight_real_plane and (spec.tensor_real_forward or spec.tensor_real_inverse)
+            and spec.dtype == "complex64" and prefers_local_axis(caps)
+            and caps.supports_grouped_volume_exchange and caps.warp_size > 32
+            and 16 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+        size = spec.length * spec.complex_bytes
+        paired = ((spec.batch_hint % 2 == 0 or spec.tensor_plane_columns) and spec.n2 <= 8**2
+                  and size <= caps.warp_size * caps.register_file_bytes_per_thread)
+        width = spec.n2 if paired else spec.n2 // 2
+        if ((paired or not spec.tensor_plane_columns) and 4**2 <= min(spec.n1, width) and max(spec.n1, width) <= 8**2
+                and size <= caps.max_shared_memory_bytes):
+            # For interleaved planes let each lane hold two short
+            # butterflies instead of idling half the block on long digits.
+            digit = 8 if spec.tensor_plane_columns else min(8, min(spec.n1, width) // 4)
+            waves = max(1, spec.n1 * width // (digit * caps.warp_size))
+            if waves in caps.legal_num_warps():
+                yield OptimizationConfig(
+                    algorithm="fused_tensor", exchange="tle_smem", io_mode="packed_u64",
+                    twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
+                    batch_pack=2 if paired else 1, num_warps=waves,
+                    # A second bank removes the overwrite barrier on
+                    # dense planes. Interleaved rows need the extra CTA
+                    # residency to hide their longer memory accesses.
+                    smem_buffers=(2 if paired and waves > 1 and not spec.tensor_plane_columns
+                                  and 2 * size <= caps.max_shared_memory_bytes else 1),
+                )
+    if spec.tensor_plane_columns and spec.tight_real_plane:
+        return
     leading = spec.n0 or 1
     useful_blocks = max(1, caps.multiprocessor_count // max(1, spec.batch_hint))
     partitions = [1]
@@ -721,6 +765,9 @@ class AxisLayout:
     inner_lines: int = 0
     group_pitch: int = 0
     valid_inner_lines: int = 0
+    real_pair_stride: int = 0
+    # Shift successive slices by this many elements in a dense scratch volume.
+    slice_shift: int = 0
 
     def __post_init__(self) -> None:
         if min(self.lines, self.row_pitch, self.plane_pitch) < 1:
@@ -732,6 +779,25 @@ class AxisLayout:
                 raise ValueError("axis group pitch requires inner_lines dividing lines")
         if not 0 <= self.valid_inner_lines <= (self.inner_lines or self.lines):
             raise ValueError("valid lines must fit within an axis group")
+        if self.slice_shift:
+            # In the outer pass, one line indexes a bin of a full
+            # slice. The other two passes shift whole contiguous rows.
+            if (self.slice_shift < 0 or self.inner_lines or self.valid_inner_lines or self.real_pair_stride
+                    or self.plane_pitch % self.row_pitch or self.slice_shift >= self.plane_pitch
+                    or (self.transposed and self.lines != self.row_pitch)
+                    or (not self.transposed and self.lines * self.row_pitch != self.plane_pitch)):
+                raise ValueError("slice shifts require a compact volume")
+            if self.shifts_outer_bins:
+                if self.row_pitch % self.slice_shift or self.plane_pitch // self.row_pitch % (
+                        self.row_pitch // self.slice_shift):
+                    raise ValueError("outer bin shifts must cycle within each volume")
+            elif self.slice_shift % self.row_pitch or self.plane_pitch % self.slice_shift:
+                raise ValueError("shifted rows must divide the slice")
+
+    @property
+    def shifts_outer_bins(self) -> bool:
+        return self.transposed and 0 < self.slice_shift < self.lines
+
 
     def entry_key(self, *, include_valid_lines: bool) -> str:
         """Serialize the physical mapping for a stable kernel entry name."""
@@ -740,11 +806,21 @@ class AxisLayout:
             f"plane_pitch={self.plane_pitch}", f"transposed={self.transposed}",
             f"inner_lines={self.inner_lines}", f"group_pitch={self.group_pitch}",
         )
+        if self.slice_shift:
+            fields += (f"slice_shift={self.slice_shift}",)
+        if self.real_pair_stride:
+            fields += (f"real_pair_stride={self.real_pair_stride}",)
         if include_valid_lines or self.valid_inner_lines:
             fields += (f"valid_inner_lines={self.valid_inner_lines}",)
         return f"AxisLayout({', '.join(fields)})"
 
     def base(self, line: str) -> str:
+        if self.slice_shift and not self.transposed:
+            z = f"(({line}) // {self.lines})"
+            return (f"{z} * {self.plane_pitch} + ((({line}) % {self.lines} * {self.row_pitch}"
+                    f" + {z} * {self.slice_shift}) % {self.plane_pitch})")
+        if self.shifts_outer_bins:
+            return f"(({line}) // {self.lines}) * {self.plane_pitch}"
         if self.inner_lines > 0:
             index = f"({line}).to(tl.int32)"
             rem = f"({index} % {self.lines})"
@@ -761,7 +837,12 @@ class AxisLayout:
         index = f"({line}).to(tl.int32)"
         return f"({index} // {self.lines}).to(tl.int64) * {self.plane_pitch} + ({index} % {self.lines}) * {stride}"
 
-    def offset(self, sample: str) -> str:
+    def offset(self, sample: str, line: str = "row") -> str:
+        if self.slice_shift and self.transposed:
+            if self.shifts_outer_bins:
+                return (f"(({sample}) * {self.lines} + (({line}) + ({sample}) * {self.slice_shift}) % {self.lines})")
+            return (f"((({sample}) * {self.row_pitch} + (({line}) // {self.lines}) * {self.slice_shift})"
+                    f" % {self.plane_pitch})")
         return f"({sample}) * {self.row_pitch}" if self.transposed else f"({sample})"
 
 
@@ -1001,9 +1082,11 @@ class TransformSpec:
         if self.tensor_real_inverse and (self.kind != "fused_tensor" or self.direction != "inverse"
                                          or self.n0 < 1 or self.n1 < 1 or self.n2 < 2):
             raise ValueError("compact Hermitian input requires an inverse volume tensor")
-        if self.tensor_plane_columns and (self.kind != "fused_tensor" or self.n0
-                                          or self.tensor_plane_columns < 2
-                                          or self.tensor_real_forward or self.tensor_real_inverse):
+        interleaved = (self.n0 == 1 and self.tight_real_plane
+                       and (self.tensor_real_inverse or self.tensor_real_forward))
+        if self.tensor_plane_columns and (self.kind != "fused_tensor" or self.tensor_plane_columns < 2
+                                          or not interleaved and (self.n0 or self.tensor_real_forward
+                                                                  or self.tensor_real_inverse)):
             raise ValueError("pitched tensor planes require a complex matrix and multiple columns")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")
@@ -1368,6 +1451,28 @@ def validate_config(
     cfg: OptimizationConfig,
 ) -> None:
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
+    for axis in (spec.input_axis, spec.output_axis):
+        if axis and axis.slice_shift:
+            extent = spec.length * axis.row_pitch if axis.transposed else spec.length * axis.lines
+            if (spec.kind != "leaf_c2c" or cfg.io_layout != "contiguous" or cfg.real_boundary != "none"
+                    or not spec.volume_strips or spec.volume_rotation or extent != axis.plane_pitch
+                    or (not axis.transposed and spec.length != axis.row_pitch)):
+                raise ValueError("shifted slices require dense complex volume strips")
+        if not axis or not axis.real_pair_stride:
+            continue
+        if (spec.kind != "leaf_c2c" or spec.dtype != "complex64" or cfg.real_boundary != "none"
+                or caps.warp_size <= 32 or not prefers_axis_exchange(caps, spec)
+                or axis.inner_lines or axis.valid_inner_lines or axis.real_pair_stride < 1):
+            raise ValueError("incompatible paired real rows")
+        if axis.transposed:
+            if (cfg.algorithm != "thread_local" or cfg.io_layout != "contiguous" or spec.length % 2
+                    or axis.row_pitch != 2 * axis.lines - 1 or axis.row_pitch != axis.real_pair_stride
+                    or axis.plane_pitch != spec.length // 2 * axis.row_pitch):
+                raise ValueError("paired rows require a dense half spectrum and register columns")
+        elif (cfg.algorithm != "coop_smem" or axis.row_pitch != 2 * axis.real_pair_stride
+              or axis.real_pair_stride < spec.n1 * spec.n2 or (spec.n1 * spec.n2) % 2 != 1
+              or cfg.io_layout not in ("fourstep_row", "fourstep_col")):
+            raise ValueError("unsupported long paired row boundary")
     if spec.dtype == "complex128" and not caps.supports_fp64:
         raise ValueError("complex128 requested on hardware without FP64 support")
     paired_prime = (spec.kind == "prime_leaf" and cfg.algorithm == "coop_smem"
@@ -1631,8 +1736,8 @@ def validate_config(
         raise ValueError("wave pairing requires power-of-two cooperative real output and wave gather")
     if cfg.exchange == "tle_smem" and (
         spec.kind not in ("leaf_c2c", *PRIME_KERNELS) or cfg.algorithm != "coop_smem"
-    ):
-        raise ValueError("tle_smem exchange requires a coop_smem leaf")
+    ) and not (spec.kind == "fused_tensor" and cfg in _simt_tensor_configs(caps, spec)):
+        raise ValueError("tle_smem exchange requires a coop_smem leaf or a resident tensor")
     if spec.kind == "fused_tensor":
         if caps.is_simt:
             if (spec.input_axis or spec.output_axis or
@@ -4032,6 +4137,21 @@ def _can_pack_mixed_columns(caps, spec, cfg):
             and cfg.stage_radices and max(cfg.stage_radices) <= 8 and cfg.batch_pack > 1)
 
 
+def compact_pencil_exchange(caps, spec, cfg):
+    """Two resident strips across a compact half spectrum."""
+    src = spec.input_axis
+    order = cfg.stage_radices
+    return (spec.volume_strips and not spec.volume_rotation and not spec.completion_signal
+            and caps.warp_size > 32 and caps.supports_grouped_volume_exchange
+            and spec.io_layout == "contiguous" and src and src.transposed and src == spec.output_axis
+            and not (src.inner_lines or src.valid_inner_lines or src.slice_shift or src.real_pair_stride)
+            and src.lines == src.row_pitch < spec.length and src.row_pitch % 2 == 1
+            and src.plane_pitch == spec.length * src.row_pitch and spec.batch_hint > src.lines
+            and spec.length <= 4 * caps.warp_size and is_power_of_two(spec.length)
+            and len(order) == 3 and order.count(max(order)) == 2
+            and 2 * cfg.leaf_pack * spec.length * spec.complex_bytes == caps.max_shared_memory_bytes)
+
+
 def _can_linear_exchange(caps, spec, cfg):
     """A producer writes all its digits in lane order, including padding."""
     n = spec.length
@@ -4039,7 +4159,8 @@ def _can_linear_exchange(caps, spec, cfg):
             or spec.real_boundary != "none" or cfg.real_boundary != "none" or cfg.io_mode != "packed_u64"
             or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.smem_buffers != 1
             or cfg.pfa_active(spec, caps) or cfg.stripe_output or cfg.leaf_pack < 2
-            or (spec.volume_strips and n * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread)
+            or (spec.volume_strips and n * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
+                and not compact_pencil_exchange(caps, spec, cfg))
             or cfg.io_layout != spec.io_layout or spec.coalesced_fourstep
             or not 2 * caps.warp_size <= n <= (32 if spec.io_layout == "contiguous" else 16) * caps.warp_size
             or len(cfg.stage_radices) < 2 or max(cfg.stage_radices) > 8
@@ -4052,6 +4173,103 @@ def _can_linear_exchange(caps, spec, cfg):
     return bool(cfg.io_layout == "contiguous" and a and b and a.transposed and b.transposed
                 and a.lines == b.lines and not (a.inner_lines or b.inner_lines)
                 and (cfg.swizzle_smem if is_power_of_two(n) else spec.resident_stockham_pack))
+
+
+def paired_volume_rows(caps, spec, cfg):
+    """A radix-two wave produces adjacent bins in two register banks."""
+    src, dst = spec.input_axis, spec.output_axis
+    return (spec.volume_strips and not spec.volume_rotation and not spec.completion_signal
+            and spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
+            and cfg.algorithm == "wave_dif" and cfg.real_boundary == "packed_r2c"
+            and cfg.io_mode == "packed_u64" and spec.dtype == "complex64"
+            and cfg.wave_radix == 2 and cfg.reorder_output_in_wave and cfg.leaf_pack > 1
+            and caps.warp_size > 32 and prefers_axis_exchange(caps, spec)
+            and caps.supports_grouped_volume_exchange and caps.supports_wave_gather
+            and caps.register_file_bytes_per_thread < 32 * spec.complex_bytes
+            and src is not None and dst is not None and not src.transposed and not dst.transposed
+            and not (src.inner_lines or dst.inner_lines or src.real_pair_stride or dst.real_pair_stride)
+            and src.row_pitch == 2 * spec.length and src.plane_pitch % 4 == 0)
+
+
+def _subwave_plane_columns(caps, spec, cfg):
+    """Keep short, strided complex butterflies inside a single wave."""
+    src, dst, wave = spec.input_axis, spec.output_axis, caps.warp_size
+    if (cfg.algorithm != "dit_register" or not src or not dst or src != dst or not src.transposed
+            or cfg.real_boundary != "none" or spec.io_layout != "contiguous" or spec.completion_signal
+            or src.inner_lines or src.real_pair_stride or src.valid_inner_lines or spec.volume_rotation
+            or not prefers_axis_exchange(caps, spec) or not caps.supports_grouped_volume_exchange
+            or not caps.supports_wave_gather or wave <= 32 or cfg.io_mode != "packed_u64"
+            or spec.dtype != "complex64" or not is_power_of_two(spec.length)
+            or not wave // 2 <= spec.length <= wave or src.lines < wave or src.row_pitch % wave == 0):
+        return cfg
+    lanes = spec.length // 2
+    return OptimizationConfig(
+        algorithm="wave_dif", exchange="wave_gather", io_mode=cfg.io_mode,
+        batch_pack=wave // lanes, num_warps=1, block_size=wave,
+        wave_radix=2, twiddle_mode="table", reorder_output_in_wave=False,
+    )
+
+
+def _prefer_mixed_plane_pack(caps, spec):
+    # Keep the native grouping when each lane can hold two complete
+    # radix-16 banks. Otherwise spread adjacent columns over a sector.
+    return (prefers_axis_exchange(caps, spec) and caps.warp_size > 32
+            and caps.register_file_bytes_per_thread < 2 * 16 * spec.complex_bytes)
+
+
+def _pack_short_plane_rows(caps, spec, cfg):
+    """Pack a strip of short, mixed-radix plane rows into one or two waves."""
+    src, dst = spec.input_axis, spec.output_axis
+    wave, size = caps.warp_size, spec.complex_bytes
+    if (not _prefer_mixed_plane_pack(caps, spec) or spec.kind != "leaf_c2c"
+            or not src or not dst or src.transposed or src.lines != dst.lines
+            or src.inner_lines or dst.inner_lines or src.real_pair_stride or dst.real_pair_stride
+            or spec.volume_strips or spec.volume_rotation or spec.completion_signal
+            or spec.io_layout != "contiguous" or cfg.io_mode != "packed_u64"
+            or spec.dtype != "complex64" or is_power_of_two(spec.length)
+            or not wave // 4 <= spec.length <= wave or src.lines <= wave * wave
+            or cfg.algorithm not in ("ct2d_register", "coop_smem") or cfg.num_warps != 1):
+        return cfg
+    # A row spans at most a wave. Pack a cache line of adjacent
+    # columns at the rotated edge and bound both live register banks.
+    pack = 128 // size
+    # The forward real split exchanges mirrored bins. Keep their
+    # partner lanes in one wave if both banks fit the wave budget.
+    waves = 1 if (cfg.algorithm == "ct2d_register" and cfg.real_boundary == "packed_r2c"
+                  and caps.supports_wave_gather
+                  and 2 * pack * next_power_of_two(spec.length) * size <=
+                  wave * caps.register_file_bytes_per_thread) else 2
+    if (cfg.batch_pack >= pack or waves not in caps.legal_num_warps()
+            or 2 * pack * next_power_of_two(spec.length) * size >
+            waves * wave * caps.register_file_bytes_per_thread):
+        return cfg
+    block = cfg.block_size
+    if cfg.algorithm == "coop_smem":
+        block = block // cfg.batch_pack * pack
+        if (block > caps.max_threads_per_block or
+                cooperative_smem_bytes(spec, pack, len(cfg.stage_radices), cfg.smem_buffers)
+                > caps.max_shared_memory_bytes):
+            return cfg
+    if (cfg.algorithm == "ct2d_register" and cfg.real_boundary == "packed_c2r"
+            and cfg.pfa_active(spec) and cfg.twiddle_mode == "table" and not dst.transposed):
+        # Each inverse butterfly reads both k and n-k. A power-of-two
+        # lane dimension keeps both strips contiguous in natural order.
+        # The real recovery table already contains the even FFT roots.
+        _, lanes = spec.ct2d_split()
+        if is_power_of_two(lanes):
+            cfg = replace(cfg, use_pfa=False)
+    return replace(cfg, batch_pack=pack, num_warps=waves, block_size=block)
+
+
+def interleave_spectrum_columns(caps, spec):
+    """Long columns over short compact spectra with alternating alignment."""
+    src, dst = spec.input_axis, spec.output_axis
+    return (spec.io_layout == "contiguous" and spec.dtype == "complex64" and is_power_of_two(spec.length)
+            and caps.warp_size > 32 and caps.supports_grouped_volume_exchange and prefers_axis_exchange(caps, spec)
+            and spec.length * spec.complex_bytes > caps.warp_size * caps.register_file_bytes_per_thread
+            and src and dst and src.transposed and dst.transposed and not src.inner_lines and not dst.inner_lines
+            and src.lines < spec.length and src.row_pitch % 2 == 1
+            and (dst.row_pitch % 2 == 0 or (spec.volume_strips and src == dst)))
 
 
 def _linear_exchange(caps, spec, cfg):
@@ -4072,16 +4290,50 @@ def _linear_exchange(caps, spec, cfg):
     if not is_power_of_two(spec.length):
         return replace(cfg, linear_smem=True, packed_smem=bool(_can_pack_mixed_columns(caps, spec, cfg)))
     n, wave, size = spec.length, caps.warp_size, spec.complex_bytes
+    if compact_pencil_exchange(caps, spec, cfg):
+        # Keep the wide digits on both global edges of a partial row.
+        wide = max(order)
+        return replace(cfg, linear_smem=True, stage_radices=(wide, min(order), wide))
     if n <= 4 * wave:
         return cfg
-    if len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
+    # A compact spectrum can start each row on a different pair of
+    # lanes. Spend the wide codelet on the irregular reads and keep
+    # the narrow terminal digit for the aligned scratch writes.
+    narrow_store = (not spec.volume_strips and n * size > wave * caps.register_file_bytes_per_thread
+                    and spec.input_axis.row_pitch % 2 and spec.output_axis.row_pitch % 2 == 0)
+    # Across slices of a compact volume, both endpoints have the
+    # same odd pitch. Use more lanes for the terminal stores when
+    # they would otherwise be split over several shorter strips.
+    if interleave_spectrum_columns(caps, spec) and len(order) > 2 and min(order) < max(order):
+        # Keep the wide butterflies on both global edges. The smaller
+        # digit follows the first exchange inside the interleaved bank.
+        narrow = min(order)
+        other = list(order)
+        other.remove(narrow)
+        order = (other[0], narrow, *other[1:])
+    elif (spec.volume_strips and spec.input_axis == spec.output_axis and spec.input_axis.row_pitch % 2
+            and spec.input_axis.lines < n and len(order) > 2 and order[0] < order[-1]):
+        order = (*order[1:], order[0])
+    elif not narrow_store and len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
         # Place the widest codelet on both global edges.
         order = (*order[:1], *order[2:], order[1])
     pack = cfg.batch_pack
     cfg = replace(cfg, packed_smem=bool(_can_tile_plane_access(caps, spec, cfg)))
-    # Grow a sub-sector tile only for a short grid of independent lines.
-    # Wider planes already amortize a second resident tile.
-    if (pack * size < 64 and (spec.input_axis.lines < n or n * size > wave * caps.register_file_bytes_per_thread)
+    # For an in-place compact plane a full LDS tile can leave only a
+    # few groups per processor. Keep the smaller tile through the first
+    # four rounds of work to spread both sides of the odd-pitch strip.
+    axis = spec.input_axis
+    sparse_strip = (caps.supports_grouped_volume_exchange and wave > 32 and spec.dtype == "complex64"
+                    and not spec.volume_strips and axis == spec.output_axis and axis.transposed
+                    and not axis.inner_lines and axis.row_pitch == axis.lines and axis.row_pitch % 2
+                    and axis.lines < n and n * size > wave * caps.register_file_bytes_per_thread
+                    and pack >= 4 and pack * n * size == caps.max_shared_memory_bytes
+                    and 0 < spec.batch_hint <= 4 * pack * caps.multiprocessor_count)
+    if sparse_strip and cfg.num_warps // 2 in caps.legal_num_warps():
+        return replace(cfg, linear_smem=True, stage_radices=order, batch_pack=pack // 2,
+                       num_warps=cfg.num_warps // 2, block_size=cfg.block_size // 2)
+    if (pack * size < 64
+            and (spec.input_axis.lines < n or n * size > wave * caps.register_file_bytes_per_thread)
             and 2 * pack * n * size <= caps.max_shared_memory_bytes
             and 2 * cfg.num_warps in caps.legal_num_warps()):
         return replace(cfg, linear_smem=True, stage_radices=order,
@@ -6207,6 +6459,13 @@ def select_config(
     In ``auto`` / ``slice1`` mode, enables orthogonal optimization switches
     strictly based on ``HardwareCapabilities`` and ``TransformSpec``.
     """
+    if (spec.io_layout == "contiguous" and any(a and a.transposed and a.real_pair_stride
+                                                  for a in (spec.input_axis, spec.output_axis))):
+        cfg = OptimizationConfig(algorithm="thread_local", exchange="thread_local", io_mode="packed_u64",
+                                 twiddle_mode="compute", batch_pack=caps.warp_size,
+                                 block_size=caps.warp_size, num_warps=1)
+        validate_config(caps, spec, cfg)
+        return cfg
     if spec.vector_axis_fft:
         return _vector_axis_config(caps, spec)
     if (spec.compact_plane_axis and spec.input_axis and spec.output_axis and caps.warp_size > 32
@@ -6834,6 +7093,29 @@ def select_config(
             cfg = _select_binary_exchange(caps, spec, cfg)
     if mode != "fallback" and spec.io_layout != "contiguous":
         cfg = _balance_cooperative_stages(caps, spec, cfg)
+        # Coalesce adjacent matrix columns at the external edge of a
+        # mixed transform. All unpitched leaves retain their own layout.
+        columns = spec.input_axis if spec.io_layout == "fourstep_row" else spec.output_axis
+        if (columns and columns.transposed and not columns.inner_lines and not columns.real_pair_stride
+                and spec.io_layout in ("fourstep_row", "fourstep_col") and spec.dtype == "complex64"
+                and _prefer_mixed_plane_pack(caps, spec) and cfg.algorithm == "coop_smem"
+                and cfg.exchange == "tle_smem" and cfg.io_mode == "packed_u64"
+                and not is_power_of_two(spec.length) and spec.length % 2 and not spec.completion_signal):
+            factors = cfg.stage_radices or cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+            pack = 128 // spec.complex_bytes
+            lanes = next_power_of_two(spec.length // min(factors)) * pack
+            if (len(factors) == 2 and columns.lines >= pack and lanes <= caps.max_threads_per_block
+                    and cfg.inner_pack < pack and lanes >= caps.warp_size
+                    and spec.batch_hint >= pack * 2 * caps.multiprocessor_count
+                    and cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers) <= caps.max_shared_memory_bytes):
+                cfg = replace(cfg, inner_pack=pack, block_size=lanes, num_warps=lanes // caps.warp_size)
+                # For a column with two different padded digit widths,
+                # use the wider set of lanes on the contiguous input.
+                # The pitched output already spans a sector per digit.
+                if (spec.io_layout == "fourstep_col" and not overrides
+                        and next_power_of_two(factors[0]) > next_power_of_two(factors[1])):
+                    cfg = replace(cfg, reverse_fourstep_axis="column")
+
         # Avoid changing just the producer of a narrow strided plane.
         # Either the short axis covers a whole sector, or both padded
         # axes hold a pair of lines within half the local memory.
@@ -6878,6 +7160,33 @@ def select_config(
             cfg = _balance_mixed_banks(caps, spec, cfg)
             cfg = _mixed_phase_banks(caps, spec, cfg)
         cfg = _linear_exchange(caps, spec, cfg)
+        if mode != "fallback":
+            cfg = _pack_short_plane_rows(caps, spec, cfg)
+            cfg = _subwave_plane_columns(caps, spec, cfg)
+            # When a row occupies a fraction of a wave, group one sector
+            # of half spectra while there are enough independent rows.
+            if (paired_volume_rows(caps, spec, cfg) and spec.length < caps.warp_size
+                    and cfg.leaf_pack * spec.complex_bytes < 128
+                    and 2 * cfg.num_warps in caps.legal_num_warps()
+                    and spec.batch_hint >= 2 * cfg.leaf_pack * caps.multiprocessor_count):
+                cfg = replace(cfg, batch_pack=2 * cfg.batch_pack, num_warps=2 * cfg.num_warps,
+                              block_size=2 * cfg.block_size)
+            # Give each lane a pair of adjacent packed real stores
+            # when a full row can occupy the reduced wave grid.
+            if (cfg.algorithm == "stockham_reg" and cfg.packed_register_exchange
+                    and cfg.io_mode == "packed_u64" and cfg.io_layout == "contiguous"
+                    and cfg.real_boundary == "packed_c2r" and spec.dtype == "complex64"
+                    and spec.input_axis and spec.output_axis and not spec.input_axis.transposed
+                    and not spec.output_axis.transposed and not spec.completion_signal
+                    and caps.warp_size > 32 and prefers_axis_exchange(caps, spec)
+                    and caps.supports_grouped_volume_exchange and cfg.leaf_pack == 1
+                    and is_power_of_two(spec.length) and cfg.num_warps >= 4
+                    and all(p % 4 == 0 for p in (spec.output_axis.row_pitch, spec.output_axis.group_pitch,
+                                                 spec.output_axis.plane_pitch))
+                    and cfg.stage_radices[-1] == min(cfg.stage_radices)
+                    and spec.length // cfg.stage_radices[-1] == caps.warp_size * cfg.num_warps
+                    and 2 * max(cfg.stage_radices) * spec.complex_bytes <= cooperative_register_budget(caps, spec)):
+                cfg = replace(cfg, num_warps=cfg.num_warps // 2)
     validate_config(caps, spec, cfg)
     if not _fourstep_register_tile_fits(caps, spec, cfg):
         raise ValueError("FourStep register tile exceeds the launch register budget")

@@ -606,6 +606,10 @@ def test_short_volume_inverse_packs_complete_rows_and_masks_tail(half, pad):
     inp = spectrum.view(np.float32).ravel().tolist() + [-111., 12.]
     out = inp if pad else [0.] * (rows * n) + [-111., 12.]
     kernel = generate_kernel(spec, cfg, caps)
+    expect_peer = half <= caps.warp_size * 2
+    assert ("_partner = slot" in kernel.source) == expect_peer
+    fallback = generate_kernel(spec, cfg, replace(caps, supports_wave_gather=False))
+    assert "_partner = slot" not in fallback.source
     sim.TestV2Slice2Numerical._launch(kernel, spec, inp, out, (2, 1, 1), rows, half + 1, n + pad)
     assert out[-2:] == [-111., 12.]
     actual = np.asarray(out[:-2]).reshape(rows, n + pad)[:, :n]
@@ -1183,3 +1187,143 @@ def test_dense_fourstep_row_banks(lines, inverse_real):
     if inverse_real:
         limited = replace(CAPS, max_threads_per_block=2 * CAPS.warp_size)
         assert select_config(limited, spec, mode="slice2").inner_pack == ordinary.inner_pack
+
+
+def test_grouped_inverse_planes_cross_compact_and_padded_rows():
+    """A tile can own the last bin of one batch and the first of the next."""
+    n, width, pitch, batches = 256, 257, 260, 3
+    src = AxisLayout(width, width, n * width, True)
+    dst = AxisLayout(width, pitch, n * pitch, True)
+    spec = TransformSpec("leaf_c2c", n, direction="inverse", input_axis=src, output_axis=dst,
+                         batch_hint=batches * width)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert width % cfg.batch_pack and spec.batch_hint % cfg.batch_pack
+    rng = np.random.default_rng(907)
+    x = rng.normal(size=(batches, n, width, 2)).astype(np.float32)
+    inp = x.ravel().tolist()
+    out = [71., -32.] * (batches * n * pitch + 1)
+    kernel = generate_kernel(spec, cfg, CAPS)
+    grid = ((spec.batch_hint + cfg.batch_pack - 1) // cfg.batch_pack, 1, 1)
+    sim.TestV2Slice2Numerical._launch(kernel, spec, inp, out, grid, spec.batch_hint, width, pitch)
+    assert inp == x.ravel().tolist() and out[-2:] == [71., -32.]
+    y = np.asarray(out[:-2], np.float32).view(np.complex64).reshape(batches, n, pitch)
+    assert np.all(y[:, :, width:] == 71 - 32j)
+    expected = n * np.fft.ifft(x.view(np.complex64)[..., 0].astype(np.complex128), axis=1)
+    assert np.linalg.norm(y[:, :, :width] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("factors", [(11 * 19, 13 * 17), (13 * 11, 7 * 17)])
+@pytest.mark.parametrize("row", [True, False])
+def test_pitched_mixed_column_group(row, factors):
+    a, b = factors
+    width = 25
+    axis = AxisLayout(width, width, a * b * width, True)
+    spec = TransformSpec("leaf_c2c", a if row else b, n1=a, n2=b,
+                         io_layout="fourstep_row" if row else "fourstep_col",
+                         input_axis=axis if row else None, output_axis=None if row else axis,
+                         batch_hint=width * (b if row else a))
+    cfg = select_config(CAPS, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, CAPS)
+    assert cfg.inner_pack == art.outer_pack == 128 // spec.complex_bytes
+    assert cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
+    assert cfg.inner_pack * spec.length * spec.complex_bytes <= CAPS.max_shared_memory_bytes
+    flat = replace(spec, input_axis=None, output_axis=None)
+    plain = select_config(CAPS, flat, mode="slice4")
+    assert generate_kernel(flat, plain, CAPS).outer_pack == 1
+    assert plain.inner_pack < cfg.inner_pack
+    short = replace(axis, lines=8, row_pitch=8, plane_pitch=8 * a * b)
+    narrow = replace(spec, input_axis=short if row else None, output_axis=None if row else short)
+    assert select_config(CAPS, narrow, mode="slice4").inner_pack < cfg.inner_pack
+
+
+@pytest.mark.parametrize("a,b,expected", [(11 * 19, 13 * 17, "column"), (13 * 17, 11 * 19, "column"),
+                                           (11 * 19, 11 * 13, "none")])
+def test_pitched_column_assigns_wide_lanes_to_flat_reads(a, b, expected):
+    lines = CAPS.warp_size
+    axis = AxisLayout(lines, lines, lines * a * b, True)
+    spec = TransformSpec("leaf_c2c", b, n1=a, n2=b, output_axis=axis,
+                         io_layout="fourstep_col", batch_hint=lines * a)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.reverse_fourstep_axis == expected
+    generate_kernel(spec, cfg, CAPS)
+    override = select_config(CAPS, spec, mode="slice4", overrides={"reverse_fourstep_axis": "none"})
+    assert override.reverse_fourstep_axis == "none"
+    row = replace(spec, length=a, input_axis=axis, output_axis=None,
+                  io_layout="fourstep_row", batch_hint=lines * b)
+    assert select_config(CAPS, row, mode="slice4").reverse_fourstep_axis == "none"
+
+
+@pytest.mark.parametrize("pad", [0, 2, 4])
+def test_inverse_real_row_store_alignment(pad):
+    caps = replace(CAPS, multiprocessor_count=64)
+    n = 16 * caps.warp_size
+    lines = 2 * n
+    width = 2 * n + pad
+    spec = TransformSpec(
+        "leaf_c2c", n, direction="inverse", real_boundary="packed_c2r", batch_hint=lines,
+        input_axis=AxisLayout(lines, n + 4, lines * (n + 4)),
+        output_axis=AxisLayout(lines, width, lines * width),
+    )
+    cfg = select_config(caps, spec, mode="slice4")
+    kernel = generate_kernel(spec, cfg, caps)
+    assert ("tl.max_contiguous" in kernel.source) == (width % 4 == 0)
+    rows = 3
+    x = np.random.default_rng(311).normal(size=(rows, 2 * n))
+    data = np.zeros((rows, n + 4), dtype=np.complex64)
+    data[:, :n + 1] = np.fft.rfft(x)
+    inp = data.view(np.float32).ravel().tolist()
+    out = [421.] * (rows * width)
+    sim.TestV2Slice2Numerical._launch(kernel, spec, inp, out, (rows, 1, 1), rows, n + 4, width)
+    actual = np.asarray(out).reshape(rows, width)
+    assert np.all(actual[:, 2 * n:] == 421.)
+    assert np.linalg.norm(actual[:, :2 * n] - 2 * n * x) < 6e-6 * n * np.linalg.norm(x)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_mixed_plane_retains_grouping_for_two_register_banks(direction):
+    # The register budget alone changes. Neither the transforms nor
+    # the remaining capabilities depend on a device family.
+    wide = replace(CAPS, register_file_bytes_per_thread=2 * 16 * 8)
+    a, b = 11 * 19, 13 * 17
+    width = 3 * CAPS.warp_size // 4
+    pitch = AxisLayout(width, width, width * a * b, True)
+    column = TransformSpec("leaf_c2c", b, direction=direction, n1=a, n2=b, output_axis=pitch,
+                           io_layout="fourstep_col", batch_hint=width * a)
+    row = replace(column, length=a, input_axis=pitch, output_axis=None,
+                  io_layout="fourstep_row", batch_hint=width * b)
+    short = TransformSpec("leaf_c2c", width, direction=direction, input_axis=AxisLayout(a * b, width, width * a * b),
+                          output_axis=AxisLayout(a * b, a * b, width * a * b, True), batch_hint=a * b)
+    for spec in (column, row, short):
+        grouped = select_config(CAPS, spec, mode="slice4")
+        native = select_config(wide, spec, mode="slice4")
+        assert native.reverse_fourstep_axis == "none"
+        if spec.io_layout == "contiguous":
+            assert native.batch_pack < grouped.batch_pack
+        else:
+            assert native.inner_pack < grouped.inner_pack
+        generate_kernel(spec, native, wide)
+
+
+@pytest.mark.parametrize("width", [25, 32])
+def test_mixed_column_grid_covers_all_rows_and_outer_strips(width):
+    caps = replace(CAPS, multiprocessor_count=1)
+    a, b = 3, 11 * 13
+    axis = AxisLayout(width, width, a * b * width, True)
+    spec = TransformSpec("leaf_c2c", b, n1=a, n2=b, output_axis=axis,
+                         io_layout="fourstep_col", batch_hint=2 * a * width)
+    cfg = select_config(caps, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, caps)
+    assert art.outer_pack > 1
+    assert ("tl.num_programs(1)" in art.source) == bool(width % art.outer_pack)
+    rows = width + 1
+    samples = np.random.default_rng(31).normal(size=(rows, a, b, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    x = sim._SimPointer(samples.ravel().view(np.float32).tolist())
+    y = sim._SimPointer([-13.] * (4 * a * b * width))
+    grid = (a, (rows + art.outer_pack - 1) // art.outer_pack, 1)
+    roots = [sim._SimPointer(sim._build_roots_flat(b, "forward"))] if art.requires_root_table else []
+    sim._run_simulated_kernel(art.source, art.kernel_name, grid, x, y, *roots, rows, a * b, a * b)
+    result = np.array(y.buf, dtype=np.float32).view(np.complex64).reshape(2, b, a, width)
+    result = result.transpose(0, 3, 2, 1).reshape(2 * width, a, b)
+    expected = np.fft.fft(samples, axis=-1)
+    assert np.all(result[rows:] == -13 - 13j)
+    assert np.linalg.norm(result[:rows] - expected) < 2e-6 * np.linalg.norm(expected)
