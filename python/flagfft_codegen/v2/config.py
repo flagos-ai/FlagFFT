@@ -6623,6 +6623,23 @@ def select_config(
             cfg = _select_binary_exchange(caps, spec, cfg)
     if mode != "fallback" and spec.io_layout != "contiguous":
         cfg = _balance_cooperative_stages(caps, spec, cfg)
+        # Coalesce adjacent matrix columns at the external edge of a
+        # mixed transform. All unpitched leaves retain their own layout.
+        columns = spec.input_axis if spec.io_layout == "fourstep_row" else spec.output_axis
+        if (columns and columns.transposed and not columns.inner_lines and not columns.real_pair_stride
+                and spec.io_layout in ("fourstep_row", "fourstep_col") and spec.dtype == "complex64"
+                and prefers_axis_exchange(caps, spec) and caps.warp_size > 32 and cfg.algorithm == "coop_smem"
+                and cfg.exchange == "tle_smem" and cfg.io_mode == "packed_u64"
+                and not is_power_of_two(spec.length) and spec.length % 2 and not spec.completion_signal):
+            factors = cfg.stage_radices or cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+            pack = 128 // spec.complex_bytes
+            lanes = next_power_of_two(spec.length // min(factors)) * pack
+            if (len(factors) == 2 and columns.lines >= pack and lanes <= caps.max_threads_per_block
+                    and cfg.inner_pack < pack and lanes >= caps.warp_size
+                    and spec.batch_hint >= pack * 2 * caps.multiprocessor_count
+                    and cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers) <= caps.max_shared_memory_bytes):
+                cfg = replace(cfg, inner_pack=pack, block_size=lanes, num_warps=lanes // caps.warp_size)
+
         # Avoid changing just the producer of a narrow strided plane.
         # Either the short axis covers a whole sector, or both padded
         # axes hold a pair of lines within half the local memory.

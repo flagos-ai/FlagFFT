@@ -914,3 +914,27 @@ def test_grouped_inverse_planes_cross_compact_and_padded_rows():
     assert np.all(y[:, :, width:] == 71 - 32j)
     expected = n * np.fft.ifft(x.view(np.complex64)[..., 0].astype(np.complex128), axis=1)
     assert np.linalg.norm(y[:, :, :width] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("factors", [(11 * 19, 13 * 17), (13 * 11, 7 * 17)])
+@pytest.mark.parametrize("row", [True, False])
+def test_pitched_mixed_column_group(row, factors):
+    a, b = factors
+    width = 25
+    axis = AxisLayout(width, width, a * b * width, True)
+    spec = TransformSpec("leaf_c2c", a if row else b, n1=a, n2=b,
+                         io_layout="fourstep_row" if row else "fourstep_col",
+                         input_axis=axis if row else None, output_axis=None if row else axis,
+                         batch_hint=width * (b if row else a))
+    cfg = select_config(CAPS, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, CAPS)
+    assert cfg.inner_pack == art.outer_pack == 128 // spec.complex_bytes
+    assert cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
+    assert cfg.inner_pack * spec.length * spec.complex_bytes <= CAPS.max_shared_memory_bytes
+    flat = replace(spec, input_axis=None, output_axis=None)
+    plain = select_config(CAPS, flat, mode="slice4")
+    assert generate_kernel(flat, plain, CAPS).outer_pack == 1
+    assert plain.inner_pack < cfg.inner_pack
+    short = replace(axis, lines=8, row_pitch=8, plane_pitch=8 * a * b)
+    narrow = replace(spec, input_axis=short if row else None, output_axis=None if row else short)
+    assert select_config(CAPS, narrow, mode="slice4").inner_pack < cfg.inner_pack
