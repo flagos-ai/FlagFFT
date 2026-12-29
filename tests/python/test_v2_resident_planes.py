@@ -388,14 +388,13 @@ def test_inverse_mixed_plane_uses_contiguous_hermitian_strips(n):
     assert np.linalg.norm(result[:-1] / (2 * n) - data) < 2e-6 * np.linalg.norm(data)
 
 
-@pytest.mark.parametrize("inverse", [True, False])
+@pytest.mark.parametrize("direction,compact", [("forward", True), ("forward", False), ("inverse", False)])
 @pytest.mark.parametrize("scale", [1, 2])
-def test_dense_wave_columns_overwrite_the_output_strip(inverse, scale):
+def test_dense_wave_columns_overwrite_the_output_strip(direction, compact, scale):
     from flagfft_codegen.v2.config import AxisLayout
 
     n = scale * CAPS.warp_size
-    direction = "inverse" if inverse else "forward"
-    width = n if inverse else n // 2 + 1
+    width = n // 2 + 1 if compact else n
     axis = AxisLayout(width, width, n * width, True)
     spec = TransformSpec("leaf_c2c", n, direction=direction, input_axis=axis, output_axis=axis,
                          batch_hint=width)
@@ -409,7 +408,7 @@ def test_dense_wave_columns_overwrite_the_output_strip(inverse, scale):
                           _SimPointer(_build_roots_flat(n, direction)), active, width, width)
     actual = np.array(buf.buf, dtype=np.float32).view(np.complex64).reshape(n, width)
     x = data[:, :active]
-    expected = n * np.fft.ifft(x, axis=0) if inverse else np.fft.fft(x, axis=0)
+    expected = n * np.fft.ifft(x, axis=0) if direction == "inverse" else np.fft.fft(x, axis=0)
     np.testing.assert_array_equal(actual[:, active:], data[:, active:])
     assert np.linalg.norm(actual[:, :active] - expected) < 2e-6 * np.linalg.norm(expected)
 

@@ -9645,9 +9645,16 @@ void launch_slice4(const Slice4Passes &plan, int64_t batch, adaptor::StreamHandl
 class Slice4TwoDimNode final : public CompiledRawNode {
  public:
   Slice4TwoDimNode(Slice4Passes passes, std::optional<Slice4Passes> inplace, int64_t batch,
-                   std::shared_ptr<Slice4Storage> storage, bool fused_planes = false)
+                   std::shared_ptr<Slice4Storage> storage, bool fused_planes = false,
+                   bool replay_output = false)
       : storage_(std::move(storage)), passes_(std::move(passes)), inplace_(std::move(inplace)),
         batch_(batch), fused_planes_(fused_planes) {
+    // Both kernels can bind directly to the user's stream and buffers.
+    // No completion counter or private scratch survives a replay.
+    if (replay_output && passes_.stage_in_output && passes_.chunk == batch_ &&
+        passes_.passes[0].second.launches == 1 && storage_->tables.empty()) {
+      output_replay_ = std::make_unique<LeafGraphReplay>();
+    }
     for (const auto *plan : {&passes_, inplace_ ? &*inplace_ : &passes_}) {
       storage_->bytes = std::max(storage_->bytes, plan->bytes_per_batch * plan->chunk);
     }
@@ -9656,6 +9663,11 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   flagfftResult execute(adaptor::DevicePtr input, adaptor::DevicePtr output,
                         const RawExecutionContext &ctx) const override {
     try {
+      // A captured binding already passed the layout and alias checks.
+      // A new address or stream must still take the ordinary path.
+      if (output_replay_ && ctx.stream && output_replay_->launch(ctx.stream, input, output)) {
+        return FLAGFFT_SUCCESS;
+      }
       const auto &plan = input == output && inplace_ ? *inplace_ : passes_;
       if (!plan.layout.accepts(input, output, batch_)) return FLAGFFT_NOT_SUPPORTED;
       const auto launch = [&](adaptor::DevicePtr intermediate) {
@@ -9665,6 +9677,10 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       // scratch or plan-owned tables there is no workspace to retire.
       if (plan.stage_in_output && input != output && plan.bytes_per_batch == plan.intermediate_bytes &&
           storage_->tables.empty() && storage_->submission == Slice4Submission::Direct) {
+        if (output_replay_ && ctx.stream &&
+            output_replay_->submit(ctx.stream, input, output, [&] { launch(output); })) {
+          return FLAGFFT_SUCCESS;
+        }
         launch(output);
         return FLAGFFT_SUCCESS;
       }
@@ -9727,7 +9743,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         << ", output_row_pitch=" << passes_.layout.output.row_pitch
         << ", input_batch_pitch=" << passes_.layout.input.batch_pitch
         << ", output_batch_pitch=" << passes_.layout.output.batch_pitch
-        << ", replay_available=" << (storage_->submission != Slice4Submission::Direct)
+        << ", replay_available=" << (output_replay_ || storage_->submission != Slice4Submission::Direct)
         << ", graph_workspace_bytes="
         << (storage_->submission == Slice4Submission::CounterGraph
             ? storage_->max_slots * (storage_->bytes + storage_->counter_blocks * sizeof(uint64_t)) : 0);
@@ -9746,6 +9762,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
   std::optional<Slice4Passes> inplace_;
   int64_t batch_;
   bool fused_planes_;
+  std::unique_ptr<LeafGraphReplay> output_replay_;
 };
 
 Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batch,
@@ -10143,8 +10160,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
   const bool forced = force_graph && std::string_view(force_graph) == "1";
   // A small dense plane fits one or two samples per wave lane on
   // each axis. Each column consumes its whole input before writing.
-  // Keep consecutive launches on the stream without graph counters
-  // or a private plane for the disjoint case.
+  // Disjoint views can replay both kernels with the output as
+  // intermediate storage, without counters or a private plane.
   const auto *layout_setting = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
   const bool dense_strip = !desc.real_output && dtype == "complex64" && wave > 32 &&
       prefers_local_volume(caps) && caps.value("supports_wave_gather", false) &&
@@ -11308,8 +11325,9 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         inplace.emplace(build_passes(padded, inverse));
       }
     }
+    const bool replay_output = dense_strip && adaptor::CudaGraph::can_probe_ordered_replay();
     return std::make_shared<Slice4TwoDimNode>(build_passes(layout, inverse), std::move(inplace),
-                                            desc.batch, storage);
+                                              desc.batch, storage, false, replay_output);
   };
   V2CompiledPlan result;
   auto forward = desc.real_output ? nullptr : build(false);
