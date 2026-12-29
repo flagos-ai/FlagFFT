@@ -94,3 +94,35 @@ def test_interleaved_tensor_pair(direction, padded, h, w):
     for norm in (2, np.inf):
         error = np.linalg.norm((actual - reference).ravel(), ord=norm)
         assert error <= 1e-6 * np.linalg.norm(reference.ravel(), ord=norm)
+
+
+@pytest.mark.parametrize("shape", [(16, 64), (32, 32), (32, 16)])
+@pytest.mark.parametrize("columns", [2, 3])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_complex_plane_pair_addresses(shape, columns, direction):
+    h, w = shape
+    n = h * w
+    count = columns
+    spec = TransformSpec("fused_tensor", n, n1=h, n2=w, direction=direction, batch_hint=count,
+                         tensor_volume_plane=True, tensor_plane_columns=columns)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.exchange == "tle_smem"
+    art = generate_kernel(spec, cfg, CAPS)
+    assert art.blocks_per_transform == art.batch_per_block == 1
+    rng = np.random.default_rng(913)
+    a = rng.normal(size=(h, count, w)) + 1j * rng.normal(size=(h, count, w))
+    b = (np.fft.fftn(a, axes=(0, 2)) if direction == "forward" else n * np.fft.ifftn(a, axes=(0, 2)))
+
+    class Offset(_SimPointer):
+        def to(self, dtype):
+            return super().to(dtype) + 8
+
+    for pointer in (_SimPointer, Offset):
+        src = pointer(a.ravel().view(float).tolist())
+        dest = pointer([13.] * (2 * n * count + 2))
+        _run_simulated_kernel(art.source, art.kernel_name, (count, 1, 1), src, dest,
+                              _SimPointer(_build_roots_flat(n, direction)), count, n, n)
+        assert src.buf == a.ravel().view(float).tolist()
+        assert dest.buf[-2:] == [13., 13.]
+        out = np.array(dest.buf[:-2]).view(complex)
+        assert np.linalg.norm(out - b.ravel()) < 1e-6 * np.linalg.norm(b)

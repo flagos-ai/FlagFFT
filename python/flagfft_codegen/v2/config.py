@@ -248,6 +248,20 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     """Enumerate resident tiles for a plane or a frequency residue of a volume."""
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
+    if (spec.tensor_volume_plane and spec.tensor_plane_columns and spec.n0 == 0
+            and not (spec.tensor_real_forward or spec.tensor_real_inverse)
+            and spec.dtype == "complex64" and prefers_local_axis(caps)
+            and caps.supports_grouped_volume_exchange and caps.warp_size > 32
+            and min(spec.n1, spec.n2) >= 4**2 and max(spec.n1, spec.n2) <= 8**2
+            and spec.length * spec.complex_bytes <= min(caps.max_shared_memory_bytes // 2,
+                                                        caps.warp_size * caps.register_file_bytes_per_thread)):
+        yield OptimizationConfig(
+            algorithm="fused_tensor", exchange="tle_smem", io_mode="packed_u64",
+            twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
+            batch_pack=1, num_warps=1, smem_buffers=1,
+        )
+    if spec.tensor_volume_plane and spec.tensor_plane_columns:
+        return
     # Two radix-4/8 digits on each axis. Pair independent real planes
     # while a full complex tile fits one wave's register budget. Larger
     # planes interleave adjacent even and odd samples before both FFTs.

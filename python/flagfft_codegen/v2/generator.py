@@ -2511,13 +2511,14 @@ def _expanded_vector_plane(spec, cfg, partitions):
             and axes[1] // 4 >= VECTOR_DIF_SECTOR_WORDS)
 
 
-def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
+def _emit_resident_planes(spec: TransformSpec, cfg: OptimizationConfig):
     """Two Stockham digits per axis. Store a whole digit bank in lane order."""
     forward = spec.tensor_real_forward
-    folded = cfg.batch_pack == 1
+    complex_plane = not (forward or spec.tensor_real_inverse)
+    folded = not complex_plane and cfg.batch_pack == 1
     h, w = spec.n1, spec.n2 // 2 if folded else spec.n2
     n, half = h * w, spec.n2 // 2 + 1
-    edge = "fold" if folded else "pair"
+    edge = "c2c" if complex_plane else "fold" if folded else "pair"
     name = f"v2_plane_{spec.direction}_{h}x{w}_{edge}"
     if spec.tensor_plane_columns:
         name += f"_columns{spec.tensor_plane_columns}"
@@ -2532,7 +2533,9 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
     # Within each group, plane p starts at row p and subsequent rows
     # are separated by the middle dimension. Pairs can cross groups.
     stride = spec.tensor_plane_columns or 1
-    if stride > 1:
+    if complex_plane:
+        lines.append(f"    base = ((row // {stride}) * {h * stride} + row % {stride}) * {w}")
+    elif stride > 1:
         for label, plane in (("a", "row"), ("b", "(row + 1)")):
             lines.append(f"    z{label} = ({plane} // {stride}) * {h * stride} + {plane} % {stride}")
         lines.extend([f"    sample_step = {stride} * pitch", f"    bin_step = {stride * half}"])
@@ -2548,6 +2551,28 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
         lines.extend(emit_complex_store(
             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr", idx_expr=index,
             mask_expr=mask, r_expr=r, i_expr=i))
+
+    def complex_edge(read, radix):
+        # In a contiguous row, all but the last index terms are even.
+        # A runtime pointer guard covers offset suballocations as well.
+        ptr = "in_ptr" if read else "out_ptr"
+        lines.append(f"    if ({ptr}.to(tl.uint64) & 15) == 0:")
+        for aligned in (True, False):
+            if not aligned:
+                lines.append("    else:")
+            for j in range(radix):
+                offset = j * (b * stride * w if read else c)
+                addr = f"tl.cast({ptr}, tl.pointer_type(tl.uint64)) + base + y * {stride * w} + x + {offset}"
+                if aligned:
+                    addr = f"tl.max_contiguous(tl.multiple_of({addr}, 16), 2)"
+                if read:
+                    lines.append(f"        v = tl.load({addr})")
+                    lines.append(f"        r{j} = tl.cast(tl.cast(v, tl.uint32), tl.float32, bitcast=True)")
+                    lines.append(f"        i{j} = tl.cast(tl.cast(v >> 32, tl.uint32), tl.float32, bitcast=True)")
+                else:
+                    lines.append(f"        lo = tl.cast(tl.cast(r{j}, tl.uint32, bitcast=True), tl.uint64)")
+                    lines.append(f"        hi = tl.cast(tl.cast(i{j}, tl.uint32, bitcast=True), tl.uint64)")
+                    lines.append(f"        tl.store({addr}, lo | (hi << 32))")
 
     def start(y, x, r, i):
         if folded and not forward:
@@ -2590,10 +2615,13 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
         width = (w, w, d, c)[stage]
         lines.extend([f"    lane = tl.arange(0, {n // radix})", f"    y = lane // {width}",
                       f"    x = lane % {width}"])
+        if not stage and complex_plane:
+            complex_edge(True, radix)
         for j in range(radix):
             r, i = f"r{j}", f"i{j}"
             if stage == 0:
-                start(f"y + {j * b}", "x", r, i)
+                if not complex_plane:
+                    start(f"y + {j * b}", "x", r, i)
                 continue
             index = (f"({j * w} + x) * {a} + y" if stage == 1 else
                      f"((y % {a}) * {w} + x + {j * d}) * {b} + y // {a}" if stage == 2 else
@@ -2606,6 +2634,9 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, wi)")
         lines.extend(emit_codelet_call(
             "    ", radix, spec.direction, [f"r{j}" for j in range(radix)], [f"i{j}" for j in range(radix)]))
+        if stage == 3 and complex_plane:
+            complex_edge(False, radix)
+            break
         if stage == 3 and not forward:
             for j in range(radix):
                 if folded:
@@ -8905,7 +8936,7 @@ def generate_kernel(
         vector_expanded_roots = _expanded_vector_plane(spec, cfg, partitions)
         slabs = cfg.tile_size
         if cfg.exchange == "tle_smem":
-            kernel_name, body, params, radices = _emit_resident_real_planes(spec, cfg)
+            kernel_name, body, params, radices = _emit_resident_planes(spec, cfg)
         elif cfg.exchange == "wave_gather":
             kernel_name, body, params, radices = _emit_flat_tensor(spec, cfg, partitions)
         else:
@@ -9079,7 +9110,8 @@ def generate_kernel(
             "complex_to_real", "r2c_half_pack", "c2r_hermitian_expand",
         ))
         or (spec.kind == "fused_tensor" and (
-            spec.dtype == "complex128" or spec.tensor_real_forward or spec.tensor_real_inverse))
+            spec.dtype == "complex128" or spec.tensor_real_forward or spec.tensor_real_inverse
+            or cfg.exchange == "tle_smem"))
         or (spec.tiled_transpose and spec.dtype == "complex128")
         or spec.packed_fourstep_axis or spec.frequency_tile or spec.matrix_dft or spec.matrix_fourstep_stage
         or (spec.resident_stockham_pack and cfg.io_layout != "contiguous")

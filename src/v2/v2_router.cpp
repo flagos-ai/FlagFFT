@@ -12895,14 +12895,14 @@ bool use_vector_ct_projection(const FlagFFTPlanDesc &desc, const std::string &dt
 }
 
 std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, const std::string &dtype,
-                                                   const PlaneLayout &layout) {
+                                                   const PlaneLayout &layout, bool interleaved = false) {
   if (desc.rank != 3 || !adaptor::supports_ordered_memory()) return std::nullopt;
   const auto length = layout.input.plane_pitch;
-  const auto n0 = desc.n[0], n1 = desc.n[1], n2 = desc.n[2];
+  const auto n0 = desc.n[interleaved ? 1 : 0], n1 = desc.n[interleaved ? 0 : 1], n2 = desc.n[2];
   const auto plane = n1 * n2;
   const auto bytes = PlaneSide::checked_product(length, complex_bytes_for(dtype));
   const auto budget = workspace_budget(kFusedFourStepWorkspaceBytes) / Slice4Storage::kSlots;
-  if (layout.input.batch_pitch != length || bytes > budget || !has_single_cta_leaf(n0)) {
+  if (layout.input.batch_pitch != length || bytes > budget || (!interleaved && !has_single_cta_leaf(n0))) {
     return std::nullopt;
   }
   auto storage = std::make_shared<Slice4Storage>();
@@ -12922,7 +12922,7 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
     auto kernel = compile_v2_kernel(
         {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
          {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)},
-         {"tensor_volume_plane", !sliced}, {"vector_structured_axis", sliced}},
+         {"tensor_volume_plane", !sliced}, {"tensor_plane_columns", interleaved ? n0 : 0}, {"vector_structured_axis", sliced}},
         desc.device_arch, V2Mode::Slice4);
     auto roots = std::make_shared<ConstantTable>();
     *roots = build_leaf_roots(kernel, plane, direction, dtype, &init);
@@ -12936,10 +12936,13 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
           launch_leaf(kernel, *roots, stream, input, output, count, plane, plane);
         },
         max_lines, 0, 1, name};
-    const AxisEndpoints endpoints{{plane, plane, length, true}, {plane, plane, desc.odist, true}};
+    const AxisPitch columns{n2, n2, n2 * n0, true};
+    const AxisEndpoints endpoints = interleaved ? AxisEndpoints{columns, columns}
+        : AxisEndpoints{{plane, plane, length, true}, {plane, plane, desc.odist, true}};
     auto outer = compile_slice4_axis(n0, endpoints, FourStepIO::Complex, direction, dtype,
-                                     desc, *storage, init, false, false, 0, false,
-                                     sliced && wide_square && is_pow2(n0));
+                                     desc, *storage, init, false, false,
+                                     interleaved ? PlaneSide::checked_product(plane, desc.batch) : 0, false,
+                                     sliced && wide_square && is_pow2(n0), false, false, interleaved);
     return std::make_shared<Slice4TwoDimNode>(
         Slice4Passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget),
         std::nullopt, desc.batch, storage, true);
@@ -13234,6 +13237,29 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     if (!replay || std::string_view(replay) != "1") {
       const auto caps = json::parse(adaptor::device_capabilities_json());
       if (auto fused = compile_compact_real_planes(desc, dtype, caps)) return fused;
+    }
+  }
+  if (desc.rank == 3 && !desc.real_input && !desc.real_output && !planes_only && !forced &&
+      dtype == "complex64" && desc.inembed == desc.n && desc.onembed == desc.n) {
+    const auto caps = json::parse(adaptor::device_capabilities_json());
+    const auto wave = caps.value("warp_size", int64_t{32});
+    const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+    const auto bytes = complex_bytes_for(dtype);
+    const auto regs = caps.value("register_file_bytes_per_thread", int64_t{128});
+    const bool interleaved = !is_pow2(desc.n[1]) && desc.n[1] > kPrimeDirectLimit &&
+        desc.n[1] <= kMaxPower2LeafLength / 2 && factorize_v2(desc.n[1]).empty();
+    const auto rows = desc.n[0], cols = desc.n[2], outer = desc.n[1];
+    // Fuse the strided plane only if it removes an entire axis launch.
+    // Bound the middle-axis convolution and the live tile independently.
+    if (interleaved && wave > 32 && prefers_local_volume(caps) && outer > wave / 4 &&
+        ceil_power_of_two(2 * outer - 1) <= local / (2 * bytes) &&
+        is_pow2(rows) && is_pow2(cols) && std::min(rows, cols) >= 4 * 4 && std::max(rows, cols) <= 8 * 8 &&
+        rows * cols <= std::min(wave * regs, local / 2) / bytes) {
+      const auto size = PlaneSide::checked_product(rows * cols, outer);
+      if (desc.idist == size && desc.odist == size) {
+        const PlaneSide side{cols, size, size, bytes};
+        if (auto plan = compile_fused_planes(desc, dtype, {side, side}, interleaved)) return plan;
+      }
     }
   }
   auto input_embed = desc.n;
