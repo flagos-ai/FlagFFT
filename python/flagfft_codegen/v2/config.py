@@ -4106,6 +4106,14 @@ def _pack_short_plane_rows(caps, spec, cfg):
                 cooperative_smem_bytes(spec, pack, len(cfg.stage_radices), cfg.smem_buffers)
                 > caps.max_shared_memory_bytes):
             return cfg
+    if (cfg.algorithm == "ct2d_register" and cfg.real_boundary == "packed_c2r"
+            and cfg.pfa_active(spec) and cfg.twiddle_mode == "table" and not dst.transposed):
+        # Each inverse butterfly reads both k and n-k. A power-of-two
+        # lane dimension keeps both strips contiguous in natural order.
+        # The real recovery table already contains the even FFT roots.
+        _, lanes = spec.ct2d_split()
+        if is_power_of_two(lanes):
+            cfg = replace(cfg, use_pfa=False)
     return replace(cfg, batch_pack=pack, num_warps=waves, block_size=block)
 
 

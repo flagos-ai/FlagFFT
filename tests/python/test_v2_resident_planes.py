@@ -356,3 +356,28 @@ def test_volume_row_pairs_cover_tail_and_offset_input(scale):
         result = np.array(output.buf, dtype=np.float32).view(np.complex64).reshape(-1, n + 1)
         assert np.all(result[-1] == 31 + 31j)
         assert np.linalg.norm(result[:-1] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("n", [24, 40])
+def test_inverse_mixed_plane_uses_contiguous_hermitian_strips(n):
+    from flagfft_codegen.v2.config import AxisLayout
+
+    lines = CAPS.warp_size ** 2 + 1
+    src = AxisLayout(lines, n + 1, lines * (n + 1))
+    dst = AxisLayout(lines, 2 * n, lines * 2 * n)
+    spec = TransformSpec("leaf_c2c", n, direction="inverse", real_boundary="packed_c2r",
+                         input_axis=src, output_axis=dst, batch_hint=lines)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.algorithm == "ct2d_register" and not cfg.pfa_active(spec)
+    assert cfg.uses_real_roots(spec)
+    art = generate_kernel(spec, cfg, CAPS)
+    active = cfg.leaf_pack + 1
+    data = np.random.default_rng(n).normal(size=(active, 2 * n))
+    spectrum = np.fft.rfft(data).astype(np.complex64)
+    x = _SimPointer(spectrum.ravel().view(np.float32).tolist())
+    y = _SimPointer([-57.] * ((active + 1) * 2 * n))
+    _run_simulated_kernel(art.source, art.kernel_name, (2, 1, 1), x, y,
+                          _SimPointer(_build_roots_flat(2 * n, "inverse")), active, n + 1, 2 * n)
+    result = np.array(y.buf).reshape(-1, 2 * n)
+    assert np.all(result[-1] == -57.)
+    assert np.linalg.norm(result[:-1] / (2 * n) - data) < 2e-6 * np.linalg.norm(data)
