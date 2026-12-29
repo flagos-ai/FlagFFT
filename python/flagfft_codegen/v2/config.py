@@ -283,7 +283,12 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
                 yield OptimizationConfig(
                     algorithm="fused_tensor", exchange="tle_smem", io_mode="packed_u64",
                     twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
-                    batch_pack=2 if paired else 1, num_warps=waves, smem_buffers=1,
+                    batch_pack=2 if paired else 1, num_warps=waves,
+                    # A second bank removes the overwrite barrier on
+                    # dense planes. Interleaved rows need the extra CTA
+                    # residency to hide their longer memory accesses.
+                    smem_buffers=(2 if paired and waves > 1 and not spec.tensor_plane_columns
+                                  and 2 * size <= caps.max_shared_memory_bytes else 1),
                 )
     if spec.tensor_plane_columns and spec.tight_real_plane:
         return
@@ -3986,6 +3991,25 @@ def _can_linear_exchange(caps, spec, cfg):
                 and (cfg.swizzle_smem if is_power_of_two(n) else spec.resident_stockham_pack))
 
 
+def _subwave_plane_columns(caps, spec, cfg):
+    """Keep short, strided complex butterflies inside a single wave."""
+    src, dst, wave = spec.input_axis, spec.output_axis, caps.warp_size
+    if (cfg.algorithm != "dit_register" or not src or not dst or src != dst or not src.transposed
+            or cfg.real_boundary != "none" or spec.io_layout != "contiguous" or spec.completion_signal
+            or src.inner_lines or src.real_pair_stride or src.valid_inner_lines or spec.volume_rotation
+            or not prefers_axis_exchange(caps, spec) or not caps.supports_grouped_volume_exchange
+            or not caps.supports_wave_gather or wave <= 32 or cfg.io_mode != "packed_u64"
+            or spec.dtype != "complex64" or not is_power_of_two(spec.length)
+            or not wave // 2 <= spec.length <= wave or src.lines < wave or src.row_pitch % wave == 0):
+        return cfg
+    lanes = spec.length // 2
+    return OptimizationConfig(
+        algorithm="wave_dif", exchange="wave_gather", io_mode=cfg.io_mode,
+        batch_pack=wave // lanes, num_warps=1, block_size=wave,
+        wave_radix=2, twiddle_mode="table", reorder_output_in_wave=False,
+    )
+
+
 def _pack_short_plane_rows(caps, spec, cfg):
     """Share two waves across a strip of short, mixed-radix plane rows."""
     src, dst = spec.input_axis, spec.output_axis
@@ -6715,6 +6739,7 @@ def select_config(
         cfg = _linear_exchange(caps, spec, cfg)
         if mode != "fallback":
             cfg = _pack_short_plane_rows(caps, spec, cfg)
+            cfg = _subwave_plane_columns(caps, spec, cfg)
     validate_config(caps, spec, cfg)
     if not _fourstep_register_tile_fits(caps, spec, cfg):
         raise ValueError("FourStep register tile exceeds the launch register budget")

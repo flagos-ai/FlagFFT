@@ -2555,6 +2555,12 @@ def _emit_resident_planes(spec: TransformSpec, cfg: OptimizationConfig):
              f"    pitch = {distance} // {h}",
              emit_smem_alloc("sr", n, "tl.float32"), emit_smem_alloc("si", n, "tl.float32")]
 
+    # Alternate producer banks. A new store cannot overwrite data
+    # still needed by another wave from the previous stage.
+    alternate = cfg.smem_buffers == 2 and not (complex_plane or folded)
+    if alternate:
+        lines.extend([emit_smem_alloc("tr", n, "tl.float32"), emit_smem_alloc("ti", n, "tl.float32")])
+
     # Within each group, plane p starts at row p and subsequent rows
     # are separated by the middle dimension. Pairs can cross groups.
     stride = spec.tensor_plane_columns or 1
@@ -2634,7 +2640,8 @@ def _emit_resident_planes(spec: TransformSpec, cfg: OptimizationConfig):
             index = (f"({j * w} + x) * {a} + y" if stage == 1 else
                      f"((y % {a}) * {w} + x + {j * d}) * {b} + y // {a}" if stage == 2 else
                      f"(y * {d} + {j}) * {c} + x")
-            for buf, val in (("sr", r), ("si", i)):
+            prefix = "t" if alternate and stage % 2 == 0 else "s"
+            for buf, val in ((prefix + "r", r), (prefix + "i", i)):
                 lines.append(f"    {val} = tl.load({smem_ptr(buf, index)})")
             if stage % 2 and j:
                 digit = "y" if stage == 1 else "x"
@@ -2656,11 +2663,12 @@ def _emit_resident_planes(spec: TransformSpec, cfg: OptimizationConfig):
                 lines.append(f"    tl.store(out_ptr + za * pitch + {dest}, r{j})")
                 lines.append(f"    tl.store(out_ptr + zb * pitch + {dest}, i{j}, row + 1 < nbatch)")
             break
-        if stage:
+        if stage and not alternate:
             lines.append(emit_smem_barrier())
+        dest_bank = "t" if alternate and stage % 2 else "s"
         for component in "ri":
             vals = _join_register_bank([f"{component}{j}" for j in range(radix)])
-            ptr = smem_ptr("s" + component, f"tl.arange(0, {n})")
+            ptr = smem_ptr(dest_bank + component, f"tl.arange(0, {n})")
             lines.append(f"    tl.store({ptr}, tl.reshape({vals}, ({n},)))")
         lines.append(emit_smem_barrier())
     if forward:
@@ -2671,7 +2679,7 @@ def _emit_resident_planes(spec: TransformSpec, cfg: OptimizationConfig):
             x, y = prefix + "x", prefix + "y"
             idx = f"({y} * {c} + {x} % {c}) * {d} + {x} // {c}"
             for comp in "ri":
-                lines.append(f"    {prefix}{comp} = tl.load({smem_ptr('s' + comp, idx)})")
+                lines.append(f"    {prefix}{comp} = tl.load({smem_ptr(dest_bank + comp, idx)})")
         if folded:
             # The DC pair also contains the Nyquist column, including
             # its imaginary part away from self-conjugate rows.

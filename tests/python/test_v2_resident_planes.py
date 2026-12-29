@@ -197,3 +197,46 @@ def test_mixed_plane_row_pack(n, boundary):
     generate_kernel(spec, cfg, CAPS)
     override = select_config(CAPS, spec, mode="slice4", overrides={"num_warps": 1})
     assert override.num_warps == 1 and override.batch_pack < cfg.batch_pack
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_subwave_plane_column_guard(direction):
+    from flagfft_codegen.v2.config import AxisLayout
+
+    n = CAPS.warp_size // 2
+    lines = n * (n // 2 + 1)
+    pitch = lines + 3
+    axis = AxisLayout(lines, pitch, n * pitch, True)
+    spec = TransformSpec("leaf_c2c", n, direction=direction, input_axis=axis, output_axis=axis, batch_hint=lines)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.algorithm == "wave_dif" and cfg.num_warps == 1
+    assert cfg.leaf_pack * n == CAPS.warp_size * cfg.wave_radix
+    k = generate_kernel(spec, cfg, CAPS)
+    rng = np.random.default_rng(773)
+    active = cfg.leaf_pack + 1
+    data = rng.normal(size=(n, pitch, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    src = _SimPointer(data.ravel().view(np.float32).tolist())
+    dest = _SimPointer([31.] * (n * pitch * 2))
+    _run_simulated_kernel(k.source, k.kernel_name, (2, 1, 1), src, dest,
+                          _SimPointer(_build_roots_flat(n, direction)), active, pitch, pitch)
+    actual = np.array(dest.buf, dtype=np.float32).view(np.complex64).reshape(n, pitch)
+    x = data[:, :active]
+    expected = np.fft.fft(x, axis=0) if direction == "forward" else n * np.fft.ifft(x, axis=0)
+    assert np.all(actual[:, active:] == 31 + 31j)
+    assert np.linalg.norm(actual[:, :active] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("forward", [True, False])
+def test_resident_plane_stage_storage(forward):
+    n = CAPS.warp_size // 2
+    spec = TransformSpec("fused_tensor", n * n, n0=1, n1=n, n2=n, batch_hint=2,
+                         direction="forward" if forward else "inverse", tensor_real_forward=forward,
+                         tensor_real_inverse=not forward, tight_real_plane=True)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.smem_buffers == 2 and cfg.batch_pack == 2
+    art = generate_kernel(spec, cfg, CAPS)
+    assert art.source.count("tl.debug_barrier()") == (4 if forward else 3)
+    tight = replace(CAPS, max_shared_memory_bytes=n * n * spec.complex_bytes)
+    assert select_config(tight, spec, mode="slice4").smem_buffers == 1
+    strided = replace(spec, tensor_plane_columns=3, batch_hint=6)
+    assert select_config(CAPS, strided, mode="slice4").smem_buffers == 1
