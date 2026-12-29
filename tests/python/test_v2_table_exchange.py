@@ -959,3 +959,29 @@ def test_pitched_column_assigns_wide_lanes_to_flat_reads(a, b, expected):
     row = replace(spec, length=a, input_axis=axis, output_axis=None,
                   io_layout="fourstep_row", batch_hint=lines * b)
     assert select_config(CAPS, row, mode="slice4").reverse_fourstep_axis == "none"
+
+
+@pytest.mark.parametrize("pad", [0, 2, 4])
+def test_inverse_real_row_store_alignment(pad):
+    caps = replace(CAPS, multiprocessor_count=64)
+    n = 16 * caps.warp_size
+    lines = 2 * n
+    width = 2 * n + pad
+    spec = TransformSpec(
+        "leaf_c2c", n, direction="inverse", real_boundary="packed_c2r", batch_hint=lines,
+        input_axis=AxisLayout(lines, n + 4, lines * (n + 4)),
+        output_axis=AxisLayout(lines, width, lines * width),
+    )
+    cfg = select_config(caps, spec, mode="slice4")
+    kernel = generate_kernel(spec, cfg, caps)
+    assert ("tl.max_contiguous" in kernel.source) == (width % 4 == 0)
+    rows = 3
+    x = np.random.default_rng(311).normal(size=(rows, 2 * n))
+    data = np.zeros((rows, n + 4), dtype=np.complex64)
+    data[:, :n + 1] = np.fft.rfft(x)
+    inp = data.view(np.float32).ravel().tolist()
+    out = [421.] * (rows * width)
+    sim.TestV2Slice2Numerical._launch(kernel, spec, inp, out, (rows, 1, 1), rows, n + 4, width)
+    actual = np.asarray(out).reshape(rows, width)
+    assert np.all(actual[:, 2 * n:] == 421.)
+    assert np.linalg.norm(actual[:, :2 * n] - 2 * n * x) < 6e-6 * n * np.linalg.norm(x)

@@ -3664,15 +3664,19 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
         # Each active thread needs two adjacent bins in its own bank.
         # A shorter bank would need a layout permutation for no gain.
         axis = spec.input_axis if read else spec.output_axis
+        real = not read and cfg.real_boundary == "packed_c2r"
         if not (axis and uniform_batch and cfg.packed_register_exchange and spec.dtype == "complex64"
                 and caps.warp_size > 32 and caps.supports_grouped_volume_exchange
-                and cfg.io_mode == "packed_u64" and cfg.real_boundary == "none" and block == lanes
+                and cfg.io_mode == "packed_u64" and (cfg.real_boundary == "none" or real) and block == lanes
                 and not axis.transposed and is_power_of_two(n) and lanes >= 2 * cfg.num_warps * caps.warp_size
                 and not axis.valid_inner_lines and not axis.real_pair_stride
-                and all(p % 2 == 0 for p in (axis.row_pitch, axis.group_pitch, axis.plane_pitch))):
+                and all(p % (4 if real else 2) == 0 for p in (axis.row_pitch, axis.group_pitch, axis.plane_pitch))):
             return False
-        index = io.input_index if read else io.output_index
-        offsets = [index(f"k + {d * lanes}") for d in range(len(reals))]
+        if real:
+            offsets = [f"out_base // 2 + k + {d * lanes}" for d in range(len(reals))]
+        else:
+            index = io.input_index if read else io.output_index
+            offsets = [index(f"k + {d * lanes}") for d in range(len(reals))]
         _emit_complex_pairs(lines, read, offsets, reals, imags)
         return True
 

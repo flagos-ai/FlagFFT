@@ -6757,6 +6757,22 @@ def select_config(
         if mode != "fallback":
             cfg = _pack_short_plane_rows(caps, spec, cfg)
             cfg = _subwave_plane_columns(caps, spec, cfg)
+            # Give each lane a pair of adjacent packed real stores
+            # when a full row can occupy the reduced wave grid.
+            if (cfg.algorithm == "stockham_reg" and cfg.packed_register_exchange
+                    and cfg.io_mode == "packed_u64" and cfg.io_layout == "contiguous"
+                    and cfg.real_boundary == "packed_c2r" and spec.dtype == "complex64"
+                    and spec.input_axis and spec.output_axis and not spec.input_axis.transposed
+                    and not spec.output_axis.transposed and not spec.completion_signal
+                    and caps.warp_size > 32 and prefers_axis_exchange(caps, spec)
+                    and caps.supports_grouped_volume_exchange and cfg.leaf_pack == 1
+                    and is_power_of_two(spec.length) and cfg.num_warps >= 4
+                    and all(p % 4 == 0 for p in (spec.output_axis.row_pitch, spec.output_axis.group_pitch,
+                                                 spec.output_axis.plane_pitch))
+                    and cfg.stage_radices[-1] == min(cfg.stage_radices)
+                    and spec.length // cfg.stage_radices[-1] == caps.warp_size * cfg.num_warps
+                    and 2 * max(cfg.stage_radices) * spec.complex_bytes <= cooperative_register_budget(caps, spec)):
+                cfg = replace(cfg, num_warps=cfg.num_warps // 2)
     validate_config(caps, spec, cfg)
     if not _fourstep_register_tile_fits(caps, spec, cfg):
         raise ValueError("FourStep register tile exceeds the launch register budget")
