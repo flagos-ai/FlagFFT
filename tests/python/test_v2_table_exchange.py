@@ -938,3 +938,20 @@ def test_pitched_mixed_column_group(row, factors):
     short = replace(axis, lines=8, row_pitch=8, plane_pitch=8 * a * b)
     narrow = replace(spec, input_axis=short if row else None, output_axis=None if row else short)
     assert select_config(CAPS, narrow, mode="slice4").inner_pack < cfg.inner_pack
+
+
+@pytest.mark.parametrize("a,b,expected", [(11 * 19, 13 * 17, "column"), (13 * 17, 11 * 19, "column"),
+                                           (11 * 19, 11 * 13, "none")])
+def test_pitched_column_assigns_wide_lanes_to_flat_reads(a, b, expected):
+    lines = CAPS.warp_size
+    axis = AxisLayout(lines, lines, lines * a * b, True)
+    spec = TransformSpec("leaf_c2c", b, n1=a, n2=b, output_axis=axis,
+                         io_layout="fourstep_col", batch_hint=lines * a)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.reverse_fourstep_axis == expected
+    generate_kernel(spec, cfg, CAPS)
+    override = select_config(CAPS, spec, mode="slice4", overrides={"reverse_fourstep_axis": "none"})
+    assert override.reverse_fourstep_axis == "none"
+    row = replace(spec, length=a, input_axis=axis, output_axis=None,
+                  io_layout="fourstep_row", batch_hint=lines * b)
+    assert select_config(CAPS, row, mode="slice4").reverse_fourstep_axis == "none"

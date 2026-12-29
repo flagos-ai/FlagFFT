@@ -6699,6 +6699,12 @@ def select_config(
                     and spec.batch_hint >= pack * 2 * caps.multiprocessor_count
                     and cooperative_smem_bytes(spec, pack, len(factors), cfg.smem_buffers) <= caps.max_shared_memory_bytes):
                 cfg = replace(cfg, inner_pack=pack, block_size=lanes, num_warps=lanes // caps.warp_size)
+                # For a column with two different padded digit widths,
+                # use the wider set of lanes on the contiguous input.
+                # The pitched output already spans a sector per digit.
+                if (spec.io_layout == "fourstep_col" and not overrides
+                        and next_power_of_two(factors[0]) > next_power_of_two(factors[1])):
+                    cfg = replace(cfg, reverse_fourstep_axis="column")
 
         # Avoid changing just the producer of a narrow strided plane.
         # Either the short axis covers a whole sector, or both padded
