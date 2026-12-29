@@ -1343,18 +1343,25 @@ def validate_config(
         or spec.batch_hint < spec.n1 or spec.batch_hint % spec.n1 or spec.single_outer_batch
         or spec.input_axis or spec.output_axis or spec.real_boundary != "none" or spec.coalesced_fourstep
         or spec.io_layout != "fourstep_col" or cfg.io_layout != spec.io_layout or spec.length != spec.n2
-        or not is_power_of_two(spec.n1) or not is_power_of_two(spec.n2)
+        or spec.n1 < cfg.inner_pack or spec.n2 < 2
         or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
         or cfg.batch_pack != 1 or cfg.smem_buffers != 1 or cfg.reverse_fourstep_axis != "none"
         or cfg.use_pfa or cfg.stripe_output or cfg.packed_smem or not cfg.stage_radices
-        or cfg.inner_pack < 2 or not is_power_of_two(cfg.inner_pack) or spec.n1 % cfg.inner_pack
+        or cfg.inner_pack < 2 or not is_power_of_two(cfg.inner_pack)
         or caps.warp_size % cfg.inner_pack or not is_power_of_two(caps.warp_size)
-        or (spec.n2 // cfg.stage_radices[-1] * cfg.inner_pack) % caps.warp_size
+        or (next_power_of_two(spec.n2 // cfg.stage_radices[-1]) * cfg.inner_pack) % caps.warp_size
     ):
         raise ValueError("packed forward recovery requires paired FourStep columns within a wave")
     if spec.fused_packed_inverse_row and (
         cfg.io_layout != "fourstep_row" or not spec.packed_fourstep_axis or spec.direction != "inverse"
-        or spec.input_axis or spec.output_axis or not caps.supports_fast_trig or cfg.io_mode != "packed_u64"
+        or spec.input_axis or spec.output_axis or cfg.io_mode != "packed_u64"
+        or not (caps.supports_fast_trig or (
+            supports_table_exchange(caps) and spec.dtype == "complex64"
+            and cfg.algorithm == "coop_smem" and cfg.exchange == "tle_smem"
+            and cfg.twiddle_mode in ("table", "table_recurrence")
+            and spec.n1 == spec.length and spec.n2 > 0 and spec.batch_hint % spec.n2 == 0
+            and not spec.single_outer_batch and not spec.coalesced_fourstep
+        ))
     ):
         raise ValueError("fused packed inverse requires a contiguous packed FourStep input")
     if cfg.real_boundary in ("packed_r2c_direct", "c2r_direct") and spec.length % 2:
@@ -3958,35 +3965,42 @@ def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
 
 
 def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig):
-    """Pack neighboring lines of one binary plane into a short-radix local exchange."""
+    """Pack neighboring lines of one smooth plane into a short-radix local exchange."""
     if (not supports_table_exchange(caps) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
             or spec.real_boundary != "none" or spec.io_layout not in ("fourstep_row", "fourstep_col")
-            or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
-            or spec.input_axis or spec.output_axis or spec.coalesced_fourstep
-            or not is_power_of_two(spec.n1) or not is_power_of_two(spec.n2)):
+            or cfg.algorithm not in ("coop_smem", "wave_dif", "stockham_reg", "dif_register")
+            or cfg.io_mode != "packed_u64" or spec.input_axis or spec.output_axis
+            or spec.coalesced_fourstep or min(spec.n1, spec.n2) <= 0):
         return
     n, wave = spec.length, caps.warp_size
     other = spec.n2 if spec.io_layout == "fourstep_row" else spec.n1
     # Packed real planes use one grid dimension per outer transform.
     # Smaller row tiles still coalesce several pairs at every phase load.
     packed = spec.packed_fourstep_axis
-    if (other < 4 * wave or n < (4 if packed else 8) * wave
-            or (spec.batch_hint != other and not (packed and spec.batch_hint > 0 and spec.batch_hint % other == 0))
-            or n * spec.complex_bytes > wave * caps.register_file_bytes_per_thread):
+    if (min(n, other) < 2 * wave or spec.batch_hint < other or spec.batch_hint % other
+            or not packed and (min(n, other) < 8 * wave or spec.batch_hint != other
+                               or not is_power_of_two(n) or not is_power_of_two(other))
+            or next_power_of_two(n) * spec.complex_bytes > wave * caps.register_file_bytes_per_thread):
         return
     limit = min(8, cooperative_register_budget(caps, spec) // (2 * spec.complex_bytes))
     if limit < 4:
         return
     order = cooperative_radices(n, limit)
+    if not order or len(order) < 2:
+        return
+    padded = next_power_of_two(n)
     max_width = min(64 // spec.complex_bytes, other,
-                    caps.max_shared_memory_bytes // (2 * n * spec.complex_bytes),
-                    max(order) * caps.max_threads_per_block // n)
+                    caps.max_shared_memory_bytes // (2 * padded * spec.complex_bytes),
+                    max(order) * caps.max_threads_per_block // padded)
     if max_width < 2:
         return
     width = 1 << (max_width.bit_length() - 1)
     compact = cooperative_radices(n, 4)
     preferred = order
-    if spec.io_layout == "fourstep_row" and order[-1] < max(order):
+    if not is_power_of_two(n):
+        # Place the odd digit on an edge with a full binary bank.
+        preferred = tuple(sorted(order, key=lambda d: n // d != next_power_of_two(n // d), reverse=True))
+    elif spec.io_layout == "fourstep_row" and order[-1] < max(order):
         # Emit the rotation when the last digit occupies exactly the
         # physical lane bank. A padded tail otherwise forces the phase
         # and the codelet to exchange twice. Preserve contiguous edges.
@@ -3999,12 +4013,20 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
             preferred = (*digits, high)
     for pack in (width, width // 2):
         for factors in dict.fromkeys((preferred, order, compact)):
-            warps = _clamp_warps(caps, math.ceil(pack * n / (wave * max(factors))))
-            if pack * n > warps * wave * max(factors):
+            if not factors or (spec.fused_packed_forward_col and (
+                    pack < 2 or (pack * next_power_of_two(n // factors[-1])) % wave)):
                 continue
-            yield replace(cfg, stage_radices=factors, inner_pack=pack, num_warps=warps,
-                          block_size=pack * n // min(factors), reverse_fourstep_axis="none",
-                          smem_buffers=1, swizzle_smem=True, use_pfa=False, reuse_fourstep_table=False)
+            live = pack * next_power_of_two(n // max(factors))
+            warps = _clamp_warps(caps, math.ceil(live / wave))
+            if live > warps * wave:
+                continue
+            yield OptimizationConfig(
+                algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64",
+                io_layout=spec.io_layout, stage_radices=factors, inner_pack=pack, num_warps=warps,
+                block_size=pack * next_power_of_two(n // min(factors)), num_stages=caps.preferred_num_stages,
+                twiddle_mode="table_recurrence", fourstep_twiddle=("recurrence" if spec.io_layout == "fourstep_row" else "compute"),
+                smem_buffers=1, swizzle_smem=is_power_of_two(n), use_pfa=False,
+            )
 
 
 def _select_plane_axis_config(

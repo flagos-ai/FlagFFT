@@ -265,8 +265,9 @@ def _fourstep_outer_pack(spec: TransformSpec, cfg: OptimizationConfig) -> int:
 class _LeafIO:
     """Index mapping and real packing at the edges of an existing CTA FFT."""
 
-    def __init__(self, spec: TransformSpec, cfg: OptimizationConfig, lines: list[str]):
+    def __init__(self, spec: TransformSpec, cfg: OptimizationConfig, lines: list[str], *, inverse_table=False):
         self.spec = spec
+        self.inverse_table = inverse_table
         # Preserve complete pairs in masked CT banks and the compact inverse
         # boundary. A transposed endpoint keeps its distinct strided access.
         contiguous_rows = cfg.io_layout == "contiguous" and not any(
@@ -481,7 +482,13 @@ class _LeafIO:
                 "    ", idx_expr=f"outer * in_dist + {n} - {k}",
                 r_var="_peer_r", i_var="_peer_i", pair_var="_peer", **kwargs,
             ))
-            self._compute_phase(k, math.pi / n, "fast_trig")
+            if self.inverse_table:
+                # W(2M, j2 + n2*j1) factors into two short tables.
+                self._load_phase("roots_ptr", f"{spec.n1} + ({index})", mask, "_xr", "_xi")
+                self._load_phase("roots_ptr", f"{2 * spec.n1} + {self.row}", mask, "_yr", "_yi")
+                lines.append("    _wr, _wi = _cmul(_xr, _xi, _yr, _yi)")
+            else:
+                self._compute_phase(k, math.pi / n, "fast_trig")
             self._combine_hermitian_pairs(k, r, i)
             return
         if cfg.io_layout == "fourstep_hermitian_row":
@@ -3634,12 +3641,13 @@ def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) 
     lines, spec, cfg = io.lines, io.spec, io.cfg
     n1, pack = spec.n1, cfg.inner_pack
     total = pack * lanes
+    span = spec.n2 // radix
     # A column paired with itself is computed in both halves. Only its
     # lower half writes. Column zero has no borrow into the second digit.
     lines.extend([
         f"    peer = tl.broadcast_to((tl.arange(0, {wave}) ^ {pack // 2})[None, :], ({total // wave}, {wave}))",
         "    no_borrow = (lower == 0) & (k == 0)",
-        f"    write = (lower <= {n1 // 2}) & ((slot < {pack // 2}) | ((lower > 0) & (lower < {n1 // 2})))",
+        f"    write = mask & (lower <= {n1 // 2}) & ((slot < {pack // 2}) | ((lower > 0) & (2 * lower < {n1})))",
     ])
     # W_(2M)^(b + n1*(k + d*lanes)) = W_(2M)^b * W_(2*n2)^k * W_(2r)^d.
     # Use one exact anchor per lane and fixed rotations for the register digit.
@@ -3653,7 +3661,7 @@ def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) 
     for d in range(radix):
         for c in ("r", "i"):
             lines.append(f"    b{c} = tl.where(no_borrow, p{c}{(-d) % radix}, p{c}{radix - 1 - d})")
-        lines.append(f"    freq = batch + (k + {lanes * d}) * {n1}")
+        lines.append(f"    freq = batch + (k + {span * d}) * {n1}")
         if d == 0:
             lines.append("    _wr, _wi = _ar, _ai")
         elif 2 * d == radix:
@@ -3852,7 +3860,7 @@ def _emit_coop_smem_leaf(
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     if uniform_batch or paired_forward:
         lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
-    io = _LeafIO(spec, cfg, lines)
+    io = _LeafIO(spec, cfg, lines, inverse_table=spec.fused_packed_inverse_row and supports_table_exchange(caps))
     for buf in range(buffer_count):
         if cfg.packed_smem:
             lines.append(emit_smem_alloc(f"smem_{buf}", allocation_size, "tl.uint64"))
@@ -4017,12 +4025,14 @@ def _emit_coop_smem_leaf(
                 f"    high = slot >= {pack // 2}",
                 f"    batch = tl.where(high, ({spec.n1} - lower) % {spec.n1}, lower)",
             ])
+            lines.append(f"    mask = (batch < {spec.n1}) & (k < {m})")
             if last:
+                if lanes != m:
+                    lines.append("    k = tl.where(mask, k, 0)")
                 lines.extend([
                     f"    k = tl.where(high, ({m} - k - (lower != 0).to(tl.int32)) % {m}, k)",
                     "    j = k",
                 ])
-            lines.append(f"    mask = (batch < {spec.n1}) & (k < {m})")
         elif group_outer:
             lines.extend([
                 "    batch = tl.program_id(0).to(tl.int64)",

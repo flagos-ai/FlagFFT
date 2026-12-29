@@ -857,18 +857,26 @@ ConstantTable build_root_table(int64_t length, const std::string &direction,
 
 // Split a half-spectrum phase into the column residue and the row
 // digit. The final butterfly rotates its register digits by constants.
-ConstantTable build_recovery_roots(int64_t n1, int64_t n2, adaptor::Stream *init) {
+ConstantTable build_recovery_roots(int64_t n1, int64_t n2, adaptor::Stream *init, bool inverse = false) {
   std::vector<float> host;
-  host.reserve(2 * (n1 + n2));
-  const auto append = [&](int64_t count, int64_t half_period) {
-    const auto scale = -kPi / static_cast<double>(half_period);
+  host.reserve(2 * (n1 + n2 + (inverse ? n1 : 0)));
+  const auto append = [&](int64_t count, double half_period) {
+    const auto scale = (inverse ? kPi : -kPi) / half_period;
     for (int64_t k = 0; k < count; ++k) {
       host.push_back(static_cast<float>(std::cos(scale * k)));
       host.push_back(static_cast<float>(std::sin(scale * k)));
     }
   };
-  append(n1, n1 * n2);
-  append(n2, n2);
+  if (inverse) {
+    // The row already takes a roots pointer. Append the two factors
+    // after the ordinary FFT roots to preserve the launch signature.
+    append(n1, 0.5 * n1);
+    append(n1, n1);
+    append(n2, n1 * n2);
+  } else {
+    append(n1, n1 * n2);
+    append(n2, n2);
+  }
   return upload_table(host, init);
 }
 
@@ -3183,7 +3191,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   bool packed_real() const { return boundary_ || fused_packed_inverse_ || fused_forward(); }
 
   // Each self-mirrored residue occupies a pair of columns but only writes once.
-  int64_t column_count() const { return n1_ + (fused_forward() ? 2 : 0); }
+  int64_t column_count() const { return fused_forward() ? 2 * (n1_ / 2 + 1) : n1_; }
 
   int64_t scratch_length() const { return n1_ * row_count_; }
 
@@ -4750,9 +4758,9 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   bool fused_packed_forward = packed && io == FourStepIO::RealForward &&
       !endpoints && !split_column && !column_prepare && !resident_stockham && !preflight &&
       dtype == "complex64" && supports_table_exchange(caps) && autotune_mode_v2() == "off" &&
-      is_pow2(n1) && is_pow2(n2) && n1 >= 4 * wave && n2 >= 4 * wave &&
-      n2 <= wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
-      n2 <= local_bytes / (4 * elem_bytes);
+      n1 >= 2 * wave && n2 >= 2 * wave &&
+      ceil_power_of_two(n2) <= wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
+      ceil_power_of_two(n2) <= local_bytes / (4 * elem_bytes);
   const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&
       !is_pow2(n1) && !is_pow2(n2) && elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
       batch >= ceil_div(8 * cores, std::min(n1, n2)) && tile_fits(n1) && tile_fits(n2);
@@ -4895,7 +4903,11 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     init = &*owned_init;
   }
   ConstantTable row_roots, col_roots, row_twiddles;
-  if (row.requires_root_table) row_roots = build_leaf_roots(row, n1, direction, dtype, init);
+  if (fused_packed_inverse && supports_table_exchange(caps)) {
+    row_roots = build_recovery_roots(n1, n2, init, true);
+  } else if (row.requires_root_table) {
+    row_roots = build_leaf_roots(row, n1, direction, dtype, init);
+  }
   if (col.requires_root_table) col_roots = build_leaf_roots(col, n2, direction, dtype, init);
   if (split_column || column_prepare) col_roots = build_root_table(n2, direction, dtype, 0, init);
   if (row.requires_fourstep_twiddles) {
@@ -5495,6 +5507,12 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   }
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
+    if (inverse && supports_table_exchange(device) && elem_bytes == sizeof(uint64_t) &&
+        packed.row && !packed.split_column && autotune_mode_v2() == "off" &&
+        std::min(packed.row, packed.col) >= 2 * device.value("warp_size", int64_t{1}) &&
+        ceil_power_of_two(packed.row) <= device.value("max_dynamic_shared_memory", int64_t{0}) / (4 * elem_bytes)) {
+      if (auto node = compile(packed, true, false, true)) return node;
+    }
     if (is_pow2(n) && desc.batch > 1 && has_large_exchange_tiles(device) &&
         packed.row && packed.row <= device.value("warp_size", int64_t{1}) && packed.col >= 4 * packed.row) {
       if (auto node = compile({packed.row * 2, packed.col / 2, 0, 0}, true)) return node;

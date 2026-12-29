@@ -256,7 +256,8 @@ def test_mixed_columns_with_padding(n, width, volume, inverse):
     assert np.linalg.norm(output[:, :width] - expected) < 2e-6 * np.linalg.norm(expected)
 
 
-@pytest.mark.parametrize(("n1", "n2", "batch"), [(256, 512, 1), (512, 1024, 1), (256, 256, 3)])
+@pytest.mark.parametrize(("n1", "n2", "batch"), [(256, 512, 1), (512, 1024, 1), (256, 256, 3),
+                                                     (192, 384, 1), (160, 320, 2), (240, 400, 1)])
 def test_fourstep_recovery_pairs(n1, n2, batch):
     spec = TransformSpec("leaf_c2c", n2, n1=n1, n2=n2, io_layout="fourstep_col", batch_hint=batch * n1,
                          packed_fourstep_axis=True, fused_packed_forward_col=True)
@@ -271,7 +272,7 @@ def test_fourstep_recovery_pairs(n1, n2, batch):
             validate_config(CAPS, spec, replace(cfg, **change))
     # A reduced number of strips exercises DC, Nyquist and the partial
     # tile in the simulator without running the whole device-sized grid.
-    n1 = 2 * cfg.inner_pack
+    n1 = 2 * cfg.inner_pack - int(n2 & (n2 - 1) != 0)
     spec = replace(spec, n1=n1, batch_hint=batch * n1)
     g = generate_kernel(spec, cfg, CAPS)
     half = n1 * n2
@@ -284,10 +285,10 @@ def test_fourstep_recovery_pairs(n1, n2, batch):
 
     out = [np.nan] * (batch * (2 * half + 2)) + [33., -17.]
     sim._run_simulated_kernel(
-        g.source, g.kernel_name, (n1 // cfg.inner_pack + 1, batch, 1), ptr(row), sim._SimPointer(out, "f32"),
+        g.source, g.kernel_name, ((2 * (n1 // 2 + 1) + cfg.inner_pack - 1) // cfg.inner_pack, batch, 1), ptr(row), sim._SimPointer(out, "f32"),
         ptr(np.exp((-2j * np.pi / n2) * np.arange(n2))),
         ptr(np.exp(-1j * np.pi * np.r_[np.arange(n1) / half, np.arange(n2) / n2])),
-        n1 + 2, half, half + 1,
+        2 * (n1 // 2 + 1), half, half + 1,
     )
     assert out[-2:] == [33., -17.]
     actual = np.asarray(out[:-2], dtype=np.float32).view(np.complex64).reshape(batch, -1)
@@ -346,3 +347,36 @@ def test_fourstep_producer_ends_with_full_lane_bank(n):
     assert row.stage_radices[-1] == max(row.stage_radices)
     assert row.num_warps * CAPS.warp_size * row.stage_radices[-1] == n * row.inner_pack
     assert any(c.stage_radices != row.stage_radices for c in configs)
+
+@pytest.mark.parametrize("n1", [160, 192, 256, 320, 384])
+def test_inverse_fourstep_recovery_phases(n1):
+    batch = 2
+    spec = TransformSpec("leaf_c2c", n1, n1=n1, n2=256, io_layout="fourstep_row",
+                         direction="inverse", batch_hint=batch * 256,
+                         packed_fourstep_axis=True, fused_packed_inverse_row=True)
+    cfg = select_config(CAPS, spec, mode="slice2")
+    assert cfg.algorithm == "coop_smem" and max(cfg.stage_radices) <= 8
+    n2 = cfg.inner_pack + 1
+    spec = replace(spec, n2=n2, batch_hint=batch * n2)
+    g = generate_kernel(spec, replace(cfg, fourstep_twiddle="table"), CAPS)
+    half = n1 * n2
+    rng = np.random.default_rng(n1)
+    data = rng.normal(size=(batch, half + 1)) + 1j * rng.normal(size=(batch, half + 1))
+    packed = data[:, :-1]
+    peer = data[:, :0:-1].conj()
+    wave = np.exp(1j * np.pi * np.arange(half) / half)
+    combined = (packed + peer) + 1j * wave * (packed - peer)
+    combined[:, 0] = packed[:, 0].real + peer[:, 0].real + 1j * (packed[:, 0].real - peer[:, 0].real)
+    phase = np.exp((2j * np.pi / half) * np.outer(np.arange(n1), np.arange(n2)))
+    expected = n1 * np.fft.ifft(combined.reshape(batch, n1, n2), axis=1) * phase
+    roots = np.exp(1j * np.pi * np.r_[2 * np.arange(n1) / n1, np.arange(n1) / n1, np.arange(n2) / half])
+
+    def ptr(x):
+        return sim._SimPointer(np.ascontiguousarray(x, dtype=np.complex64).view(np.float32).ravel().tolist(), "f32")
+
+    out = [np.nan] * (batch * 2 * half) + [-37., 18.]
+    sim._run_simulated_kernel(g.source, g.kernel_name, (2, batch, 1), ptr(data), sim._SimPointer(out, "f32"),
+                              ptr(roots), ptr(phase), n2, half + 1, half)
+    assert out[-2:] == [-37., 18.]
+    result = np.asarray(out[:-2], dtype=np.float32).view(np.complex64)
+    assert np.linalg.norm(result - expected.ravel()) < 3e-6 * np.linalg.norm(expected)
