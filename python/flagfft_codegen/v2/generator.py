@@ -69,6 +69,7 @@ from .config import (
     supports_sector_stockham,
     paired_volume_rows,
     prefers_axis_exchange,
+    _prefer_mixed_plane_pack,
     _wide_plane_columns,
     tensor_axes,
     validate_config,
@@ -4419,6 +4420,19 @@ def _emit_coop_smem_leaf(
                     f"    k = tl.where(high, ({m} - k - (lower != 0).to(tl.int32)) % {m}, k)",
                     "    j = k",
                 ])
+        elif (group_outer and cfg.io_layout == "fourstep_col" and n % 2
+              and _prefer_mixed_plane_pack(caps, spec) and pack * spec.complex_bytes == 128
+              and spec.output_axis.row_pitch % pack):
+            # A split cache line can be shared by two consecutive blocks.
+            # Make neighboring blocks cover adjacent strips of the same
+            # output row. This is a permutation of the two grid indices,
+            # including the partially filled final strip of every row.
+            lines.extend([
+                f"    tile = tl.program_id(1).to(tl.int64) * {spec.n1} + tl.program_id(0)",
+                "    batch = tile // tl.num_programs(1)",
+                f"    outer = (tile % tl.num_programs(1)) * {pack} + slot",
+                f"    mask = (outer < nbatch) & (k < {m})",
+            ])
         elif group_outer:
             lines.extend([
                 "    batch = tl.program_id(0).to(tl.int64)",

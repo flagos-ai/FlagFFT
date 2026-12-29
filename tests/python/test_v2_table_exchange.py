@@ -1010,3 +1010,28 @@ def test_mixed_plane_retains_grouping_for_two_register_banks(direction):
         else:
             assert native.inner_pack < grouped.inner_pack
         generate_kernel(spec, native, wide)
+
+
+@pytest.mark.parametrize("width", [25, 32])
+def test_mixed_column_grid_covers_all_rows_and_outer_strips(width):
+    caps = replace(CAPS, multiprocessor_count=1)
+    a, b = 3, 11 * 13
+    axis = AxisLayout(width, width, a * b * width, True)
+    spec = TransformSpec("leaf_c2c", b, n1=a, n2=b, output_axis=axis,
+                         io_layout="fourstep_col", batch_hint=2 * a * width)
+    cfg = select_config(caps, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, caps)
+    assert art.outer_pack > 1
+    assert ("tl.num_programs(1)" in art.source) == bool(width % art.outer_pack)
+    rows = width + 1
+    samples = np.random.default_rng(31).normal(size=(rows, a, b, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    x = sim._SimPointer(samples.ravel().view(np.float32).tolist())
+    y = sim._SimPointer([-13.] * (4 * a * b * width))
+    grid = (a, (rows + art.outer_pack - 1) // art.outer_pack, 1)
+    roots = [sim._SimPointer(sim._build_roots_flat(b, "forward"))] if art.requires_root_table else []
+    sim._run_simulated_kernel(art.source, art.kernel_name, grid, x, y, *roots, rows, a * b, a * b)
+    result = np.array(y.buf, dtype=np.float32).view(np.complex64).reshape(2, b, a, width)
+    result = result.transpose(0, 3, 2, 1).reshape(2 * width, a, b)
+    expected = np.fft.fft(samples, axis=-1)
+    assert np.all(result[rows:] == -13 - 13j)
+    assert np.linalg.norm(result[:rows] - expected) < 2e-6 * np.linalg.norm(expected)
