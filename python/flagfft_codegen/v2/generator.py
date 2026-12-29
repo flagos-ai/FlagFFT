@@ -71,6 +71,7 @@ from .config import (
     compact_pencil_exchange,
     interleave_spectrum_columns,
     prefers_axis_exchange,
+    short_static_exchange,
     _prefer_mixed_plane_pack,
     _wide_plane_columns,
     tensor_axes,
@@ -1775,6 +1776,23 @@ def _gather_register_hermitian(
     io: _LeafIO, caps: HardwareCapabilities, peer_index: str,
 ) -> tuple[str, str]:
     n, pack = io.spec.length, io.cfg.leaf_pack
+    if short_static_exchange(caps) and is_power_of_two(n):
+        # Negating the frequency flips only bits above its lowest set bit.
+        # The flip mask is invariant during these exchanges, even after
+        # digit reversal. Swap each fixed pair of banks independently.
+        io.lines.append(f"    _flip = idx ^ ({peer_index})")
+        for value, peer in (("real", "_pr"), ("imag", "_pi")):
+            io.lines.append(f"    {peer} = {value}")
+            for bit in range(n.bit_length() - 1):
+                stride = 1 << bit
+                outer = n * pack // (2 * stride)
+                io.lines.extend([
+                    f"    _pair = tl.reshape({peer}, ({outer}, 2, {stride}))",
+                    "    _lo, _hi = tl.split(tl.permute(_pair, (0, 2, 1)))",
+                    f"    _swap = tl.reshape(tl.permute(tl.join(_hi, _lo), (0, 2, 1)), ({pack}, {n}))",
+                    f"    {peer} = tl.where((_flip & {stride}) != 0, _swap, {peer})",
+                ])
+        return "_pr", "_pi"
     if pack != 1 or caps.warp_size <= 32 or caps.supports_wave_gather or caps.supports_tle_smem:
         return io.gather_pair("real", "imag", peer_index, (pack, n))
     # A one-dimensional gather lets the compiler use a block exchange
