@@ -489,6 +489,11 @@ def stockham_factor_orders(caps: HardwareCapabilities, spec: TransformSpec) -> t
 
 def _packed_stockham_bank(caps, spec, cfg):
     """One complex value per permutation, with at most one padded terminal digit."""
+    if spec.kind in PRIME_AXES:
+        return (supports_table_exchange(caps) and cfg.prime_digit_order and cfg.algorithm == "stockham_reg"
+                and spec.dtype == "complex64" and cfg.io_mode == "packed_u64"
+                and not (spec.input_axis or spec.output_axis) and is_power_of_two(spec.prime_axis)
+                and cfg.leaf_pack * spec.prime_axis * spec.complex_bytes <= caps.max_shared_memory_bytes)
     n = spec.length
     if (not supports_table_exchange(caps) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
             or cfg.real_boundary != spec.real_boundary
@@ -2200,10 +2205,17 @@ def _wide_prime_registers(caps: HardwareCapabilities, spec: TransformSpec) -> Op
     factors = cooperative_radices(axis, radix)
     if (column and axis >= 4 * wave) or axis > 8 * wave:
         factors = factors[::-1]
+    # Short banks exchange a complex pair as a single integer. Give
+    # the product one wave of radix-four lanes, the rows one sector.
+    packed = table_grid and max(spec.n1, spec.n2) <= 2 * wave
+    if packed:
+        factors = cooperative_radices(axis, 4)
+        pack = min(pack, 4 * wave // axis if column else 64 // spec.complex_bytes)
+        warps = _clamp_warps(caps, math.ceil(pack * axis / (4 * wave)))
     return OptimizationConfig(
         algorithm="stockham_reg", exchange="register_permute", prime_digit_order=True,
         twiddle_mode="table_recurrence", stage_radices=factors, num_warps=warps, batch_pack=pack,
-        io_mode=io, block_size=pack * axis // min(factors),
+        io_mode=io, block_size=pack * axis // min(factors), packed_register_exchange=packed,
     )
 
 
@@ -5195,10 +5207,25 @@ def _table_sparse_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: Op
             or spec.io_layout != "contiguous" or spec.input_axis or spec.output_axis
             or spec.real_boundary != "none" or spec.batch_hint >= caps.multiprocessor_count
             or spec.disjoint_complex_bands or spec.completion_signal or spec.resident_stockham_pack
-            or cfg.io_mode != "packed_u64" or not is_power_of_two(n) or n < wave):
+            or cfg.io_mode != "packed_u64" or not is_power_of_two(n)):
         return
     footprint = n * spec.complex_bytes
     lane_budget = wave * caps.register_file_bytes_per_thread
+    if n < wave:
+        # Split one wave over whole transforms once the register tile
+        # fills a lane and there are enough rows to fill every lane.
+        if (wave // 4 <= n and wave % n == 0 and footprint >= caps.register_file_bytes_per_thread
+                and spec.batch_hint >= wave // n and cfg.algorithm in ("thread_local", "wave_dif")):
+            for reorder in (True, False):
+                yield OptimizationConfig(
+                    algorithm="wave_dif", exchange="wave_gather", io_mode=cfg.io_mode,
+                    twiddle_mode="table", wave_radix=1, batch_pack=wave // n, block_size=wave,
+                    num_warps=1, num_stages=caps.preferred_num_stages, reorder_output_in_wave=reorder,
+                )
+            # Candidate enumeration starts from the selected wave kernel.
+            # Retain the thread-local plan when it fits the device.
+            yield _select_optimized(caps, spec) if cfg.algorithm == "wave_dif" else cfg
+        return
     if n > MAX_POWER2_LEAF_LENGTH and _single_table_row_fits(caps, spec):
         # Put the widest digit on the global store. The two narrower
         # adjacent digits can then share the same lane distribution.
@@ -7547,6 +7574,8 @@ def plan_axis_candidates(
     if (spec.kind in PRIME_AXES and mode != "fallback" and supports_table_exchange(caps)
             and base.prime_digit_order):
         tiles = [base]
+        if base.packed_register_exchange and max_candidates > 1:
+            tiles.append(replace(base, packed_register_exchange=False))
         # The consumer reads a full contiguous column. The producer
         # interleaves adjacent rows instead. Vary each edge independently.
         packs = (base.batch_pack, base.batch_pack // 2, 1)

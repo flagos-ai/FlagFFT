@@ -680,10 +680,16 @@ def test_populated_table_convolution_grid(n, rows, cols, kind):
     spec = TransformSpec(kind, n, conv_length=rows * cols, n1=rows, n2=cols, batch_hint=batch)
     base = select_config(caps, spec, mode="slice3")
     assert base.prime_digit_order and base.batch_pack > 1
+    assert base.packed_register_exchange == (max(rows, cols) <= 2 * caps.warp_size)
+    if base.packed_register_exchange:
+        assert max(base.stage_radices) <= 4
+        assert base.batch_pack * spec.prime_axis * spec.complex_bytes <= caps.max_shared_memory_bytes
     assert base.num_warps in caps.legal_num_warps()
     assert (rows if kind == "bluestein_pointwise_col" else cols) % base.batch_pack == 0
     tiles = plan_axis_candidates(caps, spec, "slice3", max_candidates=8)
     assert tiles[0] == base and 1 < len(tiles) <= 8
+    if base.packed_register_exchange:
+        assert replace(base, packed_register_exchange=False) in tiles
     assert len({tile.batch_pack for tile in tiles}) > 1
     for tile in tiles:
         validate_config(caps, spec, tile)
@@ -761,3 +767,63 @@ def test_stacked_chirp_column_preserves_guard_bins(n, m, direction):
     expected = n * np.fft.ifft(x) if inverse else np.fft.fft(x)
     assert np.array_equal(out[:, 1:], buf[:, 1:])
     assert np.linalg.norm(out[:, 0] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("batch", [13, 32, 55])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_subwave_ct_groups_do_not_cross_transform_boundaries(batch, direction):
+    n, wave = CAPS.warp_size // 4, CAPS.warp_size
+    caps = replace(CAPS, multiprocessor_count=2 * wave)
+    spec = TransformSpec("leaf_c2c", n, batch_hint=batch, direction=direction)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.algorithm == "wave_dif" and cfg.batch_pack * n == wave
+    assert cfg.reorder_output_in_wave and cfg.num_warps == 1
+    candidates = plan_axis_candidates(caps, spec, "slice4", max_candidates=4)
+    assert candidates[0] == cfg and any(c.algorithm == "thread_local" for c in candidates)
+    assert not select_config(caps, replace(spec, batch_hint=1), mode="slice4").reorder_output_in_wave
+    short = replace(spec, length=n // 2)
+    assert select_config(replace(caps, register_file_bytes_per_thread=64),
+                         short, mode="slice4").algorithm != "wave_dif"
+    rng = np.random.default_rng(batch)
+    x = (rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))).astype(np.complex64)
+    memory = x.view(np.float32).ravel().tolist() + [53., 17.]
+    ker = generate_kernel(spec, cfg, caps)
+    grid = ((batch + cfg.batch_pack - 1) // cfg.batch_pack, 1, 1)
+    sim.TestV2Slice2Numerical._launch(ker, spec, memory, memory, grid, batch, n, n)
+    out = np.asarray(memory[:-2], np.float32).view(np.complex64).reshape(x.shape)
+    expected = n * np.fft.ifft(x) if direction == "inverse" else np.fft.fft(x)
+    assert memory[-2:] == [53., 17.]
+    assert np.linalg.norm(out - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_interleaved_digit_sweep_matches_independent_chirps(direction):
+    from flagfft_codegen.v2.config import OptimizationConfig, PRIME_AXES
+
+    def ptr(a):
+        return sim._SimPointer(np.asarray(a, np.complex64).view(np.float32).ravel().tolist())
+
+    n, m, rows, cols, batch = 59, 128, 8, 16, 2
+    rng = np.random.default_rng(n)
+    x = rng.normal(size=(batch, n)) + 1j * rng.normal(size=(batch, n))
+    inverse = direction == "inverse"
+    h = np.exp((1 if inverse else -1) * 1j * np.pi * (np.arange(n)**2 % (2 * n)) / n)
+    t = np.zeros(m, complex)
+    t[:n], t[1-n:] = h.conj(), h[:0:-1].conj()
+    spectrum = np.ascontiguousarray(np.fft.fft(t).reshape(cols, rows).T / m)
+    tw = np.exp(-2j * np.pi * np.outer(np.arange(rows), np.arange(cols)) / m)
+    mem, work = ptr(x), ptr(np.zeros(batch * m))
+    for kind, axis, src, dst in zip(PRIME_AXES, (rows, cols, rows), (mem, work, work), (work, work, mem)):
+        spec = TransformSpec(kind, n, direction=direction, conv_length=m, n1=rows, n2=cols, batch_hint=batch)
+        cfg = OptimizationConfig(algorithm="stockham_reg", exchange="register_permute",
+                                 prime_digit_order=True, packed_register_exchange=True,
+                                 twiddle_mode="table_recurrence", stage_radices=(4, axis // 4),
+                                 io_mode="packed_u64", num_warps=1, batch_pack=2)
+        kernel = generate_kernel(spec, cfg, CAPS)
+        grid = (m // axis // cfg.batch_pack, batch, 1)
+        sim._run_simulated_kernel(kernel.source, kernel.kernel_name, grid, src, dst,
+                                  ptr(np.exp(-2j * np.pi * np.arange(axis) / axis)), ptr(h),
+                                  ptr(spectrum), ptr(tw), batch, n, n)
+    out = np.asarray(mem.buf, np.float32).view(np.complex64).reshape(x.shape)
+    expected = n * np.fft.ifft(x) if inverse else np.fft.fft(x)
+    assert np.linalg.norm(out - expected) < 2e-6 * np.linalg.norm(expected)

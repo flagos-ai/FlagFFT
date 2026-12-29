@@ -529,31 +529,52 @@ def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
     """Run DIF and its adjoint with the convolution spectrum in digit order."""
     axis, pack = spec.prime_axis, cfg.batch_pack
     factors = cfg.stage_radices
-    # Neighboring FourStep rows are contiguous in memory. Restore the
-    # butterfly axis for the codelet banks, then return to the I/O layout.
-    transpose = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") and pack > 1
+    # Neighboring FourStep rows are contiguous in memory. A packed bank
+    # keeps that row index as the innermost digit throughout the sweep.
+    packed = cfg.packed_register_exchange
+    row = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") and pack > 1
+    stripe = pack if row and packed else 1
+    transpose = row and not packed
+    shape = (axis, pack) if stripe > 1 else (pack, axis)
+
+    def pack_pair(v, r, i):
+        lines.append(f"    {v} = tl.cast(tl.cast({r}, tl.uint32, bitcast=True), tl.uint64)"
+                     f" | (tl.cast(tl.cast({i}, tl.uint32, bitcast=True), tl.uint64) << 32)")
+
+    def unpack_pair(v, r, i):
+        lines.append(f"    {r} = tl.cast(tl.cast({v}, tl.uint32), tl.float32, bitcast=True)")
+        lines.append(f"    {i} = tl.cast(tl.cast({v} >> 32, tl.uint32), tl.float32, bitcast=True)")
+
+    if packed:
+        pack_pair("vec", "real", "imag")
     if transpose:
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
     groups = axis if inverse else 1
     for radix in reversed(factors) if inverse else factors:
         if inverse:
             groups //= radix
-        width = axis // (groups * radix)
-        rows = pack * groups
+        width = axis // (groups * radix) * stripe
+        rows = pack * groups // stripe
         bits = (2,) * (radix.bit_length() - 1)
         real = [f"r{j}" for j in range(radix)]
         imag = [f"i{j}" for j in range(radix)]
-        for value, names in (("real", real), ("imag", imag)):
+        values = [f"v{j}" for j in range(radix)]
+        banks = (("vec", values),) if packed else (("real", real), ("imag", imag))
+        for value, names in banks:
             lines.append(
                 f"    _bank = tl.reshape(tl.permute(tl.reshape({value}, ({rows}, {radix}, {width})), "
                 f"(0, 2, 1)), {(rows, width, *bits)})"
             )
             split(lines, "_bank", names)
+        if packed:
+            for v, r, i in zip(values, real, imag):
+                unpack_pair(v, r, i)
 
         def phase():
-            if width == 1:
+            if width == stripe:
                 return
-            lines.append(f"    q = tl.arange(0, {width})[None, :]")
+            scale = f" // {stripe}" if stripe > 1 else ""
+            lines.append(f"    q = tl.arange(0, {width})[None, :]{scale}")
             _load(lines, spec, cfg, "roots_ptr", f"q * {groups}", None, "wr1", "wi1")
             if inverse:
                 lines.append("    wi1 = -wi1")
@@ -568,13 +589,18 @@ def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
         lines.extend(emit_codelet_call("    ", radix, "inverse" if inverse else "forward", real, imag))
         if not inverse:
             phase()
-        for value, names in (("real", real), ("imag", imag)):
+        if packed:
+            for v, r, i in zip(values, real, imag):
+                pack_pair(v, r, i)
+        for value, names in banks:
             lines.append(
                 f"    {value} = tl.reshape(tl.permute(tl.reshape({join(names)}, ({rows}, {width}, {radix})), "
-                f"(0, 2, 1)), ({pack}, {axis}))"
+                f"(0, 2, 1)), {shape})"
             )
         if not inverse:
             groups *= radix
+    if packed:
+        unpack_pair("vec", "real", "imag")
     if transpose:
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
 
@@ -790,6 +816,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
 
     if cfg.prime_digit_order:
         name += "_dif_" + "x".join(map(str, cfg.stage_radices))
+        if cfg.packed_register_exchange:
+            name += "_packed_exchange"
     if cfg.prime_natural_order:
         name += "_natural"
     leaf = spec.kind == "prime_leaf"
