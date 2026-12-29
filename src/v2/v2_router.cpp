@@ -4153,6 +4153,10 @@ class V2BluesteinNode final : public CompiledRawNode {
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
     b_fft_ = bluestein_spectrum(length_, conv_length_, direction, dtype_, init ? &*init : nullptr);
+    if (middle_) {
+      middle_->kernel.stage_abi.check_buffers(middle_->forward_roots.size(), middle_->twiddles.size(),
+                                              middle_->inverse_roots.size(), b_fft_.size());
+    }
     if (prepare_.requires_root_table || finish_.requires_root_table) {
       chirp_ = build_bluestein_chirp(length_, direction, init ? &*init : nullptr);
     }

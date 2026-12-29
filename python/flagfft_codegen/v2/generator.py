@@ -9153,6 +9153,10 @@ def _stage_abi(spec, cfg, params, signature, group, stride, crt_step, inverse_ta
                 if cfg.uses_real_roots(spec):
                     count += 2 * spec.length
                 tables["roots_ptr"] = [("vector_roots", count)]
+                if spec.bluestein_middle:
+                    # Both transforms use the same expanded axis, with opposite signs.
+                    tables["reciprocal_roots_ptr"] = [("reciprocal_vector_roots", count)]
+                    tables["spectrum_ptr"] = [("bluestein_spectrum", n1 * n2)]
             else:
                 axis = n2 if cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS else spec.length
                 tables["roots_ptr"] = [("fft_roots", axis)]

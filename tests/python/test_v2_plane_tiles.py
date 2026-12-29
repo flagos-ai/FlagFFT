@@ -278,3 +278,46 @@ def test_stage_abi_binds_ordered_tables_and_rejects_corruption(schedule):
             invalid = copy.deepcopy(request)
             mutate(invalid)
             assert schedule(json.dumps(invalid)) == ["rejected"]
+
+
+@pytest.mark.parametrize("rows,root_count", [(128, 2304), (256, 4608)])
+def test_bluestein_middle_stage_abi(schedule, rows, root_count):
+    import copy
+    import json
+    from dataclasses import asdict
+    from flagfft_codegen.v2 import TransformSpec, generate_kernel, select_config
+    from test_v2_vector import VECTOR
+
+    cols = 128
+    spec = TransformSpec("leaf_c2c", rows, direction="inverse", n1=rows, n2=cols, batch_hint=cols,
+                         io_layout="fourstep_row", vector_structured_axis=True, vector_expanded_roots=True,
+                         bluestein_middle=True, preflight_launch=True)
+    cfg = select_config(VECTOR, spec, mode="slice2")
+    meta = generate_kernel(spec, cfg, VECTOR).metadata("unused")
+    counts = [root_count, rows * cols, root_count, rows * cols]
+    request = dict(meta=meta, spec=asdict(spec), bytes=[n * 8 for n in counts])
+    slots = meta["stage_abi"]["slots"]
+    assert [p["name"] for p in slots[2:7]] == [
+        "roots_ptr", "twiddle_ptr", "reciprocal_roots_ptr", "spectrum_ptr", "nbatch"]
+    assert schedule(json.dumps(request)) == ["ok"]
+
+    # Even a self-consistent signature must agree with the fixed launcher.
+    swapped = copy.deepcopy(request)
+    for params in (swapped["meta"]["arg_names"], swapped["meta"]["stage_abi"]["slots"]):
+        params[4], params[5] = params[5], params[4]
+    assert schedule(json.dumps(swapped)) == ["rejected"]
+    for index in (4, 5):
+        invalid = copy.deepcopy(request)
+        invalid["bytes"][index - 2] -= 8
+        assert schedule(json.dumps(invalid)) == ["rejected"]
+        invalid = copy.deepcopy(request)
+        invalid["meta"]["stage_abi"]["slots"][index]["segments"][0]["count"] -= 1
+        assert schedule(json.dumps(invalid)) == ["rejected"]
+        invalid = copy.deepcopy(request)
+        types = meta["signature"].split(",")
+        types[index] = "*fp64"
+        invalid["meta"]["signature"] = ",".join(types)
+        invalid["meta"]["stage_abi"]["slots"][index]["type"] = types[index]
+        assert schedule(json.dumps(invalid)) == ["rejected"]
+    request["spec"]["bluestein_middle"] = False
+    assert schedule(json.dumps(request)) == ["rejected"]

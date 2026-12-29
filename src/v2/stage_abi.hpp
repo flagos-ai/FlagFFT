@@ -32,9 +32,10 @@ struct StageABI {
   bool inverse_table = false;
   std::array<std::size_t, 4> bytes{};
 
+  // Table sizes follow pointer order after the input and output buffers.
   void check_buffers(std::size_t roots, std::size_t phase_or_chirp,
-                     std::size_t spectrum = 0, std::size_t cross = 0) const {
-    if (!active || bytes != std::array{roots, phase_or_chirp, spectrum, cross})
+                     std::size_t third = 0, std::size_t fourth = 0) const {
+    if (!active || bytes != std::array{roots, phase_or_chirp, third, fourth})
       throw std::logic_error("FFT stage ABI table allocation mismatch");
   }
 
@@ -45,6 +46,9 @@ inline StageABI validate_stage_abi(const nlohmann::json &meta, const nlohmann::j
   using json = nlohmann::json;
   const auto kind = spec.value("kind", "");
   const auto layout = spec.value("io_layout", "");
+  const bool middle = spec.value("bluestein_middle", false);
+  if (middle && (kind != "leaf_c2c" || layout != "fourstep_row"))
+    throw std::logic_error("FFT stage ABI mismatch at Bluestein middle layout");
   const bool leaf = kind == "prime_leaf";
   const bool prime = leaf || kind == "bluestein_prepare_row" || kind == "bluestein_pointwise_col" ||
                      kind == "bluestein_finish_row";
@@ -106,10 +110,19 @@ inline StageABI validate_stage_abi(const nlohmann::json &meta, const nlohmann::j
   } else {
     const bool inverse = spec.value("fused_packed_inverse_row", false);
     const bool forward = spec.value("fused_packed_forward_col", false);
+    if (middle) {
+      check(!inverse && !forward && roots && length == n1 && abi.at("direction") == "inverse" &&
+            spec.value("vector_structured_axis", false) && spec.value("vector_expanded_roots", false) &&
+            cfg.at("algorithm") == "vector_radix4" && cfg.at("twiddle_mode") == "table" &&
+            cfg.at("fourstep_twiddle") == "table" && !spec.value("completion_signal", false) &&
+            meta.at("vector_expanded_roots").get<bool>() && meta.at("vector_root_axes") == json::array({n1}),
+            "Bluestein middle");
+    }
     const auto &recovery = abi.at("recovery");
     result.inverse_table = inverse && recovery == "table";
     check(inverse ? (result.inverse_table ? roots : recovery == "inline")
                   : recovery == (forward ? "table" : "none"), "recovery");
+    int64_t vector_roots = 0;
     if (roots) {
       if (result.inverse_table) {
         slot("roots_ptr", pointer, {{"fft_roots", n1}, {"inverse_row", n1}, {"inverse_column", n2}});
@@ -125,6 +138,7 @@ inline StageABI validate_stage_abi(const nlohmann::json &meta, const nlohmann::j
           }
         }
         slot("roots_ptr", pointer, {{"vector_roots", count}});
+        vector_roots = count;
       } else {
         slot("roots_ptr", pointer, {{"fft_roots", segment ? n2 : length}});
       }
@@ -139,6 +153,10 @@ inline StageABI validate_stage_abi(const nlohmann::json &meta, const nlohmann::j
       const auto count = stride ? 1 + (step != 0) + ((n1 / stride + group - 1) / group) * stride
                                 : group ? group + (n1 + group - 1) / group : n1;
       slot("twiddle_ptr", pointer, {{"cross_phase", count * n2}}, 1);
+    }
+    if (middle) {
+      slot("reciprocal_roots_ptr", pointer, {{"reciprocal_vector_roots", vector_roots}}, 2);
+      slot("spectrum_ptr", pointer, {{"bluestein_spectrum", n1 * n2}}, 3);
     }
   }
   slot("nbatch", "i32");
