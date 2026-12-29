@@ -3932,7 +3932,9 @@ def _emit_coop_smem_leaf(
                 if groups > 1:
                     stride = max(banks, span * radix)
                     index = f"(({index}) ^ (((({index}) // {stride}) % {groups}) * {span}))"
-            else:
+            elif banks > 1:
+                # When the slots already cover a full bank row,
+                # x ^ (x // 1) would alias every lane to zero.
                 index = f"(({index}) ^ (({index}) // {banks}))"
         elif resident_real:
             # Fold the next bank row into the low lane bits. Both sides of

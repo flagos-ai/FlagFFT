@@ -377,6 +377,10 @@ def cooperative_radix_limit(caps: HardwareCapabilities, spec: TransformSpec) -> 
             and not caps.supports_fast_trig and caps.warp_size > 32
             and is_power_of_two(spec.length) and spec.length <= 2 * caps.warp_size
             and spec.batch_hint > 2 * caps.multiprocessor_count):
+        if (spec.volume_strips and spec.real_boundary == "none" and supports_table_exchange(caps)
+                and spec.input_axis.transposed and spec.output_axis.transposed and spec.length >= caps.warp_size
+                and 16 * spec.complex_bytes <= cooperative_register_budget(caps, spec)):
+            return 8
         # At high occupancy, keep four lines distributed across the wave
         # through the cooperative butterfly, including short final stages.
         return max(4, 4 * spec.length // caps.warp_size)
@@ -3851,12 +3855,13 @@ def _table_mixed_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             or not (spec.volume_strips or spec.resident_stockham_pack)
             or not src or not dst or src.transposed != dst.transposed or src.lines != dst.lines
             or src.inner_lines or dst.inner_lines
-            or n % wave or not wave < n <= 16 * wave or is_power_of_two(n)):
+            or not wave // 2 <= n <= 16 * wave or is_power_of_two(n)):
         return
     limit = min(8, cooperative_register_budget(caps, spec) // (2 * size))
     binary = n & -n
     odd = n // binary
-    if limit < 4 or odd > limit or odd not in SUPPORTED_CODELET_RADICES:
+    smooth = cooperative_radices(n, limit) if limit >= 4 else ()
+    if not smooth or len(smooth) < 2 or binary < wave // 8:
         return
     width = next_power_of_two(n)
     if not src.transposed and not spec.volume_strips:
@@ -3866,21 +3871,33 @@ def _table_mixed_tiles(caps: HardwareCapabilities, spec: TransformSpec):
                      caps.max_threads_per_block * limit // width)
     if target < 1:
         return
-    pack = math.gcd(src.lines, 1 << (target.bit_length() - 1))
+    # Each lane computes its own plane and column from the logical
+    # line index. Only the final global tile needs a tail mask.
+    short_strips = spec.volume_strips and src.transposed and n <= wave * 2
+    if short_strips:
+        target = min(wave if n <= wave else wave // 4, caps.max_shared_memory_bytes // (2 * width * size),
+                     caps.max_threads_per_block * max(smooth) // width)
+    if target < 1:
+        return
+    pack = 1 << (target.bit_length() - 1)
+    digits = cooperative_radices(binary, limit)
     for count in dict.fromkeys((pack, max(1, pack // 2), pack * 2)):
-        if count * width * size > caps.max_shared_memory_bytes or src.lines % count:
+        if count * width * size > caps.max_shared_memory_bytes or count > spec.batch_hint:
             continue
-        digits = cooperative_radices(binary, limit)
-        orders = [(*digits, odd), (odd, *digits), cooperative_radices(n, limit)]
+        orders = [smooth]
+        if odd <= limit and odd in SUPPORTED_CODELET_RADICES:
+            orders = [(*digits, odd), (odd, *digits), smooth]
+        if short_strips:
+            orders.insert(0, smooth)
         if not src.transposed and not spec.volume_strips:
             # A mixed middle digit can consume all non-wave factors in
             # one codelet without adding a narrow edge. On a longer row
             # keep four complex values live in the padded binary banks.
             middle = n // wave
             flanks = cooperative_radices(wave, limit)
-            if middle in SUPPORTED_CODELET_RADICES and middle <= limit and len(flanks) >= 2:
+            if n % wave == 0 and middle in SUPPORTED_CODELET_RADICES and middle <= limit and len(flanks) >= 2:
                 orders.insert(0, (flanks[0], middle, *flanks[1:]))
-            elif middle > limit:
+            elif middle > limit and odd <= limit and odd in SUPPORTED_CODELET_RADICES:
                 orders.insert(0, (*cooperative_radices(binary, 4), odd))
         for order in dict.fromkeys(orders):
             work = count * next_power_of_two(n // min(order))
@@ -3902,10 +3919,9 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             or spec.kind != "leaf_c2c" or spec.real_boundary != "none" or spec.io_layout != "contiguous"
             or not src or not dst or not src.transposed or not dst.transposed or src.lines != dst.lines
             or src.inner_lines or dst.inner_lines or spec.completion_signal or not is_power_of_two(n)
-            or n <= wave or n * 64 > wave * cooperative_register_budget(caps, spec)
-            or src.row_pitch * size % 64 or dst.row_pitch * size % 64):
+            or n < wave or n * 64 > wave * cooperative_register_budget(caps, spec)):
         return
-    radix = min(8, caps.register_file_bytes_per_thread // (2 * size))
+    radix = min(8, cooperative_radix_limit(caps, spec), caps.register_file_bytes_per_thread // (2 * size))
     if radix < 4:
         return
     radix = 1 << (radix.bit_length() - 1)
@@ -3914,7 +3930,7 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     limit = min(wave, caps.max_shared_memory_bytes // (n * size), caps.max_threads_per_block * radix // n)
     if limit < 2:
         return
-    full = math.gcd(src.lines, 1 << (limit.bit_length() - 1))
+    full = 1 << (limit.bit_length() - 1)
     # A small pitch repeats within the volume. Use more independent
     # CTAs there and put the widest butterfly on the final stores.
     # A longer stride benefits from the wider contiguous transaction.
@@ -3922,7 +3938,12 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
              <= wave * caps.register_file_bytes_per_thread)
     balanced = cooperative_radices(n, radix)
     reverse = tuple(reversed(balanced))
-    preferred = full // 4 if short and full // 4 >= 128 // size else full // 2
+    preferred = full if n <= wave else (full // 4 if short and full // 4 >= 128 // size else full // 2)
+    if short and (src.row_pitch * size % 64 or dst.row_pitch * size % 64):
+        # A compact real spectrum may end one column past a sector.
+        # Keep the next plane in the same bank and let its lane compute
+        # a fresh base address. The last partial block uses row < nbatch.
+        yield from _table_bank_tiles(caps, spec)
     for width in dict.fromkeys((preferred, full // 2, full, full // 4, 64 // size)):
         if width < 2 or width > full:
             continue
@@ -4016,6 +4037,24 @@ def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
                 )
 
 
+def _table_short_rows(caps: HardwareCapabilities, spec: TransformSpec):
+    """Assign several short contiguous rows to the same register bank."""
+    src, dst = spec.input_axis, spec.output_axis
+    n, wave = spec.length, caps.warp_size
+    if (not spec.volume_strips or not supports_table_exchange(caps) or not is_power_of_two(n)
+            or spec.real_boundary != "none" or not wave <= n <= 2 * wave
+            or not src or not dst or src.transposed or dst.transposed or spec.completion_signal
+            or src.row_pitch != n or dst.row_pitch != n):
+        return
+    radix = min(8, 4 * n // wave)
+    pack = 2 * radix
+    if spec.batch_hint < 2 * pack * caps.multiprocessor_count:
+        return
+    for candidate in _table_bank_tiles(caps, spec):
+        if candidate.batch_pack == pack and max(candidate.stage_radices) == radix:
+            yield candidate
+
+
 def _table_bank_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     """Compare packed permutations with LDS exchange under the same line layout."""
     n, size, wave = spec.length, spec.complex_bytes, caps.warp_size
@@ -4035,7 +4074,12 @@ def _table_bank_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     elif src and dst:
         if src.inner_lines or dst.inner_lines or src.lines != dst.lines or src.transposed != dst.transposed:
             return
-        lines = src.lines if src.transposed else min(4, src.lines)
+        if src.transposed:
+            lines = src.lines
+        elif spec.volume_strips and wave <= n <= 2 * wave:
+            lines = min(src.lines, wave // 2, 16 * n // wave)
+        else:
+            lines = min(4, src.lines)
         if not (spec.volume_strips or spec.resident_stockham_pack) and n <= 2 * wave:
             lines = min(lines, 64 // size)
     elif src or dst or not spec.resident_stockham_pack:
@@ -6182,7 +6226,8 @@ def select_config(
             if spec.dense_volume_axis:
                 cfg = _dense_volume_axis_config(caps, spec)
             elif spec.volume_strips:
-                cfg = (next(_table_volume_tiles(caps, spec), None)
+                cfg = (next(_table_short_rows(caps, spec), None)
+                       or next(_table_volume_tiles(caps, spec), None)
                        or next(_table_mixed_tiles(caps, spec), None) or _volume_strip_config(caps, spec, cfg))
                 if (supports_table_exchange(caps) and cfg.algorithm == "wave_dif" and spec.dtype == "complex64"
                         and spec.real_boundary == "none" and spec.input_axis and not spec.input_axis.transposed
@@ -7300,6 +7345,11 @@ def plan_axis_candidates(
     def proposals():
         if base.packed_register_exchange:
             yield replace(base, packed_register_exchange=False)
+            if spec.volume_strips and spec.input_axis and not spec.input_axis.transposed:
+                wave = _select_optimized(caps, spec)
+                if wave.algorithm == "wave_dif":
+                    yield wave
+                    yield replace(wave, reorder_output_in_wave=not wave.reorder_output_in_wave)
         if _can_tile_plane_access(caps, spec, base) or _can_pack_mixed_columns(caps, spec, base):
             yield replace(base, packed_smem=not base.packed_smem)
             if spec.output_axis.transposed and base.stage_radices[-1] < max(base.stage_radices):

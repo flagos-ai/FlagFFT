@@ -802,7 +802,7 @@ def test_volume_butterflies_across_padded_banks_and_inner_spectra(odd, direction
 
 
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
-def test_volume_sector_exchange_fits_four_resident_column_strips(dtype):
+def test_volume_sector_exchange_uses_dtype_budget_for_odd_pitch(dtype):
     caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_smem_swizzle=True,
                                 supports_packed_u64_io=True, supports_wave_gather=True,
                                 max_shared_memory_bytes=64 * 1024)
@@ -811,10 +811,17 @@ def test_volume_sector_exchange_fits_four_resident_column_strips(dtype):
     spec = TransformSpec("leaf_c2c", n, batch_hint=n * bins, input_axis=axis, output_axis=axis,
                          dtype=dtype, volume_strips=True)
     cfg = select_config(caps, spec, mode="slice4")
-    assert cfg.exchange == "tle_smem" and cfg.smem_buffers == 1
-    assert cfg.batch_pack * spec.complex_bytes == 64
-    assert cfg.batch_pack * n * spec.complex_bytes <= caps.max_shared_memory_bytes // 4
-    assert "tl.join" in generate_kernel(spec, cfg, caps).source
+    source = generate_kernel(spec, cfg, caps).source
+    if dtype == "complex64":
+        assert cfg.exchange == "register_permute" and cfg.packed_register_exchange
+        assert cfg.batch_pack * n * spec.complex_bytes == caps.max_shared_memory_bytes // 2
+        assert cfg.batch_pack == caps.warp_size // 2 and cfg.num_warps == 8
+        assert "row < nbatch" in source
+    else:
+        assert cfg.exchange == "tle_smem" and cfg.smem_buffers == 1
+        assert cfg.batch_pack * spec.complex_bytes == 64
+        assert cfg.batch_pack * n * spec.complex_bytes <= caps.max_shared_memory_bytes // 4
+    assert "tl.join" in source
     aligned = AxisLayout(n, n, n * n, True)
     wide = select_config(caps, replace(spec, input_axis=aligned, output_axis=aligned), mode="slice4")
     if dtype == "complex64":

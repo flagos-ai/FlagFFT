@@ -151,8 +151,8 @@ def test_real_sector_tail_and_volume_candidates():
     assert (far[0].batch_pack, far[0].stage_radices) == (32, (8, 4, 4))
     row = replace(plane(128, 128, False), volume_strips=True, batch_hint=128 ** 2)
     variants = plan_axis_candidates(CAPS, row, "slice4")
-    assert variants[0].reorder_output_in_wave
-    assert any(not c.reorder_output_in_wave for c in variants)
+    assert variants[0].packed_register_exchange and variants[0].batch_pack > 1
+    assert {c.reorder_output_in_wave for c in variants if c.algorithm == "wave_dif"} == {False, True}
     assert {16, 32, 64} <= {cfg.batch_pack for cfg in candidates}
     for cfg in candidates:
         assert cfg.batch_pack * aligned.length * aligned.complex_bytes <= CAPS.max_shared_memory_bytes
@@ -459,4 +459,49 @@ def test_resident_mixed_register_row(n, direction):
     y = np.asarray(data[:-2], np.float32).view(np.complex64).reshape(2, n)
     values = x.view(np.complex64).astype(np.complex128)
     expected = np.fft.fft(values) if direction == "forward" else n * np.fft.ifft(values)
+    assert np.linalg.norm(y - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("length", [48, 64, 80, 96, 120, 128, 240])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_strips_cross_odd_half_spectrum_pitch(length, direction):
+    planes, lines = 3, 33
+    pitch = lines + 2
+    axis = AxisLayout(lines, pitch, length * pitch, True)
+    spec = TransformSpec("leaf_c2c", length, direction=direction, input_axis=axis, output_axis=axis,
+                         batch_hint=planes * lines, volume_strips=True)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.batch_pack > 1 and lines % cfg.batch_pack
+    rng = np.random.default_rng(911)
+    x = rng.standard_normal((planes, length, lines)) + 1j * rng.standard_normal((planes, length, lines))
+    data = np.pad(x, ((0, 0), (0, 0), (0, 2)), constant_values=43.).astype(np.complex64)
+    memory = data.view(np.float32).ravel().tolist() + [41., 23.]
+    kernel = generate_kernel(spec, cfg, CAPS)
+    grid = ((spec.batch_hint + cfg.batch_pack - 1) // cfg.batch_pack, 1, 1)
+    sim.TestV2Slice2Numerical._launch(kernel, spec, memory, memory, grid, spec.batch_hint, pitch, pitch)
+    result = np.asarray(memory[:-2], np.float32).view(np.complex64).reshape(data.shape)
+    assert memory[-2:] == [41., 23.] and np.all(result[:, :, lines:] == 43.)
+    expected = np.fft.fft(x, axis=1) if direction == "forward" else length * np.fft.ifft(x, axis=1)
+    assert np.linalg.norm(result[:, :, :lines] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("n", [64, 128])
+def test_multirow_register_tile_masks_last_rows(n, direction):
+    spec = replace(plane(n, 8192, False, direction), volume_strips=True)
+    candidates = plan_axis_candidates(CAPS, spec, mode="slice4")
+    cfg = candidates[0]
+    assert cfg.packed_register_exchange and cfg.leaf_pack > 1
+    assert any(c.algorithm == "wave_dif" for c in candidates)
+    limited = replace(spec, batch_hint=2)
+    assert select_config(CAPS, limited, mode="slice4") != cfg
+    rows = cfg.leaf_pack + 3
+    raw = np.random.default_rng(n).standard_normal((rows, n * 2)).astype(np.float32)
+    memory = raw.ravel().tolist() + [13., 42.]
+    art = generate_kernel(spec, cfg, CAPS)
+    sim.TestV2Slice2Numerical._launch(art, spec, memory, memory, (2, 1, 1), rows, n, n)
+    assert memory[-2:] == [13., 42.]
+    y = np.asarray(memory[:-2], np.float32).view(np.complex64).reshape(rows, n)
+    x = raw.view(np.complex64).astype(np.complex128)
+    expected = np.fft.fft(x) if direction == "forward" else n * np.fft.ifft(x)
     assert np.linalg.norm(y - expected) < 2e-6 * np.linalg.norm(expected)
