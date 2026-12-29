@@ -4472,6 +4472,45 @@ def _table_bank_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             )
 
 
+def _mixed_phase_banks(caps, spec, cfg):
+    """Reuse a short cross-axis phase chain on a mixed one-dimensional row."""
+    if (spec.kind != "leaf_c2c" or spec.io_layout != "fourstep_row" or spec.real_boundary != "none"
+            or spec.dtype != "complex64" or spec.input_axis or spec.output_axis or spec.single_outer_batch
+            or spec.completion_signal or spec.coalesced_fourstep or spec.volume_strips
+            or caps.warp_size <= 32 or not prefers_axis_exchange(caps, spec)
+            or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.io_mode != "packed_u64"
+            or cfg.reverse_fourstep_axis != "none" or cfg.smem_buffers != 1
+            or cfg.fourstep_twiddle != "table" or cfg.reuse_fourstep_table or is_power_of_two(spec.length)):
+        return cfg
+    # The balanced three-stage row has already assigned enough lanes to
+    # the phase stores. Reuse a step and periodic anchors when a final
+    # butterfly would otherwise read at least a sector of coefficients.
+    compact = 4 * cfg.inner_pack * next_power_of_two(spec.length) * spec.complex_bytes <= caps.max_shared_memory_bytes
+    dense = spec.batch_hint >= 4 * cfg.inner_pack * caps.multiprocessor_count
+    if (not spec.packed_fourstep_axis and len(cfg.stage_radices) == 3 and (compact or dense)
+            and cfg.inner_pack * spec.complex_bytes >= 32
+            and cfg.stage_radices[-1] * spec.complex_bytes >= 64
+            and spec.length // cfg.stage_radices[-1] * cfg.inner_pack <= caps.warp_size * cfg.num_warps):
+        return replace(cfg, fourstep_twiddle="recurrence")
+    if (not spec.packed_fourstep_axis or not spec.fused_packed_inverse_row or spec.direction != "inverse"
+            or cfg.stage_radices or not cfg.pfa_active(spec, caps)):
+        return cfg
+    # A composite first digit would keep both halves of the Hermitian
+    # spectrum live simultaneously. Swapping the coprime digits moves
+    # that expansion to the ordinary second butterfly.
+    high, low = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+    if high <= max(SUPPORTED_CODELET_RADICES) or low not in SUPPORTED_CODELET_RADICES:
+        return cfg
+    pack, warps = 2 * cfg.inner_pack, 2 * cfg.num_warps
+    # Preserve lanes per line, group up to a sector, and budget two
+    # independent local tiles. Keep the original grid if either is tight.
+    if (pack > spec.n2 or pack * spec.complex_bytes > 64 or warps not in caps.legal_num_warps()
+            or 2 * pack * next_power_of_two(spec.length) * spec.complex_bytes > caps.max_shared_memory_bytes):
+        return cfg
+    return replace(cfg, reverse_fourstep_axis="row", inner_pack=pack, num_warps=warps,
+                   block_size=2 * cfg.block_size, fourstep_twiddle="recurrence")
+
+
 def _balance_mixed_banks(caps, spec, cfg, *, include_dense=False):
     """Bound live values in mixed, unpitched Four-Step butterflies."""
     inverse_tail = spec.packed_fourstep_axis and spec.io_layout == "fourstep_col" and spec.direction == "inverse"
@@ -6804,6 +6843,7 @@ def select_config(
     if not overrides:
         if mode != "fallback":
             cfg = _balance_mixed_banks(caps, spec, cfg)
+            cfg = _mixed_phase_banks(caps, spec, cfg)
         cfg = _linear_exchange(caps, spec, cfg)
     validate_config(caps, spec, cfg)
     if not _fourstep_register_tile_fits(caps, spec, cfg):
@@ -7886,6 +7926,13 @@ def plan_axis_candidates(
         return [base]
 
     def proposals():
+        if (spec.fused_packed_inverse_row and base.reverse_fourstep_axis == "row"
+                and base.fourstep_twiddle == "recurrence" and base.inner_pack >= 2):
+            ordinary = replace(base, fourstep_twiddle="table", reverse_fourstep_axis="none",
+                               inner_pack=base.inner_pack // 2, num_warps=base.num_warps // 2,
+                               block_size=base.block_size // 2)
+            if _mixed_phase_banks(caps, spec, ordinary) == base:
+                yield ordinary
         if base.io_layout in ("fourstep_row", "fourstep_col") and not base.stage_radices:
             mixed = _balance_mixed_banks(caps, spec, base, include_dense=True)
             if mixed != base:
@@ -7902,8 +7949,11 @@ def plan_axis_candidates(
             except ValueError:
                 pass
             else:
-                if _balance_mixed_banks(caps, spec, original) == base:
+                balanced = _balance_mixed_banks(caps, spec, original)
+                if _mixed_phase_banks(caps, spec, balanced) == base:
                     yield original
+                    if balanced != base:
+                        yield balanced
         if base.packed_register_exchange:
             yield replace(base, packed_register_exchange=False)
             if spec.volume_strips and spec.input_axis and not spec.input_axis.transposed:

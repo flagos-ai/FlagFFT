@@ -368,6 +368,7 @@ def test_fourstep_producer_ends_with_full_lane_bank(n):
 
 @pytest.mark.parametrize(("n1", "pfa"), [
     (160, False), (192, False), (256, False), (320, False), (384, False), (187, True), (255, True), (510, True),
+    (476, True),
 ])
 def test_inverse_fourstep_recovery_phases(n1, pfa):
     batch = 2
@@ -380,7 +381,8 @@ def test_inverse_fourstep_recovery_phases(n1, pfa):
         assert max(cfg.stage_radices) <= 8
     n2 = cfg.inner_pack + 1
     spec = replace(spec, n2=n2, batch_hint=batch * n2)
-    g = generate_kernel(spec, replace(cfg, fourstep_twiddle="table"), CAPS)
+    use_crt = cfg.reverse_fourstep_axis == "row" and cfg.fourstep_twiddle == "recurrence"
+    g = generate_kernel(spec, cfg if use_crt else replace(cfg, fourstep_twiddle="table"), CAPS)
     assert g.requires_root_table and g.arg_names[2:4] == ("roots_ptr", "twiddle_ptr")
     half = n1 * n2
     rng = np.random.default_rng(n1)
@@ -397,6 +399,12 @@ def test_inverse_fourstep_recovery_phases(n1, pfa):
     def ptr(x):
         return sim._SimPointer(np.ascontiguousarray(x, dtype=np.complex64).view(np.float32).ravel().tolist(), "f32")
 
+    if use_crt:
+        group, stride = g.fourstep_twiddle_group_size, g.fourstep_twiddle_stride
+        step = g.fourstep_twiddle_crt_step
+        other = n1 + 1 - step
+        anchors = [(d * step + k * other) % n1 for d in range(0, n1 // stride, group) for k in range(stride)]
+        phase = np.exp((2j * np.pi / half) * np.outer([step, step - n1, *anchors], np.arange(n2)))
     out = [np.nan] * (batch * 2 * half) + [-37., 18.]
     sim._run_simulated_kernel(g.source, g.kernel_name, (2, batch, 1), ptr(data), sim._SimPointer(out, "f32"),
                               ptr(roots), ptr(phase), n2, half + 1, half)
@@ -1094,3 +1102,38 @@ def test_paired_real_fourstep_rejects_incompatible_tiles():
     for changes in (dict(warp_size=32), dict(supports_tle_smem=False), dict(supports_packed_u64_io=False)):
         with pytest.raises(ValueError):
             validate_config(replace(CAPS, **changes), spec, cfg)
+
+
+@pytest.mark.parametrize(("large", "small", "lines"), [(30, 17, 650), (28, 17, 476), (21, 19, 401)])
+def test_recovery_precedes_composite_digit(large, small, lines):
+    n = large * small
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=lines, io_layout="fourstep_row",
+                         batch_hint=lines, direction="inverse", packed_fourstep_axis=True,
+                         fused_packed_inverse_row=True)
+    cfg, old = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=2)
+    assert cfg.pfa_active(spec, CAPS) and old.pfa_active(spec, CAPS)
+    assert cfg.reverse_fourstep_axis == "row" and old.reverse_fourstep_axis == "none"
+    assert cfg.fourstep_twiddle == "recurrence" and old.fourstep_twiddle == "table"
+    assert generate_kernel(spec, cfg, CAPS).fourstep_twiddle_crt_step > 0
+    assert cfg.num_warps == 2 * old.num_warps and cfg.inner_pack == 2 * old.inner_pack
+    assert 2 * cfg.inner_pack * (1 << (n - 1).bit_length()) * spec.complex_bytes <= CAPS.max_shared_memory_bytes
+    for tile in (cfg, old):
+        kernel = generate_kernel(spec, tile, CAPS)
+        assert kernel.requires_root_table and kernel.arg_names[2:4] == ("roots_ptr", "twiddle_ptr")
+    tight = replace(CAPS, max_shared_memory_bytes=32768)
+    assert select_config(tight, spec, mode="slice2").reverse_fourstep_axis == "none"
+    direct = replace(spec, fused_packed_inverse_row=False)
+    assert select_config(CAPS, direct, mode="slice2").reverse_fourstep_axis == "none"
+
+
+@pytest.mark.parametrize(("n", "other", "batch"), [(390, 476, 1), (780, 850, 64)])
+def test_mixed_phase_reuses_terminal_lanes(n, other, batch):
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=other, io_layout="fourstep_row",
+                         batch_hint=batch * other)
+    row, native, ordinary = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=3)
+    assert not native.stage_radices
+    assert row.fourstep_twiddle == "recurrence"
+    assert ordinary == replace(row, fourstep_twiddle="table")
+    kernel = generate_kernel(spec, row, CAPS)
+    assert kernel.fourstep_twiddle_stride * row.stage_radices[-1] == n
+    assert not kernel.fourstep_twiddle_crt_step
