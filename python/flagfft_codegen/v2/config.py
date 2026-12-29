@@ -422,12 +422,29 @@ def cooperative_radices(length: int, radix_limit: int = 19, *, fused: bool = Fal
     return min(candidates, key=lambda rs: (sum(rs) + 5 * len(rs), max(rs), rs), default=())
 
 
+def _single_table_row_fits(caps, spec):
+    """A sparse complex row can reuse one LDS bank between packed exchanges."""
+    size = spec.complex_bytes
+    threads = caps.warp_size * max(caps.legal_num_warps())
+    radix = min(8, caps.register_file_bytes_per_thread // (2 * size))
+    return (
+        supports_table_exchange(caps) and spec.kind == "leaf_c2c" and spec.dtype == "complex64"
+        and spec.io_layout == "contiguous" and spec.real_boundary == "none"
+        and not (spec.input_axis or spec.output_axis or spec.completion_signal
+                 or spec.disjoint_complex_bands or spec.resident_stockham_pack)
+        and spec.batch_hint < caps.multiprocessor_count and is_power_of_two(spec.length)
+        and radix >= 4 and spec.length <= radix * threads
+        and spec.length * size <= caps.max_shared_memory_bytes
+        and 2 * spec.length * size <= threads * caps.register_file_bytes_per_thread
+    )
+
+
 def _wide_leaf_fits(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
     threads = caps.warp_size * max(caps.legal_num_warps())
     return (
         spec.kind == "leaf_c2c" and caps.is_simt and caps.supports_wave_gather
         and spec.io_layout == "contiguous"
-        and 2 * spec.batch_hint >= caps.multiprocessor_count
+        and (2 * spec.batch_hint >= caps.multiprocessor_count or _single_table_row_fits(caps, spec))
         and 2 * spec.length * spec.complex_bytes <= threads * caps.register_file_bytes_per_thread
     )
 
@@ -3888,7 +3905,8 @@ def _table_mixed_tiles(caps: HardwareCapabilities, spec: TransformSpec):
         if odd <= limit and odd in SUPPORTED_CODELET_RADICES:
             orders = [(*digits, odd), (odd, *digits), smooth]
         if short_strips:
-            orders.insert(0, smooth)
+            # A sub-wave pencil uses the widest codelet at the write edge.
+            orders.insert(0, tuple(reversed(smooth)) if n < wave else smooth)
         if not src.transposed and not spec.volume_strips:
             # A mixed middle digit can consume all non-wave factors in
             # one codelet without adding a narrow edge. On a longer row
@@ -3919,7 +3937,15 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             or spec.kind != "leaf_c2c" or spec.real_boundary != "none" or spec.io_layout != "contiguous"
             or not src or not dst or not src.transposed or not dst.transposed or src.lines != dst.lines
             or src.inner_lines or dst.inner_lines or spec.completion_signal or not is_power_of_two(n)
-            or n < wave or n * 64 > wave * cooperative_register_budget(caps, spec)):
+            or n < wave):
+        return
+    # A compact inverse pencil can span several waves. Budget two
+    # resident sectors in LDS instead of requiring both in one wave.
+    sector = 64
+    compact = (spec.direction == "inverse" and src.lines < spec.batch_hint
+               and (src.row_pitch * size % sector or dst.row_pitch * size % sector))
+    if (n * sector > wave * cooperative_register_budget(caps, spec)
+            and not (compact and 2 * n * sector <= caps.max_shared_memory_bytes)):
         return
     radix = min(8, cooperative_radix_limit(caps, spec), caps.register_file_bytes_per_thread // (2 * size))
     if radix < 4:
@@ -4035,6 +4061,55 @@ def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
                     swizzle_smem=not registers and column,
                     num_stages=caps.preferred_num_stages,
                 )
+
+
+def _table_inverse_rows(caps: HardwareCapabilities, spec: TransformSpec):
+    """Keep reflected bins in registers across short, contiguous real rows."""
+    src, dst = spec.input_axis, spec.output_axis
+    n, wave = spec.length, caps.warp_size
+    if (not supports_table_exchange(caps) or not spec.volume_strips or spec.dtype != "complex64"
+            or spec.kind != "leaf_c2c" or spec.io_layout != "contiguous" or spec.direction != "inverse"
+            or spec.real_boundary != "packed_c2r" or spec.completion_signal or spec.volume_rotation
+            or not src or not dst or src.transposed or dst.transposed or src.inner_lines or dst.inner_lines
+            or src.lines != dst.lines or src.row_pitch != n + 1 or dst.row_pitch not in (2 * n, 2 * (n + 1))
+            or not is_power_of_two(n) or not wave // 2 <= n <= 4 * wave):
+        return
+    # One narrow digit per lane. For shorter rows distribute four waves
+    # across neighboring spectra. Keep a full wave per row at capacity.
+    digit = 4
+    # At high row counts the four-wave bank is sensitive to cache
+    # placement. A single wave can cover all four neighboring codelets
+    # without a cross-wave exchange or extra barriers.
+    units = caps.multiprocessor_count
+    footprint = spec.batch_hint * src.row_pitch * spec.complex_bytes
+    if (n <= wave and units > 0 and footprint > units * caps.max_shared_memory_bytes
+            and caps.register_file_bytes_per_thread >= 2 * digit * spec.complex_bytes):
+        factors = cooperative_radices(n, digit)
+        if factors and min(factors) == digit:
+            pack = digit * wave // n
+            yield OptimizationConfig(
+                algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", stage_radices=factors, real_boundary=spec.real_boundary,
+                batch_pack=pack, block_size=wave, num_warps=1, smem_buffers=1,
+                num_stages=caps.preferred_num_stages, swizzle_smem=True,
+            )
+    pack = 1 if n == wave * digit else 4 * wave * digit // n
+    if (spec.batch_hint < 2 * pack * caps.multiprocessor_count or
+            2 * pack * n * spec.complex_bytes > caps.max_shared_memory_bytes):
+        return
+    factors = cooperative_radices(n, digit)
+    if factors and factors[-1] == 2:
+        factors = tuple(reversed(cooperative_radices(n, 2 * digit)))
+    waves = pack * n // (digit * wave)
+    if (not factors or waves not in caps.legal_num_warps() or min(factors) != digit
+            or 2 * max(factors) * spec.complex_bytes > caps.register_file_bytes_per_thread):
+        return
+    yield OptimizationConfig(
+        algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+        twiddle_mode="table_recurrence", stage_radices=factors, real_boundary=spec.real_boundary,
+        batch_pack=pack, block_size=pack * n // digit, num_warps=waves,
+        smem_buffers=1, num_stages=caps.preferred_num_stages, packed_register_exchange=pack == 1,
+    )
 
 
 def _table_short_rows(caps: HardwareCapabilities, spec: TransformSpec):
@@ -5004,6 +5079,20 @@ def _table_sparse_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: Op
         return
     footprint = n * spec.complex_bytes
     lane_budget = wave * caps.register_file_bytes_per_thread
+    if n > MAX_POWER2_LEAF_LENGTH and _single_table_row_fits(caps, spec):
+        # Put the widest digit on the global store. The two narrower
+        # adjacent digits can then share the same lane distribution.
+        limit = min(8, caps.register_file_bytes_per_thread // (2 * spec.complex_bytes))
+        digits = cooperative_radices(n, limit)
+        if digits:
+            factors = (*digits[1:], digits[0])
+            yield OptimizationConfig(
+                algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+                twiddle_mode="table_recurrence", stage_radices=factors, packed_register_exchange=True,
+                num_warps=max(caps.legal_num_warps()), block_size=n // min(factors),
+                smem_buffers=1, num_stages=caps.preferred_num_stages,
+            )
+        return
     yield from _table_register_rows(caps, spec)
     if cfg.algorithm == "wave_dif":
         for twiddle in ("table", "compute"):
@@ -6226,7 +6315,8 @@ def select_config(
             if spec.dense_volume_axis:
                 cfg = _dense_volume_axis_config(caps, spec)
             elif spec.volume_strips:
-                cfg = (next(_table_short_rows(caps, spec), None)
+                cfg = (next(_table_inverse_rows(caps, spec), None)
+                       or next(_table_short_rows(caps, spec), None)
                        or next(_table_volume_tiles(caps, spec), None)
                        or next(_table_mixed_tiles(caps, spec), None) or _volume_strip_config(caps, spec, cfg))
                 if (supports_table_exchange(caps) and cfg.algorithm == "wave_dif" and spec.dtype == "complex64"
@@ -7356,7 +7446,7 @@ def plan_axis_candidates(
                 yield replace(base, stripe_output=not base.stripe_output)
         # Spend the first few trials on distinct sources of resource pressure.
         tiles = [*_table_sparse_tiles(caps, spec, base), *_table_real_tiles(caps, spec),
-                 *_table_volume_tiles(caps, spec), *_table_mixed_tiles(caps, spec),
+                 *_table_inverse_rows(caps, spec), *_table_volume_tiles(caps, spec), *_table_mixed_tiles(caps, spec),
                  *_table_exchange_tiles(caps, spec), *_table_fourstep_tiles(caps, spec, base),
                  *_table_bank_tiles(caps, spec)]
         if base.algorithm == "stockham_reg" and spec.output_axis and not spec.output_axis.transposed:

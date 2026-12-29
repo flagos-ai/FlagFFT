@@ -318,7 +318,7 @@ def test_plane_row_order_and_tail(n, factors, inverse):
     assert np.linalg.norm(result - expected) < 2e-6 * np.linalg.norm(expected)
 
 
-@pytest.mark.parametrize("n", [256, 512, 1024, 2048, 4096])
+@pytest.mark.parametrize("n", [256, 512, 1024, 2048, 4096, 8192])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_sparse_packed_register_banks(n, direction):
     spec = TransformSpec("leaf_c2c", n, batch_hint=2, direction=direction)
@@ -462,6 +462,18 @@ def test_resident_mixed_register_row(n, direction):
     assert np.linalg.norm(y - expected) < 2e-6 * np.linalg.norm(expected)
 
 
+@pytest.mark.parametrize("length", [256, 512])
+def test_multiwave_inverse_column_keeps_tail(length):
+    lines = CAPS.warp_size + 1
+    axis = AxisLayout(lines, lines, length * lines, True)
+    spec = TransformSpec("leaf_c2c", length, direction="inverse", input_axis=axis, output_axis=axis,
+                         batch_hint=3 * lines, volume_strips=True)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert max(cfg.stage_radices) <= 8 and cfg.batch_pack * spec.complex_bytes >= 64
+    assert cfg.batch_pack * length * spec.complex_bytes <= CAPS.max_shared_memory_bytes
+    validate_config(CAPS, spec, cfg)
+
+
 @pytest.mark.parametrize("length", [48, 64, 80, 96, 120, 128, 240])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_strips_cross_odd_half_spectrum_pitch(length, direction):
@@ -505,3 +517,45 @@ def test_multirow_register_tile_masks_last_rows(n, direction):
     x = raw.view(np.complex64).astype(np.complex128)
     expected = np.fft.fft(x) if direction == "forward" else n * np.fft.ifft(x)
     assert np.linalg.norm(y - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("half", [32, 64, 128, 256])
+@pytest.mark.parametrize("pad", [0, 2])
+def test_short_volume_inverse_packs_complete_rows_and_masks_tail(half, pad):
+    caps = replace(CAPS, multiprocessor_count=1)
+    count = 67
+    n = 2 * half
+    spec = TransformSpec(
+        "leaf_c2c", half, direction="inverse", real_boundary="packed_c2r", volume_strips=True,
+        batch_hint=count, input_axis=AxisLayout(count, half + 1, count * (half + 1), False),
+        output_axis=AxisLayout(count, n + pad, count * (n + pad), False),
+    )
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.algorithm == "stockham_reg"
+    assert cfg.batch_pack * half == caps.warp_size * cfg.num_warps * 4
+    rows = cfg.batch_pack + 1
+    x = np.random.default_rng(93).normal(size=(rows, n))
+    spectrum = np.fft.rfft(x).astype(np.complex64)
+    inp = spectrum.view(np.float32).ravel().tolist() + [-111., 12.]
+    out = inp if pad else [0.] * (rows * n) + [-111., 12.]
+    kernel = generate_kernel(spec, cfg, caps)
+    sim.TestV2Slice2Numerical._launch(kernel, spec, inp, out, (2, 1, 1), rows, half + 1, n + pad)
+    assert out[-2:] == [-111., 12.]
+    actual = np.asarray(out[:-2]).reshape(rows, n + pad)[:, :n]
+    assert np.linalg.norm(actual - n * x) < 3e-6 * n * np.linalg.norm(x)
+
+
+@pytest.mark.parametrize("units", [17, 53, 80])
+def test_short_volume_inverse_distributes_large_grids(units):
+    caps = replace(CAPS, multiprocessor_count=units)
+    half = caps.warp_size
+    budget = units * caps.max_shared_memory_bytes // (8 * (half + 1))
+    for count, waves in [(budget, 4), (budget + 1, 1)]:
+        spec = TransformSpec(
+            "leaf_c2c", half, direction="inverse", real_boundary="packed_c2r", volume_strips=True,
+            batch_hint=count, input_axis=AxisLayout(count, half + 1, count * (half + 1), False),
+            output_axis=AxisLayout(count, 2 * half, count * 2 * half, False),
+        )
+        cfg = select_config(caps, spec, mode="slice4")
+        assert cfg.num_warps == waves and cfg.batch_pack == 4 * waves
+        validate_config(caps, spec, cfg)

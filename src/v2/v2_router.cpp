@@ -5378,12 +5378,12 @@ bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json
   return fits;
 }
 
-// A sparse real transform can use its half-length Stockham leaf even
-// when the full length exceeds the normal leaf bound. Account for both
-// the live butterfly and its reflection before skipping the split.
-bool prefer_packed_table_leaf(int64_t length, int64_t bytes, int64_t batch, const json &caps) {
+// A packed permutation reuses one LDS bank between complex stages.
+// A real row also needs its reflection. Both need two live register banks.
+bool prefer_sparse_table_leaf(int64_t length, int64_t bytes, int64_t batch, const json &caps, FourStepIO io) {
+  const bool real = io != FourStepIO::Complex;
   if (bytes != sizeof(uint64_t) || !supports_table_exchange(caps) || !is_pow2(length) ||
-      length > kMaxPower2LeafLength || batch >= caps.value("multiprocessor_count", int64_t{1})) return false;
+      (real && length > kMaxPower2LeafLength) || batch >= caps.value("multiprocessor_count", int64_t{1})) return false;
   const auto wave = caps.value("warp_size", int64_t{1});
   const auto waves = std::bit_floor(static_cast<uint64_t>(
       std::clamp(caps.value("max_threads_per_block", int64_t{1}) / wave, int64_t{1}, int64_t{16})));
@@ -5392,7 +5392,7 @@ bool prefer_packed_table_leaf(int64_t length, int64_t bytes, int64_t batch, cons
   const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
   const auto radix = std::min<int64_t>(8, registers / (2 * bytes));
   return radix >= 4 && length <= radix * threads &&
-      length <= std::min(local, threads * registers) / (2 * bytes);
+      length <= local / ((real ? 2 : 1) * bytes) && length <= threads * registers / (2 * bytes);
 }
 
 bool prefer_wide_wave_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json &caps,
@@ -5434,7 +5434,9 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   // exchange before spending a whole CTA on a single transform. A wide
   // leaf that only fits its two banks can lose to two smaller resident axes.
   const auto max_threads = std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
-  if (prefer_wide_wave_leaf(length, bytes, batch, caps, FourStepIO::Complex) ||
+  if ((length > kMaxPower2LeafLength &&
+       prefer_sparse_table_leaf(length, bytes, batch, caps, FourStepIO::Complex)) ||
+      prefer_wide_wave_leaf(length, bytes, batch, caps, FourStepIO::Complex) ||
       (length <= max_threads * registers / (4 * bytes) && wide_cta_leaf(length, bytes, batch, caps))) {
     try {
       auto kernel = compile_v2_kernel(
@@ -5515,7 +5517,7 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     }
   }
   if (n % 2 == 0 && real_dist % 2 == 0 &&
-      (prefer_packed_table_leaf(n / 2, elem_bytes, desc.batch, device) ||
+      (prefer_sparse_table_leaf(n / 2, elem_bytes, desc.batch, device, io) ||
        prefer_wide_wave_leaf(n / 2, elem_bytes, desc.batch, device, io))) {
     try {
       return compile_packed_real(n, inverse, dtype, desc.device_arch, desc.batch);
@@ -12064,6 +12066,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       caps.value("supports_wave_gather", false) && caps.value("supports_tle_smem", false) &&
       !caps.value("supports_fast_trig", false) && longest <= wave * (registers / threads) / sector_bytes &&
       desc.batch <= (volume_units * smem) / vol_bytes;
+  // Compact inverse pencils also occur in volumes larger than aggregate
+  // LDS. Tile independently of the full volume size when both complex
+  // axes can leave a second sector resident and the real row fits a wave.
+  const bool compact_inverse = desc.real_output && !forced && !signal &&
+      elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
+      n2 % 2 == 0 && is_pow2(n2 / 2) && n2 / 2 <= wave &&
+      std::max(n0, n1) <= smem / (2 * sector_bytes) && w2 % (sector_bytes / elem_bytes) != 0;
   const bool strip_grid = !resident_inverse && !rotate_columns && !shared_mixed &&
       mode == "off" && (!signal || short_columns) && wave >= 16 && volume_units > 0 &&
       caps.value("supports_packed_u64_io", false) && smem > 0 &&
@@ -12071,7 +12080,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       vol_bytes / smem >= wave / 8 &&
       ((!caps.value("supports_wave_gather", false) &&
         (mixed_axes || (!caps.value("supports_tle_smem", false) && (register_strip || tall_pencil)))) ||
-       (caps.value("supports_wave_gather", false) && (mixed_axes || wide_spectrum || banked_columns || short_columns))) &&
+       (caps.value("supports_wave_gather", false) && (mixed_axes || wide_spectrum || banked_columns || short_columns || compact_inverse))) &&
       has_single_cta_leaf(n0) && has_single_cta_leaf(n1) &&
       (!real || n2 % 2 == 0) && has_single_cta_leaf(real ? n2 / 2 : n2);
 

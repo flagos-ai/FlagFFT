@@ -94,17 +94,20 @@ int main() {
                     {"supports_packed_u64_io",true},{"supports_smem_swizzle",true},
                     {"max_dynamic_shared_memory",65536}});
   const auto half = table["max_dynamic_shared_memory"].get<int64_t>() / (2 * sizeof(uint64_t));
-  assert(prefer_packed_table_leaf(half, 8, 1, table));
-  assert(prefer_packed_table_leaf(half, 8, 4, table));
-  assert(!prefer_packed_table_leaf(half, 8, 80, table));
-  assert(!prefer_packed_table_leaf(half - 1, 8, 1, table));
-  assert(!prefer_packed_table_leaf(half, 16, 1, table));
+  assert(prefer_sparse_table_leaf(half, 8, 1, table, FourStepIO::RealForward));
+  assert(prefer_sparse_table_leaf(half, 8, 4, table, FourStepIO::RealForward));
+  assert(!prefer_sparse_table_leaf(half, 8, 80, table, FourStepIO::RealForward));
+  assert(!prefer_sparse_table_leaf(half - 1, 8, 1, table, FourStepIO::RealForward));
+  assert(!prefer_sparse_table_leaf(half, 16, 1, table, FourStepIO::RealForward));
   for (const auto& limit : {json{{"max_dynamic_shared_memory",65535}}, json{{"max_threads_per_block",256}},
                             json{{"register_file_bytes_per_thread",32}}, json{{"supports_fast_trig",true}}}) {
     auto smaller = table;
     smaller.update(limit);
-    assert(!prefer_packed_table_leaf(half, 8, 1, smaller));
+    assert(!prefer_sparse_table_leaf(half, 8, 1, smaller, FourStepIO::RealForward));
   }
+  assert(prefer_sparse_table_leaf(2 * half, 8, 1, table, FourStepIO::Complex));
+  assert(!prefer_sparse_table_leaf(2 * half, 8, 1, table, FourStepIO::RealInverse));
+  assert(!prefer_sparse_table_leaf(4 * half, 8, 1, table, FourStepIO::Complex));
   profile = caps.dump();
   const auto cost = cooperative_axis_cost(850, 850, 32);
   assert(cost.stages == 3 && cost.lanes == 256 && cost.largest_radix == 17);
