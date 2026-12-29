@@ -39,7 +39,7 @@ from .autotune import (
 )
 from .capabilities import HardwareCapabilities, capabilities_from_device
 from .config import (
-    PRIME_KERNELS, AxisLayout, OptimizationConfig, PrimeCapacityError,
+    PRIME_AXES, PRIME_KERNELS, AxisLayout, OptimizationConfig, PrimeCapacityError,
     TransformSpec, enumerate_configs, plan_axis_candidates, select_config,
 )
 from .generator import GeneratedKernelV2, generate_kernel
@@ -108,7 +108,7 @@ def _plan_axis(spec, caps, mode, merged, autotune):
     """Replay only locally enumerated tiles for this generator, target and exact axis."""
     choices = os.environ.get("FLAGFFT_V2_OPT_AXIS_CONFIGS")
     trace = os.environ.get("FLAGFFT_V2_AXIS_LOG")
-    if not (choices or trace) or mode == "fallback" or spec.kind not in ("leaf_c2c", "prime_leaf"):
+    if not (choices or trace) or mode == "fallback" or spec.kind not in ("leaf_c2c", "prime_leaf", *PRIME_AXES):
         return None
     if merged or autotune != "off":
         raise ValueError("whole-plan tuning requires AUTOTUNE=off and no kernel overrides")

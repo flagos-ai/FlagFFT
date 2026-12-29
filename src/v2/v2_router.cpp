@@ -18,6 +18,7 @@
 
 #include "v2/constant_table_cache.hpp"
 #include "v2/plane_layout.hpp"
+#include "v2/stage_abi.hpp"
 #include "v2/vector_axis.hpp"
 
 #include <algorithm>
@@ -207,12 +208,19 @@ bool wide_plane_exchange(const json &caps) {
       caps.value("supports_wave_gather", false);
 }
 
-// Table-driven butterflies can use a natural row producer when an entire
-// sector of adjacent columns fits in a single local exchange buffer.
-bool supports_table_exchange(const json &caps) {
-  return caps.value("warp_size", 0) > 32 && caps.value("supports_tle_smem", false) &&
-      caps.value("supports_wave_gather", false) && caps.value("supports_smem_swizzle", false) &&
-      caps.value("supports_packed_u64_io", false) && !caps.value("supports_fast_trig", false);
+bool supports_local_exchange(const json &caps) {
+  return caps.value("warp_size", 0) >= 16 && caps.value("supports_tle_smem", false) &&
+      caps.value("supports_packed_u64_io", false);
+}
+
+// Schedule preference only. Keep native short-wave permutations first.
+bool prefers_local_axis(const json &caps) {
+  return supports_local_exchange(caps) &&
+      (caps.value("warp_size", 0) > 32 || !caps.value("supports_wave_gather", false));
+}
+
+bool prefers_local_volume(const json &caps) {
+  return prefers_local_axis(caps) && caps.value("supports_grouped_volume_exchange", false);
 }
 
 bool wide_register_only_exchange(const json &caps) {
@@ -425,6 +433,7 @@ struct V2CompiledKernel {
   int64_t outer_pack = 1;
   int64_t block_size = 128;
   int64_t tile_size = 16;
+  StageABI stage_abi;
   bool requires_root_table = false;
   std::vector<int64_t> vector_root_axes;
   int64_t vector_root_prefix = 0;
@@ -469,6 +478,7 @@ std::string env_overrides_fingerprint() {
       "FLAGFFT_V2_OPT_STAGE_RADICES",
       "FLAGFFT_V2_OPT_AXIS_CONFIGS",
       "FLAGFFT_V2_OPT_PLANE_LAYOUT",
+      "FLAGFFT_V2_OPT_REAL_RECOVERY",
       "FLAGFFT_V2_OPT_EXCHANGE",
       "FLAGFFT_V2_OPT_IO_MODE",
       "FLAGFFT_V2_OPT_TWIDDLE_MODE",
@@ -541,7 +551,8 @@ std::string_view autotune_mode_v2() {
 // scheduling noise into a persistent replay choice. Keep explicit replay
 // requests, tuning modes and other capability classes on their own policy.
 bool static_axis_submission(const json &caps, bool forced, const char *override_setting) {
-  return !forced && !override_setting && supports_table_exchange(caps) && autotune_mode_v2() == "off";
+  return !forced && !override_setting && caps.value("prefer_static_axis_submission", false) &&
+      adaptor::supports_graph_replay() && autotune_mode_v2() == "off";
 }
 
 using TuneClock = std::chrono::steady_clock;
@@ -551,7 +562,7 @@ using TuneLaunch = std::function<void(const V2CompiledKernel &, adaptor::Stream 
 V2CompiledKernel tune_kernel(const json &spec, const json &search, const std::string &command,
                              TuneClock::time_point started, const TuneLaunch &prime_launch);
 
-V2CompiledKernel load_v2_kernel(const json &meta
+V2CompiledKernel load_v2_kernel(const json &meta, const json &spec
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
                                 , uint64_t request = 0
 #endif
@@ -559,6 +570,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   if (meta.contains("prime_capacity_error")) {
     throw PrimeCapacityError(meta.at("prime_capacity_error").get<std::string>());
   }
+  const auto abi = validate_stage_abi(meta, spec);
   auto kernel = std::make_shared<JitKernel>();
   kernel->kernel_name = meta.at("kernel_name").get<std::string>();
   kernel->module_path = meta.at("module_path").get<std::string>();
@@ -613,6 +625,7 @@ V2CompiledKernel load_v2_kernel(const json &meta
   result.outer_pack = meta.value("outer_pack", int64_t{1});
   result.block_size = meta.at("block_size").get<int64_t>();
   result.tile_size = meta.at("tile_size").get<int64_t>();
+  result.stage_abi = abi;
   result.requires_root_table = meta.at("requires_root_table").get<bool>();
   result.vector_root_axes = meta.value("vector_root_axes", std::vector<int64_t>{});
   result.vector_expanded_roots = meta.value("vector_expanded_roots", false);
@@ -672,7 +685,7 @@ void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta, bool b
   if (trace) plan_event("preflight.end kernel=%s", compiled.kernel->kernel_name.c_str());
 }
 
-void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const std::string &command,
+void prepare_unaligned_io(V2CompiledKernel &compiled, const json &spec, const json &config, const std::string &command,
                           const json *prepared = nullptr) {
   if (config.at("io_mode") != "interleaved_pair") return;
   // The vector ABI uses sixteen-byte alignment. User pointers and real
@@ -685,7 +698,11 @@ void prepare_unaligned_io(V2CompiledKernel &compiled, const json &config, const 
     generated = json::parse(run_capture_stdout(command + " --overrides-json " + shell_quote(scalar.dump())));
     prepared = &generated;
   }
-  auto fallback = load_v2_kernel(*prepared);
+  auto fallback = load_v2_kernel(*prepared, spec);
+  if (fallback.stage_abi != compiled.stage_abi ||
+      fallback.requires_root_table != compiled.requires_root_table ||
+      fallback.requires_fourstep_twiddles != compiled.requires_fourstep_twiddles)
+    throw std::logic_error("unaligned IO variant requires different FFT tables");
   warmup_v2_kernel(fallback, *prepared);
   compiled.unaligned_kernel = std::move(fallback.kernel);
 }
@@ -806,12 +823,12 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
     throw std::runtime_error("FFT axis has no cooperative shared-memory configuration");
   }
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
-  auto result = load_v2_kernel(meta, request);
+  auto result = load_v2_kernel(meta, spec_json, request);
 #else
-  auto result = load_v2_kernel(meta);
+  auto result = load_v2_kernel(meta, spec_json);
 #endif
   if (!coalesced_fourstep) {
-    prepare_unaligned_io(result, meta.at("config"), command,
+    prepare_unaligned_io(result, spec_json, meta.at("config"), command,
                          meta.contains("unaligned") ? &meta.at("unaligned") : nullptr);
   }
   if (mode == V2Mode::Slice3 || mode == V2Mode::Slice4 || spec_json.value("preflight_launch", false)) {
@@ -1617,7 +1634,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
         candidate_command = "timeout --kill-after=1s " + std::to_string(remaining) + "s " + candidate_command;
       }
       const auto meta = json::parse(run_capture_stdout(candidate_command));
-      auto compiled = load_v2_kernel(meta);
+      auto compiled = load_v2_kernel(meta, spec);
       const auto &kernel = *compiled.kernel;
       entry["resources"] = {{"threads", kernel.num_warps * kernel.warp_size},
                             {"num_warps", kernel.num_warps}, {"num_stages", kernel.num_stages}};
@@ -1636,7 +1653,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
       status = "launch_error";
       if (!bench_stream) {
         if (exceeds_memory(batch, limit)) {
-          prepare_unaligned_io(compiled, config, command);
+          prepare_unaligned_io(compiled, spec, config, command);
           warmup_v2_kernel(compiled, meta);
           return compiled;
         }
@@ -1769,7 +1786,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   buffers.reset();
   if (best) {
     try {
-      prepare_unaligned_io(*best, winner, command);
+      prepare_unaligned_io(*best, spec, winner, command);
     } catch (const std::runtime_error &) {
       best.reset();
       winner = nullptr;
@@ -1780,7 +1797,7 @@ V2CompiledKernel evaluate_tune_kernel(const json &spec, const json &search,
   run_capture_stdout(command + " --save-autotune-json " + shell_quote(result.dump(-1, ' ', false, json::error_handler_t::replace)));
   if (!best) {
     if (!analytic_fallback) throw PlanRejected("V2 autotune baseline failed: " + baseline_failure);
-    prepare_unaligned_io(*analytic_fallback, search.at("candidates").front(), command);
+    prepare_unaligned_io(*analytic_fallback, spec, search.at("candidates").front(), command);
     return std::move(*analytic_fallback);
   }
   best->config_summary += ",autotune=online";
@@ -2660,7 +2677,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     const auto caps = json::parse(adaptor::device_capabilities_json());
     const auto wave = caps.value("warp_size", int64_t{1});
     const auto registers = caps.value("register_file_bytes_per_thread", int64_t{0});
-    if (supports_table_exchange(caps) && desc.batch < caps.value("multiprocessor_count", int64_t{1})
+    if (prefers_local_axis(caps) && desc.batch < caps.value("multiprocessor_count", int64_t{1})
         && m * elem_bytes >= wave * registers &&
         2 * m * elem_bytes <= caps.value("max_dynamic_shared_memory", int64_t{0})) {
       auto residue = n - 1;
@@ -2748,7 +2765,7 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     // The longer axis must fit in one wave's register budget even
     // when the complete table-driven convolution spans many blocks.
     const auto lane_bytes = caps.value("register_file_bytes_per_thread", int64_t{0});
-    const bool table_axes = supports_table_exchange(caps) && dtype == "complex64" &&
+    const bool table_axes = prefers_local_axis(caps) && dtype == "complex64" &&
         m > caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes &&
         columns <= wave * lane_bytes / elem_bytes &&
         (4 * columns * elem_bytes <= wave * lane_bytes || lane_bytes < 2 * 16 * elem_bytes);
@@ -2815,6 +2832,13 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     stages.push_back(compile("bluestein_finish_row"));
   }
   auto &coeffs = get_tables(m == 0, rader, m);
+  if (m && !rader) {
+    for (std::size_t i = 0; i < stages.size(); ++i) {
+      const auto &roots = i == 1 && coeffs.roots_col.size() ? coeffs.roots_col : coeffs.roots_row;
+      stages[i].stage_abi.check_buffers(roots.size(), coeffs.boundary.size(), coeffs.spectrum.size(),
+                                        coeffs.twiddle.size());
+    }
+  }
   if (m == 0 && stages.front().requires_root_table && coeffs.direct_roots(stages.front()).size() == 0) {
     std::optional<adaptor::Stream> init;
     if (adaptor::supports_ordered_memory()) init.emplace();
@@ -4622,7 +4646,7 @@ struct FourStepSplit {
 // neighboring lines and two resident workgroups. The smaller producer
 // also shortens the phase recurrence on the strided input edge.
 FourStepSplit table_fourstep_split(int64_t n, int64_t bytes, FourStepSplit split, const json &caps) {
-  if (!supports_table_exchange(caps) || bytes != sizeof(uint64_t) || !split.row || !split.col ||
+  if (!prefers_local_axis(caps) || bytes != sizeof(uint64_t) || !split.row || !split.col ||
       split.split_column || split.column_prepare || split.resident_stockham) return {};
   const auto wave = caps.value("warp_size", int64_t{1});
   const auto threads = caps.value("max_threads_per_block", int64_t{0});
@@ -4821,14 +4845,25 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   // the column. A row using coprime residues is independent.
   const auto recovery_radix = std::min<int64_t>(
       8, caps.value("register_file_bytes_per_thread", int64_t{128}) / (2 * elem_bytes));
-  bool fused_packed_forward = packed && io == FourStepIO::RealForward &&
-      !endpoints && !split_column && !column_prepare && !resident_stockham && !preflight &&
-      dtype == "complex64" && supports_table_exchange(caps) && autotune_mode_v2() == "off" &&
-      ((n1 >= 2 * wave && n2 >= 2 * wave) ||
+  const char *option = std::getenv("FLAGFFT_V2_OPT_REAL_RECOVERY");
+  const std::string_view recovery = option ? option : "auto";
+  if (recovery != "auto" && recovery != "separate" && recovery != "fused") {
+    throw PlanRejected("FLAGFFT_V2_OPT_REAL_RECOVERY must be auto, fused or separate");
+  }
+  const bool local_recovery = packed && !endpoints && !split_column && !column_prepare &&
+      !resident_stockham && !preflight && dtype == "complex64" && autotune_mode_v2() == "off" &&
+      (recovery == "fused" ? supports_local_exchange(caps) : prefers_local_axis(caps));
+  if (recovery == "separate") fused_packed_inverse = false;
+  if (recovery == "fused" && local_recovery && inverse) fused_packed_inverse = true;
+  const auto register_waves = caps.value("supports_wave_gather", false) ? 1 : 2;
+  bool fused_packed_forward = recovery != "separate" && local_recovery && io == FourStepIO::RealForward &&
+      (recovery == "fused" || (n1 >= 2 * wave && n2 >= 2 * wave) ||
        (batch > 1 && is_pow2(n1) && is_pow2(n2) && std::min(n1, n2) >= wave)) &&
-      ceil_power_of_two(n2) <= wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
+      ceil_power_of_two(n2) <= register_waves * wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
       ceil_power_of_two(n2) <= local_bytes / (4 * elem_bytes) &&
       recovery_radix >= 4 && cooperative_axis_cost(n2, n2, recovery_radix).stages < kMaxPower2LeafLength;
+  if (packed && recovery == "fused" && !(fused_packed_forward || fused_packed_inverse))
+    throw PlanRejected("packed recovery fusion is unavailable for this split");
   const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&
       !is_pow2(n1) && !is_pow2(n2) && elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
       batch >= ceil_div(8 * cores, std::min(n1, n2)) && tile_fits(n1) && tile_fits(n2);
@@ -4953,7 +4988,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     try {
       col = compile_axis(n2, n1, col_layout, col_budget);
     } catch (const std::exception &error) {
-      if (!fused_packed_forward) throw;
+      if (!fused_packed_forward || recovery == "fused") throw;
       if (trace_planning()) plan_event("packed column recovery unavailable: %s", error.what());
       fused_packed_forward = false;
       col = compile_axis(n2, n1, col_layout, col_budget);
@@ -4971,7 +5006,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     init = &*owned_init;
   }
   ConstantTable row_roots, col_roots, row_twiddles;
-  if (fused_packed_inverse && supports_table_exchange(caps)) {
+  if (row.stage_abi.inverse_table) {
     row_roots = build_recovery_roots(n1, n2, init, true);
   } else if (row.requires_root_table) {
     row_roots = build_leaf_roots(row, n1, direction, dtype, init);
@@ -5013,6 +5048,13 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       roots = build_root_table(2 * half, direction, dtype, half, init);
     boundary.emplace(V2FusedFourStepNode::PackedBoundary{
         std::move(kernel), std::move(roots), std::move(forward_windows)});
+  }
+  row.stage_abi.check_buffers(row_roots.size(), row_twiddles.size());
+  if (!split_column && !column_prepare) {
+    col.stage_abi.check_buffers(col_roots.size(), recovery_roots.size());
+  } else if (column_prepare) {
+    for (const auto &[radix, stage] : column_stages)
+      stage.stage_abi.check_buffers(stage.requires_root_table ? col_roots.size() : 0, 0);
   }
   // Keep a power-of-two pitch for the batched binary forward spectrum.
   // The final Hermitian output adds one bin to that pitch.
@@ -5395,7 +5437,7 @@ bool wide_cta_leaf(int64_t length, int64_t elem_bytes, int64_t batch, const json
 // A real row also needs its reflection. Both need two live register banks.
 bool prefer_sparse_table_leaf(int64_t length, int64_t bytes, int64_t batch, const json &caps, FourStepIO io) {
   const bool real = io != FourStepIO::Complex;
-  if (bytes != sizeof(uint64_t) || !supports_table_exchange(caps) || !is_pow2(length) ||
+  if (bytes != sizeof(uint64_t) || !prefers_local_axis(caps) || !is_pow2(length) ||
       (real && length > kMaxPower2LeafLength) || batch >= caps.value("multiprocessor_count", int64_t{1})) return false;
   const auto wave = caps.value("warp_size", int64_t{1});
   const auto waves = std::bit_floor(static_cast<uint64_t>(
@@ -5464,7 +5506,7 @@ std::shared_ptr<CompiledRawNode> compile_fused_four_step(
   }
   // The phase-producing axis also carries twiddle temporaries. If both
   // axes fit a wave of registers, put the shorter butterfly chain here.
-  const bool compact_phase = supports_table_exchange(caps) && bytes == sizeof(uint64_t)
+  const bool compact_phase = prefers_local_axis(caps) && bytes == sizeof(uint64_t)
       && !register_pressure && std::min(split.row, split.col) >= 8 * wave;
   if (caps.value("supports_tle_smem", false) && wave >= 64 && batch == 1 &&
       is_pow2(length) && split.col / wave >= 8 &&
@@ -5578,7 +5620,7 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
     const auto table_wave = device.value("warp_size", int64_t{1});
-    if (is_pow2(n) && desc.batch > 1 && supports_table_exchange(device) && elem_bytes == sizeof(uint64_t) &&
+    if (is_pow2(n) && desc.batch > 1 && prefers_local_axis(device) && elem_bytes == sizeof(uint64_t) &&
         autotune_mode_v2() == "off" && packed.row && !packed.split_column &&
         std::min(packed.row, packed.col) < 2 * table_wave && n / 2 >= table_wave * table_wave) {
       // The batch supplies enough groups to balance the two axes.
@@ -5590,7 +5632,7 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
         if (auto node = compile({rows, cols, 0, 0}, true, false, inverse)) return node;
       }
     }
-    if (inverse && supports_table_exchange(device) && elem_bytes == sizeof(uint64_t) &&
+    if (inverse && prefers_local_axis(device) && elem_bytes == sizeof(uint64_t) &&
         packed.row && !packed.split_column && autotune_mode_v2() == "off" &&
         std::min(packed.row, packed.col) >= 2 * device.value("warp_size", int64_t{1}) &&
         ceil_power_of_two(packed.row) <= device.value("max_dynamic_shared_memory", int64_t{0}) / (4 * elem_bytes)) {
@@ -10756,7 +10798,7 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
         n0 <= 2 * local_bytes / sector_bytes && n1 <= 2 * wave_registers / elem_bytes &&
         n1 <= local_bytes / (4 * elem_bytes) && n0 >= cores && width >= cores;
     const bool table_plane = (!real || (binary_row && n1 >= 8 * wave)) &&
-        elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
+        elem_bytes == sizeof(uint64_t) && prefers_local_axis(caps) &&
         (is_pow2(n0) || (!real && natural_row && n0 % wave == 0 &&
          compact_mixed_axis(n0, elem_bytes, caps, 1, MixedAxisAccess::Aligned).pack)) &&
         n0 >= 4 * wave && n1 >= 4 * wave && n1 % wave == 0 && has_single_cta_leaf(n1) &&
@@ -12034,8 +12076,11 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
 
   // A strip of adjacent bins can share the indexed loads and stores of
   // a short smooth convolution. Keep both ends in frequency-bin order.
+  // No indexed shuffle is needed when short strips fit entirely in LDS.
+  const bool static_columns = prefers_local_volume(caps) && !caps.value("supports_wave_gather", false) &&
+      std::max({n0, n1, n2}) <= 4 * wave && smem >= 2 * sector_bytes * std::max(n0, n1);
   const bool sector_grid = mode == "off" && wave >= 32 && volume_units > 0 &&
-      caps.value("supports_tle_smem", false) && caps.value("supports_wave_gather", false) &&
+      caps.value("supports_tle_smem", false) && (caps.value("supports_wave_gather", false) || static_columns) &&
       std::min(n0, w2) >= sector_bytes / elem_bytes &&
       std::max(n0, n2) <= smem / (2 * sector_bytes) && plane_20 >= 4 * volume_units;
   const bool column_grid = sector_grid && is_pow2(n0) && is_pow2(n2);
@@ -12123,18 +12168,18 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   // LDS. Tile independently of the full volume size when both complex
   // axes can leave a second sector resident and the real row fits a wave.
   const bool compact_inverse = desc.real_output && !forced && !signal &&
-      elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
+      elem_bytes == sizeof(uint64_t) && prefers_local_volume(caps) &&
       n2 % 2 == 0 && is_pow2(n2 / 2) && n2 / 2 <= wave &&
       std::max(n0, n1) <= smem / (2 * sector_bytes) && w2 % (sector_bytes / elem_bytes) != 0;
   // Small binary volumes can also cover a full wave of columns. A
   // completion counter on the last axis does not change their ownership.
-  const bool small_grid = !mixed_axes && !forced && supports_table_exchange(caps) &&
+  const bool small_grid = !mixed_axes && !forced && prefers_local_volume(caps) &&
       elem_bytes == sizeof(uint64_t) && longest <= wave &&
       std::min(n0, n1) >= wave / 2 && n2 >= wave / 2;
   // A compact strip needs space for its own column groups, independent
   // of the number of slices traversed by the complete transform.
   const bool streamed_spectrum = real && column_grid && !forced && !signal && !mixed_axes &&
-      supports_table_exchange(caps) && elem_bytes == sizeof(uint64_t) &&
+      prefers_local_volume(caps) && elem_bytes == sizeof(uint64_t) &&
       smem > 0 && volume_units > 0 && vol_bytes / smem > 8 * volume_units && n2 / 2 <= 4 * wave &&
       std::max(n0, n1) <= smem / (4 * elem_bytes);
   const bool strip_grid = !resident_inverse && !rotate_columns && !shared_mixed &&
@@ -12144,7 +12189,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       (vol_bytes / smem >= wave / 8 || (small_grid && vol_bytes / smem >= wave / 16)) &&
       ((!caps.value("supports_wave_gather", false) &&
         (mixed_axes || (!caps.value("supports_tle_smem", false) && (register_strip || tall_pencil)))) ||
-       (caps.value("supports_wave_gather", false) && (mixed_axes || wide_spectrum || banked_columns ||
+       ((caps.value("supports_wave_gather", false) || static_columns) && (mixed_axes || wide_spectrum || banked_columns ||
            short_columns || compact_inverse || small_grid || streamed_spectrum))) &&
       has_single_cta_leaf(n0) && has_single_cta_leaf(n1) &&
       (!real || n2 % 2 == 0) && has_single_cta_leaf(real ? n2 / 2 : n2);
@@ -12415,7 +12460,7 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     // A full chirp pair fits in one block. Pass the plane pitch through
     // both ends of the middle transform and avoid a separate permutation.
     const bool chirp_columns = mode == "off" && !forced && !signal && column_grid && resident_prime_middle &&
-        supports_table_exchange(caps) && elem_bytes == sizeof(uint64_t) &&
+        prefers_local_volume(caps) && elem_bytes == sizeof(uint64_t) &&
         ceil_power_of_two(2 * n1 - 1) <= smem / (2 * elem_bytes) &&
         has_single_cta_leaf(n0) && has_single_cta_leaf(real ? n2 / 2 : n2);
     if ((prime_columns || local_columns || strip_grid || chirp_columns) && two_vol <= slot_budget) {
@@ -13155,7 +13200,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   const auto *tensor_option = std::getenv("FLAGFFT_V2_OPT_FUSED_TENSOR");
   const bool sparse_local_plane = tensor_option && std::string_view(tensor_option) == "local" &&
       desc.rank == 2 && elem_bytes == sizeof(uint64_t) &&
-      supports_table_exchange(caps) && plane <= bytes / (2 * elem_bytes) &&
+      prefers_local_axis(caps) && plane <= bytes / (2 * elem_bytes) &&
       desc.batch < caps.value("multiprocessor_count", int64_t{1}) / 4;
   if (simt && desc.rank == 2 && !sparse_local_plane &&
       !allows_simt_plane_fusion(plane, elem_bytes, warp, reg_bytes_per_thread,

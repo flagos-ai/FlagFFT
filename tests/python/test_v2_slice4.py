@@ -804,6 +804,7 @@ def test_volume_butterflies_across_padded_banks_and_inner_spectra(odd, direction
 @pytest.mark.parametrize("dtype", ["complex64", "complex128"])
 def test_volume_sector_exchange_uses_dtype_budget_for_odd_pitch(dtype):
     caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, supports_smem_swizzle=True,
+                                supports_grouped_volume_exchange=True,
                                 supports_packed_u64_io=True, supports_wave_gather=True,
                                 max_shared_memory_bytes=64 * 1024)
     n, bins = 2 * caps.warp_size, caps.warp_size + 1

@@ -14,7 +14,8 @@ from stockham_resources import execution_kernels, parse_kernel_notes, plan_cost
 from tune_stockham_plan import choose_winner, confirmation_order
 
 
-CAPS = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536)
+CAPS = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+                            supports_grouped_volume_exchange=True)
 
 
 def axis(col):
@@ -154,3 +155,107 @@ def test_do_not_publish_unverified_plan(monkeypatch):
     monkeypatch.setattr(tuner, "fresh_measurement", invalid_plan)
     with pytest.raises(RuntimeError, match="mismatched plan"):
         tuner.confirm_selection(None, report)
+
+
+def test_three_axis_bluestein_replay(tmp_path, monkeypatch):
+    from dataclasses import replace
+    from flagfft_codegen.v2.config import PRIME_AXES
+
+    caps = replace(CAPS, multiprocessor_count=96)
+    log = tmp_path / "axes.jsonl"
+    monkeypatch.setenv("FLAGFFT_V2_AUTOTUNE", "off")
+    monkeypatch.setenv("FLAGFFT_V2_AXIS_LOG", str(log))
+    axes = [TransformSpec(kind, 12289, conv_length=32768, n1=128, n2=256, batch_hint=16)
+            for kind in PRIME_AXES]
+
+    def selected():
+        return [_resolve_config(axis, caps, tmp_path, "slice3", {}, False)[0].fingerprint for axis in axes]
+
+    control = selected()
+    records = [json.loads(line) for line in log.read_text().splitlines()]
+    assert [r["selected"] for r in records] == control
+    choices = {r["key"]: next(k for k in r["tiles"] if k != r["selected"]) for r in records}
+    assert len(choices) == 3
+    monkeypatch.setenv("FLAGFFT_V2_OPT_AXIS_CONFIGS", json.dumps(choices))
+    assert selected() == list(choices.values())
+    choices[records[1]["key"]] = control[0]
+    monkeypatch.setenv("FLAGFFT_V2_OPT_AXIS_CONFIGS", json.dumps(choices))
+    with pytest.raises(ValueError, match="not legal"):
+        selected()
+
+
+def test_resource_adaptor_and_missing_evidence(tmp_path):
+    from stockham_resources import ResourceIndex, ResourceUnavailable
+
+    class Reader:
+        def binaries(self, cache, name):
+            return [cache / (name + ".obj")]
+
+        def inspect(self, path):
+            return dict(kernel=path.stem, threads=128, wavefront_size=32,
+                        code_sha256="abc", dynamic_lds=0)
+
+        def cost(self, kernels, limits):
+            return (sum(record["threads"] for record in kernels),)
+
+    index = ResourceIndex(tmp_path, reader=Reader())
+    assert index.cost([index.resolve("row", 4)], {}) == (128,)
+    with pytest.raises(ValueError, match="expected one code object"):
+        index.resolve("row", 2)
+    with pytest.raises(ResourceUnavailable):
+        ResourceIndex(tmp_path).resolve("col", 1)
+    with pytest.raises(ResourceUnavailable):
+        ResourceIndex(tmp_path, tmp_path).resolve("col", 1)
+
+
+def test_absent_resource_plugin_keeps_validated_control(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from stockham_resources import ResourceIndex
+    from tune_stockham_plan import search
+
+    args = SimpleNamespace(out=tmp_path, single_layout=None, single_choices=None, single_recovery="auto",
+                           api="r2c", shape=(32768,), direction="forward", batch=3, budget=4,
+                           warmup=1, pilot=1, iters=2)
+
+    class Engine:
+        seed = 5
+
+        def build(self):
+            record = dict(key="axis", selected="a", tiles={"a": {}, "b": {}},
+                          identity=dict(spec=dict(direction="forward", packed_fourstep_axis=True)))
+            (tmp_path / "axes.jsonl").write_text(json.dumps(record) + "\n")
+            return 0, "-- Forward execution --\nkernel=row, warps=1"
+
+        def validate(self, handle):
+            return {"passed": True}
+
+        def run(self, handle):
+            return 1.0
+
+    for name in ("AXIS_LOG", "AUTOTUNE", "MODE", "OPT_PLANE_LAYOUT", "OPT_AXIS_CONFIGS", "OPT_REAL_RECOVERY"):
+        monkeypatch.setenv("FLAGFFT_V2_" + name, "")
+    report = search(args, Engine(), ResourceIndex(tmp_path))
+    assert len(report["trials"]) == 1 and report["winner"] == 0
+    control = report["trials"][0]
+    assert control["resource_unavailable"] and control["cost"] is None and control["accuracy"]["passed"]
+
+
+def test_stage_roots_and_cross_axis_phase_are_independent():
+    from dataclasses import replace
+    from flagfft_codegen.v2.generator import generate_kernel
+    from tune_stockham_plan import replay
+
+    spec = TransformSpec("leaf_c2c", 256, n1=256, n2=512, io_layout="fourstep_row",
+                         packed_fourstep_axis=True, batch_hint=512)
+    for fast in (False, True):
+        caps = replace(CAPS, supports_fast_trig=fast)
+        choices = plan_axis_candidates(caps, spec, "slice2")
+        phases = {cfg.fourstep_twiddle for cfg in choices if cfg.twiddle_mode == "table_recurrence"}
+        assert {"compute", "recurrence", "table"} <= phases
+        assert ("fast_trig" in phases) == fast
+        assert any(cfg.twiddle_mode == "table" and cfg.fourstep_twiddle == "recurrence" for cfg in choices)
+        for cfg in choices:
+            args = generate_kernel(spec, cfg, caps).arg_names
+            assert ("twiddle_ptr" in args) == (cfg.fourstep_twiddle in ("table", "recurrence"))
+    assert replay("auto", {}, "separate")["FLAGFFT_V2_OPT_REAL_RECOVERY"] == "separate"
+    assert replay("auto", {}, "fused")["FLAGFFT_V2_OPT_REAL_RECOVERY"] == "fused"

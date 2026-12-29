@@ -57,6 +57,10 @@ class HardwareCapabilities:
     facts_source: str = "driver_query"
     standalone_compile_backend: str | None = None
 
+    # Qualification of cross-plane grouped stores is independent of 2-D
+    # SMEM, transcendental instructions and the subgroup gather operation.
+    supports_grouped_volume_exchange: bool = False
+
     def __post_init__(self) -> None:
         if self.warp_size not in (1, 16, 32, 64):
             raise ValueError(f"unsupported warp_size: {self.warp_size}")
@@ -114,6 +118,7 @@ _GENERIC_DEFAULTS: dict[str, Any] = {
     "supports_fast_trig": False,
     "supports_tle_smem": False,
     "supports_smem_swizzle": False,
+    "supports_grouped_volume_exchange": False,
     "supports_matrix_unit": False,
     "preferred_num_stages": 1,
 }
@@ -174,6 +179,7 @@ def capabilities_from_device(
         "supports_fast_trig",
         "supports_tle_smem",
         "supports_smem_swizzle",
+        "supports_grouped_volume_exchange",
         "supports_matrix_unit",
         "preferred_num_stages",
     ):

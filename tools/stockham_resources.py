@@ -22,6 +22,7 @@ import json
 import re
 import subprocess
 from pathlib import Path
+from typing import Iterable, Protocol
 
 
 def parse_kernel_notes(text: str, name: str) -> dict[str, int]:
@@ -98,22 +99,64 @@ def execution_kernels(description: str, direction: str) -> list[tuple[str, int]]
     return [(name, int(warps)) for name, warps in kernels]
 
 
-class ResourceIndex:
-    """Resolve kernel names and launch widths in a fresh per-search compiler cache."""
+class ResourceUnavailable(RuntimeError):
+    """No reader or toolchain. Missing evidence must never certify zero spill."""
 
-    def __init__(self, cache: Path, llvm_bin: Path):
-        self.cache = cache
+
+class ResourceReader(Protocol):
+    """One compiler format per search. Readers also own their resource model."""
+
+    def binaries(self, cache: Path, name: str) -> Iterable[Path]: ...
+    def inspect(self, binary: Path) -> dict: ...
+    def cost(self, kernels: list[dict], limits: dict) -> tuple[int, ...]: ...
+
+
+class HsacoReader:
+    def __init__(self, llvm_bin: Path):
         self.llvm_bin = llvm_bin
+
+    def binaries(self, cache: Path, name: str):
+        return cache.glob(f"*/{name}.hsaco")
+
+    def inspect(self, binary: Path):
+        try:
+            return read_resources(binary, self.llvm_bin)
+        except FileNotFoundError as exc:
+            if Path(exc.filename).name not in ("llvm-readelf", "llvm-objdump"):
+                raise ValueError(f"incomplete compiler artifact for {binary}") from exc
+            raise ResourceUnavailable(str(exc)) from exc
+        except subprocess.CalledProcessError as exc:
+            raise ValueError(f"cannot inspect {binary}") from exc
+
+    cost = staticmethod(plan_cost)
+
+
+class ResourceIndex:
+    """Resolve launch names and widths in an isolated per-search compiler cache."""
+
+    def __init__(self, cache: Path, llvm_bin: Path | None = None, *, reader: ResourceReader | None = None):
+        self.cache = cache
+        self.reader = reader if reader is not None else (HsacoReader(llvm_bin) if llvm_bin else None)
         self.records = {}
 
     def resolve(self, name: str, warps: int) -> dict:
+        if self.reader is None:
+            raise ResourceUnavailable("no compiler resource reader configured")
+        binaries = list(self.reader.binaries(self.cache, name))
+        if not binaries:
+            raise ResourceUnavailable(f"no supported binary for {name}")
         matches = {}
-        for binary in self.cache.glob(f"*/{name}.hsaco"):
+        for binary in binaries:
             if binary not in self.records:
-                self.records[binary] = read_resources(binary, self.llvm_bin)
+                self.records[binary] = self.reader.inspect(binary)
             record = self.records[binary]
             if record["kernel"] == name and record["threads"] == warps * record["wavefront_size"]:
                 matches[(record["code_sha256"], record["dynamic_lds"])] = record
         if len(matches) != 1:
             raise ValueError(f"expected one code object for {name} with {warps} waves, got {len(matches)}")
         return next(iter(matches.values()))
+
+    def cost(self, kernels: list[dict], limits: dict):
+        if self.reader is None:
+            raise ResourceUnavailable("no compiler resource reader configured")
+        return self.reader.cost(kernels, limits)

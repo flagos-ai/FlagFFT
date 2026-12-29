@@ -28,14 +28,15 @@ import subprocess
 import sys
 
 import run_tests as acceptance
-from stockham_resources import ResourceIndex, execution_kernels, plan_cost
+from stockham_resources import ResourceIndex, ResourceUnavailable, execution_kernels
 
 
-def replay(layout: str, choices: dict[str, str]) -> dict[str, str]:
+def replay(layout: str, choices: dict[str, str], recovery: str = "auto") -> dict[str, str]:
     return {
         "FLAGFFT_V2_AUTOTUNE": "off",
         "FLAGFFT_V2_MODE": "slice4",
         "FLAGFFT_V2_OPT_PLANE_LAYOUT": layout,
+        "FLAGFFT_V2_OPT_REAL_RECOVERY": recovery,
         "FLAGFFT_V2_OPT_AXIS_CONFIGS": json.dumps(choices, sort_keys=True, separators=(",", ":")),
     }
 
@@ -138,7 +139,8 @@ def fresh_measurement(args, trial):
            if not k.startswith("FLAGFFT_V2_OPT_") and k != "FLAGFFT_V2_AXIS_LOG"}
     subprocess.run([
         sys.executable, str(Path(__file__).resolve()), "--out", str(path),
-        "--library", str(args.library), "--llvm-bin", str(args.llvm_bin),
+        "--library", str(args.library), *(["--llvm-bin", str(args.llvm_bin)] if args.llvm_bin else []),
+        "--single-recovery", trial["recovery"],
         "--shape", *map(str, args.shape), "--api", args.api, "--direction", args.direction,
         "--batch", str(args.batch), "--warmup", str(args.warmup), "--pilot", str(args.pilot),
         "--iters", str(args.iters), "--budget", "1", "--single-layout", trial["layout"],
@@ -147,7 +149,8 @@ def fresh_measurement(args, trial):
     result = json.loads((path / "report.json").read_text())
     measured = result["trials"][0]
     if (not measured["accuracy"]["passed"] or measured["choices"] != trial["choices"]
-            or measured["layout"] != trial["layout"] or measured["plan"] != trial["plan"]):
+            or measured["layout"] != trial["layout"] or measured["plan"] != trial["plan"]
+            or measured["recovery"] != trial["recovery"] or measured.get("resource_unavailable")):
         raise RuntimeError("fresh process did not reproduce the selected plan")
     return measured["score_us"]
 
@@ -165,7 +168,7 @@ def confirm_selection(args, report):
         trial["fresh_us"] = fresh_measurement(args, trial)
     if candidate["fresh_us"] >= control["fresh_us"]:
         report["winner"] = 0
-        report["replay"] = replay(control["layout"], control["choices"])
+        report["replay"] = replay(control["layout"], control["choices"], control.get("recovery", "auto"))
 
 
 def search(args, engine, index):
@@ -174,8 +177,8 @@ def search(args, engine, index):
     os.environ["FLAGFFT_V2_AXIS_LOG"] = str(log_path)
     seen = set()
 
-    def trial(layout, choices):
-        env = replay(layout, choices)
+    def trial(layout, choices, recovery="auto"):
+        env = replay(layout, choices, recovery)
         signature = tuple(sorted(env.items()))
         if signature in seen or len(trials) >= args.budget:
             return None
@@ -183,7 +186,7 @@ def search(args, engine, index):
         os.environ.update(env)
         log_path.write_text("")
         rid = len(trials)
-        record = dict(id=rid, layout=layout, choices=choices)
+        record = dict(id=rid, layout=layout, choices=choices, recovery=recovery)
         trials.append(record)
         try:
             handle, description = engine.build()
@@ -194,9 +197,21 @@ def search(args, engine, index):
                 raise ValueError("missing or stale axis selection")
             snapshots[rid] = active
             (args.out / f"axes-{rid}.json").write_text(json.dumps(active, indent=2))
-            record["kernels"] = [index.resolve(name, waves)
-                                 for name, waves in execution_kernels(description, args.direction)]
-            record["cost"] = plan_cost(record["kernels"], next(iter(active.values())))
+            launches = execution_kernels(description, args.direction)
+            fused = any("_packed_forward" in name or "_packed_inverse" in name for name, _ in launches)
+            if recovery != "auto" and (fused != (recovery == "fused") or
+                                       (not fused and not any("packed_" in name for name, _ in launches))):
+                raise ValueError("the requested recovery path was not built")
+            try:
+                record["kernels"] = [index.resolve(name, waves) for name, waves in launches]
+                record["cost"] = index.cost(record["kernels"], next(iter(active.values())))
+            except ResourceUnavailable as exc:
+                if rid or args.single_layout:
+                    raise
+                # Report the validated analytic baseline only. An absent
+                # reader cannot authorize promotion of any unverified tile.
+                record["resource_unavailable"] = str(exc)
+                record["cost"] = None
             record["accuracy"] = engine.validate(handle)
             if not record["accuracy"]["passed"]:
                 raise ValueError("NumPy validation failed")
@@ -211,10 +226,17 @@ def search(args, engine, index):
         print(rid, layout, record.get("cost"), record.get("pilot_us", record.get("rejected")), flush=True)
         return record
 
-    base = trial(args.single_layout or "auto", json.loads(args.single_choices or "{}"))
-    if len(args.shape) == 2 and args.api == "c2c" and args.budget > 1:
-        trial("transpose", {})
-    if base["id"] in snapshots:
+    base = trial(args.single_layout or "auto", json.loads(args.single_choices or "{}"), args.single_recovery)
+    if "pilot_us" not in base:
+        raise RuntimeError(f"analytic control failed: {base.get('rejected')}")
+    if "resource_unavailable" not in base and args.budget > 1:
+        if len(args.shape) == 2 and args.api == "c2c":
+            trial("transpose", {})
+        if len(args.shape) == 1 and args.api in ("r2c", "c2r"):
+            stages = [a["identity"]["spec"] for a in snapshots[base["id"]].values()]
+            if any(a.get("packed_fourstep_axis") for a in stages):
+                fused = any(a.get("fused_packed_forward_col") or a.get("fused_packed_inverse_row") for a in stages)
+                trial("auto", {}, "separate" if fused else "fused")
         axes = snapshots[base["id"]]
         partials = {key: [] for key in axes}
         # Round-robin the axes. Retain a trial for a simultaneous substitution.
@@ -247,14 +269,15 @@ def search(args, engine, index):
     winner = choose_winner([trials[rid] for rid in ids])
     report = dict(api=args.api, shape=args.shape, batch=args.batch, direction=args.direction,
                   seed=engine.seed, warmup=args.warmup, pilot=args.pilot, iterations=args.iters,
-                  trials=trials, winner=winner["id"], replay=replay(winner["layout"], winner["choices"]))
+                  trials=trials, winner=winner["id"], replay=replay(winner["layout"], winner["choices"], winner["recovery"]))
     return report
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--library", required=True, type=Path)
-    parser.add_argument("--llvm-bin", required=True, type=Path)
+    parser.add_argument("--llvm-bin", type=Path, help="HSACO inspection tools. Omit for a control-only report.")
+    parser.add_argument("--single-recovery", choices=["auto", "separate", "fused"], default="auto", help=argparse.SUPPRESS)
     parser.add_argument("--out", required=True, type=Path)
     parser.add_argument("--shape", type=int, nargs="+", required=True)
     parser.add_argument("--batch", type=int, default=1)
@@ -289,7 +312,7 @@ def main():
     try:
         import torch
         with torch.cuda.stream(engine.stream):
-            report = search(args, engine, ResourceIndex(cache, args.llvm_bin.resolve()))
+            report = search(args, engine, ResourceIndex(cache, args.llvm_bin.resolve() if args.llvm_bin else None))
     finally:
         engine.close()
     if not args.single_layout:

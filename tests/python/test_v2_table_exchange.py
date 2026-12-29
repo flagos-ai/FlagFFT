@@ -8,12 +8,13 @@ import test_v2_unified_generator as sim
 
 from flagfft_codegen.v2.config import (
     AxisLayout, HardwareCapabilities, TransformSpec, _table_exchange_tiles, plan_axis_candidates, select_config,
-    supports_table_exchange, validate_config,
+    supports_local_exchange, validate_config,
 )
 from flagfft_codegen.v2.generator import generate_kernel
 
 
-CAPS = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536)
+CAPS = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+                            supports_grouped_volume_exchange=True)
 
 
 def plane(n, lines, col, direction="forward"):
@@ -47,12 +48,16 @@ def test_no_tile_for_rotation_or_missing_capability():
     spec = plane(512, 512, True)
     turn = replace(spec, output_axis=replace(spec.output_axis, transposed=False))
     assert not list(_table_exchange_tiles(CAPS, turn))
-    for changes in (dict(warp_size=32), dict(supports_tle_smem=False), dict(supports_fast_trig=True),
-                    dict(supports_packed_u64_io=False), dict(supports_smem_swizzle=False),
-                    dict(supports_wave_gather=False)):
+    for changes in (dict(supports_tle_smem=False), dict(supports_packed_u64_io=False)):
         caps = replace(CAPS, **changes)
-        assert not supports_table_exchange(caps)
+        assert not supports_local_exchange(caps)
         assert not list(_table_exchange_tiles(caps, spec))
+    for changes in (dict(supports_fast_trig=True), dict(supports_smem_swizzle=False),
+                    dict(warp_size=32, supports_wave_gather=False)):
+        caps = replace(CAPS, **changes)
+        assert supports_local_exchange(caps)
+        assert list(_table_exchange_tiles(caps, spec))
+    assert not list(_table_exchange_tiles(replace(CAPS, warp_size=32), spec))
     assert not list(_table_exchange_tiles(replace(CAPS, max_shared_memory_bytes=2048), spec))
 
 
@@ -195,7 +200,8 @@ def test_mirrored_prime_inplace(n, m, direction, real, packed):
     for change in (dict(smem_buffers=2), dict(stage_radices=(8, 8)), dict(batch_pack=2)):
         with pytest.raises(ValueError):
             validate_config(caps, spec, replace(tiles[0], **change))
-    for bad in (replace(caps, supports_packed_u64_io=False), replace(caps, supports_fast_trig=True)):
+    validate_config(replace(caps, supports_fast_trig=True), spec, tiles[0])
+    for bad in (replace(caps, supports_packed_u64_io=False), replace(caps, supports_tle_smem=False)):
         with pytest.raises(ValueError):
             validate_config(bad, spec, tiles[0])
     rng = np.random.default_rng(n)
@@ -265,23 +271,27 @@ def test_mixed_columns_with_padding(n, width, volume, inverse):
 
 @pytest.mark.parametrize(("n1", "n2", "batch"), [(256, 512, 1), (512, 1024, 1), (256, 256, 3),
                                                      (192, 384, 1), (160, 320, 2), (240, 400, 1)])
-def test_fourstep_recovery_pairs(n1, n2, batch):
+@pytest.mark.parametrize("gather", [True, False])
+def test_fourstep_recovery_pairs(n1, n2, batch, gather):
+    caps = CAPS if gather else replace(CAPS, warp_size=32, supports_wave_gather=False)
     spec = TransformSpec("leaf_c2c", n2, n1=n1, n2=n2, io_layout="fourstep_col", batch_hint=batch * n1,
                          packed_fourstep_axis=True, fused_packed_forward_col=True)
-    candidates = plan_axis_candidates(CAPS, spec, "slice2")
+    candidates = plan_axis_candidates(caps, spec, "slice2")
     cfg = candidates[0]
     assert len({c.inner_pack for c in candidates}) >= 2
     for c in candidates:
-        g = generate_kernel(spec, c, CAPS)
+        g = generate_kernel(spec, c, caps)
         assert "twiddle_ptr" in g.arg_names and "_packed_forward" in g.kernel_name
     for change in (dict(inner_pack=1), dict(reverse_fourstep_axis="output")):
         with pytest.raises(ValueError, match="paired FourStep"):
-            validate_config(CAPS, spec, replace(cfg, **change))
+            validate_config(caps, spec, replace(cfg, **change))
     # A reduced number of strips exercises DC, Nyquist and the partial
     # tile in the simulator without running the whole device-sized grid.
     n1 = 2 * cfg.inner_pack - int(n2 & (n2 - 1) != 0)
     spec = replace(spec, n1=n1, batch_hint=batch * n1)
-    g = generate_kernel(spec, cfg, CAPS)
+    g = generate_kernel(spec, cfg, caps)
+    assert ("tl.gather(" in g.source) == gather
+    assert ("tl.join(_hi, _lo)" in g.source) != gather
     half = n1 * n2
     signal = np.random.default_rng(76).normal(size=(batch, 2 * half)).astype(np.float32)
     row = np.fft.fft(signal.view(np.complex64).reshape(batch, n1, n2), axis=1)
@@ -609,7 +619,8 @@ def test_lane_major_exchange_preserves_padding_and_tail(n, lines, direction):
         choices = plan_axis_candidates(caps, spec, "slice4")
         assert any(t.linear_smem and not t.packed_smem for t in choices)
     assert cfg.fingerprint != replace(cfg, linear_smem=False).fingerprint
-    other = replace(caps, supports_fast_trig=True)
+    validate_config(replace(caps, supports_fast_trig=True), spec, cfg)
+    other = replace(caps, supports_tle_smem=False)
     if cfg.packed_smem:
         with pytest.raises(ValueError, match="packed or striped"):
             validate_config(other, spec, cfg)
@@ -696,9 +707,9 @@ def test_populated_table_convolution_grid(n, rows, cols, kind):
         generate_kernel(spec, tile, caps)
     for count in (1, batch - 1):
         assert not select_config(caps, replace(spec, batch_hint=count), mode="slice3").prime_digit_order
-    for other in (replace(caps, warp_size=32), replace(caps, supports_fast_trig=True),
-                  replace(caps, supports_smem_swizzle=False)):
-        assert not select_config(other, spec, mode="slice3").prime_digit_order
+    assert not select_config(replace(caps, warp_size=32), spec, mode="slice3").prime_digit_order
+    for other in (replace(caps, supports_fast_trig=True), replace(caps, supports_smem_swizzle=False)):
+        assert select_config(other, spec, mode="slice3").prime_digit_order
 
 
 @pytest.mark.parametrize("kind", ["bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row"])
@@ -745,7 +756,7 @@ def test_stacked_chirp_column_preserves_guard_bins(n, m, direction):
     cfg = select_config(caps, spec, mode="slice4")
     assert cfg.packed_register_exchange and cfg.smem_buffers == 1
     assert not select_config(caps, replace(spec, batch_hint=lines), mode="slice4").packed_register_exchange
-    assert not select_config(replace(caps, supports_fast_trig=True), spec, mode="slice4").packed_register_exchange
+    assert select_config(replace(caps, supports_fast_trig=True), spec, mode="slice4").packed_register_exchange
     ker = generate_kernel(spec, cfg, caps)
     rng = np.random.default_rng(m + n)
     x = rng.normal(size=n) + 1j * rng.normal(size=n)
@@ -865,3 +876,18 @@ def test_full_wave_real_fourstep_edges(waves):
         assert cfg.inner_pack >= 2 and CAPS.warp_size % cfg.inner_pack == 0
         assert "twiddle_ptr" in artifact.arg_names
         assert artifact.requires_root_table
+
+
+def test_grouped_volume_needs_independent_qualification():
+    caps = replace(CAPS, supports_fast_trig=True, register_file_bytes_per_thread=256,
+                   max_shared_memory_bytes=131072, supports_grouped_volume_exchange=False)
+    spec = replace(plane(128, 128, True), volume_strips=True, batch_hint=128 ** 2)
+    eligible = replace(caps, supports_grouped_volume_exchange=True)
+    tile = select_config(eligible, spec, mode="slice4")
+    assert tile.leaf_pack > 1 and len(tile.stage_radices) > 2
+    with pytest.raises(ValueError, match="conformance|packed or striped|linear exchange"):
+        validate_config(caps, spec, tile)
+    incumbent = select_config(caps, spec, mode="slice4")
+    assert not (incumbent.algorithm == "coop_smem" and incumbent.leaf_pack > 1
+                and len(incumbent.stage_radices) > 2)
+    assert list(_table_exchange_tiles(caps, plane(512, 512, True)))

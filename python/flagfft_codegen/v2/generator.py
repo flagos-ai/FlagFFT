@@ -44,6 +44,7 @@ from .config import (
     FOURSTEP_ROW_LAYOUTS,
     FOURSTEP_TWIDDLE_GROUP_SIZE,
     PACKED_FOURSTEP_BOUNDARIES,
+    PRIME_AXES,
     PRIME_KERNELS,
     SUPPORTED_CODELET_RADICES,
     VECTOR_DIF_SECTOR_WORDS,
@@ -66,7 +67,7 @@ from .config import (
     real_band_factors,
     short_pitched_real_axis,
     supports_sector_stockham,
-    supports_table_exchange,
+    prefers_axis_exchange,
     _wide_plane_columns,
     tensor_axes,
     validate_config,
@@ -120,6 +121,7 @@ class GeneratedKernelV2:
     blocks_per_transform: int = 1
     auto_schedule_grid: bool = False
     single_buffer: bool = False
+    stage_abi: dict[str, Any] | None = None
 
     def metadata(self, module_path: str) -> dict[str, Any]:
         metadata = {
@@ -145,6 +147,8 @@ class GeneratedKernelV2:
             "pfa_active": self.pfa_active,
             "outer_pack": self.outer_pack,
         }
+        if self.stage_abi is not None:
+            metadata["stage_abi"] = self.stage_abi
         if self.vector_root_axes:
             metadata["vector_root_axes"] = list(self.vector_root_axes)
             metadata["vector_root_prefix"] = self.vector_root_prefix
@@ -3636,16 +3640,18 @@ def _rotate_resident_column(io, digit):
     lines.append(f"    r{digit}, i{digit} = _cmul(r{digit}, i{digit}, wr{digit}, wi{digit})")
 
 
-def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) -> None:
+def _emit_packed_forward_column(io: _LeafIO, caps: HardwareCapabilities, lanes: int, radix: int) -> None:
     """Recover the real half-spectrum while both mirror columns are live."""
     lines, spec, cfg = io.lines, io.spec, io.cfg
     n1, pack = spec.n1, cfg.inner_pack
+    wave = caps.warp_size
     total = pack * lanes
     span = spec.n2 // radix
     # A column paired with itself is computed in both halves. Only its
     # lower half writes. Column zero has no borrow into the second digit.
+    if caps.supports_wave_gather:
+        lines.append(f"    peer = tl.broadcast_to((tl.arange(0, {wave}) ^ {pack // 2})[None, :], ({total // wave}, {wave}))")
     lines.extend([
-        f"    peer = tl.broadcast_to((tl.arange(0, {wave}) ^ {pack // 2})[None, :], ({total // wave}, {wave}))",
         "    no_borrow = (lower == 0) & (k == 0)",
         f"    write = mask & (lower <= {n1 // 2}) & ((slot < {pack // 2}) | ((lower > 0) & (2 * lower < {n1})))",
     ])
@@ -3656,8 +3662,17 @@ def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) 
     lines.append("    _ar, _ai = _cmul(_lr, _li, _hr, _hi)")
     for d in range(radix):
         for c in ("r", "i"):
-            tile = f"tl.reshape({c}{d}, ({total // wave}, {wave}))"
-            lines.append(f"    p{c}{d} = tl.reshape(tl.gather({tile}, peer, axis=1), ({total},))")
+            if caps.supports_wave_gather:
+                tile = f"tl.reshape({c}{d}, ({total // wave}, {wave}))"
+                lines.append(f"    p{c}{d} = tl.reshape(tl.gather({tile}, peer, axis=1), ({total},))")
+            else:
+                # [group, half, slot] -> [group, slot, half]. Swap only
+                # the half bit. Masked lanes stay in their original group.
+                lines.extend([
+                    f"    _pair = tl.reshape({c}{d}, ({lanes}, 2, {pack // 2}))",
+                    "    _lo, _hi = tl.split(tl.permute(_pair, (0, 2, 1)))",
+                    f"    p{c}{d} = tl.reshape(tl.permute(tl.join(_hi, _lo), (0, 2, 1)), ({total},))",
+                ])
     for d in range(radix):
         for c in ("r", "i"):
             lines.append(f"    b{c} = tl.where(no_borrow, p{c}{(-d) % radix}, p{c}{radix - 1 - d})")
@@ -3785,7 +3800,7 @@ def _emit_coop_smem_leaf(
                    and pack == 1 and cfg.swizzle_smem and factors[-1] == 2 and not indexed
                    and is_power_of_two(n) and n > 16 * caps.warp_size
                    and not any(axis and axis.transposed for axis in (spec.input_axis, spec.output_axis)))
-    table_real = (supports_table_exchange(caps) and cfg.io_layout == "contiguous" and pack == 1
+    table_real = (prefers_axis_exchange(caps, spec) and cfg.io_layout == "contiguous" and pack == 1
                   and cfg.io_mode == "packed_u64" and spec.dtype == "complex64" and cfg.swizzle_smem
                   and cfg.real_pair_exchange == "smem" and not indexed and is_power_of_two(n)
                   and n >= 4 * caps.warp_size and not spec.completion_signal and not spec.resident_real_fourstep
@@ -3877,7 +3892,7 @@ def _emit_coop_smem_leaf(
     use_table = not (pfa or indexed_crt) and cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
     # PFA removes the inter-stage twiddles. A fused inverse still
     # reads the two recovery factors following the ordinary FFT roots.
-    inverse_table = spec.fused_packed_inverse_row and supports_table_exchange(caps)
+    inverse_table = _inverse_recovery_table(spec, cfg, caps)
     params = _leaf_parameters(spec, cfg, use_table or inverse_table)
 
     pitch = cooperative_smem_pitch(spec, pack)
@@ -3909,12 +3924,12 @@ def _emit_coop_smem_leaf(
         (spec.output_axis and spec.output_axis.transposed)
     ) and cfg.io_layout == "contiguous"
 
-    table_plane = (supports_table_exchange(caps) and spec.input_axis and spec.output_axis
+    table_plane = (prefers_axis_exchange(caps, spec) and spec.input_axis and spec.output_axis
                    and not spec.volume_strips and n <= 16 * caps.warp_size
                    and spec.input_axis.transposed == spec.output_axis.transposed
                    and not (spec.input_axis.inner_lines or spec.output_axis.inner_lines)
                    and cfg.real_boundary == "none" and spec.dtype == "complex64")
-    table_pair = (supports_table_exchange(caps) and cfg.io_layout in ("fourstep_row", "fourstep_col")
+    table_pair = (prefers_axis_exchange(caps, spec) and cfg.io_layout in ("fourstep_row", "fourstep_col")
                   and spec.dtype == "complex64" and cfg.real_boundary == "none"
                   and cfg.swizzle_smem and not indexed and is_power_of_two(n) and cfg.stage_radices
                   and max(cfg.stage_radices) <= 8 and not spec.coalesced_fourstep)
@@ -3932,13 +3947,13 @@ def _emit_coop_smem_leaf(
     # stores through local pointers otherwise serialize between digits.
     # Reshaping a full digit bank can introduce another shared tile
     # during lowering. Keep wide table-driven column stores separate.
-    table_strip = (supports_table_exchange(caps) and spec.volume_strips and spec.dtype == "complex64"
+    table_strip = (prefers_axis_exchange(caps, spec) and spec.volume_strips and spec.dtype == "complex64"
                    and pack * spec.complex_bytes >= 2 * 64)
     uniform_bank = (columns and not table_pair and not _wide_plane_columns(caps, spec)
                     and (n > 16 * caps.warp_size or (spec.volume_strips and not table_strip))
                     and buffer_count == 1)
 
-    table_mixed = (supports_table_exchange(caps) and (spec.volume_strips or spec.resident_stockham_pack)
+    table_mixed = (prefers_axis_exchange(caps, spec) and (spec.volume_strips or spec.resident_stockham_pack)
                    and spec.dtype == "complex64" and cfg.real_boundary == "none"
                    and cfg.stage_radices and max(cfg.stage_radices) <= 8
                    and spec.input_axis and spec.output_axis
@@ -4221,7 +4236,7 @@ def _emit_coop_smem_leaf(
             "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
         ))
         if last and spec.fused_packed_forward_col:
-            _emit_packed_forward_column(io, caps.warp_size, lanes, radix)
+            _emit_packed_forward_column(io, caps, lanes, radix)
             break
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
         if pair_in_wave and last:
@@ -8627,6 +8642,68 @@ def {name}({', '.join(params)}):
 # ---------------------------------------------------------------------------
 
 
+def _inverse_recovery_table(spec, cfg, caps):
+    return spec.fused_packed_inverse_row and cfg.algorithm == "coop_smem" and prefers_axis_exchange(caps, spec)
+
+
+def _stage_abi(spec, cfg, params, signature, group, stride, crt_step, inverse_table,
+               vector_axes, expanded, batch_per_block):
+    """Describe the launch slots in order. Table offsets count complex elements."""
+    prime = spec.kind in ("prime_leaf", *PRIME_AXES)
+    if not prime and not (spec.kind == "leaf_c2c" and cfg.io_layout in (
+            *FOURSTEP_ROW_LAYOUTS, *FOURSTEP_COL_LAYOUTS, *FOURSTEP_COLUMN_SEGMENTS)):
+        return None
+    n1, n2 = (spec.conv_length, 1) if spec.kind == "prime_leaf" else (spec.n1, spec.n2)
+    tables = {}
+    if prime:
+        tables = {
+            "roots_ptr": [("convolution_roots", spec.prime_axis)],
+            "chirp_ptr": [("chirp", spec.length)],
+            "b_ptr": [("normalized_spectrum_k1_major", spec.conv_length)],
+            "tw_ptr": [("cross_phase", spec.conv_length if n2 > 1 else 0)],
+        }
+    else:
+        if inverse_table:
+            tables["roots_ptr"] = [("fft_roots", n1), ("inverse_row", n1), ("inverse_column", n2)]
+        elif "roots_ptr" in params:
+            if vector_axes:
+                points = (spec.length if cfg.algorithm == "vector_ct2d" else
+                          spec.length * batch_per_block) if expanded else 0
+                count = sum(_vector_root_elements(axis, points) // 2 for axis in vector_axes)
+                if cfg.algorithm == "vector_ct2d":
+                    count += spec.length
+                if cfg.uses_real_roots(spec):
+                    count += 2 * spec.length
+                tables["roots_ptr"] = [("vector_roots", count)]
+            else:
+                axis = n2 if cfg.io_layout in FOURSTEP_COLUMN_SEGMENTS else spec.length
+                tables["roots_ptr"] = [("fft_roots", axis)]
+        if spec.fused_packed_forward_col:
+            tables["twiddle_ptr"] = [("forward_row", n1), ("forward_column", n2)]
+        elif "twiddle_ptr" in params:
+            count = n1
+            if stride:
+                count = 1 + int(bool(crt_step)) + ((n1 // stride + group - 1) // group) * stride
+            elif group:
+                count = group + (n1 + group - 1) // group
+            tables["twiddle_ptr"] = [("cross_phase", count * n2)]
+
+    slots = []
+    for name, dtype in zip(params, signature.split(","), strict=True):
+        segments, offset = [], 0
+        for role, count in tables.get(name, ()):
+            segments.append(dict(role=role, offset=offset, count=count))
+            offset += count
+        slots.append(dict(name=name, type=dtype, segments=segments))
+    if set(tables).difference(params):
+        raise ValueError("missing table pointer in stage signature")
+    recovery = ("table" if inverse_table or spec.fused_packed_forward_col else
+                "inline" if spec.fused_packed_inverse_row else "none")
+    return dict(version=1, stage=spec.kind if prime else cfg.io_layout, recovery=recovery,
+                length=spec.length, n1=n1, n2=n2, dtype=spec.dtype,
+                direction=spec.direction, slots=slots)
+
+
 def generate_kernel(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -8858,7 +8935,14 @@ def generate_kernel(
         batch_per_block = (cfg.batch_pack if spec.packed_vector_dif_boundary and spec.vector_real_boundary
                            else cfg.block_size)
 
+    group = 0
+    if "twiddle_ptr" in params and cfg.fourstep_twiddle == "recurrence":
+        group = _FOURSTEP_RECURRENCE_INTERVAL if recurrence_stride else min(spec.n1, FOURSTEP_TWIDDLE_GROUP_SIZE)
+    vector_axes = _vector_root_axes(spec, cfg, partitions)
     return GeneratedKernelV2(
+        stage_abi=_stage_abi(spec, cfg, params, signature, group, recurrence_stride, recurrence_crt_step,
+                             _inverse_recovery_table(spec, cfg, caps),
+                             vector_axes, vector_expanded_roots, batch_per_block),
         kernel_name=kernel_name,
         source=source,
         arg_names=tuple(params),
@@ -8883,10 +8967,7 @@ def generate_kernel(
         block_size=cfg.block_size,
         tile_size=cfg.tile_size,
         requires_root_table=requires_root_table,
-        fourstep_twiddle_group_size=(
-            (_FOURSTEP_RECURRENCE_INTERVAL if recurrence_stride else min(spec.n1, FOURSTEP_TWIDDLE_GROUP_SIZE))
-            if "twiddle_ptr" in params and cfg.fourstep_twiddle == "recurrence" else 0
-        ),
+        fourstep_twiddle_group_size=group,
         fourstep_twiddle_stride=recurrence_stride,
         fourstep_twiddle_crt_step=recurrence_crt_step,
         source_digest=source_digest,
@@ -8894,7 +8975,7 @@ def generate_kernel(
         pfa_active=cfg.pfa_active(spec, caps),
         capabilities_fingerprint=caps.fingerprint,
         outer_pack=_fourstep_outer_pack(spec, cfg),
-        vector_root_axes=_vector_root_axes(spec, cfg, partitions),
+        vector_root_axes=vector_axes,
         vector_expanded_roots=vector_expanded_roots,
         blocks_per_transform=partitions,
         vector_root_prefix=(

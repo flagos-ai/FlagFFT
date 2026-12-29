@@ -498,6 +498,7 @@ std::string device_capabilities_json() {
       {"supports_packed_u64_io", true},
       {"supports_fast_trig", false},
       {"supports_smem_swizzle", true},
+      {"supports_grouped_volume_exchange", true},
       {"supports_matrix_unit", false},
       {"preferred_num_stages", 1},
   };
