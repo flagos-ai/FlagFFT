@@ -4050,11 +4050,18 @@ def _subwave_plane_columns(caps, spec, cfg):
     )
 
 
+def _prefer_mixed_plane_pack(caps, spec):
+    # Keep the native grouping when each lane can hold two complete
+    # radix-16 banks. Otherwise spread adjacent columns over a sector.
+    return (prefers_axis_exchange(caps, spec) and caps.warp_size > 32
+            and caps.register_file_bytes_per_thread < 2 * 16 * spec.complex_bytes)
+
+
 def _pack_short_plane_rows(caps, spec, cfg):
     """Pack a strip of short, mixed-radix plane rows into one or two waves."""
     src, dst = spec.input_axis, spec.output_axis
     wave, size = caps.warp_size, spec.complex_bytes
-    if (not prefers_axis_exchange(caps, spec) or wave <= 32 or spec.kind != "leaf_c2c"
+    if (not _prefer_mixed_plane_pack(caps, spec) or spec.kind != "leaf_c2c"
             or not src or not dst or src.transposed or src.lines != dst.lines
             or src.inner_lines or dst.inner_lines or src.real_pair_stride or dst.real_pair_stride
             or spec.volume_strips or spec.volume_rotation or spec.completion_signal
@@ -6739,7 +6746,7 @@ def select_config(
         columns = spec.input_axis if spec.io_layout == "fourstep_row" else spec.output_axis
         if (columns and columns.transposed and not columns.inner_lines and not columns.real_pair_stride
                 and spec.io_layout in ("fourstep_row", "fourstep_col") and spec.dtype == "complex64"
-                and prefers_axis_exchange(caps, spec) and caps.warp_size > 32 and cfg.algorithm == "coop_smem"
+                and _prefer_mixed_plane_pack(caps, spec) and cfg.algorithm == "coop_smem"
                 and cfg.exchange == "tle_smem" and cfg.io_mode == "packed_u64"
                 and not is_power_of_two(spec.length) and spec.length % 2 and not spec.completion_signal):
             factors = cfg.stage_radices or cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)

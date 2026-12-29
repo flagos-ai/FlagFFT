@@ -985,3 +985,28 @@ def test_inverse_real_row_store_alignment(pad):
     actual = np.asarray(out).reshape(rows, width)
     assert np.all(actual[:, 2 * n:] == 421.)
     assert np.linalg.norm(actual[:, :2 * n] - 2 * n * x) < 6e-6 * n * np.linalg.norm(x)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_mixed_plane_retains_grouping_for_two_register_banks(direction):
+    # The register budget alone changes. Neither the transforms nor
+    # the remaining capabilities depend on a device family.
+    wide = replace(CAPS, register_file_bytes_per_thread=2 * 16 * 8)
+    a, b = 11 * 19, 13 * 17
+    width = 3 * CAPS.warp_size // 4
+    pitch = AxisLayout(width, width, width * a * b, True)
+    column = TransformSpec("leaf_c2c", b, direction=direction, n1=a, n2=b, output_axis=pitch,
+                           io_layout="fourstep_col", batch_hint=width * a)
+    row = replace(column, length=a, input_axis=pitch, output_axis=None,
+                  io_layout="fourstep_row", batch_hint=width * b)
+    short = TransformSpec("leaf_c2c", width, direction=direction, input_axis=AxisLayout(a * b, width, width * a * b),
+                          output_axis=AxisLayout(a * b, a * b, width * a * b, True), batch_hint=a * b)
+    for spec in (column, row, short):
+        grouped = select_config(CAPS, spec, mode="slice4")
+        native = select_config(wide, spec, mode="slice4")
+        assert native.reverse_fourstep_axis == "none"
+        if spec.io_layout == "contiguous":
+            assert native.batch_pack < grouped.batch_pack
+        else:
+            assert native.inner_pack < grouped.inner_pack
+        generate_kernel(spec, native, wide)
