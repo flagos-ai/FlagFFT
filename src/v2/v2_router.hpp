@@ -23,7 +23,11 @@
 #include "flagfft/codegen.hpp"
 #include "flagfft/exec.hpp"
 
+namespace flagfft { struct PreparedLeaf; }
+
 namespace flagfft::v2 {
+
+void prepare_leaf(PreparedLeaf &out, const CompiledRawNode *node, const FlagFFTPlanDesc &desc);
 
 enum class V2Mode {
   Off,       // Retired execution path; rejected by the public API

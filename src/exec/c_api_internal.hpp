@@ -18,6 +18,7 @@
 #include <mutex>
 
 #include "exec/plan_desc.hpp"
+#include "exec/prepared_leaf.hpp"
 #include "flagfft/exec.hpp"
 
 struct flagfftPlan_t {
@@ -44,10 +45,12 @@ struct FlagFFTExecutable {
 struct FlagFFTPlan {
   FlagFFTPlanDesc desc;
   FlagFFTPlanState state;
+  LeafSubmissions submissions;
+  PreparedLeaf forward_leaf;
+  PreparedLeaf inverse_leaf;
   FlagFFTExecutable executable;
   mutable std::string description_cache;
   std::mutex mutex;
-
 };
 
 flagfftResult type_metadata(flagfftType type,

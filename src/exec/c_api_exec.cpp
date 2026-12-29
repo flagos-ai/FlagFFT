@@ -25,6 +25,14 @@ flagfftResult execute(flagfft::FlagFFTPlan& plan, const void* input, void* outpu
   const auto& desc = plan.desc;
   const auto src = reinterpret_cast<flagfft::adaptor::DevicePtr>(input);
   const auto dst = reinterpret_cast<flagfft::adaptor::DevicePtr>(output);
+  const auto &leaf = inverse ? plan.inverse_leaf : plan.forward_leaf;
+  if (leaf.function && src != dst && ((src | dst) & 31u) == 0 && plan.submissions.enter()) {
+    const bool overlaps = src < dst ? dst - src < leaf.input_span : src - dst < leaf.output_span;
+    flagfftResult result = FLAGFFT_INVALID_VALUE;
+    const bool done = overlaps || leaf.submit(plan.state.stream, src, dst, result);
+    plan.submissions.leave();
+    if (done) return result;
+  }
   const auto span = [&](const std::vector<int64_t>& embed, int64_t distance, std::size_t element_bytes) {
     // Distances and batch originate in the public int ABI. Promote before
     // multiplying, and saturate spans outside the addressable range.
@@ -164,7 +172,9 @@ extern "C" flagfftResult flagfftSetStream(flagfftHandle handle, flagfftStream_t 
     return FLAGFFT_INVALID_PLAN;
   }
   std::lock_guard<std::mutex> lock(plan->mutex);
+  plan->submissions.close();
   plan->state.stream = stream;
+  plan->submissions.open();
   return FLAGFFT_SUCCESS;
 }
 
@@ -176,6 +186,7 @@ extern "C" flagfftResult flagfftDestroy(flagfftHandle handle) {
   if (plan != nullptr) {
     {
       std::lock_guard<std::mutex> lock(plan->mutex);
+      plan->submissions.close();
       plan->state.destroyed = true;
     }
     delete plan;

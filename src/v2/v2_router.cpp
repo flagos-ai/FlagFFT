@@ -13,6 +13,7 @@
 // limitations under the License.
 
 #include "v2/v2_router.hpp"
+#include "exec/prepared_leaf.hpp"
 
 #include "flagfft/base.hpp"
 
@@ -1340,6 +1341,28 @@ flagfftResult execute_chunks(adaptor::DevicePtr input, adaptor::DevicePtr output
   return FLAGFFT_SUCCESS;
 }
 
+// The ordinary leaf ABI is [input, output, roots?, count, idist, odist].
+// Prepare only a complete, single-grid submission with cache-owned tables.
+void prepare_leaf_grid(PreparedLeaf &out, const V2CompiledKernel &compiled, const ConstantTable &roots,
+                       const FlagFFTPlanDesc &desc, int64_t limit) {
+  if (desc.batch > limit || desc.batch > std::numeric_limits<int32_t>::max() ||
+      compiled.outer_pack != 1 || compiled.requires_fourstep_twiddles || roots.owns_uncached_buffer()) return;
+  const auto groups = ceil_div(desc.batch, compiled.kernel->batch_per_block) * compiled.blocks_per_transform;
+  if (groups <= 0 || groups > max_grid_blocks()) return;
+  if (!out.bind(*compiled.kernel, static_cast<unsigned>(groups), roots.get(), compiled.requires_root_table,
+                static_cast<int32_t>(desc.batch), desc.idist, desc.odist)) return;
+  // For validated rank-one plans embed <= distance, and distance and
+  // batch fit the public int ABI. Saturate only the final byte product.
+  const auto span = [&](int64_t extent, int64_t distance, bool real) {
+    const uint64_t bytes = (desc.precision == FlagFFTPrecision::Float32 ? 4u : 8u) * (real ? 1u : 2u);
+    const uint64_t elements = static_cast<uint64_t>(desc.batch - 1) * distance + extent;
+    constexpr auto max = std::numeric_limits<std::uintptr_t>::max();
+    return elements > max / bytes ? max : elements * bytes;
+  };
+  out.input_span = span(desc.inembed[0], desc.idist, desc.real_input);
+  out.output_span = span(desc.onembed[0], desc.odist, desc.real_output);
+}
+
 void launch_leaf(const V2CompiledKernel &compiled,
                  const ConstantTable &roots,
                  adaptor::StreamHandle stream,
@@ -1948,6 +1971,11 @@ class V2LeafNode final : public CompiledRawNode {
         aliased_tensor_(std::move(aliased_tensor)), disjoint_(std::move(disjoint)),
         batch_limit_(std::max<int64_t>(1, std::max<int64_t>(1, compiled_.kernel->batch_per_block) *
                                            (max_grid_blocks() / compiled_.blocks_per_transform))) {}
+
+  void prepare(PreparedLeaf &out, const FlagFFTPlanDesc &desc) const {
+    if (tensor_layout_ || replay_ || aliased_tensor_) return;
+    prepare_leaf_grid(out, disjoint_ ? *disjoint_ : compiled_, roots_, desc, batch_limit_);
+  }
 
   ~V2LeafNode() override {
     replay_.reset();
@@ -3314,6 +3342,11 @@ class V2PackedRealLeaf : public CompiledRawNode {
     chunk_ = std::min({batch_, max_batch,
                        std::min(max_grid_blocks(), max_batch) / compiled_.blocks_per_transform * pack});
     if (disjoint_) chunk_ = std::min(chunk_, max_grid_blocks() / disjoint_->blocks_per_transform);
+  }
+
+  void prepare(PreparedLeaf &out, const FlagFFTPlanDesc &desc) const {
+    if (unaligned_or_aliased_ && !alias_only_ && desc.batch != 1) return;
+    prepare_leaf_grid(out, disjoint_ ? *disjoint_ : compiled_, roots_, desc, chunk_);
   }
 
   ~V2PackedRealLeaf() override {
@@ -13911,6 +13944,14 @@ static std::optional<V2CompiledPlan> compile_v2_plan(const FlagFFTPlanDesc &desc
   }
 
   return std::nullopt;
+}
+
+void prepare_leaf(PreparedLeaf &out, const CompiledRawNode *node, const FlagFFTPlanDesc &desc) {
+  if (const auto *leaf = dynamic_cast<const V2LeafNode *>(node)) {
+    leaf->prepare(out, desc);
+  } else if (const auto *packed = dynamic_cast<const V2PackedRealLeaf *>(node)) {
+    packed->prepare(out, desc);
+  }
 }
 
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {

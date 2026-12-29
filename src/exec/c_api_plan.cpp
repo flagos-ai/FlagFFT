@@ -76,6 +76,10 @@ flagfftResult build_plan(flagfftHandle *out, FlagFFTPlanDesc desc) {
     plan->executable.forward = std::move(compiled->forward);
     plan->executable.inverse = std::move(compiled->inverse);
     plan->executable.v2_description = std::move(compiled->summary);
+    if (plan->desc.rank == 1) {
+      v2::prepare_leaf(plan->forward_leaf, plan->executable.forward.get(), plan->desc);
+      v2::prepare_leaf(plan->inverse_leaf, plan->executable.inverse.get(), plan->desc);
+    }
     plan->state.initialized = true;
 
     auto handle = std::make_unique<flagfftPlan_t>();

@@ -123,3 +123,130 @@ def test_prepared_module_dispatch_keeps_debug_and_fallbacks(tmp_path, monkeypatc
         str(ROOT / "src/codegen/jit_kernel.cpp"), str(source), "-o", str(binary),
     ], check=True)
     subprocess.run([binary], check=True)
+
+
+# Keep both the native launch and the ordinary C API fallback observable.
+LEAF_DRIVER = r"""
+  if (y == 1) {
+    assert(fn == reinterpret_cast<void *>(47));
+    assert((x == 7 || x == 9) && z == 1 && bx == 320 && by == 1 && bz == 1);
+    assert(shared == 1234 && extra == nullptr && stream == reinterpret_cast<void *>(71));
+    const auto in = *static_cast<uintptr_t *>(args[0]);
+    assert(*static_cast<uintptr_t *>(args[1]) == in + 4096);
+    auto k = 2;
+    if (x == 9) assert(*static_cast<uintptr_t *>(args[k++]) == 55);
+    assert(*static_cast<int32_t *>(args[k++]) == 2);
+    assert(*static_cast<int64_t *>(args[k++]) == 128 && *static_cast<int64_t *>(args[k++]) == 128);
+    assert(!*static_cast<uintptr_t *>(args[k++]) && !*static_cast<uintptr_t *>(args[k++]));
+    if (in == 8192) {
+      waiting.store(true);
+      while (!resume.load()) std::this_thread::yield();
+    }
+    assert(*static_cast<uintptr_t *>(args[0]) == in);
+    ++leaf_calls;
+    return fail ? 1 : 0;
+  }
+"""
+
+LEAF_MAIN = r"""
+#include "exec/c_api_internal.hpp"
+namespace flagfft {
+FlagFFTPlan *checked_plan(flagfftHandle h) {
+  return h ? static_cast<FlagFFTPlan *>(h->impl) : nullptr;
+}
+struct Normal : CompiledRawNode {
+  std::string describe() const override { return "normal"; }
+  flagfftResult execute(adaptor::DevicePtr, adaptor::DevicePtr, const RawExecutionContext &) const override {
+    return FLAGFFT_NOT_SUPPORTED;
+  }
+};
+}
+int main() {
+  using namespace flagfft;
+  JitKernel kernel;
+  kernel.num_warps = 5;
+  kernel.warp_size = 64;
+  FlagFFTPlan plan;
+  auto &desc = plan.desc;
+  desc.batch = 2;
+  desc.inembed = {128};
+  desc.onembed = {128};
+  desc.idist = desc.odist = 128;
+  plan.executable.inverse = plan.executable.forward = std::make_shared<Normal>();
+  plan.state.initialized = true;
+  flagfftPlan_t h{&plan};
+  auto stream = reinterpret_cast<flagfftStream_t>(71);
+  auto call = [&](uintptr_t src, uintptr_t delta, int direction = FLAGFFT_FORWARD) {
+    return flagfftExecC2C(&h, reinterpret_cast<flagfftComplex *>(src),
+                          reinterpret_cast<flagfftComplex *>(src + delta), direction);
+  };
+  auto &a = plan.forward_leaf;
+  auto &b = plan.inverse_leaf;
+  assert(!a.bind(kernel, 7, 0, false, 2, 128, 128));
+  kernel.compile();
+  assert(!b.bind(kernel, 9, 0, true, 2, 128, 128));
+  assert(a.bind(kernel, 7, 0, false, 2, 128, 128));
+  assert(b.bind(kernel, 9, 55, true, 2, 128, 128));
+  a.input_span = b.input_span = a.output_span = b.output_span = 2048;
+  assert(call(128, 4096) == FLAGFFT_NOT_SUPPORTED);
+  assert(flagfftSetStream(&h, stream) == FLAGFFT_SUCCESS);
+  assert(call(128, 4096) == FLAGFFT_SUCCESS);
+  assert(call(256, 4096, FLAGFFT_INVERSE) == FLAGFFT_SUCCESS);
+  assert(call(128, 0) == FLAGFFT_NOT_SUPPORTED);
+  assert(call(136, 4096) == FLAGFFT_NOT_SUPPORTED);
+  assert(call(128, 128) == FLAGFFT_INVALID_VALUE);
+  assert(call(256, uintptr_t(-128)) == FLAGFFT_INVALID_VALUE);
+  assert(call(0, 4096) == FLAGFFT_INVALID_VALUE);
+  assert(call(128, 4096, 5) == FLAGFFT_INVALID_VALUE);
+  hook = true;
+  assert(call(128, 4096) == FLAGFFT_NOT_SUPPORTED);
+  hook = false;
+  fail = true;
+  assert(call(128, 4096) == FLAGFFT_EXEC_FAILED);
+  fail = false;
+  assert(leaf_calls == 3);
+  std::thread first([&] { assert(call(8192, 4096) == FLAGFFT_SUCCESS); });
+  while (!waiting.load()) std::this_thread::yield();
+  assert(call(16384, 4096) == FLAGFFT_SUCCESS);
+  std::atomic<bool> switched{false};
+  std::thread change([&] {
+    assert(flagfftSetStream(&h, nullptr) == FLAGFFT_SUCCESS);
+    switched.store(true);
+  });
+  while (plan.submissions.enter()) {
+    plan.submissions.leave();
+    std::this_thread::yield();
+  }
+  assert(!switched.load());
+  resume.store(true);
+  first.join();
+  change.join();
+  assert(switched.load() && leaf_calls == 5);
+  assert(call(128, 4096) == FLAGFFT_NOT_SUPPORTED);
+}
+"""
+
+
+def test_static_leaf_uses_local_slots_and_drains_before_stream_replacement(tmp_path, monkeypatch):
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("requires a C++20 host compiler")
+    monkeypatch.delenv("FLAGFFT_HCU_PREPARED_LAUNCH", raising=False)
+    header = tmp_path / "triton_jit/triton_jit_function.h"
+    header.parent.mkdir()
+    driver = DRIVER.replace("#include <cassert>", """#include <cassert>
+#include <atomic>
+#include <thread>
+inline std::atomic<int> leaf_calls{0};
+inline std::atomic<bool> waiting{false}, resume{false};""")
+    header.write_text(driver.replace("void **extra) {", "void **extra) {" + LEAF_DRIVER))
+    source = tmp_path / "main.cpp"
+    source.write_text(MAIN.split("int main()")[0] + LEAF_MAIN)
+    binary = tmp_path / "host"
+    subprocess.run([
+        compiler, "-std=c++20", "-pthread", "-DBACKEND_HCU", "-DGOOGLE_STRIP_LOG=1",
+        "-I", str(tmp_path), *("-I" + str(ROOT / inc) for inc in ("src", "src/utils/include", "include")),
+        str(ROOT / "src/codegen/jit_kernel.cpp"), str(ROOT / "src/exec/c_api_exec.cpp"),
+        str(source), "-o", str(binary),
+    ], check=True)
+    subprocess.run([binary], check=True, timeout=15)

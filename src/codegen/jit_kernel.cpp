@@ -19,6 +19,7 @@
 #include <optional>
 #include "flagfft/base.hpp"
 #include "flagfft/codegen.hpp"
+#include "exec/prepared_leaf.hpp"
 
 #include "triton_jit/triton_jit_function.h"
 
@@ -160,6 +161,51 @@ std::string JitKernel::execution_description() const {
       << ",block_threads=" << warp_size * num_warps << ",batch_per_block=" << batch_per_block
       << ",inner_pack=" << inner_pack << ",profile=" << profile_id << "}";
   return out.str();
+}
+
+bool PreparedLeaf::bind(const JitKernel &kernel, unsigned groups, adaptor::DevicePtr table,
+                        bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance) {
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (!kernel.compiled.load(std::memory_order_acquire) || !kernel.direct_launch ||
+      kernel_profiling_enabled() || (use_table && !table)) return false;
+  const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(kernel.direct_launch.get());
+  function = prepared.function;
+  grid = groups;
+  block = static_cast<unsigned>(kernel.num_warps) * triton_jit::DefaultBackend::WARP_SIZE;
+  shared = prepared.options.shared_memory;
+  count = batch;
+  roots = table;
+  in_dist = input_distance;
+  out_dist = output_distance;
+  unsigned i = 2;
+  if (use_table) parameters[i++] = &roots;
+  parameters[i++] = &count;
+  parameters[i++] = &in_dist;
+  parameters[i++] = &out_dist;
+  parameters[i++] = &scratch;
+  parameters[i] = &profile;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool PreparedLeaf::submit(adaptor::StreamHandle stream, adaptor::DevicePtr input,
+                          adaptor::DevicePtr output, flagfftResult &result) const noexcept {
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (!stream || triton_jit::detail::get_launch_hooks_snapshot()) return false;
+  auto args = parameters;
+  args[0] = &input;
+  args[1] = &output;
+  using Function = decltype(triton_jit::DefaultBackend::DirectLaunch::function);
+  const auto status = hipModuleLaunchKernel(static_cast<Function>(function), grid, 1, 1, block, 1, 1, shared,
+                                            reinterpret_cast<triton_jit::DefaultStreamType>(stream), args.data(), nullptr);
+  result = status == hipSuccess ? FLAGFFT_SUCCESS : FLAGFFT_EXEC_FAILED;
+  if (status != hipSuccess) std::fprintf(stderr, "[flagfft] leaf launch failed: %s\n", hipGetErrorString(status));
+  return true;
+#else
+  return false;
+#endif
 }
 
 void JitKernel::compile() {
