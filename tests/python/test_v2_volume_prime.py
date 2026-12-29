@@ -12,20 +12,21 @@ from test_v2_unified_generator import _run_simulated_kernel
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
-@pytest.mark.parametrize(("n", "generator"), [(17, 3), (97, 5)])
-def test_volume_rader_crosses_slice_and_masks_tail(direction, n, generator):
+@pytest.mark.parametrize(("n", "generator", "shared"), [(17, 3, True), (97, 5, True), (17, 3, False), (257, 3, False)])
+def test_volume_rader_crosses_slice_and_masks_tail(direction, n, generator, shared):
     bins, slices = 7, 3
     m = n - 1
     axis = AxisLayout(bins, bins, n * bins, transposed=True)
     spec = TransformSpec("prime_rader", n, dtype="complex128", direction=direction,
                          input_axis=axis, output_axis=axis, conv_length=m,
                          batch_hint=bins * slices, volume_prime_axis=True)
-    caps = HardwareCapabilities(supports_tle_smem=True, multiprocessor_count=2)
+    caps = HardwareCapabilities(supports_tle_smem=shared, multiprocessor_count=2,
+                                supports_packed_u64_io=True, supports_wave_gather=False)
     cfg = select_config(caps, spec, mode="slice3")
     assert cfg.batch_pack == 4
-    with pytest.raises(ValueError, match="Rader pack"):
+    with pytest.raises(ValueError, match="Rader"):
         validate_config(caps, replace(spec, volume_prime_axis=False), cfg)
-    with pytest.raises(ValueError, match="Rader pack"):
+    with pytest.raises(ValueError, match="Rader"):
         validate_config(caps, replace(spec, batch_hint=1), cfg)
     kernel = generate_kernel(spec, cfg, caps)
     order = np.array([pow(generator, k, n) for k in range(m)])

@@ -548,13 +548,18 @@ def test_fourstep_row_carries_contiguous_twiddles(pack):
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 @pytest.mark.parametrize("batch", [1, 7])
-def test_dense_vector_prime_complex(direction, batch):
-    n, width, pitch = 29, 32, 33
+@pytest.mark.parametrize("n,width", [(29, 32), (37, 64), (61, 64)])
+def test_dense_vector_prime_complex(direction, batch, n, width):
+    pitch = width + 1
     spec = TransformSpec("prime_direct", n, direction, batch_hint=batch)
     caps = replace(VECTOR, multiprocessor_count=4)
     kernel = generate_kernel(spec, select_config(caps, spec, mode="slice3"), caps)
     assert kernel.config.algorithm == "dense_direct" and kernel.requires_root_table
-    assert kernel.batch_per_block == (1 if batch == 1 else 2) and "tl.gather(" not in kernel.source
+    assert kernel.batch_per_block == (1 if batch == 1 or width > 32 else 2)
+    assert "tl.gather(" not in kernel.source
+    if width > 32:
+        assert kernel.source.count("tl.load(in_ptr") == 1
+        assert kernel.source.count("tl.sum(") > 1
     rng = np.random.default_rng(703)
     signal = rng.normal(size=(batch, pitch)) + 1j * rng.normal(size=(batch, pitch))
     sign = 1 if direction == "inverse" else -1
@@ -704,7 +709,15 @@ def test_fourstep_padded_power_bands(direction):
 
     assert f"dst += tile // 2 * {band}" in source(head)
     assert f"digit * {2 * band ** 2 + band}" in source(middle)
+    kept = source(replace(middle, vector_dif_keep_bands=True))
+    assert "batch * " in kept and "+ src" in kept and "group *" not in kept
+    assert f"strides=({2 * band}, 1)" in source(replace(suffix, vector_dif_keep_bands=True))
     assert f"dst += group * {band}" in source(middle)
+    assert source(middle).count("tl.store(") == 8
+    assert source(middle).count("dsa.insert_slice(") == 16
+    longer = replace(middle, length=2*n, stage_radix=2*band,
+                     vector_dif_plane_pitch=2*n + band * (2*band + 8))
+    assert source(longer).count("tl.store(") == 4
     split = source(suffix)
     assert split.count("tl.dot(") == 4
     assert f"strides=({2 * (band ** 2 + band)}, 1)" in split
@@ -719,6 +732,114 @@ def test_fourstep_padded_power_bands(direction):
                     replace(suffix, vector_dif_previous_radix=band // 2)):
         with pytest.raises(ValueError, match="padd|split matrix"):
             select_config(caps, invalid)
+
+
+def _matrix_simulator(monkeypatch):
+    import test_v2_unified_generator as sim
+
+    original = sim._make_fake_triton
+
+    def with_matrix(pid):
+        modules = original(pid)
+        tl = modules["triton.language"]
+
+        load, store = tl.load, tl.store
+
+        def block(base, shape, strides, offsets, block_shape, order):
+            assert order == (1, 0)
+            coords = np.indices(block_shape)
+            row, col = (coords[i] + offsets[i] for i in range(2))
+            index = row * strides[0] + col * strides[1]
+            address = base + _SimTensor(index.ravel().tolist(), block_shape, "i64")
+            address.bounds = (row < shape[0], col < shape[1])
+            return address
+
+        def checked(ptr, axes, mask):
+            if not hasattr(ptr, "bounds"):
+                assert not axes
+                return mask
+            assert mask is None
+            live = np.ones(ptr.offsets.shape, dtype=bool)
+            for axis, bounds in enumerate(ptr.bounds):
+                if axis in axes:
+                    live &= bounds
+                else:
+                    assert bounds.all()
+            return _SimTensor(live.ravel().tolist(), live.shape, "i1")
+
+        def read(ptr, mask=None, other=0., boundary_check=(), padding_option=None):
+            assert padding_option in (None, "zero")
+            return load(ptr, checked(ptr, boundary_check, mask), other)
+
+        def write(ptr, val, mask=None, boundary_check=()):
+            store(ptr, val, checked(ptr, boundary_check, mask))
+
+        tl.load, tl.store = read, write
+
+        def dot(lhs, rhs, input_precision, acc=None):
+            assert input_precision == "ieee"
+            result = np.asarray(lhs.data).reshape(lhs.shape) @ np.asarray(rhs.data).reshape(rhs.shape)
+            if acc is not None:
+                result += np.asarray(acc.data).reshape(acc.shape)
+            return _SimTensor(result.ravel().tolist(), result.shape)
+
+        tl.make_block_ptr, tl.dot = block, dot
+        return modules
+
+    monkeypatch.setattr(sim, "_make_fake_triton", with_matrix)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("a,b,c", [(32, 4, 32), (16, 8, 80), (32, 4, 96), (128, 4, 48), (64, 8, 32), (128, 16, 48)])
+def test_retained_dif_digit_bands(monkeypatch, direction, a, b, c):
+    """Transform an intermediate plane and read its untransposed bands."""
+    _matrix_simulator(monkeypatch)
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    n = a * b * c
+    width = 1 << (c - 1).bit_length()
+    rng = np.random.default_rng(307)
+    x = rng.normal(size=n) + 1j * rng.normal(size=n)
+    sign = -1 if direction == "forward" else 1
+    transform = np.fft.fft if sign == -1 else lambda x, axis: np.fft.ifft(x, axis=axis, norm="forward")
+    phase = np.exp(sign * 2j * np.pi * np.outer(np.arange(b * c), np.arange(a)) / n)
+    first = transform(x.reshape(a, -1), axis=0).T * phase
+    planes = _SimPointer(np.concatenate((first.real.ravel(), first.imag.ravel())).tolist())
+    middle = TransformSpec(
+        "stockham_stage", n, direction, stage_radix=b, stage_span=a,
+        vector_dif_layout="power_axis", vector_dif_plane_pitch=n, vector_dif_keep_bands=True)
+    stage = generate_kernel(middle, select_config(caps, middle), caps)
+    roots = []
+    span = b
+    while span >= 8:
+        for power in range(1, 4):
+            row = np.exp(sign * 2j * np.pi * power * np.arange(span // 4) / span)
+            tile = np.tile(np.repeat(row, stage.block_size), b // span)
+            roots.extend(tile.real)
+            roots.extend(tile.imag)
+        span //= 4
+    source, planes = planes, _SimPointer([math.nan] * (2 * n))
+    _run_simulated_kernel(stage.source, stage.kernel_name, (n // (stage.block_size * b), 1, 1),
+                          source, planes, _SimPointer(roots), 1, n, n)
+    y = np.asarray(planes.buf[:n]) + 1j * np.asarray(planes.buf[n:])
+    np.testing.assert_allclose(y.reshape(b, c, a), transform(first.reshape(b, c, a), axis=0), atol=1e-10)
+    suffix = replace(middle, vector_dif_layout="matrix_suffix", stage_radix=c, stage_span=a * b,
+                     vector_dif_tile_hint=width, vector_dif_previous_radix=b, vector_dif_wide=True)
+    tail = generate_kernel(suffix, select_config(caps, suffix), caps)
+    rows = np.arange(c // 2)[:, None]
+    cols = np.arange(c // 2)[None, :]
+    roots = []
+    for band in range(b):
+        for part in (0, 1):
+            w = np.exp(sign * 2j * np.pi * (b * rows + band) * (2 * cols + part) / (b * c))
+            w = np.pad(w, ((0, (width - c) // 2),) * 2)
+            roots.append(np.block([[w.real, -w.imag], [w.imag, w.real]]))
+    output = _SimPointer([math.nan] * (2 * n) + [101.])
+    _run_simulated_kernel(tail.source, tail.kernel_name, (a * b // tail.block_size, 1, 1), planes,
+                          output, _SimPointer(np.asarray(roots).ravel().tolist()), 1, n, n)
+    np.testing.assert_allclose(np.asarray(output.buf[:-1]).view(complex), transform(x, axis=0), atol=1e-10)
+    assert output.buf[-1] == 101.
+    with pytest.raises(ValueError, match="retained digit"):
+        replace(middle, stage_span=1)
 
 
 def test_fourstep_batched_real_half_basis():
@@ -775,6 +896,97 @@ def test_fourstep_grouped_complex_bands(direction, group):
         select_config(replace(caps, max_shared_memory_bytes=128 * 1024), finish)
     scalar = replace(finish, matrix_fourstep_batch_group=1)
     assert generate_kernel(scalar, select_config(caps, scalar), caps).batch_per_block == 1
+
+
+@pytest.mark.parametrize("real", [False, True])
+@pytest.mark.parametrize("direction,a,b,c,group", [
+    ("forward", 30, 20, 25, 5), ("inverse", 56, 18, 21, 3),
+])
+def test_grouped_band_transform(monkeypatch, direction, a, b, c, group, real):
+    """Both projections and the grouped intermediate must preserve digit order."""
+    _matrix_simulator(monkeypatch)
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    n = a * b * c
+    stride = 1 << (a - 1).bit_length()
+    pitch = stride * b * c
+    sign = 1 if direction == "inverse" else -1
+    rng = np.random.default_rng(17)
+    signal = rng.normal(size=n) + 1j * rng.normal(size=n)
+    if real:
+        signal = signal.real.copy() if direction == "forward" else signal[:n // 2 + 1].copy()
+    src = _SimPointer(signal.view(np.float64).tolist())
+    for span, radix, rows in ((1, a, stride // 2), (a, b, 16), (a * b, c, 32)):
+        spec = TransformSpec(
+            "stockham_stage", n, direction, n1=a, stage_span=span, stage_radix=radix,
+            vector_dif_layout="mixed_chain", vector_dif_plane_pitch=pitch,
+            vector_dif_batch_group=1, batch_hint=3, vector_dif_stacked=True,
+            vector_dif_sample_group=group, vector_dif_previous_radix=b if span == a * b else 0,
+            vector_dif_tile_hint=rows, vector_dif_wide=True,
+            vector_real_boundary=real and span != a)
+        cfg = select_config(caps, spec)
+        kernel = generate_kernel(spec, cfg, caps)
+        assert f"def {kernel.kernel_name}(" in kernel.source
+        d, k = np.arange(radix)[None, :], np.arange(radix)[:, None]
+        w = np.exp(sign * 2j * np.pi * k * d / radix)
+        if span == 1:
+            basis = np.zeros((2 * stride, 2 * stride))
+            basis[:a, :a] = basis[stride:stride+a, stride:stride+a] = w.real
+            basis[:a, stride:stride+a] = w.imag
+            basis[stride:stride+a, :a] = -w.imag
+            phase = np.zeros((b * c, stride), dtype=complex)
+            phase[:, :a] = np.exp(sign * 2j * np.pi * np.arange(b * c)[:, None] * d / n)
+            table = np.concatenate((basis.ravel(), phase.real.ravel(), phase.imag.ravel()))
+            grid = (b * c + cfg.block_size - 1) // cfg.block_size
+        elif span == a:
+            table = np.empty((2 * b, 2 * b))
+            table[::2, :b] = table[1::2, b:] = w.real
+            table[::2, b:] = -w.imag
+            table[1::2, :b] = w.imag
+            grid = c // group
+        else:
+            w = np.exp(sign * 2j * np.pi * (k * b + np.arange(b)[:, None, None]) * d / (b * c))
+            table = np.zeros((b, 2 * rows, 2 * c))
+            table[:, :c, :c] = table[:, rows:rows+c, c:] = w.real
+            table[:, :c, c:] = -w.imag
+            table[:, rows:rows+c, :c] = w.imag
+            grid = b
+        live = n + (2 if direction == "forward" else 0) if real else 2 * n
+        dst = _SimPointer([math.nan] * (live if span == a * b else 2 * pitch) + [319.])
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (grid, 1, 1),
+                              src, dst, _SimPointer(table.ravel().tolist()), 1, n, n)
+        assert dst.buf[-1] == 319.
+        src = dst
+    if real:
+        expected = np.fft.rfft(signal) if direction == "forward" else n * np.fft.irfft(signal, n=n)
+    else:
+        expected = np.fft.fft(signal) if direction == "forward" else n * np.fft.ifft(signal)
+    np.testing.assert_allclose(src.buf[:-1], expected.view(np.float64), atol=1e-9)
+    with pytest.raises(ValueError, match="column group"):
+        select_config(caps, replace(spec, vector_dif_sample_group=c - 1))
+
+
+@pytest.mark.parametrize("a,b,c", [(30, 20, 25), (60, 20, 25), (56, 30, 27), (125, 120, 60)])
+def test_stacked_matrix_transfer_pitch(a, b, c):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    pitch = 1 << (a - 1).bit_length()
+    for prefix, radix, rows in ((1, a, pitch // 2), (a, b, 1 << (b // 2).bit_length()),
+                                (a * b, c, 1 << (c - 1).bit_length())):
+        spec = TransformSpec(
+            "stockham_stage", a * b * c, "inverse", n1=a, stage_span=prefix, stage_radix=radix,
+            vector_dif_layout="mixed_chain", vector_dif_plane_pitch=b * c * pitch,
+            vector_dif_batch_group=8, batch_hint=41, vector_dif_stacked=True,
+            vector_dif_previous_radix=b if prefix == a * b else 0,
+            vector_dif_tile_hint=rows, vector_dif_wide=True)
+        cfg = select_config(caps, spec)
+        assert cfg.block_size == (64 if prefix == 1 else pitch)
+        kernel = generate_kernel(spec, cfg, caps)
+        source = kernel.source
+        assert f"def {kernel.kernel_name}(" in source
+        if prefix == a:
+            assert f"block_shape=({2 * b}, {pitch})" in source
+        if prefix == 1 and pitch <= 64:
+            assert "tl.gather" not in source and f"phase = roots_ptr + {4 * pitch * pitch}" in source
+        compile(source, "<stacked>", "exec")
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
@@ -971,3 +1183,164 @@ def test_vector_ct_compact_half_spectrum(a, b, lead):
                           _SimPointer(source.ravel().tolist()), dst, lines, 0, 0)
     np.testing.assert_array_equal(dst.buf[:-1], source[:, :2 * bins].ravel())
     assert dst.buf[-1] == 745.
+
+
+@pytest.mark.parametrize("length,boundary", [
+    (43, "none"), (419, "none"), (677, "none"), (811, "packed_c2r"), (824, "packed_r2c_direct"),
+])
+def test_matrix_line_tiles_cover_only_live_columns(length, boundary):
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    direction = "inverse" if boundary == "packed_c2r" else "forward"
+    spec = TransformSpec("direct_dft", length, direction, matrix_dft=True, real_boundary=boundary)
+    cfg = select_config(caps, spec, mode="slice4")
+    kernel = generate_kernel(spec, cfg, caps)
+    cols = {"none": 2 * length, "packed_c2r": length, "packed_r2c_direct": 2 * (length // 2 + 1)}
+    live = (cols[boundary] + cfg.tile_size - 1) // cfg.tile_size
+    assert kernel.blocks_per_transform == live
+    assert f"block % {live}" in kernel.source
+    assert f"block // {live}" in kernel.source
+    assert 'input_precision="ieee"' in kernel.source
+    assert kernel.source.count("tl.dot(") <= 8
+    compact = replace(spec, matrix_dft_line=True)
+    adjusted = select_config(caps, compact, mode="slice4")
+    assert 16 <= adjusted.tile_size <= cfg.tile_size
+    source = generate_kernel(compact, adjusted, caps).source
+    assert source.count("acc=result") == source.count("tl.dot(") - 1
+    assert 'residual' not in source
+
+
+def test_matrix_line_does_not_extend_plane_budget():
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    axis = AxisLayout(3, 600, 3 * 600)
+    mapped = TransformSpec("direct_dft", 600, "forward", matrix_dft=True, input_axis=axis, output_axis=axis)
+    for spec in (mapped, TransformSpec("direct_dft", 1025, "forward", matrix_dft=True)):
+        with pytest.raises(ValueError, match="matrix DFT"):
+            select_config(caps, spec, mode="slice4")
+
+
+@pytest.mark.parametrize("direction,boundary", [
+    ("forward", "packed_r2c_direct"), ("inverse", "packed_c2r"),
+    ("forward", "none"), ("inverse", "none"),
+])
+@pytest.mark.parametrize("a,b", [(20, 30), (32, 16), (48, 60), (40, 64), (32, 45), (64, 45), (64, 40),
+                                (46, 52), (62, 64)])
+def test_dense_matrix_line_tile(monkeypatch, direction, boundary, a, b):
+    """Compare both emitted products, with all padded lanes, to one whole FFT."""
+    _matrix_simulator(monkeypatch)
+    caps = replace(VECTOR, supports_matrix_unit=True)
+    pa, pb = 1 << (a - 1).bit_length(), 1 << (b - 1).bit_length()
+    real_in, real_out = boundary == "packed_r2c_direct", boundary == "packed_c2r"
+    batch, n = 2, a * b
+    rng = np.random.default_rng(34)
+    real = rng.normal(size=(batch, n))
+    if real_in:
+        x, y = real, np.fft.rfft(real).view(np.float64)
+    elif real_out:
+        x, y = np.fft.rfft(real).copy().view(np.float64), real * n
+        x[:, 1] = x[:, -1] = 123.0
+    else:
+        x = real + 1j * rng.normal(size=real.shape)
+        y = np.fft.fft(x) if direction == "forward" else np.fft.ifft(x) * n
+        x, y = x.view(np.float64), y.view(np.float64)
+
+    sign = -1 if direction == "forward" else 1
+    def basis(axis, inputs, width, pitch, input_real=False, output_real=False):
+        eye = np.eye(inputs, axis, dtype=np.complex128)
+        if not input_real:
+            eye = np.concatenate((eye, 1j * eye))
+        dft = np.fft.fft(eye) if direction == "forward" else np.fft.ifft(eye) * axis
+        dft = dft.real if output_real else dft.view(np.float64)
+        table = np.zeros(((1 if input_real else 2) * width, (1 if output_real else 2) * pitch))
+        for offset, part in enumerate(np.split(dft, 1 if input_real else 2)):
+            table[offset * width:offset * width + inputs, :dft.shape[1]] = part
+        return table.ravel()
+
+    first = (2 * basis(a, a // 2, pa // 2, pa) if real_out else basis(a, a, pa, pa, real_in))
+    phase = np.zeros((pb, pa), dtype=np.complex128)
+    phase[:b, :a] = np.exp(2j * np.pi * sign * np.arange(b)[:, None] * np.arange(a) / n)
+    if real_out:
+        first = first.reshape(-1, 2).T.copy().ravel()
+    else:
+        first = np.concatenate((first, np.stack((first[1::2], -first[::2]), 1).ravel()))
+        phase = np.repeat(phase, 2, axis=1)
+    first = np.concatenate([first, phase.real.ravel(), phase.imag.ravel()])
+    second = basis(b, b, pb, pb, output_real=True)
+    pitch = n // 2 + 1 if real_in else n
+    width = pitch if real_out else 2 * pitch
+    tmp = _SimPointer([math.nan] * (2 * batch * pa * pb * (1 if real_out else 2)))
+    out = _SimPointer([math.nan] * (width * batch) + [314.])
+    for stage, src, dst, roots in (("mix", _SimPointer(x.ravel().tolist()), tmp, first),
+                                    ("finish", tmp, out, second)):
+        spec = TransformSpec("direct_dft", n, direction, n1=a, n2=b, real_boundary=boundary,
+                             matrix_fourstep_stage=stage, matrix_fourstep_line_tile=True,
+                             output_axis=AxisLayout(1, pitch, pitch) if stage == "finish" else None)
+        cfg = select_config(caps, spec, mode="slice4")
+        kernel = generate_kernel(spec, cfg, caps)
+        rows = (n // 2 + 1 + a - 1) // a if real_in else b
+        columns = rows if real_out else rows * 2
+        grid = ((1, pb // cfg.block_size, batch) if stage == "mix" else
+                ((columns + cfg.tile_size - 1) // cfg.tile_size, 1, batch))
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, grid, src, dst,
+                              _SimPointer(roots.tolist()), batch, 0, 0)
+    result = np.asarray(out.buf[:-1]).reshape(batch, width)
+    np.testing.assert_allclose(result[:, :y.shape[1]], y, atol=1e-10)
+    assert out.buf[-1] == 314.
+
+    if pa * pb <= 4096:
+        spec = replace(spec, matrix_fourstep_stage="line")
+        kernel = generate_kernel(spec, select_config(caps, spec, mode="slice4"), caps)
+        out = _SimPointer([math.nan] * (width * batch) + [314.])
+        if not (real_in or real_out):
+            d = np.arange(a)
+            w = np.exp(2j * sign * np.pi * d[:, None] * d / a)
+            pb = (b + 15) // 16 * 16
+            left = np.zeros((pa, 2 * pa))
+            left[:a, :a], left[:a, pa:pa+a] = w.real, w.imag
+            phase = phase[:pb, ::2]
+            first = np.concatenate([left.ravel(), phase.real.ravel(), phase.imag.ravel()])
+            d = np.arange(b)
+            w = np.exp(2j * sign * np.pi * d[:, None] * d / b)
+            right = np.zeros((4, pb, pb))
+            right[:, :b, :b] = np.stack([w.real, w.imag, -w.imag, w.real])
+            second = right.ravel()
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, batch), _SimPointer(x.ravel().tolist()), out,
+                              _SimPointer(np.concatenate([first, second]).tolist()), batch, 0, 0)
+        result = np.asarray(out.buf[:-1]).reshape(batch, width)
+        np.testing.assert_allclose(result[:, :y.shape[1]], y, atol=1e-10)
+        assert out.buf[-1] == 314.
+        if not real_in and not real_out:
+            grouped = replace(spec, matrix_fourstep_batch_group=2)
+            kernel = generate_kernel(grouped, select_config(caps, grouped, mode="slice4"), caps)
+            assert kernel.batch_per_block == 2
+            for count in (1, batch):
+                dst = _SimPointer([0.] * y.size)
+                _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, (count + 1) // 2),
+                                      _SimPointer(x.ravel().tolist()), dst,
+                                      _SimPointer(np.concatenate([first, second]).tolist()), count, 0, 0)
+                np.testing.assert_allclose(np.asarray(dst.buf).reshape(y.shape)[:count], y[:count],
+                                           atol=1e-8, rtol=1e-8)
+                assert not any(dst.buf[count * y.shape[1]:])
+
+
+@pytest.mark.parametrize("length,batch,rows,columns", [
+    (528, 40, 16, 64), (801, 40, 32, 64), (480, 64, 16, 32),
+    (544, 65, 32, 128), (625, 72, 80, 64), (512, 64, 16, 64),
+    (576, 65, 32, 128), (577, 65, 80, 64), (672, 64, 32, 128), (864, 72, 80, 96), (1008, 67, 80, 112),
+])
+def test_dense_projection_occupancy(length, batch, rows, columns):
+    caps = replace(VECTOR, supports_matrix_unit=True, multiprocessor_count=40)
+    spec = TransformSpec("direct_dft", length, "forward", matrix_dft=True,
+                         matrix_dft_line=True, batch_hint=batch)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert (cfg.batch_pack, cfg.tile_size) == (rows, columns)
+    kernel = generate_kernel(spec, cfg, caps)
+    assert kernel.blocks_per_transform == (2 * length + columns - 1) // columns
+    assert 'input_precision="ieee"' in kernel.source
+
+def test_dense_projection_tall_tile_checks_both_operands():
+    caps = replace(VECTOR, supports_matrix_unit=True, multiprocessor_count=40)
+    spec = TransformSpec("direct_dft", 704, "inverse", batch_hint=77,
+                         matrix_dft=True, matrix_dft_line=True)
+    assert select_config(caps, spec).batch_pack == 80
+    narrow = replace(caps, max_shared_memory_bytes=176 * 1024)
+    assert select_config(narrow, spec).batch_pack == 32

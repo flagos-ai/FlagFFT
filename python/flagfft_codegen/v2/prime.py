@@ -25,6 +25,7 @@ from .config import (
     next_power_of_two,
     prime_cooperative_radices,
     supports_sector_stockham,
+    vector_local_elements,
 )
 from .primitives import (
     emit_codelet_call,
@@ -430,7 +431,7 @@ def _emit_prefetched_direct(spec, cfg, name):
     return name, "\n".join(lines) + "\n", params, ()
 
 
-def _emit_vector_dense_direct(spec, pack, name):
+def _emit_vector_dense_direct(spec, pack, name, caps):
     """Reduce interleaved input words directly into interleaved output words."""
     n, half = spec.length, spec.length // 2 + 1
     real_in, real_out = spec.prime_io == "real_forward", spec.prime_io == "real_inverse"
@@ -447,6 +448,20 @@ def _emit_vector_dense_direct(spec, pack, name):
         f"    j = tl.arange(0, {cols})",
         f"    k = tl.arange(0, {rows})",
     ]
+    # A wide complex basis exceeds the space left for the reduction
+    # and its temporaries. Retain the input while producing row strips.
+    capacity = 2 * vector_local_elements(caps, spec)
+    if pack == 1 and rows * cols > capacity:
+        tile = 1 << ((capacity // cols).bit_length() - 1)
+        lines[-1] = f"    x = tl.load(in_ptr + batch * in_dist * {1 if real_in else 2} + j, j < {inputs}, 0.0)"
+        for start in range(0, outputs, tile):
+            lines.extend([
+                f"    k = {start} + tl.arange(0, {tile})",
+                f"    w = tl.load(roots_ptr + k[:, None] * {cols} + j[None, :])",
+                "    y = tl.sum(w * x[None, :], axis=1)",
+                f"    tl.store(out_ptr + batch * out_dist * {1 if real_out else 2} + k, y, k < {outputs})",
+            ])
+        return name, "\n".join(lines) + "\n", params, ()
     if real_in and pack == 2 and inputs % VECTOR_DIF_SECTOR_WORDS:
         # A compact real row may end inside a transfer sector. Issue both
         # reads before either store, including for padded in-place batches.
@@ -562,6 +577,44 @@ def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
             groups *= radix
     if transpose:
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
+
+
+def _emit_register_rader(spec, cfg, name, split, join):
+    """Fuse the two Rader permutations into the ends of a packed binary DIF/DIT."""
+    axis, pack = spec.prime_axis, cfg.batch_pack
+    params = ["in_ptr", "out_ptr", "roots_ptr", "permutation_ptr", "b_ptr", "tw_ptr",
+              "nbatch", "in_dist", "out_dist"]
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    if nbatch == 0:",
+        "        return",
+        f"    j = tl.arange(0, {axis})[None, :]",
+        f"    batch = tl.program_id(0).to(tl.int64) * {pack} + tl.arange(0, {pack})[:, None]",
+    ]
+    _load_input(lines, spec, cfg, "0", "batch < nbatch")
+    lines += ["    dc_r, dc_i = real, imag",
+              "    batch = tl.trans(batch)",
+              f"    pos = tl.load(permutation_ptr + 2 * tl.arange(0, {axis})[:, None]).to(tl.int32)"]
+    _load_input(lines, spec, cfg, "pos", "batch < nbatch")
+    lines += ["    real, imag = tl.trans(real), tl.trans(imag)", "    batch = tl.trans(batch)"]
+    if cfg.num_warps > 1:
+        lines += ["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):", "        tl.debug_barrier()"]
+    _digit_order_stages(lines, spec, cfg, split, join, inverse=False)
+    # The zero digit is fixed by every permutation. Its forward value
+    # gives the sum of the nonzero inputs before convolution scaling.
+    lines += [f"    j = tl.arange(0, {axis})[None, :]", "    fr, fi = real, imag",
+              "    real, imag = real + dc_r, imag + dc_i"]
+    _store_output(lines, spec, cfg, "j", "(batch < nbatch) & (j == 0)")
+    _load(lines, spec, cfg, "b_ptr", _frequency(cfg.stage_radices, "j"), None, "br", "bi")
+    lines.append("    real, imag = _cmul(fr, fi, br, bi)")
+    _digit_order_stages(lines, spec, cfg, split, join, inverse=True)
+    lines += [
+        f"    pos = tl.load(permutation_ptr + 2 * tl.arange(0, {axis})[:, None] + 1).to(tl.int32)",
+        "    real, imag = tl.trans(real + dc_r), tl.trans(imag + dc_i)",
+        "    batch = tl.trans(batch)",
+    ]
+    _store_output(lines, spec, cfg, "pos", "batch < nbatch")
+    return name, "\n".join(lines) + "\n", params, cfg.stage_radices
 
 
 def _emit_stockham_prime(spec, cfg, caps, name, stockham_stages, split, join):
@@ -715,7 +768,7 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
         if cfg.algorithm == "dense_direct":
             if cfg.io_mode == "vector_interleaved":
-                return _emit_vector_dense_direct(spec, pack, name + "_vector_dense")
+                return _emit_vector_dense_direct(spec, pack, name + "_vector_dense", caps)
             return _emit_dense_direct(spec, cfg, name + "_dense")
         if cfg.io_mode == "vector_interleaved":
             return _emit_vector_direct(spec, name + "_vector")
@@ -724,8 +777,10 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         return _emit_wave_column(spec, cfg, caps, name)
     if cfg.algorithm == "coop_smem":
         return _emit_cooperative(spec, cfg, caps, name)
-    if cfg.algorithm == "stockham_reg" and spec.kind == "prime_leaf":
+    if cfg.algorithm == "stockham_reg" and spec.kind in ("prime_leaf", "prime_rader"):
         tag = "x".join(map(str, cfg.stage_radices))
+        if spec.kind == "prime_rader":
+            return _emit_register_rader(spec, cfg, f"{name}_dif_{tag}", split_bank, join_bank)
         layout = "dif" if cfg.prime_digit_order else "stockham"
         return _emit_stockham_prime(spec, cfg, caps, f"{name}_{layout}_{tag}", stockham_stages, split_bank, join_bank)
 

@@ -36,6 +36,16 @@ int main(int argc, char **argv) {
     std::cout << fits_pitched_real_leaf(std::stoi(argv[1]), std::stoi(argv[2]), 8, std::stoi(argv[3])) << "\n";
     return 0;
   }
+  if (argc == 10) {
+    const auto n = std::stoi(argv[1]), p = std::stoi(argv[2]), a = std::stoi(argv[3]);
+    const int sign = std::stoi(argv[4]), conv = std::stoi(argv[9]);
+    const auto table = conv ? vector_chirp_table(n, conv, p, a, sign)
+        : vector_axis_table(n, p, a, sign * 2 * flagfft::kPi, std::stoi(argv[5]), std::stoi(argv[6]),
+                            std::stoi(argv[7]), std::stoi(argv[8]), append_expanded_axis_roots,
+                            !std::stoi(argv[7]) && !std::stoi(argv[8]));
+    for (float value : table) std::cout << std::bit_cast<uint32_t>(value) << "\n";
+    return 0;
+  }
   assert(argc == 9);
   const int64_t h = std::stoi(argv[1]), n = std::stoi(argv[2]), batch = std::stoi(argv[3]);
   const int kind = std::stoi(argv[4]);  // complex, real forward, real inverse
@@ -178,3 +188,37 @@ def test_wave_banked_store_requires_aligned_group_base():
         assert config.algorithm == "wave_dif" and config.batch_pack == 16
         kernel = generate_kernel(pitched, config, caps)
         assert ("tl.multiple_of(out_base" in kernel.source) == (offset == 16)
+
+
+@pytest.mark.parametrize("n, lines, edge, inverse, chirp", [
+    (96, 13, "c2r_direct", True, False),
+    (240, 11, "packed_c2r", True, False),
+    (512, 8, "packed_r2c", False, False),
+    (1536, 2, "none", True, False), (48, 12, "none", False, False),
+    (1536, 2, "none", False, False), (144, 16, "none", False, False),
+    (257, 3, "none", True, True),
+    (509, 4, "none", False, True),
+])
+def test_nd_axis_constants(schedule, n, lines, edge, inverse, chirp):
+    """Compare uploaded indices, phases and expanded roots with the NumPy simulator."""
+    from flagfft_codegen.v2 import TransformSpec, select_config
+    from flagfft_codegen.v2.config import AxisLayout
+    from test_v2_vector import VECTOR
+    from test_v2_vector_axis import _chirp_table, _tables
+
+    packed = edge in ("packed_c2r", "packed_r2c")
+    width = n * 2 if packed else n
+    bins = width if edge == "none" else width // 2 + 1
+    rows = AxisLayout(lines, width, lines * width)
+    columns = AxisLayout(lines, lines, lines * bins, True)
+    spec = TransformSpec("leaf_c2c", n, "inverse" if inverse else "forward", real_boundary=edge,
+                         input_axis=columns if inverse else rows, output_axis=rows if inverse else columns,
+                         vector_axis_fft=True, conv_length=1 << (2 * n - 3).bit_length() if chirp else 0)
+    cfg = select_config(VECTOR, spec, mode="slice4")
+    values = schedule(n, cfg.batch_pack, cfg.tile_size, 1 if inverse else -1, int(inverse), int(not inverse),
+                      int(edge == "c2r_direct"), int(packed), spec.conv_length)
+    observed = np.array(values, dtype=np.uint32).view(np.float32)
+    expected = np.asarray(_chirp_table(spec, cfg) if chirp else _tables(spec, cfg), dtype=np.float32)
+    maps = 0 if chirp else cfg.batch_pack * cfg.block_size * (1 + int(cfg.use_pfa) + int(packed))
+    np.testing.assert_array_equal(observed[:maps].view(np.uint32), expected[:maps].view(np.uint32))
+    np.testing.assert_allclose(observed[maps:], expected[maps:], atol=1e-7)

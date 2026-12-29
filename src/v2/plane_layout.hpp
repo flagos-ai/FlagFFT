@@ -36,6 +36,28 @@ constexpr bool prefer_split_simt_volume(int64_t length, int64_t outer, int64_t b
   return length > budget && outer > std::min<int64_t>(16, warp / 2);
 }
 
+constexpr bool prefer_register_volume_strips(int64_t outer, int64_t middle, int64_t warp,
+                                             int64_t wave_register_bytes, int64_t shared_bytes,
+                                             int64_t sector_bytes, bool paired_inverse) {
+  // A sector of columns must survive the exchange with two CTAs resident.
+  // A packed inverse also needs space for the reflected sector.
+  const auto tile_bytes = shared_bytes / (paired_inverse ? 4 : 2);
+  if (middle > tile_bytes / sector_bytes) return false;
+  // When a wave can double-buffer the middle sector, the row schedule
+  // avoids a cross-wave outer exchange at little cost.
+  return outer <= warp || middle > wave_register_bytes / 2 / sector_bytes;
+}
+
+constexpr bool prefer_independent_volume_axes(int64_t plane_bytes, int64_t planes, int64_t batch,
+                                              int64_t shared_bytes, int64_t cores) {
+  // A plane with both the data and exchange tile live can leave only
+  // one CTA per core. Split the axes when there are too few such CTAs
+  // and the extra pass fits alongside an equally large exchange tile.
+  if (plane_bytes <= 0 || planes <= 0 || shared_bytes <= 0 || cores <= 0 ||
+      plane_bytes < shared_bytes / 2) return false;
+  return batch <= (cores * (shared_bytes / 2) / plane_bytes) / planes;
+}
+
 constexpr int64_t balanced_volume_chunk(int64_t batch, int64_t capacity) {
   const auto chunks = 1 + (batch - 1) / capacity;
   return 1 + (batch - 1) / chunks;

@@ -61,7 +61,7 @@ def autotune_limits_from_env() -> tuple[int, float | None]:
 def generator_digest() -> str:
     digest = hashlib.sha256()
     directory = Path(__file__).resolve().parent
-    for name in ("capabilities.py", "config.py", "generator.py", "prime.py", "primitives.py"):
+    for name in ("capabilities.py", "config.py", "generator.py", "prime.py", "primitives.py", "vector_axis.py"):
         digest.update(name.encode("ascii"))
         digest.update(b"\0")
         digest.update((directory / name).read_bytes())
@@ -83,7 +83,7 @@ def compiler_version() -> str:
 
 def autotune_identity(caps: HardwareCapabilities, spec: TransformSpec, mode: str) -> dict[str, Any]:
     canonical_spec = json.loads(json.dumps(asdict(spec)))
-    for key in ("coalesced_fourstep", "segmented_fourstep_row"):
+    for key in ("coalesced_fourstep", "segmented_fourstep_row", "vector_axis_fft", "vector_axis_planar"):
         if not canonical_spec[key]:
             del canonical_spec[key]
     return {
