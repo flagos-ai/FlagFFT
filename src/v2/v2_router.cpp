@@ -13121,10 +13121,19 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
     const auto cores = caps.value("multiprocessor_count", int64_t{1});
     const auto replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
-    if (dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
-        !caps.value("supports_packed_u64_io", true) && (!replay || std::string_view(replay) != "1") &&
-        is_pow2(n0) && is_pow2(n1) && n0 >= 2 && n1 >= 2 &&
-        n0 <= local / (6 * elem_bytes) / n1 && desc.batch < cores) {
+    const auto wave = caps.value("warp_size", int64_t{32});
+    const bool vector = wave == 1 && !caps.value("supports_packed_u64_io", true) &&
+        n0 <= local / (6 * elem_bytes) / n1;
+    // A dense real matrix needs only half as many complex slots. Leave
+    // one bank free for permutations and the final Hermitian exchange.
+    const auto cols = n1 / 2;
+    const bool folded = (desc.real_input || desc.real_output) && prefers_local_volume(caps) &&
+        wave > 32 && desc.batch < cores / 4 && std::min(n0, cols) >= 4 * 4 && std::max(n0, cols) <= 8 * 8 &&
+        n0 <= local / (2 * elem_bytes) / cols &&
+        n0 * cols / std::min({int64_t{8}, n0 / 4, cols / 4}) <=
+            std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
+    if (dtype == "complex64" && (vector || folded) && (!replay || std::string_view(replay) != "1") &&
+        is_pow2(n0) && is_pow2(n1) && n0 >= 2 && n1 >= 2 && desc.batch < cores) {
       const auto layout = plane_layout(desc, dtype);
       const auto plane = n0 * n1;
       const auto spectrum = n0 * (n1 / 2 + 1);
@@ -13160,7 +13169,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
             {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", dir},
              {"n0", 1}, {"n1", n0}, {"n2", n1}, {"batch_hint", desc.batch},
              {"tensor_real_forward", !inverse}, {"tensor_real_inverse", inverse}, {"tight_real_plane", true},
-             {"vector_structured_axis", true}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice4);
+             {"vector_structured_axis", vector}, {"preflight_launch", true}}, desc.device_arch, V2Mode::Slice4);
         auto roots = build_standalone_leaf_roots(kernel, plane, dir, dtype);
         auto plan = compile_slice4_2d(desc, dtype, workspace_budget(kFusedFourStepWorkspaceBytes));
         auto &node = inverse ? plan.inverse : plan.forward;

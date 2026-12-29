@@ -248,23 +248,27 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     """Enumerate resident tiles for a plane or a frequency residue of a volume."""
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
-    # A pair of independent real planes becomes one complex transform.
-    # Both axes use two radix-4/8 digits, reusing one split-complex bank.
+    # Two radix-4/8 digits on each axis. Pair independent real planes
+    # while a full complex tile fits one wave's register budget. Larger
+    # planes interleave adjacent even and odd samples before both FFTs.
     if (spec.n0 == 1 and spec.tight_real_plane and (spec.tensor_real_forward or spec.tensor_real_inverse)
-            and spec.batch_hint % 2 == 0 and spec.dtype == "complex64"
-            and prefers_local_axis(caps) and caps.supports_grouped_volume_exchange and caps.warp_size > 32
-            and 4**2 <= min(spec.n1, spec.n2) and max(spec.n1, spec.n2) <= 8**2
-            and spec.length * spec.complex_bytes <= min(
-                caps.max_shared_memory_bytes, caps.warp_size * caps.register_file_bytes_per_thread)
+            and spec.dtype == "complex64" and prefers_local_axis(caps)
+            and caps.supports_grouped_volume_exchange and caps.warp_size > 32
             and 16 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
-        digit = min(8, min(spec.n1, spec.n2) // 4)
-        waves = max(1, spec.length // (digit * caps.warp_size))
-        if waves in caps.legal_num_warps():
-            yield OptimizationConfig(
-                algorithm="fused_tensor", exchange="tle_smem", io_mode="packed_u64",
-                twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
-                batch_pack=2, num_warps=waves, smem_buffers=1,
-            )
+        size = spec.length * spec.complex_bytes
+        paired = (spec.batch_hint % 2 == 0 and spec.n2 <= 8**2
+                  and size <= caps.warp_size * caps.register_file_bytes_per_thread)
+        width = spec.n2 if paired else spec.n2 // 2
+        if (4**2 <= min(spec.n1, width) and max(spec.n1, width) <= 8**2
+                and size <= caps.max_shared_memory_bytes):
+            digit = min(8, min(spec.n1, width) // 4)
+            waves = max(1, spec.n1 * width // (digit * caps.warp_size))
+            if waves in caps.legal_num_warps():
+                yield OptimizationConfig(
+                    algorithm="fused_tensor", exchange="tle_smem", io_mode="packed_u64",
+                    twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
+                    batch_pack=2 if paired else 1, num_warps=waves, smem_buffers=1,
+                )
     leading = spec.n0 or 1
     useful_blocks = max(1, caps.multiprocessor_count // max(1, spec.batch_hint))
     partitions = [1]

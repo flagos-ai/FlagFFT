@@ -2500,12 +2500,14 @@ def _expanded_vector_plane(spec, cfg, partitions):
             and axes[1] // 4 >= VECTOR_DIF_SECTOR_WORDS)
 
 
-def _emit_paired_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
+def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
     """Two Stockham digits per axis. Store a whole digit bank in lane order."""
-    h, w, n = spec.n1, spec.n2, spec.length
-    half = w // 2 + 1
     forward = spec.tensor_real_forward
-    name = f"v2_paired_plane_{spec.direction}_{h}x{w}"
+    folded = cfg.batch_pack == 1
+    h, w = spec.n1, spec.n2 // 2 if folded else spec.n2
+    n, half = h * w, spec.n2 // 2 + 1
+    edge = "fold" if folded else "pair"
+    name = f"v2_plane_{spec.direction}_{h}x{w}_{edge}"
     distance = "in_dist" if forward else "out_dist"
     params = _leaf_parameters(spec, cfg, True)
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):",
@@ -2525,6 +2527,20 @@ def _emit_paired_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
             mask_expr=mask, r_expr=r, i_expr=i))
 
     def start(y, x, r, i):
+        if folded and not forward:
+            # X[y,x] and conj(X[-y,w-x]) recover even and odd samples.
+            # Absorb the inverse's factor of two in the unnormalized sum.
+            load(f"row * in_dist + ({y}) * {half} + {x}", "ar", "ai")
+            load(f"row * in_dist + (({h} - ({y})) % {h}) * {half} + {w} - {x}", "br", "bi")
+            load(f"{x} * {h}", "wr", "wi", ptr="roots_ptr")
+            lines.extend([f"    {r} = (ar + br) - (wi * (ar - br) + wr * (ai + bi))",
+                          f"    {i} = (ai - bi) + (wr * (ar - br) - wi * (ai + bi))"])
+            return
+        if folded:
+            sample = f"row * in_dist + ({y}) * pitch + 2 * {x}"
+            lines.append(f"    {r} = tl.load(in_ptr + {sample})")
+            lines.append(f"    {i} = tl.load(in_ptr + {sample} + 1)")
+            return
         if forward:
             sample = f"({y}) * pitch + {x}"
             lines.append(f"    {r} = tl.load(in_ptr + row * in_dist + {sample})")
@@ -2563,12 +2579,17 @@ def _emit_paired_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
                 lines.append(f"    {val} = tl.load({smem_ptr(buf, index)})")
             if stage % 2 and j:
                 digit = "y" if stage == 1 else "x"
-                load(f"{digit} * {j * (n // length)}", "wr", "wi", ptr="roots_ptr")
+                load(f"{digit} * {j * (spec.length // length)}", "wr", "wi", ptr="roots_ptr")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, wi)")
         lines.extend(emit_codelet_call(
             "    ", radix, spec.direction, [f"r{j}" for j in range(radix)], [f"i{j}" for j in range(radix)]))
         if stage == 3 and not forward:
             for j in range(radix):
+                if folded:
+                    dest = f"row * out_dist + y * pitch + 2 * (x + {j * c})"
+                    lines.append(f"    tl.store(out_ptr + {dest}, r{j})")
+                    lines.append(f"    tl.store(out_ptr + {dest} + 1, i{j})")
+                    continue
                 dest = f"y * pitch + x + {j * c}"
                 lines.append(f"    tl.store(out_ptr + row * out_dist + {dest}, r{j})")
                 lines.append(f"    tl.store(out_ptr + (row + 1) * out_dist + {dest}, i{j}, row + 1 < nbatch)")
@@ -2589,9 +2610,19 @@ def _emit_paired_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
             idx = f"({y} * {c} + {x} % {c}) * {d} + {x} // {c}"
             for comp in "ri":
                 lines.append(f"    {prefix}{comp} = tl.load({smem_ptr('s' + comp, idx)})")
-        store(f"row * out_dist + y * {half} + x", "(r + mr) * 0.5", "(i - mi) * 0.5", f"x < {half}")
-        store(f"(row + 1) * out_dist + y * {half} + x", "(i + mi) * 0.5", "(mr - r) * 0.5",
-              f"(x < {half}) & (row + 1 < nbatch)")
+        if folded:
+            # The DC pair also contains the Nyquist column, including
+            # its imaginary part away from self-conjugate rows.
+            load(f"x * {h}", "wr", "wi", ptr="roots_ptr")
+            lines.extend(["    er, ei = (r + mr) * 0.5, (i - mi) * 0.5",
+                          "    dr, di = (r - mr) * 0.5, (i + mi) * 0.5",
+                          "    qr, qi = wi * dr + wr * di, wi * di - wr * dr"])
+            store(f"row * out_dist + y * {half} + x", "er + qr", "ei + qi")
+            store(f"row * out_dist + y * {half} + {w}", "er - qr", "ei - qi", "x == 0")
+        else:
+            store(f"row * out_dist + y * {half} + x", "(r + mr) * 0.5", "(i - mi) * 0.5", f"x < {half}")
+            store(f"(row + 1) * out_dist + y * {half} + x", "(i + mi) * 0.5", "(mr - r) * 0.5",
+                  f"(x < {half}) & (row + 1 < nbatch)")
     return name, "\n".join(lines) + "\n", params, tuple(sorted({a, b, c, d}))
 
 
@@ -8816,7 +8847,7 @@ def generate_kernel(
         vector_expanded_roots = _expanded_vector_plane(spec, cfg, partitions)
         slabs = cfg.tile_size
         if cfg.exchange == "tle_smem":
-            kernel_name, body, params, radices = _emit_paired_real_planes(spec, cfg)
+            kernel_name, body, params, radices = _emit_resident_real_planes(spec, cfg)
         elif cfg.exchange == "wave_gather":
             kernel_name, body, params, radices = _emit_flat_tensor(spec, cfg, partitions)
         else:
