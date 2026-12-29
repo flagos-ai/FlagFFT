@@ -1,0 +1,52 @@
+"""Exercise the Hermitian endpoints of paired independent planes."""
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
+from test_v2_unified_generator import _SimPointer, _run_simulated_kernel
+from test_v2_unified_generator import _build_roots_flat
+
+
+CAPS = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+                            supports_grouped_volume_exchange=True)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("h,w", [(16, 32), (32, 16), (32, 32), (16, 64)])
+def test_compact_tensor_pair(direction, padded, h, w):
+    inverse = direction == "inverse"
+    count = 3
+    pitch = w + 2 * padded
+    bins = h * (w // 2 + 1)
+    spec = TransformSpec("fused_tensor", h * w, n0=1, n1=h, n2=w, batch_hint=4,
+                         direction=direction, tensor_real_forward=not inverse, tensor_real_inverse=inverse,
+                         tight_real_plane=True)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.batch_pack == 2
+    assert select_config(CAPS, replace(spec, batch_hint=3), mode="slice4").batch_pack == 1
+    assert select_config(replace(CAPS, supports_tle_smem=False), spec, mode="slice4").batch_pack == 1
+    art = generate_kernel(spec, cfg, CAPS)
+    assert art.batch_per_block == 2 and art.blocks_per_transform == 1
+    x = np.random.default_rng(812).normal(size=(count, h, pitch))
+    x[:, :, w:] = -13
+    x[0, :, :w] += 1
+    x[1, :, 1:w:2] += 2
+    y = np.fft.rfft2(x[:, :, :w])
+    inp = y.ravel().view(np.float64) if inverse else x.ravel()
+    src = _SimPointer(inp.tolist())
+    out = _SimPointer([35.] * ((count * h * pitch if inverse else count * bins * 2) + 2))
+    dist = (bins, h * pitch) if inverse else (h * pitch, bins)
+    _run_simulated_kernel(art.source, art.kernel_name, (2, 1, 1), src, out, _SimPointer(_build_roots_flat(h * w, direction)), count, *dist)
+    assert src.buf == inp.tolist() and out.buf[-2:] == [35., 35.]
+    if inverse:
+        samples = np.asarray(out.buf[:-2]).reshape(x.shape)
+        assert np.all(samples[:, :, w:] == 35.)
+        actual, reference = samples[:, :, :w], h * w * x[:, :, :w]
+    else:
+        actual, reference = np.asarray(out.buf[:-2]).view(np.complex128), y.ravel()
+    for norm in (2, np.inf):
+        error = np.linalg.norm((actual - reference).ravel(), ord=norm)
+        assert error <= 1e-6 * np.linalg.norm(reference.ravel(), ord=norm)

@@ -13031,17 +13031,28 @@ V2CompiledPlan compile_hermitian_tensor_planes(const FlagFFTPlanDesc &desc, cons
   return result;
 }
 
-std::optional<V2CompiledPlan> compile_vector_real_planes(const FlagFFTPlanDesc &desc,
+std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc &desc,
                                                           const std::string &dtype, const json &caps) {
-  if (desc.rank != 3 || dtype != "complex64" || caps.value("warp_size", int64_t{32}) != 1 ||
-      caps.value("supports_packed_u64_io", true) || !adaptor::supports_ordered_memory() ||
+  const auto wave = caps.value("warp_size", int64_t{32});
+  const bool vector = wave == 1 && !caps.value("supports_packed_u64_io", true);
+  const bool local_pair = wave > 32 && prefers_local_volume(caps);
+  if (desc.rank != 3 || dtype != "complex64" || !(vector || local_pair) || !adaptor::supports_ordered_memory() ||
       !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
   const auto [n0, n1, n2] = std::array{desc.n[0], desc.n[1], desc.n[2]};
   if (n0 < 2 || n1 < 2 || n2 < 2) return std::nullopt;
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto elem_bytes = complex_bytes_for(dtype);
   const auto plane = PlaneSide::checked_product(n1, n2);
-  if (plane > local / (12 * elem_bytes) || n0 > local / (32 * elem_bytes)) return std::nullopt;
+  if (vector && (plane > local / (12 * elem_bytes) || n0 > local / (32 * elem_bytes))) return std::nullopt;
+  // Pair independent slices only while a complex plane fits the register
+  // budget of a wave. Smaller leading dimensions can fuse the whole volume.
+  if (local_pair) {
+    const auto regs = caps.value("register_file_bytes_per_thread", int64_t{128});
+    const auto threads = caps.value("max_threads_per_block", int64_t{1024});
+    if (n0 <= wave / 4 || !has_single_cta_leaf(n0) || std::min(n1, n2) < 4 * 4 ||
+        std::max(n1, n2) > 8 * 8 || regs < 16 * elem_bytes ||
+        plane > std::min(local, wave * regs) / elem_bytes || plane / 4 > threads) return std::nullopt;
+  }
   const auto spectrum = PlaneSide::checked_product(n1, n2 / 2 + 1);
   const auto dense = volume_layout(desc, dtype);
   if (dense.input.batch_pitch != dense.input.volume_pitch ||
@@ -13054,38 +13065,46 @@ std::optional<V2CompiledPlan> compile_vector_real_planes(const FlagFFTPlanDesc &
   const PlaneLayout layout{side(dense.input), side(dense.output)};
   const auto inverse = desc.real_output;
   const char *direction = inverse ? "inverse" : "forward";
-  const auto in_width = inverse ? spectrum : plane;
-  const auto out_width = inverse ? plane : spectrum;
+  const auto bytes = PlaneSide::checked_product(PlaneSide::checked_product(n0, spectrum), elem_bytes);
+  const auto budget = workspace_budget(kVolumeWorkspaceBytes) / Slice4Storage::kSlots;
+  if (local_pair && (bytes > budget || dense.input.row_pitch != (inverse ? n2 / 2 + 1 : n2) ||
+                     dense.output.row_pitch != (inverse ? n2 : n2 / 2 + 1))) return std::nullopt;
   auto storage = std::make_shared<Slice4Storage>();
   adaptor::Stream init;
   auto kernel = compile_v2_kernel(
       {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
        {"n0", 1}, {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)},
        {"tensor_real_forward", !inverse}, {"tensor_real_inverse", inverse},
-       {"vector_structured_axis", true}, {"preflight_launch", true}},
+       {"tight_real_plane", local_pair}, {"vector_structured_axis", vector}, {"preflight_launch", true}},
       desc.device_arch, V2Mode::Slice4);
   auto roots = std::make_shared<ConstantTable>(build_leaf_roots(kernel, plane, direction, dtype, &init));
   if (roots->owns_uncached_buffer()) {
     storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
   }
   const auto max_lines = std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max());
-  const auto name = "FusedPlane(" + kernel.describe() + ")";
-  Slice4Axis inner{
-      [kernel = std::move(kernel), roots, in_width, out_width](auto stream, auto input, auto, auto output, auto count, auto) {
-        launch_leaf(kernel, *roots, stream, input, output, count, in_width, out_width);
-      },
-      max_lines, 0, 1, name};
   const AxisPitch columns{spectrum, spectrum, PlaneSide::checked_product(n0, spectrum), true};
   auto outer = compile_slice4_axis(n0, {columns, columns}, FourStepIO::Complex, direction, dtype,
                                    desc, *storage, init, false, false, 0, false,
-                                   n1 == n2 && n2 / 4 * sizeof(float) >= 32 && spectrum % 4 == 0);
-  auto first = inverse ? Slice4Passes::Pass{spectrum, std::move(outer)} : Slice4Passes::Pass{n0, std::move(inner)};
-  auto second = inverse ? Slice4Passes::Pass{n0, std::move(inner)} : Slice4Passes::Pass{spectrum, std::move(outer)};
-  const auto bytes = PlaneSide::checked_product(columns.plane_pitch, elem_bytes);
-  const auto budget = workspace_budget(kVolumeWorkspaceBytes) / Slice4Storage::kSlots;
+                                   vector && n1 == n2 && n2 / 4 * sizeof(float) >= 32 && spectrum % 4 == 0);
+  const auto make_passes = [&](PlaneLayout sides, int64_t distance) {
+    Slice4Axis inner{
+        [kernel, roots, inverse, distance, spectrum](auto stream, auto input, auto, auto output, auto count, auto) {
+          launch_leaf(kernel, *roots, stream, input, output, count,
+                      inverse ? spectrum : distance, inverse ? distance : spectrum);
+        }, max_lines, 0, 1, "FusedPlane(" + kernel.describe() + ")"};
+    if (inverse) return Slice4Passes(sides, {spectrum, outer}, {n0, std::move(inner)}, bytes, desc.batch, budget);
+    return Slice4Passes(sides, {n0, std::move(inner)}, {spectrum, outer}, bytes, desc.batch, budget);
+  };
+  std::optional<Slice4Passes> inplace;
+  if (local_pair) {
+    auto padded = layout;
+    const auto count = PlaneSide::checked_product(2, columns.plane_pitch);
+    (inverse ? padded.output : padded.input) = PlaneSide{2 * (n2 / 2 + 1), count, count, elem_bytes / 2};
+    inplace.emplace(make_passes(padded, 2 * spectrum));
+  }
   auto node = std::make_shared<Slice4TwoDimNode>(
-      Slice4Passes(layout, std::move(first), std::move(second), bytes, desc.batch, budget),
-      std::nullopt, desc.batch, storage, true);
+      make_passes(layout, plane), std::move(inplace), desc.batch, storage, true);
+  init.sync();
   V2CompiledPlan result;
   if (inverse) result.inverse = std::move(node);
   else result.forward = std::move(node);
@@ -13155,7 +13174,7 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     const auto *replay = std::getenv("FLAGFFT_V2_OPT_GRAPH_REPLAY");
     if (!replay || std::string_view(replay) != "1") {
       const auto caps = json::parse(adaptor::device_capabilities_json());
-      if (auto fused = compile_vector_real_planes(desc, dtype, caps)) return fused;
+      if (auto fused = compile_compact_real_planes(desc, dtype, caps)) return fused;
     }
   }
   auto input_embed = desc.n;
@@ -13172,7 +13191,8 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   if (!forced && prefer_split_vector_plane(desc, dtype, caps)) return std::nullopt;
   const auto warp = caps.value("warp_size", int64_t{32});
   const bool simt = warp >= 16;
-  if (desc.real_output && !wide_register_only_exchange(caps)) return std::nullopt;
+  if (desc.real_output && !wide_register_only_exchange(caps) &&
+      !(dtype == "complex64" && prefers_local_volume(caps) && warp > 32)) return std::nullopt;
   if (!simt && (warp != 1 || caps.value("supports_packed_u64_io", true) ||
                 dtype != "complex64" || planes_only || real)) {
     return std::nullopt;

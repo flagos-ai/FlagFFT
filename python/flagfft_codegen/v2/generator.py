@@ -1785,6 +1785,8 @@ def _vector_root_axes(spec: TransformSpec, cfg: OptimizationConfig, partitions: 
     if cfg.algorithm == "vector_radix4":
         return (spec.length,)
     if cfg.algorithm == "fused_tensor":
+        if cfg.exchange == "tle_smem":
+            return ()
         first, *rest = tensor_axes(spec)
         if cfg.exchange == "wave_gather":
             return (first // partitions,)
@@ -2496,6 +2498,101 @@ def _expanded_vector_plane(spec, cfg, partitions):
     return (spec.vector_structured_axis and cfg.io_mode == "vector_interleaved"
             and partitions == 1 and len(axes) == 2 and axes[0] == axes[1]
             and axes[1] // 4 >= VECTOR_DIF_SECTOR_WORDS)
+
+
+def _emit_paired_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
+    """Two Stockham digits per axis. Store a whole digit bank in lane order."""
+    h, w, n = spec.n1, spec.n2, spec.length
+    half = w // 2 + 1
+    forward = spec.tensor_real_forward
+    name = f"v2_paired_plane_{spec.direction}_{h}x{w}"
+    distance = "in_dist" if forward else "out_dist"
+    params = _leaf_parameters(spec, cfg, True)
+    lines = ["@triton.jit", f"def {name}({', '.join(params)}):",
+             f"    row = tl.program_id(0).to(tl.int64) * {cfg.batch_pack}",
+             "    if row >= nbatch:", "        return",
+             f"    pitch = {distance} // {h}",
+             emit_smem_alloc("sr", n, "tl.float32"), emit_smem_alloc("si", n, "tl.float32")]
+
+    def load(index, r, i, mask=None, ptr="in_ptr"):
+        lines.extend(emit_complex_load(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr=ptr, idx_expr=index,
+            mask_expr=mask, r_var=r, i_var=i))
+
+    def store(index, r, i, mask=None):
+        lines.extend(emit_complex_store(
+            "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr", idx_expr=index,
+            mask_expr=mask, r_expr=r, i_expr=i))
+
+    def start(y, x, r, i):
+        if forward:
+            sample = f"({y}) * pitch + {x}"
+            lines.append(f"    {r} = tl.load(in_ptr + row * in_dist + {sample})")
+            lines.append(f"    {i} = tl.load(in_ptr + (row + 1) * in_dist + {sample}, row + 1 < nbatch, 0.0)")
+            return
+        # Reconstruct both negative frequencies before forming A + i B.
+        lines.extend([
+            f"    mirror = {x} >= {half}",
+            f"    sy = tl.where(mirror, ({h} - ({y})) % {h}, {y})",
+            f"    sx = tl.where(mirror, {w} - {x}, {x})",
+            f"    src = row * in_dist + sy * {half} + sx",
+        ])
+        load("src", "ar", "ai")
+        load("src + in_dist", "br", "bi", "row + 1 < nbatch")
+        lines.append(f"    {r} = ar - tl.where(mirror, -bi, bi)")
+        lines.append(f"    {i} = tl.where(mirror, -ai, ai) + br")
+
+    a, b = cfg.tile_size, h // cfg.tile_size
+    c, d = min(8, w // 4), w // min(8, w // 4)
+    # In each exchange the physical address is producer_lane * radix + digit.
+    # The next axis consumes Y in natural order, with both digits separated.
+    for stage, radix in enumerate((a, b, c, d)):
+        length = h if stage < 2 else w
+        width = (w, w, d, c)[stage]
+        lines.extend([f"    lane = tl.arange(0, {n // radix})", f"    y = lane // {width}",
+                      f"    x = lane % {width}"])
+        for j in range(radix):
+            r, i = f"r{j}", f"i{j}"
+            if stage == 0:
+                start(f"y + {j * b}", "x", r, i)
+                continue
+            index = (f"({j * w} + x) * {a} + y" if stage == 1 else
+                     f"((y % {a}) * {w} + x + {j * d}) * {b} + y // {a}" if stage == 2 else
+                     f"(y * {d} + {j}) * {c} + x")
+            for buf, val in (("sr", r), ("si", i)):
+                lines.append(f"    {val} = tl.load({smem_ptr(buf, index)})")
+            if stage % 2 and j:
+                digit = "y" if stage == 1 else "x"
+                load(f"{digit} * {j * (n // length)}", "wr", "wi", ptr="roots_ptr")
+                lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, wi)")
+        lines.extend(emit_codelet_call(
+            "    ", radix, spec.direction, [f"r{j}" for j in range(radix)], [f"i{j}" for j in range(radix)]))
+        if stage == 3 and not forward:
+            for j in range(radix):
+                dest = f"y * pitch + x + {j * c}"
+                lines.append(f"    tl.store(out_ptr + row * out_dist + {dest}, r{j})")
+                lines.append(f"    tl.store(out_ptr + (row + 1) * out_dist + {dest}, i{j}, row + 1 < nbatch)")
+            break
+        if stage:
+            lines.append(emit_smem_barrier())
+        for component in "ri":
+            vals = _join_register_bank([f"{component}{j}" for j in range(radix)])
+            ptr = smem_ptr("s" + component, f"tl.arange(0, {n})")
+            lines.append(f"    tl.store({ptr}, tl.reshape({vals}, ({n},)))")
+        lines.append(emit_smem_barrier())
+    if forward:
+        # Split Z and conj(Z[-k]) inside the CTA, including DC and Nyquist.
+        lines.extend([f"    lane = tl.arange(0, {n})", f"    y = lane // {w}", f"    x = lane % {w}",
+                      f"    my = ({h} - y) % {h}", f"    mx = ({w} - x) % {w}"])
+        for prefix in ("", "m"):
+            x, y = prefix + "x", prefix + "y"
+            idx = f"({y} * {c} + {x} % {c}) * {d} + {x} // {c}"
+            for comp in "ri":
+                lines.append(f"    {prefix}{comp} = tl.load({smem_ptr('s' + comp, idx)})")
+        store(f"row * out_dist + y * {half} + x", "(r + mr) * 0.5", "(i - mi) * 0.5", f"x < {half}")
+        store(f"(row + 1) * out_dist + y * {half} + x", "(i + mi) * 0.5", "(mr - r) * 0.5",
+              f"(x < {half}) & (row + 1 < nbatch)")
+    return name, "\n".join(lines) + "\n", params, tuple(sorted({a, b, c, d}))
 
 
 def _emit_fused_tensor(spec, cfg, partitions, slabs=1):
@@ -8718,7 +8815,9 @@ def generate_kernel(
         partitions = spec.length // cfg.block_size
         vector_expanded_roots = _expanded_vector_plane(spec, cfg, partitions)
         slabs = cfg.tile_size
-        if cfg.exchange == "wave_gather":
+        if cfg.exchange == "tle_smem":
+            kernel_name, body, params, radices = _emit_paired_real_planes(spec, cfg)
+        elif cfg.exchange == "wave_gather":
             kernel_name, body, params, radices = _emit_flat_tensor(spec, cfg, partitions)
         else:
             kernel_name, body, params, radices = _emit_fused_tensor(spec, cfg, partitions, slabs)
@@ -8923,7 +9022,7 @@ def generate_kernel(
         recurrence_crt_step = a * pow(a, -1, b)
     batch_per_block = cfg.leaf_pack if spec.kind == "leaf_c2c" and cfg.algorithm != "direct" else 1
 
-    if spec.kind in PRIME_KERNELS or spec.matrix_dft:
+    if spec.kind in PRIME_KERNELS or spec.matrix_dft or (spec.kind == "fused_tensor" and cfg.exchange == "tle_smem"):
         batch_per_block = cfg.batch_pack
     if spec.matrix_fourstep_stage:
         batch_per_block = spec.matrix_fourstep_batch_group

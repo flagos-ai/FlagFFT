@@ -248,6 +248,23 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     """Enumerate resident tiles for a plane or a frequency residue of a volume."""
     if not all(is_power_of_two(n) for n in spec.tensor_shape) or math.prod(spec.tensor_shape) != spec.length:
         return
+    # A pair of independent real planes becomes one complex transform.
+    # Both axes use two radix-4/8 digits, reusing one split-complex bank.
+    if (spec.n0 == 1 and spec.tight_real_plane and (spec.tensor_real_forward or spec.tensor_real_inverse)
+            and spec.batch_hint % 2 == 0 and spec.dtype == "complex64"
+            and prefers_local_axis(caps) and caps.supports_grouped_volume_exchange and caps.warp_size > 32
+            and 4**2 <= min(spec.n1, spec.n2) and max(spec.n1, spec.n2) <= 8**2
+            and spec.length * spec.complex_bytes <= min(
+                caps.max_shared_memory_bytes, caps.warp_size * caps.register_file_bytes_per_thread)
+            and 16 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
+        digit = min(8, min(spec.n1, spec.n2) // 4)
+        waves = max(1, spec.length // (digit * caps.warp_size))
+        if waves in caps.legal_num_warps():
+            yield OptimizationConfig(
+                algorithm="fused_tensor", exchange="tle_smem", io_mode="packed_u64",
+                twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
+                batch_pack=2, num_warps=waves, smem_buffers=1,
+            )
     leading = spec.n0 or 1
     useful_blocks = max(1, caps.multiprocessor_count // max(1, spec.batch_hint))
     partitions = [1]
@@ -1581,8 +1598,8 @@ def validate_config(
         raise ValueError("wave pairing requires power-of-two cooperative real output and wave gather")
     if cfg.exchange == "tle_smem" and (
         spec.kind not in ("leaf_c2c", *PRIME_KERNELS) or cfg.algorithm != "coop_smem"
-    ):
-        raise ValueError("tle_smem exchange requires a coop_smem leaf")
+    ) and not (spec.kind == "fused_tensor" and cfg in _simt_tensor_configs(caps, spec)):
+        raise ValueError("tle_smem exchange requires a coop_smem leaf or a resident tensor")
     if spec.kind == "fused_tensor":
         if caps.is_simt:
             if (spec.input_axis or spec.output_axis or
