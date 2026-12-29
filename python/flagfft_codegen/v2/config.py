@@ -4171,9 +4171,21 @@ def _linear_exchange(caps, spec, cfg):
         order = (*order[:1], *order[2:], order[1])
     pack = cfg.batch_pack
     cfg = replace(cfg, packed_smem=bool(_can_tile_plane_access(caps, spec, cfg)))
-    # Grow a sub-sector tile only for a short grid of independent lines.
-    # Wider planes already amortize a second resident tile.
-    if (pack * size < 64 and (spec.input_axis.lines < n or n * size > wave * caps.register_file_bytes_per_thread)
+    # For an in-place compact plane a full LDS tile can leave only a
+    # few groups per processor. Keep the smaller tile through the first
+    # four rounds of work to spread both sides of the odd-pitch strip.
+    axis = spec.input_axis
+    sparse_strip = (caps.supports_grouped_volume_exchange and wave > 32 and spec.dtype == "complex64"
+                    and not spec.volume_strips and axis == spec.output_axis and axis.transposed
+                    and not axis.inner_lines and axis.row_pitch == axis.lines and axis.row_pitch % 2
+                    and axis.lines < n and n * size > wave * caps.register_file_bytes_per_thread
+                    and pack >= 4 and pack * n * size == caps.max_shared_memory_bytes
+                    and 0 < spec.batch_hint <= 4 * pack * caps.multiprocessor_count)
+    if sparse_strip and cfg.num_warps // 2 in caps.legal_num_warps():
+        return replace(cfg, linear_smem=True, stage_radices=order, batch_pack=pack // 2,
+                       num_warps=cfg.num_warps // 2, block_size=cfg.block_size // 2)
+    if (pack * size < 64
+            and (spec.input_axis.lines < n or n * size > wave * caps.register_file_bytes_per_thread)
             and 2 * pack * n * size <= caps.max_shared_memory_bytes
             and 2 * cfg.num_warps in caps.legal_num_warps()):
         return replace(cfg, linear_smem=True, stage_radices=order,

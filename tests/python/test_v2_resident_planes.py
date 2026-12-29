@@ -412,3 +412,23 @@ def test_dense_wave_columns_overwrite_the_output_strip(inverse, scale):
     expected = n * np.fft.ifft(x, axis=0) if inverse else np.fft.fft(x, axis=0)
     np.testing.assert_array_equal(actual[:, active:], data[:, active:])
     assert np.linalg.norm(actual[:, :active] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+def test_sparse_compact_plane_keeps_two_resident_column_tiles():
+    from flagfft_codegen.v2.config import AxisLayout, validate_config
+
+    n = 32 * CAPS.warp_size
+    width = n // 2 + 1
+    caps = replace(CAPS, multiprocessor_count=2 * CAPS.warp_size)
+    axis = AxisLayout(width, width, n * width, True)
+    spec = TransformSpec("leaf_c2c", n, input_axis=axis, output_axis=axis, batch_hint=width)
+    cfg = select_config(caps, spec, mode="slice4")
+    validate_config(caps, spec, cfg)
+    assert cfg.linear_smem and cfg.leaf_pack * n * spec.complex_bytes == caps.max_shared_memory_bytes // 2
+    generate_kernel(spec, cfg, caps)
+    busy = replace(spec, batch_hint=4 * width)
+    full = select_config(caps, busy, mode="slice4")
+    assert full.leaf_pack == 2 * cfg.leaf_pack and full.num_warps == 2 * cfg.num_warps
+    assert not select_config(caps, replace(spec, volume_strips=True), mode="slice4").linear_smem
+    padded = replace(axis, row_pitch=width + 1, plane_pitch=n * (width + 1))
+    assert select_config(caps, replace(spec, input_axis=padded), mode="slice4").leaf_pack == full.leaf_pack
