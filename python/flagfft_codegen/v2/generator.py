@@ -68,6 +68,7 @@ from .config import (
     short_pitched_real_axis,
     supports_sector_stockham,
     paired_volume_rows,
+    interleave_spectrum_columns,
     prefers_axis_exchange,
     _prefer_mixed_plane_pack,
     _wide_plane_columns,
@@ -4360,7 +4361,7 @@ def _emit_coop_smem_leaf(
             group = min(2 * caps.warp_size, capacity)
         elif (cfg.io_layout == "contiguous" and n * spec.complex_bytes >
               caps.warp_size * caps.register_file_bytes_per_thread and
-              spec.input_axis.lines * spec.complex_bytes % 64 == 0):
+              (spec.input_axis.lines * spec.complex_bytes % 64 == 0 or interleave_spectrum_columns(caps, spec))):
             # Keep the interleaved slot on each internal edge of a long
             # column. A half wave addresses a bank of scalar components.
             columns = True

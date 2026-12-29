@@ -4117,6 +4117,17 @@ def _pack_short_plane_rows(caps, spec, cfg):
     return replace(cfg, batch_pack=pack, num_warps=waves, block_size=block)
 
 
+def interleave_spectrum_columns(caps, spec):
+    """Long columns over short compact spectra with alternating alignment."""
+    src, dst = spec.input_axis, spec.output_axis
+    return (spec.io_layout == "contiguous" and spec.dtype == "complex64" and is_power_of_two(spec.length)
+            and caps.warp_size > 32 and caps.supports_grouped_volume_exchange and prefers_axis_exchange(caps, spec)
+            and spec.length * spec.complex_bytes > caps.warp_size * caps.register_file_bytes_per_thread
+            and src and dst and src.transposed and dst.transposed and not src.inner_lines and not dst.inner_lines
+            and src.lines < spec.length and src.row_pitch % 2 == 1
+            and (dst.row_pitch % 2 == 0 or (spec.volume_strips and src == dst)))
+
+
 def _linear_exchange(caps, spec, cfg):
     if not prefers_local_axis(caps) or not _can_linear_exchange(caps, spec, cfg):
         return cfg
@@ -4145,7 +4156,14 @@ def _linear_exchange(caps, spec, cfg):
     # Across slices of a compact volume, both endpoints have the
     # same odd pitch. Use more lanes for the terminal stores when
     # they would otherwise be split over several shorter strips.
-    if (spec.volume_strips and spec.input_axis == spec.output_axis and spec.input_axis.row_pitch % 2
+    if interleave_spectrum_columns(caps, spec) and len(order) > 2 and min(order) < max(order):
+        # Keep the wide butterflies on both global edges. The smaller
+        # digit follows the first exchange inside the interleaved bank.
+        narrow = min(order)
+        other = list(order)
+        other.remove(narrow)
+        order = (other[0], narrow, *other[1:])
+    elif (spec.volume_strips and spec.input_axis == spec.output_axis and spec.input_axis.row_pitch % 2
             and spec.input_axis.lines < n and len(order) > 2 and order[0] < order[-1]):
         order = (*order[1:], order[0])
     elif not narrow_store and len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
