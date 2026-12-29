@@ -53,8 +53,7 @@ from .config import (
     TransformSpec,
     TwiddleMode,
     cooperative_pfa_active,
-    cooperative_radix_limit,
-    cooperative_radices,
+    cooperative_stage_radices,
     cooperative_smem_pitch,
     has_large_exchange_tiles,
     resident_stockham_digit_major,
@@ -68,6 +67,7 @@ from .config import (
     short_pitched_real_axis,
     supports_sector_stockham,
     paired_volume_rows,
+    pack_stockham_components,
     compact_pencil_exchange,
     interleave_spectrum_columns,
     prefers_axis_exchange,
@@ -3586,6 +3586,7 @@ def _emit_stockham_register_stages(
     )
 
     compact_tail = _uses_compact_stockham_tail(spec, cfg, caps)
+    packed_components = pack_stockham_components(caps, spec, cfg)
     # The odd high digit occupies a padded bank through the binary stages.
     # It is split off before the final codelet, so padding never contributes
     # to any valid lane and the roots still use the true transform period.
@@ -3681,7 +3682,7 @@ def _emit_stockham_register_stages(
         order = (*lane_axes, slot) if interleaved and not last else (slot, *lane_axes)
         order = (*order, next_digit, *padding)
         banks = (("real", reals), ("imag", imags))
-        if cfg.packed_register_exchange:
+        if packed_components:
             # One bitwise permutation transports both FP32 components.
             # This also avoids a second LDS synchronization per exchange.
             for d in range(radix):
@@ -3704,7 +3705,7 @@ def _emit_stockham_register_stages(
                 next_values = [f"{prefix}{d}" for d in range(bank_radix)]
                 _emit_padded_bank_split(lines, "_bank", next_values, pack=pack, lanes=next_lanes,
                                         block=lane_block(next_radix, stage + 1), interleaved=interleaved)
-        if cfg.packed_register_exchange:
+        if packed_components:
             for d in range(next_radix):
                 lines.extend([
                     f"    r{d} = tl.cast(tl.cast(v{d}, tl.uint32), tl.float32, bitcast=True)",
@@ -3726,7 +3727,7 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
     )
     if cfg.packed_register_exchange:
         uniform_batch = pack == 1 and cfg.io_layout == "contiguous"
-        name += "_packed_exchange"
+        name += "_packed_exchange" if pack_stockham_components(caps, spec, cfg) else "_component_exchange"
     if uniform_batch:
         name += "_uniform_batch"
     if _uses_compact_stockham_tail(spec, cfg, caps):
@@ -4145,10 +4146,7 @@ def _emit_coop_smem_leaf(
     mirror_column = spec.fused_packed_forward_col or (
         spec.paired_real_fourstep and spec.direction == "forward" and cfg.io_layout == "fourstep_col"
     )
-    factors = cfg.stage_radices or cooperative_radices(
-        n, cooperative_radix_limit(caps, spec),
-        fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
-    )
+    factors = cooperative_stage_radices(caps, spec, cfg)
     if ((cfg.io_layout in FOURSTEP_ROW_LAYOUTS and cfg.reverse_fourstep_axis in ("row", "both"))
             or (cfg.io_layout in FOURSTEP_COL_LAYOUTS and cfg.reverse_fourstep_axis in ("column", "both"))):
         factors = factors[::-1]

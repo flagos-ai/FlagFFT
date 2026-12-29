@@ -941,6 +941,130 @@ def test_grouped_volume_needs_independent_qualification():
     assert list(_table_exchange_tiles(caps, plane(512, 512, True)))
 
 
+WIDE_BANKS = replace(CAPS, register_file_bytes_per_thread=256, max_shared_memory_bytes=131072,
+                     max_threads_per_block=4096, multiprocessor_count=16, supports_fast_trig=True,
+                     multistage_volume_group_bytes=128)
+
+
+@pytest.mark.parametrize("inverse", [False, True])
+def test_packed_real_budget_uses_launched_lanes(inverse):
+    n = 4096
+    spec = TransformSpec("leaf_c2c", n, direction="inverse" if inverse else "forward",
+                         real_boundary="packed_c2r" if inverse else "packed_r2c", batch_hint=1)
+    cfg = select_config(WIDE_BANKS, spec, mode="slice2")
+    assert cfg.algorithm == "stockham_reg"
+    live = (2 if inverse else 3) * n * spec.complex_bytes
+    assert live <= cfg.num_warps * WIDE_BANKS.warp_size * WIDE_BANKS.register_file_bytes_per_thread
+    dif = replace(cfg, algorithm="dif_register", stage_radices=(), num_warps=2,
+                  packed_register_exchange=False, block_size=n)
+    with pytest.raises(ValueError, match="launched register budget"):
+        validate_config(WIDE_BANKS, spec, dif)
+    validate_config(WIDE_BANKS, spec, replace(dif, num_warps=8))
+    small = replace(WIDE_BANKS, max_shared_memory_bytes=4096)
+    fallback = select_config(small, spec, mode="slice2")
+    assert fallback.algorithm == "dif_register"
+    assert fallback.num_warps * small.warp_size * small.register_file_bytes_per_thread >= live
+    art = generate_kernel(spec, cfg, WIDE_BANKS)
+    raw = np.random.default_rng(456).normal(size=2 * n).astype(np.float32)
+    spectrum = np.fft.rfft(raw.astype(np.float64)).astype(np.complex64).view(np.float32)
+    buf = (spectrum if inverse else np.pad(raw, (0, 2))).tolist() + [191.]
+    distances = (n + 1, 2 * n + 2) if inverse else (2 * n + 2, n + 1)
+    sim.TestV2Slice2Numerical._launch(art, spec, buf, buf, (1, 1, 1), 1, *distances)
+    expected = raw * (2 * n) if inverse else spectrum
+    assert buf[-1] == 191.
+    assert np.linalg.norm(np.array(buf[:len(expected)]) - expected) < 3e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_odd_real_pair_covers_two_padded_digits(direction):
+    a, b = 7 * 15, 9 * 11
+    for layout, n in (("fourstep_row", a), ("fourstep_col", b)):
+        spec = TransformSpec("leaf_c2c", n, direction=direction, io_layout=layout,
+                             paired_real_fourstep=True, preflight_launch=True,
+                             n1=a, n2=b, batch_hint=4 * (a * b // n))
+        cfg = select_config(WIDE_BANKS, spec, mode="slice2")
+        assert len(cfg.stage_radices) == 2 and not cfg.use_pfa
+        assert cfg.num_warps * WIDE_BANKS.warp_size >= cfg.block_size
+        generate_kernel(spec, cfg, WIDE_BANKS)
+
+
+@pytest.mark.parametrize("length", [256, 512])
+def test_reflected_plane_rows_cover_one_full_wave(length):
+    lines = WIDE_BANKS.multiprocessor_count * 2
+    spec = TransformSpec("leaf_c2c", length, real_plane_edge=True, real_boundary="packed_r2c",
+                         batch_hint=lines, input_axis=AxisLayout(lines, 2 * length, 2 * length * lines),
+                         output_axis=AxisLayout(lines, length + 1, (length + 1) * lines))
+    cfg = select_config(WIDE_BANKS, spec, mode="slice4")
+    assert cfg.num_warps == cfg.leaf_pack == 1
+    assert cfg.block_size == WIDE_BANKS.warp_size
+    assert select_config(WIDE_BANKS, replace(spec, batch_hint=lines - 1), mode="slice4").leaf_pack == 2
+    generate_kernel(spec, cfg, WIDE_BANKS)
+
+
+def test_binary_column_alignment_and_lane_coverage():
+    for length, pitch in ((512, 1024), (512, 513), (1024, 512), (1024, 257)):
+        spec = replace(plane(length, pitch, True), mixed_plane_columns=True)
+        cfg = select_config(WIDE_BANKS, spec, mode="slice4")
+        assert cfg.linear_smem == (pitch % 2 != 0)
+        assert max(cfg.stage_radices) <= 8
+        assert cfg.num_warps * WIDE_BANKS.warp_size * max(cfg.stage_radices) == length * cfg.leaf_pack
+        generate_kernel(spec, cfg, WIDE_BANKS)
+
+
+@pytest.mark.parametrize("length", [128, 192, 256])
+def test_qualified_volume_group_rejects_both_adjacent_widths(length):
+    spec = replace(plane(length, 128, True), volume_strips=True, batch_hint=128 ** 2)
+    tile = select_config(WIDE_BANKS, spec, mode="slice4")
+    assert tile.algorithm == "coop_smem" and len(tile.stage_radices) > 2
+    assert tile.leaf_pack * spec.complex_bytes == WIDE_BANKS.multistage_volume_group_bytes
+    for pack in (8, 32):
+        other = replace(tile, batch_pack=pack, block_size=tile.block_size * pack // tile.batch_pack,
+                        num_warps=tile.num_warps * pack // tile.batch_pack)
+        with pytest.raises(ValueError, match="conformance"):
+            validate_config(WIDE_BANKS, spec, other)
+    assert WIDE_BANKS.fingerprint != replace(WIDE_BANKS, multistage_volume_group_bytes=0).fingerprint
+
+
+@pytest.mark.parametrize("length", [896, 1024, 1536, 2048, 4096])
+def test_implicit_volume_digits_recheck_group_width(length):
+    pitch = WIDE_BANKS.warp_size + 1
+    spec = replace(plane(length, pitch, True), volume_strips=True, batch_hint=pitch * 64)
+    cfg = select_config(WIDE_BANKS, spec, mode="slice4")
+    assert cfg.algorithm == "coop_smem" and not cfg.stage_radices
+    assert cfg.leaf_pack == generate_kernel(spec, cfg, WIDE_BANKS).batch_per_block == 1
+    grouped = replace(cfg, batch_pack=2, block_size=2 * cfg.block_size, num_warps=2 * cfg.num_warps)
+    validate_config(replace(WIDE_BANKS, multistage_volume_group_bytes=0), spec, grouped)
+    with pytest.raises(ValueError, match="conformance"):
+        validate_config(WIDE_BANKS, spec, grouped)
+
+
+@pytest.mark.parametrize("length,factors", [(384, (8, 8, 6)), (640, (10, 8, 8)), (768, (12, 8, 8))])
+def test_mixed_row_and_column_exchanges_are_independent(length, factors):
+    row = replace(plane(length, 512, False), resident_stockham_pack=1, factors=factors)
+    col = replace(plane(length, 512, True), resident_stockham_pack=4, factors=factors)
+    producer = select_config(WIDE_BANKS, row, mode="slice4")
+    consumer = select_config(WIDE_BANKS, col, mode="slice4")
+    assert producer.algorithm == "coop_smem" and not producer.linear_smem
+    assert consumer.algorithm == "coop_smem" and consumer.linear_smem
+
+
+def test_sparse_component_exchange_preserves_compact_lanes():
+    spec = TransformSpec("leaf_c2c", 8192, batch_hint=1)
+    cfg = select_config(WIDE_BANKS, spec)
+    assert cfg.packed_register_exchange and cfg.io_mode == "packed_u64"
+    art = generate_kernel(spec, cfg, WIDE_BANKS)
+    assert "_component_exchange" in art.kernel_name and "_uniform_batch" in art.kernel_name
+    paired = generate_kernel(spec, select_config(CAPS, spec), CAPS)
+    assert "_packed_exchange" in paired.kernel_name
+    assert art.source.count("_bank = tl.permute") == 2 * paired.source.count("_bank = tl.permute") > 0
+    raw = np.random.default_rng(108).normal(size=2 * spec.length).astype(np.float32)
+    result = [0.] * len(raw)
+    sim.TestV2Slice2Numerical._launch(art, spec, raw.tolist(), result, (1, 1, 1), 1, spec.length, spec.length)
+    expected = np.fft.fft(raw.view(np.complex64))
+    actual = np.asarray(result, np.float32).view(np.complex64)
+    assert np.linalg.norm(actual - expected) < 2e-6 * np.linalg.norm(expected)
+
+
 @pytest.mark.parametrize("n", [400, 480, 864])
 def test_mixed_fourstep_preserves_matched_bank(n):
     spec = TransformSpec("leaf_c2c", n, n1=n, n2=n + 3, io_layout="fourstep_row", batch_hint=n + 3)

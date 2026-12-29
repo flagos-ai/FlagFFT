@@ -66,10 +66,13 @@ struct PreparedLeaf {
   int32_t count = 0;
   int64_t in_dist = 0, out_dist = 0;
   std::array<void *, 8> parameters{};
+  const JitKernel *raw_kernel = nullptr;
+  unsigned raw_count = 0;
   std::shared_ptr<PreparedSequence> sequence;
 
   bool bind(const JitKernel &kernel, unsigned groups, adaptor::DevicePtr table,
-            bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance);
+            bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance,
+            bool raw_args = false);
   bool submit(adaptor::StreamHandle stream, adaptor::DevicePtr input,
               adaptor::DevicePtr output, flagfftResult &result) const noexcept;
 };

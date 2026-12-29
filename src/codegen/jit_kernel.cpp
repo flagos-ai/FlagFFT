@@ -221,15 +221,26 @@ bool PreparedSequence::run(adaptor::StreamHandle stream, flagfftResult &result) 
 }
 
 bool PreparedLeaf::bind(const JitKernel &kernel, unsigned groups, adaptor::DevicePtr table,
-                        bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance) {
+                        bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance,
+                        bool raw_args) {
+  if (!kernel.compiled.load(std::memory_order_acquire) || kernel_profiling_enabled() ||
+      (use_table && !table)) return false;
 #if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
-  if (!kernel.compiled.load(std::memory_order_acquire) || !kernel.direct_launch ||
-      kernel_profiling_enabled() || (use_table && !table)) return false;
+  if (!kernel.direct_launch) return false;
   const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(kernel.direct_launch.get());
   function = prepared.function;
-  grid = groups;
   block = static_cast<unsigned>(kernel.num_warps) * triton_jit::DefaultBackend::WARP_SIZE;
   shared = prepared.options.shared_memory;
+#elif !defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  // The JIT owns the module and performs device lookup at each call.
+  // Bind only the argument vector when this ABI is available.
+  if (!raw_args || !kernel.jit_function) return false;
+  raw_kernel = &kernel;
+  function = kernel.jit_function;
+#else
+  return false;
+#endif
+  grid = groups;
   count = batch;
   roots = table;
   in_dist = input_distance;
@@ -240,25 +251,49 @@ bool PreparedLeaf::bind(const JitKernel &kernel, unsigned groups, adaptor::Devic
   parameters[i++] = &in_dist;
   parameters[i++] = &out_dist;
   parameters[i++] = &scratch;
-  parameters[i] = &profile;
+  parameters[i++] = &profile;
+  raw_count = i;
   return true;
-#else
+}
+
+// The raw JIT entry point still handles device selection and launch
+// hooks. Direct-only drivers have no raw argument ABI.
+template <typename Function>
+static bool submit_raw_leaf(Function *fn, const PreparedLeaf &leaf, adaptor::StreamHandle stream, void **args) {
+  if constexpr (requires { &Function::launch_with_raw_args; }) {
+    const auto &kernel = *leaf.raw_kernel;
+    fn->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream), leaf.grid, 1, 1,
+                             static_cast<unsigned>(kernel.num_warps), static_cast<unsigned>(kernel.num_stages),
+                             kernel.signature, args, leaf.raw_count);
+    return true;
+  }
   return false;
-#endif
 }
 
 bool PreparedLeaf::submit(adaptor::StreamHandle stream, adaptor::DevicePtr input,
                           adaptor::DevicePtr output, flagfftResult &result) const noexcept {
-#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
-  if (!stream || triton_jit::detail::get_launch_hooks_snapshot()) return false;
+  if (!stream) return false;
   auto args = parameters;
   args[0] = &input;
   args[1] = &output;
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (triton_jit::detail::get_launch_hooks_snapshot()) return false;
   using Function = decltype(triton_jit::DefaultBackend::DirectLaunch::function);
   const auto status = hipModuleLaunchKernel(static_cast<Function>(function), grid, 1, 1, block, 1, 1, shared,
                                             reinterpret_cast<triton_jit::DefaultStreamType>(stream), args.data(), nullptr);
   result = status == hipSuccess ? FLAGFFT_SUCCESS : FLAGFFT_EXEC_FAILED;
   if (status != hipSuccess) std::fprintf(stderr, "[flagfft] leaf launch failed: %s\n", hipGetErrorString(status));
+  return true;
+#elif !defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  if (!raw_kernel) return false;
+  try {
+    auto *fn = static_cast<triton_jit::TritonJITFunction *>(function);
+    if (!submit_raw_leaf(fn, *this, stream, args.data())) return false;
+    result = FLAGFFT_SUCCESS;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[flagfft] prebound leaf launch failed: %s\n", e.what());
+    result = FLAGFFT_EXEC_FAILED;
+  }
   return true;
 #else
   return false;
