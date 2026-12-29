@@ -22,6 +22,7 @@ from .config import (
     TransformSpec,
     VECTOR_DIF_SECTOR_WORDS,
     has_large_exchange_tiles,
+    natural_bluestein_row,
     next_power_of_two,
     prime_cooperative_radices,
     supports_sector_stockham,
@@ -529,31 +530,52 @@ def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
     """Run DIF and its adjoint with the convolution spectrum in digit order."""
     axis, pack = spec.prime_axis, cfg.batch_pack
     factors = cfg.stage_radices
-    # Neighboring FourStep rows are contiguous in memory. Restore the
-    # butterfly axis for the codelet banks, then return to the I/O layout.
-    transpose = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") and pack > 1
+    # Neighboring FourStep rows are contiguous in memory. A packed bank
+    # keeps that row index as the innermost digit throughout the sweep.
+    packed = cfg.packed_register_exchange
+    row = spec.kind in ("bluestein_prepare_row", "bluestein_finish_row") and pack > 1
+    stripe = pack if row and packed else 1
+    transpose = row and not packed
+    shape = (axis, pack) if stripe > 1 else (pack, axis)
+
+    def pack_pair(v, r, i):
+        lines.append(f"    {v} = tl.cast(tl.cast({r}, tl.uint32, bitcast=True), tl.uint64)"
+                     f" | (tl.cast(tl.cast({i}, tl.uint32, bitcast=True), tl.uint64) << 32)")
+
+    def unpack_pair(v, r, i):
+        lines.append(f"    {r} = tl.cast(tl.cast({v}, tl.uint32), tl.float32, bitcast=True)")
+        lines.append(f"    {i} = tl.cast(tl.cast({v} >> 32, tl.uint32), tl.float32, bitcast=True)")
+
+    if packed:
+        pack_pair("vec", "real", "imag")
     if transpose:
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
     groups = axis if inverse else 1
     for radix in reversed(factors) if inverse else factors:
         if inverse:
             groups //= radix
-        width = axis // (groups * radix)
-        rows = pack * groups
+        width = axis // (groups * radix) * stripe
+        rows = pack * groups // stripe
         bits = (2,) * (radix.bit_length() - 1)
         real = [f"r{j}" for j in range(radix)]
         imag = [f"i{j}" for j in range(radix)]
-        for value, names in (("real", real), ("imag", imag)):
+        values = [f"v{j}" for j in range(radix)]
+        banks = (("vec", values),) if packed else (("real", real), ("imag", imag))
+        for value, names in banks:
             lines.append(
                 f"    _bank = tl.reshape(tl.permute(tl.reshape({value}, ({rows}, {radix}, {width})), "
                 f"(0, 2, 1)), {(rows, width, *bits)})"
             )
             split(lines, "_bank", names)
+        if packed:
+            for v, r, i in zip(values, real, imag):
+                unpack_pair(v, r, i)
 
         def phase():
-            if width == 1:
+            if width == stripe:
                 return
-            lines.append(f"    q = tl.arange(0, {width})[None, :]")
+            scale = f" // {stripe}" if stripe > 1 else ""
+            lines.append(f"    q = tl.arange(0, {width})[None, :]{scale}")
             _load(lines, spec, cfg, "roots_ptr", f"q * {groups}", None, "wr1", "wi1")
             if inverse:
                 lines.append("    wi1 = -wi1")
@@ -568,13 +590,18 @@ def _digit_order_stages(lines, spec, cfg, split, join, *, inverse):
         lines.extend(emit_codelet_call("    ", radix, "inverse" if inverse else "forward", real, imag))
         if not inverse:
             phase()
-        for value, names in (("real", real), ("imag", imag)):
+        if packed:
+            for v, r, i in zip(values, real, imag):
+                pack_pair(v, r, i)
+        for value, names in banks:
             lines.append(
                 f"    {value} = tl.reshape(tl.permute(tl.reshape({join(names)}, ({rows}, {width}, {radix})), "
-                f"(0, 2, 1)), ({pack}, {axis}))"
+                f"(0, 2, 1)), {shape})"
             )
         if not inverse:
             groups *= radix
+    if packed:
+        unpack_pair("vec", "real", "imag")
     if transpose:
         lines.append("    real, imag = tl.trans(real), tl.trans(imag)")
 
@@ -754,6 +781,85 @@ def _emit_wave_column(spec, cfg, caps, name):
     return name, "\n".join(lines) + "\n", params, (radix,) if radix > 1 else ()
 
 
+def _emit_stockham_convolution_row(spec, cfg, caps, name, stockham_stages):
+    """Keep the contiguous column index as the inner digit across all register exchanges."""
+    n, axis, pack = spec.length, spec.n1, cfg.batch_pack
+    prepare = spec.kind == "bluestein_prepare_row"
+    direction = "forward" if prepare else "inverse"
+    params = ["in_ptr", "out_ptr", "roots_ptr", "chirp_ptr", "b_ptr", "tw_ptr", "nbatch", "in_dist", "out_dist"]
+    name += "_row_stockham_" + "x".join(map(str, cfg.stage_radices))
+    lines = [
+        "@triton.jit", f"def {name}({', '.join(params)}):",
+        "    col_tile = tl.program_id(0)",
+        "    batch = tl.program_id(1).to(tl.int64)",
+    ]
+    # Interleave a batch group across the row tiles. Adjacent CTAs
+    # then read the same chirp and phase sector for different batches.
+    # A partial batch grid must keep its original rectangular mapping.
+    tiles = spec.n2 // pack
+    group = min(pack, tiles)
+    if group > 1 and spec.batch_hint >= group:
+        lines.extend([
+            f"    if tl.num_programs(1) % {group} == 0:",
+            f"        col_tile = tl.program_id(0) // {group} + (tl.program_id(1) % {group}) * {tiles // group}",
+            f"        batch = batch // {group} * {group} + tl.program_id(0) % {group}",
+        ])
+    lines.extend([
+        "    if batch >= nbatch:",
+        "        return",
+        f"    scratch = batch * {spec.conv_length}",
+    ])
+
+    def load(block, lanes, reals, imags):
+        lines.append(f"    origin = k * {spec.n2} + col_tile * {pack} + slot")
+        for d, (r, i) in enumerate(zip(reals, imags, strict=True)):
+            off = d * lanes * spec.n2
+            # Whole high digits lie in the zero padding of the chirped input.
+            if prepare and off >= n:
+                lines.append(f"    {r} = tl.full(({block * pack},), 0.0, tl.float32)")
+                lines.append(f"    {i} = {r}")
+                continue
+            lines.append(f"    pos = origin + {off}")
+            if prepare:
+                mask = "True" if off + lanes * spec.n2 <= n else f"pos < {n}"
+                _load_input(lines, spec, cfg, "pos", mask)
+                _load(lines, spec, cfg, "chirp_ptr", "pos", mask, "hr", "hi")
+                lines.append(f"    {r}, {i} = _cmul(real, imag, hr, hi)")
+            else:
+                _load(lines, spec, cfg, "in_ptr", "scratch + pos", None, r, i)
+
+    def store(block, lanes, reals, imags):
+        lines.append(f"    origin = k * {spec.n2} + col_tile * {pack} + slot")
+        stop = n // 2 + 1 if spec.prime_io == "real_forward" and not spec.prime_real_pair else n
+        for d, (r, i) in enumerate(zip(reals, imags, strict=True)):
+            off = d * lanes * spec.n2
+            if not prepare and off >= stop:
+                continue
+            lines.append(f"    pos = origin + {off}")
+            if prepare:
+                # Consecutive registers in the final butterfly are separated by
+                # lanes rows. At a fixed column their phases form a geometric
+                # progression with ratio W_M ** (lanes * column). The step is
+                # read from the same table and reused over at most eight digits.
+                if d == 0:
+                    offset = f"{lanes * spec.n2} + col_tile * {pack} + slot"
+                    _load(lines, spec, cfg, "tw_ptr", "pos", None, "wr", "wi")
+                    _load(lines, spec, cfg, "tw_ptr", offset, None, "dr", "di")
+                else:
+                    lines.append("    wr, wi = _cmul(wr, wi, dr, di)")
+                lines.append(f"    real, imag = _cmul({r}, {i}, wr, wi)")
+                _store(lines, spec, cfg, "out_ptr", "scratch + pos", None, "real", "imag")
+            else:
+                _load(lines, spec, cfg, "chirp_ptr", "pos", f"pos < {n}", "hr", "hi")
+                lines.append(f"    real, imag = _cmul({r}, {i}, hr, hi)")
+                _store_output(lines, spec, cfg, "pos", "True")
+
+    axis_spec = TransformSpec("leaf_c2c", axis, direction=direction, dtype=spec.dtype)
+    tile = replace(cfg, io_layout="fourstep_row", inner_pack=pack)
+    stockham_stages(lines, axis_spec, tile, caps, load=load, store=store, conjugate_roots=not prepare)
+    return name, "\n".join(lines) + "\n", params, cfg.stage_radices
+
+
 def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, factors_for, split, join,
                stockham_stages, split_bank, join_bank):
     """Fuse the prime boundary around whole CTA register FFTs."""
@@ -763,6 +869,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
         name += "_paired"
     if spec.prime_phase != "both":
         name += "_" + spec.prime_phase
+    if natural_bluestein_row(spec, cfg):
+        return _emit_stockham_convolution_row(spec, cfg, caps, name, stockham_stages)
     if spec.kind == "prime_direct":
         if cfg.algorithm == "prefetched_direct":
             return _emit_prefetched_direct(spec, cfg, name + "_prefetched")
@@ -776,7 +884,11 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     if cfg.algorithm == "wave_dif":
         return _emit_wave_column(spec, cfg, caps, name)
     if cfg.algorithm == "coop_smem":
-        return _emit_cooperative(spec, cfg, caps, name)
+        if cfg.stage_radices:
+            name += "_paired_" + "x".join(map(str, cfg.stage_radices))
+        if cfg.packed_register_exchange:
+            name += "_packed_exchange"
+        return _emit_cooperative(spec, cfg, caps, name, split_bank, join_bank)
     if cfg.algorithm == "stockham_reg" and spec.kind in ("prime_leaf", "prime_rader"):
         tag = "x".join(map(str, cfg.stage_radices))
         if spec.kind == "prime_rader":
@@ -786,6 +898,8 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
 
     if cfg.prime_digit_order:
         name += "_dif_" + "x".join(map(str, cfg.stage_radices))
+        if cfg.packed_register_exchange:
+            name += "_packed_exchange"
     if cfg.prime_natural_order:
         name += "_natural"
     leaf = spec.kind == "prime_leaf"
@@ -877,14 +991,14 @@ def emit_prime(spec: TransformSpec, cfg: OptimizationConfig, caps, dif_stages, f
     return name, ("" if prepare else _INVERSE4) + "\n".join(lines) + "\n", params, ()
 
 
-def _emit_cooperative(spec, cfg, caps, name):
+def _emit_cooperative(spec, cfg, caps, name, split_bank, join_bank):
     """Stockham codelets exchange natural-order axis stages in one CTA."""
     rader = spec.kind == "prime_rader"
     leaf = spec.kind in ("prime_leaf", "prime_rader")
     prepare = spec.kind == "bluestein_prepare_row"
     pointwise = spec.kind == "bluestein_pointwise_col"
     axis, pack = spec.prime_axis, cfg.batch_pack
-    radices = prime_cooperative_radices(caps, spec)
+    radices = cfg.stage_radices or prime_cooperative_radices(caps, spec)
     shared_size = next_power_of_two(axis) * pack
     boundary_ptr = "permutation_ptr" if rader else "chirp_ptr"
     params = ["in_ptr", "out_ptr", "roots_ptr", boundary_ptr, "b_ptr", "tw_ptr",
@@ -894,9 +1008,14 @@ def _emit_cooperative(spec, cfg, caps, name):
         f"def {name}({', '.join(params)}):",
         "    if nbatch == 0:",
         "        return",
-        emit_smem_alloc("tile_r", shared_size, spec.real_dtype_str),
-        emit_smem_alloc("tile_i", shared_size, spec.real_dtype_str),
     ]
+    if rader and cfg.packed_smem:
+        lines.append(emit_smem_alloc("bank", shared_size, "tl.uint64"))
+    elif not cfg.packed_register_exchange:
+        lines.extend([
+            emit_smem_alloc("tile_r", shared_size, spec.real_dtype_str),
+            emit_smem_alloc("tile_i", shared_size, spec.real_dtype_str),
+        ])
     if cfg.smem_buffers == 2:
         lines.extend([
             emit_smem_alloc("tile_r_alt", shared_size, spec.real_dtype_str),
@@ -912,14 +1031,19 @@ def _emit_cooperative(spec, cfg, caps, name):
             # Keep the last butterfly in registers across the spectral product.
             if (cfg.smem_buffers == 1 and cfg.swizzle_smem
                     and (caps.warp_size >= 64 or has_large_exchange_tiles(caps))):
-                _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+                _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
                 return name, "\n".join(lines) + "\n", params, radices
+    if spec.kind == "prime_leaf" and cfg.stage_radices:
+        lines.append("    batch = tl.program_id(0).to(tl.int64)")
+        banks = (split_bank, join_bank) if cfg.packed_register_exchange else None
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, banks)
+        return name, "\n".join(lines) + "\n", params, radices
     if (spec.kind == "prime_leaf" and spec.input_axis and spec.output_axis
             and spec.prime_io == "complex" and pack == 1 and cfg.smem_buffers == 1
             and (caps.warp_size > 32 or supports_sector_stockham(caps))
             and caps.supports_fast_trig and cfg.swizzle_smem):
         lines.append("    batch = tl.program_id(0).to(tl.int64)")
-        _emit_reversed_cooperative_column(lines, spec, cfg, radices)
+        _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
         return name, "\n".join(lines) + "\n", params, radices
     if rader:
         if pack > 1:
@@ -931,6 +1055,9 @@ def _emit_cooperative(spec, cfg, caps, name):
         lines.append("    valid = batch < nbatch")
         _load_input(lines, spec, cfg, "0", "valid")
         lines.append("    original_r, original_i = real, imag")
+        if cfg.packed_smem:
+            _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
+            return name, "\n".join(lines) + "\n", params, radices
 
     directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
 
@@ -1052,24 +1179,97 @@ def _emit_cooperative(spec, cfg, caps, name):
     return name, "\n".join(lines) + "\n", params, radices
 
 
-def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
+def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_banks=None):
     """Undo the forward Stockham stages in reverse order around the spectrum."""
     axis = spec.prime_axis
     leaf = spec.kind == "prime_leaf"
+    rader = spec.kind == "prime_rader"
+
+    def coordinates(rows, span, radix):
+        # Rader convolutions need ragged lane groups. Even masked local
+        # pointers must stay inside the backing tile.
+        lines.append(f"    k = tl.arange(0, {next_power_of_two(rows)})")
+        if rader:
+            lines.append(f"    valid = (k < {rows}) & (batch < nbatch)")
+        lines.extend([
+            f"    j = k % {span}",
+            f"    start = {radix} * k - {radix - 1} * j",
+        ])
+
+    def phase(d, step):
+        if d == 1 or cfg.twiddle_mode != "table_recurrence":
+            _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+        else:
+            a, b = d // 2, d - d // 2
+            lines.append(f"    wr{d}, wi{d} = _cmul(wr{a}, wi{a}, wr{b}, wi{b})")
+
     spans = [1]
     for radix in radices[:-1]:
         spans.append(spans[-1] * radix)
 
+    paired = leaf and bool(cfg.stage_radices)
+
+    def permute(stage, inverse):
+        # The forward map takes [next digit, group, low bits, digit]
+        # to [group, digit, low bits, next digit]. The return sweep
+        # inverts this exact map, including across unequal radices.
+        split_bank, join_bank = register_banks
+        src, dst = radices[stage:stage + 2]
+        span = spans[stage]
+        groups = axis // (span * src * dst)
+        shape, order = (dst, groups, span, src), (1, 3, 2, 0)
+        if inverse:
+            shape, order = (groups, src, span, dst), (3, 0, 2, 1)
+            src, dst = dst, src
+        for d in range(src):
+            lines.append(f"    v{d} = tl.cast(tl.cast(r{d}, tl.uint32, bitcast=True), tl.uint64)"
+                         f" | (tl.cast(tl.cast(i{d}, tl.uint32, bitcast=True), tl.uint64) << 32)")
+        values = join_bank([f"v{d}" for d in range(src)])
+        out = (axis // dst, *(2,) * (dst.bit_length() - 1))
+        lines.append(f"    _bank = tl.reshape(tl.permute(tl.reshape({values}, {shape}), {order}), {out})")
+        split_bank(lines, "_bank", [f"v{d}" for d in range(dst)])
+        for d in range(dst):
+            lines.extend([
+                f"    r{d} = tl.cast(tl.cast(v{d}, tl.uint32), tl.float32, bitcast=True)",
+                f"    i{d} = tl.cast(tl.cast(v{d} >> 32, tl.uint32), tl.float32, bitcast=True)",
+            ])
+
     def exchange(index, span, radix):
+        if rader:
+            return f"tl.where(valid,{index},0)"
+        if paired:
+            # The producer inserts a digit above the contiguous low
+            # bits. Fold high bits into just those vacant banks. Both
+            # sweeps use this bijection, leaving full strips untouched.
+            banks = caps.warp_size // 2
+            groups = min(radix, banks // span)
+            if groups <= 1:
+                return f"({index})"
+            stride = max(banks, span * radix)
+            return f"(({index}) ^ (((({index}) // {stride}) % {groups}) * {span}))"
         return f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
 
     def load_shared(index, r, i):
+        if rader:
+            lines.extend([
+                f"    pair = tl.load({smem_ptr('bank', index)}, valid, other=0)",
+                f"    {r} = tl.cast(tl.cast(pair,tl.uint32),tl.float32,bitcast=True)",
+                f"    {i} = tl.cast(tl.cast(pair>>32,tl.uint32),tl.float32,bitcast=True)",
+            ])
+            return
         lines.extend([
             f"    {r} = tl.load({smem_ptr('tile_r', index)})",
             f"    {i} = tl.load({smem_ptr('tile_i', index)})",
         ])
 
     def store_shared(index, r, i):
+        if rader:
+            lines.extend([
+                f"    pair = tl.cast(tl.cast({r},tl.uint32,bitcast=True),tl.uint64)"
+                f" | (tl.cast(tl.cast({i},tl.uint32,bitcast=True),tl.uint64) << 32)",
+                f"    tl.store({smem_ptr('bank', index)},pair,valid)",
+            ])
+            return
         lines.extend([
             f"    tl.store({smem_ptr('tile_r', index)}, {r})",
             f"    tl.store({smem_ptr('tile_i', index)}, {i})",
@@ -1077,40 +1277,55 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
 
     for stage, (span, radix) in enumerate(zip(spans, radices)):
         rows = axis // radix
-        lines.extend([
-            f"    k = tl.arange(0, {rows})",
-            f"    j = k % {span}",
-            f"    start = {radix} * k - {radix - 1} * j",
-        ])
+        coordinates(rows, span, radix)
         real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"k + {rows * d}"
-            if stage == 0 and leaf:
+            if stage == 0 and rader:
+                lines.append(f"    pos = tl.load(permutation_ptr + ({index})*2,valid,other=0).to(tl.int32)")
+                _load_input(lines, spec, cfg, "pos", "valid")
+                lines.append(f"    {r}, {i} = real, imag")
+            elif stage == 0 and paired and d * rows >= spec.length:
+                # A complete digit lies in the implicit zero padding.
+                lines.append(f"    {r} = tl.full(({rows},), 0., tl.float32)")
+                lines.append(f"    {i} = {r}")
+            elif stage == 0 and leaf:
                 mask = f"(batch < nbatch) & (({index}) < {spec.length})"
                 _load_input(lines, spec, cfg, f"({index})", mask)
                 _load(lines, spec, cfg, "chirp_ptr", index, mask, "hr", "hi")
                 lines.append(f"    {r}, {i} = _cmul(real, imag, hr, hi)")
             elif stage == 0:
                 _load(lines, spec, cfg, "in_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
-            else:
+            elif not register_banks:
                 load_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
             if d and span > 1:
                 step = d * axis // (span * radix)
-                _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+                phase(d, step)
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, wi{d})")
         lines.extend(emit_codelet_call("    ", radix, "forward", real, imag))
         last = stage == len(radices) - 1
-        if stage:
+        if not stage and register_banks:
+            lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
+                          "        tl.debug_barrier()"])
+        if stage and not register_banks:
             lines.append(emit_smem_barrier())
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"start + {span * d}"
             if last:
-                _load(lines, spec, cfg, "b_ptr", index if leaf else f"base + {index}", None, "br", "bi")
+                if rader and d == 0:
+                    # DC is the unscaled forward sum before multiplication.
+                    lines.append(f"    real, imag = {r} + original_r, {i} + original_i")
+                    _store_output(lines, spec, cfg, "k", "valid & (k==0)")
+                _load(lines, spec, cfg, "b_ptr", index if leaf or rader else f"base + {index}",
+                      "valid" if rader else None, "br", "bi")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
-            else:
+            elif not register_banks:
                 store_shared(exchange(index, span, radix), r, i)
         if not last:
-            lines.append(emit_smem_barrier())
+            if register_banks:
+                permute(stage, False)
+            else:
+                lines.append(emit_smem_barrier())
 
     for stage in reversed(range(len(radices))):
         span, radix = spans[stage], radices[stage]
@@ -1118,26 +1333,32 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
         real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
         last = stage == len(radices) - 1
         if not last:
-            lines.extend([
-                f"    k = tl.arange(0, {rows})",
-                f"    j = k % {span}",
-                f"    start = {radix} * k - {radix - 1} * j",
-            ])
-            for d, (r, i) in enumerate(zip(real, imag)):
-                load_shared(exchange(f"start + {span * d}", span, radix), r, i)
+            coordinates(rows, span, radix)
+            if not register_banks:
+                for d, (r, i) in enumerate(zip(real, imag)):
+                    load_shared(exchange(f"start + {span * d}", span, radix), r, i)
         lines.extend(emit_codelet_call("    ", radix, "inverse", real, imag))
-        if stage and not last:
+        if stage and not last and not register_banks:
             lines.append(emit_smem_barrier())
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"k + {rows * d}"
             if d and span > 1:
                 step = d * axis // (span * radix)
                 if not last:
-                    _load(lines, spec, cfg, "roots_ptr", f"j * {step}", None, f"wr{d}", f"wi{d}")
+                    phase(d, step)
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr{d}, -wi{d})")
             if stage:
-                store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+                if not register_banks:
+                    store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+            elif rader:
+                lines.extend([
+                    f"    pos = tl.load(permutation_ptr + ({index})*2+1,valid,other=0).to(tl.int32)",
+                    f"    real, imag = {r} + original_r, {i} + original_i",
+                ])
+                _store_output(lines, spec, cfg, "pos", "valid")
             elif leaf:
+                if paired and d * rows >= spec.length:
+                    continue
                 _load(lines, spec, cfg, "chirp_ptr", index, f"({index}) < {spec.length}", "hr", "hi")
                 lines.append(f"    real, imag = _cmul({r}, {i}, hr, hi)")
                 _store_output(lines, spec, cfg, f"({index})", "batch < nbatch")
@@ -1146,4 +1367,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices):
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, wr, -wi)")
                 _store(lines, spec, cfg, "out_ptr", f"scratch + base + {index}", "batch < nbatch", r, i)
         if stage:
-            lines.append(emit_smem_barrier())
+            if register_banks:
+                permute(stage - 1, True)
+            else:
+                lines.append(emit_smem_barrier())

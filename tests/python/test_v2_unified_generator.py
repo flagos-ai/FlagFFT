@@ -529,7 +529,9 @@ def _make_fake_triton(pid_ref: list[tuple[int, int, int]]) -> dict[str, Any]:
     def alloc(shape, *, dtype, layout, scope, nv_mma_shared_layout):
         assert layout is None and scope is tle.gpu.smem and not nv_mma_shared_layout
         # Unwritten entries propagate NaNs if a stage reads an invalid index.
-        return _SimPointer([math.nan] * _prod(shape), dtype)
+        # A u64 pointer indexes pairs in the simulator's FP32 storage.
+        words = 2 if dtype == "u64" else 1
+        return _SimPointer([math.nan] * (_prod(shape) * words), dtype)
 
     def local_ptr(buf, indices):
         index, = indices

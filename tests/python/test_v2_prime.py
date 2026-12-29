@@ -10,7 +10,9 @@ import numpy as np
 import pytest
 
 from flagfft_codegen.v2 import HardwareCapabilities, TransformSpec, generate_kernel, select_config
-from flagfft_codegen.v2.config import AxisLayout, PRIME_AXES, PrimeCapacityError, prime_cooperative_radices
+from flagfft_codegen.v2.config import (
+    AxisLayout, OptimizationConfig, PRIME_AXES, PrimeCapacityError, plan_axis_candidates, prime_cooperative_radices,
+)
 from test_v2_unified_generator import _SimPointer, _run_simulated_kernel
 
 
@@ -350,6 +352,90 @@ def test_populated_smooth_rader_selects_mixed_codelets(boundary):
     radices = prime_cooperative_radices(caps, spec)
     assert math.prod(radices) == spec.conv_length
     assert len(radices) == 3 and any(radix % 2 for radix in radices)
+
+
+@pytest.mark.parametrize(("n", "generator", "direction"), [(7681, 17, "forward"), (8009, 3, "inverse")])
+def test_resident_rader_reverses_ragged_convolution(n, generator, direction):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+                                multiprocessor_count=80, max_threads_per_block=1024)
+    m = n - 1
+    spec = TransformSpec("prime_rader", n, direction=direction, conv_length=m, batch_hint=48,
+                         preflight_launch=True)
+    packed, ordinary = plan_axis_candidates(caps, spec, mode="slice3")
+    assert packed.packed_smem and ordinary == replace(packed, packed_smem=False)
+    assert packed.smem_buffers == packed.batch_pack == 1 and packed.num_warps == 16
+    for cfg in (packed, ordinary):
+        assert OptimizationConfig(**cfg.to_dict()) == cfg
+        assert artifact(spec, caps, packed_smem=cfg.packed_smem).config == cfg
+    kernel = generate_kernel(spec, packed, caps)
+    assert kernel.source.count("tle.gpu.alloc(") == 1
+    digits = prime_cooperative_radices(caps, spec)
+    assert kernel.source.count("tl.debug_barrier()") == 4 * len(digits) - 5
+
+    def ptr(x):
+        return _SimPointer(np.asarray(x, dtype=np.complex64).ravel().view(np.float32).tolist(), "f32")
+
+    order = np.array([pow(generator, k, n) for k in range(m)])
+    assert len(np.unique(order)) == m
+    permutation = ptr(order[-np.arange(m)] + 1j * order)
+    roots_m = ptr(np.exp(-2j * np.pi * np.arange(m) / m))
+    sign = 1 if direction == "inverse" else -1
+    spectrum = ptr(np.fft.fft(np.exp(sign * 2j * np.pi * order / n)) / m)
+    samples = np.random.default_rng(21).normal(size=2 * n).astype(np.float32).view(np.complex64)
+    expected = np.fft.fft(samples) if sign < 0 else np.fft.ifft(samples) * n
+    source = ptr(np.append(samples, 5 - 6j))
+    output = source if sign > 0 else ptr(np.append(np.full(n, np.nan), 5 - 6j))
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, (1, 1, 1),
+                          source, output, roots_m, permutation, spectrum, ptr([]), 1, n + 1, n + 1)
+    actual = np.asarray(output.buf, np.float32).view(np.complex64)
+    assert actual[n] == 5 - 6j
+    assert np.linalg.norm(actual[:n] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+def test_resident_rader_plan_replay(tmp_path, monkeypatch):
+    import json
+    from flagfft_codegen.v2.cli import _plan_axis
+
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+                                multiprocessor_count=80, max_threads_per_block=1024)
+    spec = TransformSpec("prime_rader", 8101, conv_length=8100, batch_hint=64, preflight_launch=True)
+    log = tmp_path / "axes.jsonl"
+    monkeypatch.setenv("FLAGFFT_V2_AXIS_LOG", str(log))
+    monkeypatch.delenv("FLAGFFT_V2_OPT_AXIS_CONFIGS", raising=False)
+    default = _plan_axis(spec, caps, "slice3", {}, "off")
+    data = json.loads(log.read_text())
+    assert default.packed_smem and data["selected"] == default.fingerprint
+    other, = set(data["tiles"]) - {default.fingerprint}
+    monkeypatch.setenv("FLAGFFT_V2_OPT_AXIS_CONFIGS", json.dumps({data["key"]: other}))
+    replay = _plan_axis(spec, caps, "slice3", {}, "off")
+    assert replay.fingerprint == other and not replay.packed_smem
+    assert generate_kernel(spec, default, caps).source_digest != generate_kernel(spec, replay, caps).source_digest
+
+
+@pytest.mark.parametrize("change", [
+    {"warp_size": 32}, {"supports_packed_u64_io": False}, {"supports_tle_smem": False},
+    {"max_shared_memory_bytes": 32768}, {"max_threads_per_block": 512},
+    {"register_file_bytes_per_thread": 64},
+])
+def test_resident_rader_declines_unsupported_capacities(change):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+                                multiprocessor_count=80, max_threads_per_block=1024)
+    spec = TransformSpec("prime_rader", 8191, conv_length=8190, batch_hint=64, preflight_launch=True)
+    with pytest.raises(PrimeCapacityError):
+        artifact(spec, replace(caps, **change))
+
+
+@pytest.mark.parametrize(("n", "batch", "io"), [
+    (8191, 1, "complex"), (8101, 8, "complex"), (4481, 64, "complex"), (5003, 64, "complex"),
+    (7681, 64, "real_forward"), (8191, 64, "real_inverse"),
+])
+def test_resident_rader_preserves_sparse_and_real_routes(n, batch, io):
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, max_shared_memory_bytes=65536,
+                                multiprocessor_count=80, max_threads_per_block=1024)
+    spec = TransformSpec("prime_rader", n, direction="inverse" if io == "real_inverse" else "forward",
+                         conv_length=n - 1, batch_hint=batch, prime_io=io, preflight_launch=True)
+    with pytest.raises(PrimeCapacityError):
+        artifact(spec, caps)
 
 
 def test_rader_admission_accounts_for_binary_register_tile():
@@ -833,3 +919,64 @@ def test_mixed_rader_alignment_siblings():
     assert ":16" not in scalar.signature
     factors = prime_cooperative_radices(caps, spec)
     assert math.prod(factors) == spec.conv_length and factors[-1] % 2 == 1
+
+
+@pytest.mark.parametrize("kind", ["bluestein_prepare_row", "bluestein_finish_row"])
+@pytest.mark.parametrize("batch", [2, 3])
+def test_natural_convolution_rows(kind, batch):
+    # One full group and one incomplete group exercise both rectangular
+    # grid mappings. Neither the input nor the chirp is padded in memory.
+    rows, cols = 512, 16
+    m, n = rows * cols, rows * cols // 2 - 29
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True,
+                                register_file_bytes_per_thread=128, max_shared_memory_bytes=65536)
+    spec = TransformSpec(kind, n, conv_length=m, n1=rows, n2=cols, batch_hint=batch)
+    kernel = artifact(spec, caps)
+    assert kernel.config.packed_register_exchange and not kernel.config.prime_digit_order
+    rng = np.random.default_rng(121)
+    stride = n + 5
+    data = rng.normal(size=(batch, stride)) + 1j * rng.normal(size=(batch, stride))
+    chirp = np.exp(-1j * np.pi * (np.arange(n) ** 2 % (2 * n)) / n)
+    angle = -2j * np.pi / m
+    twiddle = np.exp(angle * np.outer(np.arange(rows), np.arange(cols)))
+    fft = np.fft.fft(np.pad(data[:, :n] * chirp, ((0, 0), (0, m - n))).reshape(batch, rows, cols), axis=1)
+    prepare = kind == "bluestein_prepare_row"
+    if prepare:
+        source, expected = data, (fft * twiddle).reshape(batch, m)
+    else:
+        source = fft
+        expected = (np.fft.ifft(fft, axis=1) * rows).reshape(batch, m)[:, :n] * chirp
+
+    def pointer(x):
+        return _SimPointer(np.asarray(x, dtype=np.complex64).ravel().view(np.float32).tolist())
+
+    output = pointer(np.full((batch, m if prepare else stride), 199. + 3j))
+    grid = (cols // kernel.config.batch_pack, batch, 1)
+    _run_simulated_kernel(kernel.source, kernel.kernel_name, grid, pointer(source), output,
+                          pointer(np.exp(angle * cols * np.arange(rows))), pointer(chirp),
+                          pointer([]), pointer(twiddle), batch, stride, stride)
+    actual = np.asarray(output.buf, dtype=np.float32).view(np.complex64).reshape(batch, -1)
+    np.testing.assert_array_equal(actual[:, expected.shape[1]:], 199. + 3j)
+    np.testing.assert_allclose(actual[:, :expected.shape[1]], expected, rtol=5e-5, atol=5e-4)
+
+
+def test_natural_convolution_rows_respect_capacity_and_endpoints():
+    caps = HardwareCapabilities(warp_size=64, supports_tle_smem=True, multiprocessor_count=80,
+                                register_file_bytes_per_thread=128, max_shared_memory_bytes=65536)
+    spec = TransformSpec("bluestein_prepare_row", 400009, conv_length=1 << 20, n1=1024, n2=1024,
+                         batch_hint=64)
+    row, previous = plan_axis_candidates(caps, spec, "slice4", max_candidates=2)
+    assert row.batch_pack * spec.n1 * spec.complex_bytes == caps.max_shared_memory_bytes
+    assert row.num_warps * caps.warp_size == caps.max_threads_per_block
+    assert row.packed_register_exchange and not row.prime_digit_order
+    assert previous == select_config(caps, spec, mode="fallback")
+    assert previous.prime_digit_order
+    for hardware in (replace(caps, warp_size=32), replace(caps, max_shared_memory_bytes=32768),
+                     replace(caps, max_threads_per_block=512), replace(caps, supports_packed_u64_io=False)):
+        assert "_row_stockham_" not in artifact(spec, hardware).kernel_name
+    pitched = replace(spec, input_axis=AxisLayout(64, 64, 64 * spec.length, transposed=True))
+    assert "_row_stockham_" not in artifact(pitched, caps).kernel_name
+    with pytest.raises(ValueError):
+        generate_kernel(pitched, row, caps)
+    column = replace(spec, kind="bluestein_pointwise_col")
+    assert select_config(caps, column, mode="slice4") == select_config(caps, column, mode="fallback")

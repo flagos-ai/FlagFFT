@@ -57,6 +57,13 @@ class HardwareCapabilities:
     facts_source: str = "driver_query"
     standalone_compile_backend: str | None = None
 
+    # Qualification of cross-plane grouped stores is independent of 2-D
+    # SMEM, transcendental instructions and the subgroup gather operation.
+    supports_grouped_volume_exchange: bool = False
+    # Some compilers qualify one transaction width for successive
+    # cross-wave exchanges. Zero leaves the choice to the tile planner.
+    multistage_volume_group_bytes: int = 0
+
     def __post_init__(self) -> None:
         if self.warp_size not in (1, 16, 32, 64):
             raise ValueError(f"unsupported warp_size: {self.warp_size}")
@@ -74,6 +81,9 @@ class HardwareCapabilities:
             raise ValueError(f"invalid multiprocessor_count: {self.multiprocessor_count}")
         if self.preferred_num_stages < 1:
             raise ValueError(f"invalid preferred_num_stages: {self.preferred_num_stages}")
+        width = self.multistage_volume_group_bytes
+        if width < 0 or width & (width - 1):
+            raise ValueError("multistage volume group width must be zero or a power of two")
 
     @property
     def is_simt(self) -> bool:
@@ -95,11 +105,14 @@ class HardwareCapabilities:
 
     @property
     def fingerprint(self) -> str:
-        payload = json.dumps(asdict(self), sort_keys=True).encode("utf-8")
+        payload = json.dumps(self.to_dict(), sort_keys=True).encode("utf-8")
         return hashlib.sha256(payload).hexdigest()[:20]
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        facts = asdict(self)
+        if not self.multistage_volume_group_bytes:
+            del facts["multistage_volume_group_bytes"]
+        return facts
 
 
 _GENERIC_DEFAULTS: dict[str, Any] = {
@@ -114,6 +127,7 @@ _GENERIC_DEFAULTS: dict[str, Any] = {
     "supports_fast_trig": False,
     "supports_tle_smem": False,
     "supports_smem_swizzle": False,
+    "supports_grouped_volume_exchange": False,
     "supports_matrix_unit": False,
     "preferred_num_stages": 1,
 }
@@ -174,6 +188,8 @@ def capabilities_from_device(
         "supports_fast_trig",
         "supports_tle_smem",
         "supports_smem_swizzle",
+        "supports_grouped_volume_exchange",
+        "multistage_volume_group_bytes",
         "supports_matrix_unit",
         "preferred_num_stages",
     ):

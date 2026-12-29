@@ -19,6 +19,7 @@
 #include <optional>
 #include "flagfft/base.hpp"
 #include "flagfft/codegen.hpp"
+#include "exec/prepared_leaf.hpp"
 
 #include "triton_jit/triton_jit_function.h"
 
@@ -162,6 +163,143 @@ std::string JitKernel::execution_description() const {
   return out.str();
 }
 
+void PreparedSequence::append(const JitKernel &kernel, Buffer from, Buffer to,
+                              std::span<const JitKernelArg> args, int64_t x, int64_t y, int64_t z) {
+  if (!valid) return;
+  valid = false;
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (!kernel.compiled.load(std::memory_order_acquire) || !kernel.direct_launch || kernel_profiling_enabled() ||
+      count == packets.size() || args.size() < 2 || args.size() > packets.front().constants.size() ||
+      args[0].kind != JitArgKind::DevicePtr || args[1].kind != JitArgKind::DevicePtr ||
+      x < 1 || x > UINT32_MAX || y < 1 || y > UINT32_MAX || z < 1 || z > UINT32_MAX) return;
+  auto &packet = packets[count++];
+  const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(kernel.direct_launch.get());
+  packet.function = prepared.function;
+  packet.x = static_cast<unsigned>(x);
+  packet.y = static_cast<unsigned>(y);
+  packet.z = static_cast<unsigned>(z);
+  packet.block = static_cast<unsigned>(kernel.num_warps) * triton_jit::DefaultBackend::WARP_SIZE;
+  packet.shared = prepared.options.shared_memory;
+  packet.args[0] = &buffers[from];
+  packet.args[1] = &buffers[to];
+  for (size_t i = 2; i < args.size(); ++i) {
+    auto &value = packet.constants[i];
+    value = args[i];
+    switch (value.kind) {
+      case JitArgKind::DevicePtr: packet.args[i] = &value.device_ptr; break;
+      case JitArgKind::Int32: packet.args[i] = &value.int32_value; break;
+      case JitArgKind::Int64: packet.args[i] = &value.int64_value; break;
+    }
+  }
+  packet.args[args.size()] = &zero;
+  packet.args[args.size() + 1] = &zero;
+  valid = true;
+#endif
+}
+
+bool PreparedSequence::run(adaptor::StreamHandle stream, flagfftResult &result) noexcept {
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (!valid || !count || !stream || triton_jit::detail::get_launch_hooks_snapshot()) return false;
+  using Function = decltype(triton_jit::DefaultBackend::DirectLaunch::function);
+  for (unsigned i = 0; i < count; ++i) {
+    auto &packet = packets[i];
+    const auto status = hipModuleLaunchKernel(static_cast<Function>(packet.function), packet.x, packet.y,
+        packet.z, packet.block, 1, 1, packet.shared, reinterpret_cast<triton_jit::DefaultStreamType>(stream),
+        packet.args.data(), nullptr);
+    if (status != hipSuccess) {
+      // The prefix may already be enqueued. Never retry it in the slow path.
+      std::fprintf(stderr, "[flagfft] static launch %u failed: %s\n", i, hipGetErrorString(status));
+      result = FLAGFFT_EXEC_FAILED;
+      return true;
+    }
+  }
+  result = FLAGFFT_SUCCESS;
+  return true;
+#else
+  return false;
+#endif
+}
+
+bool PreparedLeaf::bind(const JitKernel &kernel, unsigned groups, adaptor::DevicePtr table,
+                        bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance,
+                        bool raw_args) {
+  if (!kernel.compiled.load(std::memory_order_acquire) || kernel_profiling_enabled() ||
+      (use_table && !table)) return false;
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (!kernel.direct_launch) return false;
+  const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(kernel.direct_launch.get());
+  function = prepared.function;
+  block = static_cast<unsigned>(kernel.num_warps) * triton_jit::DefaultBackend::WARP_SIZE;
+  shared = prepared.options.shared_memory;
+#elif !defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  // The JIT owns the module and performs device lookup at each call.
+  // Bind only the argument vector when this ABI is available.
+  if (!raw_args || !kernel.jit_function) return false;
+  raw_kernel = &kernel;
+  function = kernel.jit_function;
+#else
+  return false;
+#endif
+  grid = groups;
+  count = batch;
+  roots = table;
+  in_dist = input_distance;
+  out_dist = output_distance;
+  unsigned i = 2;
+  if (use_table) parameters[i++] = &roots;
+  parameters[i++] = &count;
+  parameters[i++] = &in_dist;
+  parameters[i++] = &out_dist;
+  parameters[i++] = &scratch;
+  parameters[i++] = &profile;
+  raw_count = i;
+  return true;
+}
+
+// The raw JIT entry point still handles device selection and launch
+// hooks. Direct-only drivers have no raw argument ABI.
+template <typename Function>
+static bool submit_raw_leaf(Function *fn, const PreparedLeaf &leaf, adaptor::StreamHandle stream, void **args) {
+  if constexpr (requires { &Function::launch_with_raw_args; }) {
+    const auto &kernel = *leaf.raw_kernel;
+    fn->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream), leaf.grid, 1, 1,
+                             static_cast<unsigned>(kernel.num_warps), static_cast<unsigned>(kernel.num_stages),
+                             kernel.signature, args, leaf.raw_count);
+    return true;
+  }
+  return false;
+}
+
+bool PreparedLeaf::submit(adaptor::StreamHandle stream, adaptor::DevicePtr input,
+                          adaptor::DevicePtr output, flagfftResult &result) const noexcept {
+  if (!stream) return false;
+  auto args = parameters;
+  args[0] = &input;
+  args[1] = &output;
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (triton_jit::detail::get_launch_hooks_snapshot()) return false;
+  using Function = decltype(triton_jit::DefaultBackend::DirectLaunch::function);
+  const auto status = hipModuleLaunchKernel(static_cast<Function>(function), grid, 1, 1, block, 1, 1, shared,
+                                            reinterpret_cast<triton_jit::DefaultStreamType>(stream), args.data(), nullptr);
+  result = status == hipSuccess ? FLAGFFT_SUCCESS : FLAGFFT_EXEC_FAILED;
+  if (status != hipSuccess) std::fprintf(stderr, "[flagfft] leaf launch failed: %s\n", hipGetErrorString(status));
+  return true;
+#elif !defined(FLAGFFT_ENABLE_JIT_WITNESS)
+  if (!raw_kernel) return false;
+  try {
+    auto *fn = static_cast<triton_jit::TritonJITFunction *>(function);
+    if (!submit_raw_leaf(fn, *this, stream, args.data())) return false;
+    result = FLAGFFT_SUCCESS;
+  } catch (const std::exception &e) {
+    std::fprintf(stderr, "[flagfft] prebound leaf launch failed: %s\n", e.what());
+    result = FLAGFFT_EXEC_FAILED;
+  }
+  return true;
+#else
+  return false;
+#endif
+}
+
 void JitKernel::compile() {
   if (compiled.load(std::memory_order_acquire)) return;
   std::lock_guard<std::mutex> lock(mutex);
@@ -235,10 +373,17 @@ void JitKernel::compile() {
   triton_jit::CompileOptions options;
   options.num_warps = static_cast<int>(num_warps);
   options.num_stages = static_cast<int>(num_stages);
-  direct_launch = function->prepare_direct_launch(signature, options);
+  // Bind the dispatch preference to the prepared kernel. Stream and
+  // tracing hooks remain dynamic and are checked on every invocation.
+  const char *setting = std::getenv("FLAGFFT_HCU_PREPARED_LAUNCH");
+  if (!setting || std::strcmp(setting, "1") == 0) {
+    direct_launch = function->prepare_direct_launch(signature, options);
+  }
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
-  prepared_function = reinterpret_cast<std::uintptr_t>(
-      static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get())->function);
+  if (direct_launch) {
+    prepared_function = reinterpret_cast<std::uintptr_t>(
+        static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get())->function);
+  }
 #endif
 #endif
 #endif
@@ -391,20 +536,31 @@ void JitKernel::launch_args_with_workspace(adaptor::StreamHandle stream,
                                 signature,
                                 num_args);
 #elif defined(BACKEND_HCU)
-  const char *prepared_setting = std::getenv("FLAGFFT_HCU_PREPARED_LAUNCH");
-  const bool prepared_enabled = prepared_setting == nullptr || std::strcmp(prepared_setting, "1") == 0;
   // Explicit streams and the compiled module identify the launch device.
   // Preserve the generic launcher when hooks are installed or the caller
   // uses a default stream, whose device can change independently.
-  if (prepared_enabled && direct_launch != nullptr && stream != nullptr &&
+  if (direct_launch != nullptr && stream != nullptr &&
       !triton_jit::detail::get_launch_hooks_snapshot()) {
     const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(direct_launch.get());
 #if defined(FLAGFFT_ENABLE_JIT_WITNESS)
     dispatched_function = reinterpret_cast<std::uintptr_t>(prepared.function);
 #endif
+#if defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+    // A stripped LOG(INFO) in the bundled launcher still constructs an
+    // ostream. Use the same prepared module, launch dimensions and dynamic
+    // shared memory without materializing that stream on each submission.
+    const auto status = hipModuleLaunchKernel(
+        prepared.function, static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
+        static_cast<unsigned int>(grid_z), static_cast<unsigned int>(num_warps) * triton_jit::DefaultBackend::WARP_SIZE,
+        1, 1, prepared.options.shared_memory, reinterpret_cast<triton_jit::DefaultStreamType>(stream), args, nullptr);
+    if (status != hipSuccess) {
+      throw std::runtime_error(std::string("HCU kernel launch failed: ") + hipGetErrorString(status));
+    }
+#else
     prepared.launch(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
         static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),
         static_cast<unsigned int>(grid_z), static_cast<unsigned int>(num_warps), args);
+#endif
   } else {
     function->launch_with_raw_args(reinterpret_cast<triton_jit::DefaultStreamType>(stream),
         static_cast<unsigned int>(grid_x), static_cast<unsigned int>(grid_y),

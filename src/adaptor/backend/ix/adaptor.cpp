@@ -536,6 +536,11 @@ std::string device_capabilities_json() {
       {"supports_packed_u64_io", true},
       {"supports_fast_trig", true},
       {"supports_smem_swizzle", true},
+      // Successive strided exchanges require the qualified transaction
+      // width. Both the narrower and wider groups failed conformance.
+      {"supports_grouped_volume_exchange", true},
+      {"multistage_volume_group_bytes", 128},
+      {"supports_prebound_leaf_arguments", true},
       {"supports_matrix_unit", false},
       {"preferred_num_stages", 1},
   };

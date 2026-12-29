@@ -37,14 +37,116 @@ def test_split_boundaries(tmp_path):
 #include <cassert>
 
 static std::string profile;
+static bool replay_enabled = true;
 namespace flagfft::adaptor {
 std::string device_capabilities_json() { return profile; }
+bool supports_graph_replay() { return replay_enabled; }
 }
 
 int main() {
   using namespace flagfft::v2;
+  {
+    json table{{"warp_size",64},{"max_threads_per_block",1024},{"supports_tle_smem",true},
+               {"max_dynamic_shared_memory",65536},{"register_file_bytes_per_thread",128},
+               {"supports_wave_gather",true},{"supports_smem_swizzle",true},{"supports_packed_u64_io",true}};
+    setenv("FLAGFFT_V2_AUTOTUNE", "off", 1);
+    assert(!static_axis_submission(table, false, nullptr));
+    table["prefer_static_axis_submission"] = true;
+    assert(static_axis_submission(table, false, nullptr));
+    replay_enabled = false;
+    assert(!static_axis_submission(table, false, nullptr));
+    replay_enabled = true;
+    assert(!static_axis_submission(table, true, nullptr));
+    assert(!static_axis_submission(table, false, "0"));
+    assert(!static_axis_submission(table, false, "1"));
+    auto narrow_wave = table;
+    narrow_wave["warp_size"] = 32;
+    assert(static_axis_submission(narrow_wave, false, nullptr));
+    assert(!prefers_local_axis(narrow_wave));
+    narrow_wave["supports_wave_gather"] = false;
+    assert(prefers_local_axis(narrow_wave));
+    assert(!prefers_local_volume(narrow_wave));
+    narrow_wave["supports_grouped_volume_exchange"] = true;
+    assert(prefers_local_volume(narrow_wave));
+    narrow_wave["supports_tle_smem"] = false;
+    assert(!supports_local_exchange(narrow_wave));
+    assert(static_axis_submission(narrow_wave, false, nullptr));
+    for (auto mode : {"cache", "online"}) {
+      setenv("FLAGFFT_V2_AUTOTUNE", mode, 1);
+      assert(!static_axis_submission(table, false, nullptr));
+    }
+    unsetenv("FLAGFFT_V2_AUTOTUNE");
+    for (int64_t units : {17, 53, 96}) {
+      assert(table_axis_submission(4 * units, units, true, true) == Slice4Submission::CounterGraph);
+      assert(table_axis_submission(4 * units + 1, units, true, true) == Slice4Submission::Direct);
+      assert(table_axis_submission(0, units, true, true) == Slice4Submission::Direct);
+      for (int64_t local : {32768, 65536, 98304}) {
+        const auto compact = units * (local / 4);
+        assert(table_axis_submission(8 * units, units, true, true, compact, local) ==
+               Slice4Submission::CounterGraph);
+        assert(table_axis_submission(8 * units, units, true, true, compact + 1, local) ==
+               Slice4Submission::Direct);
+        assert(table_axis_submission(8 * units + 1, units, true, true, compact, local) ==
+               Slice4Submission::Direct);
+      }
+      assert(table_axis_submission(1, units, false, true) == Slice4Submission::Direct);
+      assert(table_axis_submission(1, units, true, false) == Slice4Submission::Direct);
+    }
+    assert(table_axis_submission(1, 0, true, true) == Slice4Submission::Direct);
+    for (const auto short_axis : {320, 384, 448, 512}) {
+      const int64_t size = short_axis * 4096;
+      const FourStepSplit prior{4096, short_axis, 0, 0};
+      const auto tile = table_fourstep_split(size, 8, prior, table);
+      assert(tile.row * tile.col == size && tile.row <= 1024 && tile.col <= 2048);
+      assert(!table_fourstep_split(size, 8, tile, table).row);
+      assert(!table_fourstep_split(size, 16, prior, table).row);
+      auto narrow = table;
+      narrow["max_dynamic_shared_memory"] = 32768;
+      assert(!table_fourstep_split(size, 8, prior, narrow).row);
+      narrow = table;
+      narrow["supports_smem_swizzle"] = false;
+      assert(table_fourstep_split(size, 8, prior, narrow).row == tile.row);
+      narrow["supports_tle_smem"] = false;
+      assert(!table_fourstep_split(size, 8, prior, narrow).row);
+    }
+    for (const auto short_axis : {640, 768, 896}) {
+      const FourStepSplit prior{short_axis, 4096, 0, 0};
+      assert(!table_fourstep_split(short_axis * 4096, 8, prior, table).row);
+    }
+  }
   json caps{{"warp_size",32},{"max_threads_per_block",1024},{"supports_tle_smem",true},
             {"max_dynamic_shared_memory",49152},{"register_file_bytes_per_thread",128}};
+  auto table = caps;
+  table.update(json{{"warp_size",64},{"multiprocessor_count",80},{"supports_wave_gather",true},
+                    {"supports_packed_u64_io",true},{"supports_smem_swizzle",true},
+                    {"max_dynamic_shared_memory",65536}});
+  const auto half = table["max_dynamic_shared_memory"].get<int64_t>() / (2 * sizeof(uint64_t));
+  assert(prefer_sparse_table_leaf(half, 8, 1, table, FourStepIO::RealForward));
+  assert(prefer_sparse_table_leaf(half, 8, 4, table, FourStepIO::RealForward));
+  assert(!prefer_sparse_table_leaf(half, 8, 80, table, FourStepIO::RealForward));
+  assert(!prefer_sparse_table_leaf(half - 1, 8, 1, table, FourStepIO::RealForward));
+  assert(!prefer_sparse_table_leaf(half, 16, 1, table, FourStepIO::RealForward));
+  for (const auto& limit : {json{{"max_dynamic_shared_memory",65535}}, json{{"max_threads_per_block",256}},
+                            json{{"register_file_bytes_per_thread",32}}, json{{"supports_packed_u64_io",false}}}) {
+    auto smaller = table;
+    smaller.update(limit);
+    assert(!prefer_sparse_table_leaf(half, 8, 1, smaller, FourStepIO::RealForward));
+  }
+  table["supports_fast_trig"] = true;
+  assert(prefer_sparse_table_leaf(half, 8, 1, table, FourStepIO::RealForward));
+  assert(prefer_sparse_table_leaf(2 * half, 8, 1, table, FourStepIO::Complex));
+  assert(!prefer_sparse_table_leaf(2 * half, 8, 1, table, FourStepIO::RealInverse));
+  assert(!prefer_sparse_table_leaf(4 * half, 8, 1, table, FourStepIO::Complex));
+  {
+    auto compact = table;
+    compact.update(json{{"max_dynamic_shared_memory",131072},{"register_file_bytes_per_thread",256},
+                        {"max_threads_per_block",4096}});
+    assert(prefer_wide_binary_axes(compact, 512, 1024));
+    assert(!prefer_wide_binary_axes(compact, 256, 1024));
+    assert(!prefer_wide_binary_axes(compact, 768, 1024));
+    compact["warp_size"] = 32;
+    assert(!prefer_wide_binary_axes(compact, 512, 1024));
+  }
   profile = caps.dump();
   const auto cost = cooperative_axis_cost(850, 850, 32);
   assert(cost.stages == 3 && cost.lanes == 256 && cost.largest_radix == 17);
