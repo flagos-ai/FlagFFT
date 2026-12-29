@@ -158,6 +158,8 @@ struct AxisPitch {
   int64_t valid_inner_lines = 0;
   // Distance between the two real rows represented by one complex row.
   int64_t real_pair_stride = 0;
+  // Cyclic displacement in complex elements between adjacent slices.
+  int64_t slice_shift = 0;
 };
 
 struct AxisEndpoints {
@@ -231,6 +233,36 @@ constexpr bool analytic_cyclic_uses_tiled_transpose(bool plane_local, int64_t le
 enum class PlaneLocalOrder {
   Forward, MiddleFirst, OuterFirst, CompactOuterFirst, RowsFirst, SlicesFirst, RotateBins
 };
+
+// The intermediate volume is still dense. Each slice rotates by a
+// whole number of rows. Require a complete period per volume so the
+// row and middle passes need no separate batch index.
+constexpr bool can_shift_slices(int64_t slices, int64_t plane, int64_t row, int64_t shift) {
+  return row > 0 && shift >= row && shift < plane && shift % row == 0 &&
+         plane % shift == 0 && slices % (plane / shift) == 0;
+}
+
+// X writes shifted rows, Z updates them in place, and Y consumes the
+// same shifted columns while restoring natural order on the final store.
+inline std::array<VolumeAxis, 3> staggered_volume_axes(
+    int64_t n0, int64_t n1, int64_t n2, int64_t shift) {
+  const auto plane = PlaneSide::checked_product(n1, n2);
+  const auto rows = PlaneSide::checked_product(n0, n1);
+  const auto columns = PlaneSide::checked_product(n0, n2);
+  const auto volume = PlaneSide::checked_product(n0, plane);
+  if (!can_shift_slices(n0, plane, n2, shift)) {
+    throw std::invalid_argument("slice displacement must cycle over whole rows in one volume");
+  }
+  const AxisPitch row_in{n1, n2, plane, false};
+  auto row_out = row_in;
+  AxisPitch slices{plane, plane, volume, true};
+  const AxisPitch middle_out{n2, n2, plane, true};
+  auto middle_in = middle_out;
+  row_out.slice_shift = slices.slice_shift = middle_in.slice_shift = shift;
+  return {{{n2, rows, {row_in, row_out}},
+           {n0, plane, {slices, slices}},
+           {n1, columns, {middle_in, middle_out}}}};
+}
 
 inline std::array<VolumeAxis, 3> plane_local_cyclic_axes(
     const VolumeLayout &layout, int64_t n0, int64_t n1, int64_t n2, int64_t w2,

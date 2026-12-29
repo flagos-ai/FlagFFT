@@ -1340,6 +1340,10 @@ def cyclic_axes_program(tmp_path_factory):
 #include "v2/plane_layout.hpp"
 
 using namespace flagfft::v2;
+static_assert(can_shift_slices(4, 128, 16, 32));
+static_assert(!can_shift_slices(3, 128, 16, 32));
+static_assert(!can_shift_slices(4, 128, 16, 40));
+static_assert(!can_shift_slices(4, 128, 16, 0));
 static_assert(balanced_volume_chunk(4, 3) == 2);
 static_assert(balanced_volume_chunk(7, 3) == 3);
 static_assert(balanced_volume_chunk(4, 8) == 4);
@@ -1348,7 +1352,7 @@ static_assert(needs_single_volume_slot(4, 13, 50));
 static_assert(!needs_single_volume_slot(4, 5, 50));
 static_assert(needs_single_volume_slot(1, 27, 50));
 
-int main(int, char **args) {
+int main(int argc, char **args) {
   const int64_t n0 = 4, n1 = 8, n2 = std::atoi(args[1]), w2 = n2 / 2 + 1;
   const auto order = static_cast<PlaneLocalOrder>(std::atoi(args[2]));
   const bool rev = order == PlaneLocalOrder::MiddleFirst || order == PlaneLocalOrder::OuterFirst ||
@@ -1360,12 +1364,14 @@ int main(int, char **args) {
   const VolumeSide real{r, n1 * r, n0 * n1 * r, n0 * n1 * r + gap, real_bytes};
   const VolumeSide complex{w2, n1 * w2, n0 * n1 * w2, n0 * n1 * w2 + gap, 2 * real_bytes};
   const VolumeLayout layout = rev ? VolumeLayout{complex, real} : VolumeLayout{real, complex};
-  const auto axes = plane_local_cyclic_axes(layout, n0, n1, n2, w2, order, !rev && !alias);
+  const auto axes = argc > 6 ? staggered_volume_axes(n0, n1, n2, std::atoi(args[6]))
+                             : plane_local_cyclic_axes(layout, n0, n1, n2, w2, order, !rev && !alias);
   for (const auto &axis : axes) {
     std::cout << axis.length << ' ' << axis.lines;
     for (const auto &edge : {axis.endpoints.input, axis.endpoints.output}) {
       std::cout << ' ' << edge.lines << ' ' << edge.row_pitch << ' ' << edge.plane_pitch
                 << ' ' << edge.transposed << ' ' << edge.inner_lines << ' ' << edge.group_pitch;
+      if (argc > 6) std::cout << ' ' << edge.slice_shift;
     }
     std::cout << '\\n';
   }
@@ -2108,3 +2114,36 @@ def test_indexed_resident_butterfly_pairs(factors, dtype, boundary, digits):
     assert cfg.block_size == 2 * caps.warp_size * cfg.num_warps
     assert generate_kernel(spec, cfg, caps).batch_per_block == 1
     assert select_config(caps, replace(spec, batch_hint=1), mode="slice4").stage_radices == factors
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("gap", [32, 64])
+def test_staggered_slices_reuse_one_volume(cyclic_axes_program, direction, gap):
+    batch, nz, ny, nx = 3, 4, 8, 16
+    stride = ny * nx
+    raw = subprocess.check_output([cyclic_axes_program, str(nx), "0", "0", "8", "0", str(gap)], text=True)
+    rng = np.random.default_rng(405)
+    src = rng.normal(size=(batch, nz, ny, nx, 2)).view(np.complex128)[..., 0]
+    original = src.ravel().view(np.float64).tolist()
+    workspace = [431.] * (2 * batch * nz * stride)
+    result = [991.] * len(original)
+    for row, a, b in zip(raw.splitlines(), (original, workspace, workspace), (workspace, workspace, result),
+                         strict=True):
+        n, lines, *args = map(int, row.split())
+        spec = TransformSpec("leaf_c2c", n, direction=direction, dtype="complex128",
+                             volume_strips=True, input_axis=AxisLayout(*args[:6], slice_shift=args[6]),
+                             output_axis=AxisLayout(*args[7:13], slice_shift=args[13]))
+        launch(spec, a, b, batch * lines)
+    expected = (np.fft.fftn(src, axes=(1, 2, 3)) if direction == "forward" else
+                nz * ny * nx * np.fft.ifftn(src, axes=(1, 2, 3)))
+    np.testing.assert_allclose(np.array(result).view(np.complex128).reshape(src.shape), expected, atol=1e-11)
+
+
+def test_slice_shift_preserves_kernel_identity_and_row_boundaries():
+    axis = AxisLayout(128, 128, 512, True, slice_shift=32)
+    plain = AxisLayout(128, 128, 512, True)
+    assert axis.entry_key(include_valid_lines=True) != plain.entry_key(include_valid_lines=True)
+    with pytest.raises(ValueError, match="cycle"):
+        AxisLayout(128, 128, 384, True, slice_shift=32)
+    with pytest.raises(ValueError, match="shifted rows"):
+        AxisLayout(8, 16, 128, False, slice_shift=24)

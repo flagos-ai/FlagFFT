@@ -349,7 +349,7 @@ class _LeafIO:
         if self.spec.input_axis:
             if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS:
                 index = f"{self.row} + ({index}) * {self.spec.n2}"
-            return f"in_base + {self.spec.input_axis.offset(index)}"
+            return f"in_base + {self.spec.input_axis.offset(index, self.row)}"
         scale = f" * {self.spec.n2}" if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS else ""
         return f"in_base + ({index}){scale}"
 
@@ -363,7 +363,7 @@ class _LeafIO:
         if self.spec.output_axis:
             if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS:
                 index = f"{self.row} + ({index}) * {self.spec.n1}"
-            return f"out_base + {self.spec.output_axis.offset(index)}"
+            return f"out_base + {self.spec.output_axis.offset(index, self.row)}"
         scale = self.spec.n2 if self.cfg.io_layout in FOURSTEP_ROW_LAYOUTS else (
             self.spec.n1 if self.cfg.io_layout in FOURSTEP_COL_LAYOUTS else 1
         )

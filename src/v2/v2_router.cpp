@@ -2537,6 +2537,7 @@ json axis_spec(const AxisPitch &axis) {
     out["inner_lines"] = axis.inner_lines;
     out["group_pitch"] = axis.group_pitch;
   }
+  if (axis.slice_shift > 0) out["slice_shift"] = axis.slice_shift;
   if (axis.real_pair_stride > 0) out["real_pair_stride"] = axis.real_pair_stride;
   if (axis.valid_inner_lines > 0) out["valid_inner_lines"] = axis.valid_inner_lines;
   return out;
@@ -12224,7 +12225,17 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       std::min(n0, n1) >= wave / 2 && n2 >= wave / 2;
   // A compact strip needs space for its own column groups, independent
   // of the number of slices traversed by the complete transform.
-  const bool streamed_spectrum = (real || (wave > 32 && tall_pencil)) && column_grid && !forced && !signal && !mixed_axes &&
+  // Displace each successive slice by two sectors per lane.
+  // This breaks up repeated power-of-two strides for outer pencils.
+  const auto slice_shift = 2 * wave * sector_bytes / elem_bytes;
+  const auto compact_side = [&](const VolumeSide &side) {
+    return side.row_pitch == w2 && side.slice_pitch == plane_12 && side.batch_pitch == vol;
+  };
+  const bool deep_slices = !real && wave > 32 && smem > 0 && plane_12 > smem / elem_bytes &&
+      n0 > wave && std::min(n1, n2) >= wave && compact_side(layout.input) && compact_side(layout.output) &&
+      can_shift_slices(n0, plane_12, w2, slice_shift);
+  const bool streamed_spectrum = (real || (wave > 32 && tall_pencil) || deep_slices) &&
+      column_grid && !forced && !signal && !mixed_axes &&
       prefers_local_volume(caps) && elem_bytes == sizeof(uint64_t) &&
       smem > 0 && volume_units > 0 && vol_bytes / smem > 8 * volume_units && n2 / 2 <= 4 * wave &&
       std::max(n0, n1) <= smem / (4 * elem_bytes);
@@ -12246,6 +12257,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
                                      bool columns = false) {
     const auto &in = sides.input;
     const auto &out = sides.output;
+    const bool stagger = columns && strip_grid && streamed_spectrum && deep_slices && !scratch_width &&
+        compact_side(in) && compact_side(out);
+    if (stagger) buffers = 1;
     const auto scratch_volume_bytes = scratch_width
         ? PlaneSide::checked_product(PlaneSide::checked_product(plane_01, scratch_width), elem_bytes)
         : vol_bytes;
@@ -12287,7 +12301,9 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
           order = PlaneLocalOrder::SlicesFirst;
         }
       }
-      const auto axes = plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1, scratch_width);
+      const auto axes = stagger ? staggered_volume_axes(n0, n1, n2, slice_shift)
+                                : plane_local_cyclic_axes(sides, n0, n1, n2, w2, order, buffers == 1, scratch_width);
+      if (stagger) decomposition = Slice4ThreeDimMode::StridedMidInPlace;
       const auto inner_io = desc.real_input ? FourStepIO::RealForward : FourStepIO::Complex;
       return Slice4ThreeDimPasses(sides,
           {axes[0].lines, compile(axes[0].length, axes[0].lines, axes[0].endpoints,

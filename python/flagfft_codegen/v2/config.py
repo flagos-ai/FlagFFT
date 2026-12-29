@@ -758,6 +758,8 @@ class AxisLayout:
     group_pitch: int = 0
     valid_inner_lines: int = 0
     real_pair_stride: int = 0
+    # Shift successive slices by this many elements in a dense scratch volume.
+    slice_shift: int = 0
 
     def __post_init__(self) -> None:
         if min(self.lines, self.row_pitch, self.plane_pitch) < 1:
@@ -769,6 +771,25 @@ class AxisLayout:
                 raise ValueError("axis group pitch requires inner_lines dividing lines")
         if not 0 <= self.valid_inner_lines <= (self.inner_lines or self.lines):
             raise ValueError("valid lines must fit within an axis group")
+        if self.slice_shift:
+            # In the outer pass, one line indexes a bin of a full
+            # slice. The other two passes shift whole contiguous rows.
+            if (self.slice_shift < 0 or self.inner_lines or self.valid_inner_lines or self.real_pair_stride
+                    or self.plane_pitch % self.row_pitch or self.slice_shift >= self.plane_pitch
+                    or (self.transposed and self.lines != self.row_pitch)
+                    or (not self.transposed and self.lines * self.row_pitch != self.plane_pitch)):
+                raise ValueError("slice shifts require a compact volume")
+            if self.shifts_outer_bins:
+                if self.row_pitch % self.slice_shift or self.plane_pitch // self.row_pitch % (
+                        self.row_pitch // self.slice_shift):
+                    raise ValueError("outer bin shifts must cycle within each volume")
+            elif self.slice_shift % self.row_pitch or self.plane_pitch % self.slice_shift:
+                raise ValueError("shifted rows must divide the slice")
+
+    @property
+    def shifts_outer_bins(self) -> bool:
+        return self.transposed and 0 < self.slice_shift < self.lines
+
 
     def entry_key(self, *, include_valid_lines: bool) -> str:
         """Serialize the physical mapping for a stable kernel entry name."""
@@ -777,6 +798,8 @@ class AxisLayout:
             f"plane_pitch={self.plane_pitch}", f"transposed={self.transposed}",
             f"inner_lines={self.inner_lines}", f"group_pitch={self.group_pitch}",
         )
+        if self.slice_shift:
+            fields += (f"slice_shift={self.slice_shift}",)
         if self.real_pair_stride:
             fields += (f"real_pair_stride={self.real_pair_stride}",)
         if include_valid_lines or self.valid_inner_lines:
@@ -784,6 +807,12 @@ class AxisLayout:
         return f"AxisLayout({', '.join(fields)})"
 
     def base(self, line: str) -> str:
+        if self.slice_shift and not self.transposed:
+            z = f"(({line}) // {self.lines})"
+            return (f"{z} * {self.plane_pitch} + ((({line}) % {self.lines} * {self.row_pitch}"
+                    f" + {z} * {self.slice_shift}) % {self.plane_pitch})")
+        if self.shifts_outer_bins:
+            return f"(({line}) // {self.lines}) * {self.plane_pitch}"
         if self.inner_lines > 0:
             index = f"({line}).to(tl.int32)"
             rem = f"({index} % {self.lines})"
@@ -800,7 +829,12 @@ class AxisLayout:
         index = f"({line}).to(tl.int32)"
         return f"({index} // {self.lines}).to(tl.int64) * {self.plane_pitch} + ({index} % {self.lines}) * {stride}"
 
-    def offset(self, sample: str) -> str:
+    def offset(self, sample: str, line: str = "row") -> str:
+        if self.slice_shift and self.transposed:
+            if self.shifts_outer_bins:
+                return (f"(({sample}) * {self.lines} + (({line}) + ({sample}) * {self.slice_shift}) % {self.lines})")
+            return (f"((({sample}) * {self.row_pitch} + (({line}) // {self.lines}) * {self.slice_shift})"
+                    f" % {self.plane_pitch})")
         return f"({sample}) * {self.row_pitch}" if self.transposed else f"({sample})"
 
 
@@ -1378,6 +1412,12 @@ def validate_config(
 ) -> None:
     """Validate that ``cfg`` is strictly legal for ``(caps, spec)``."""
     for axis in (spec.input_axis, spec.output_axis):
+        if axis and axis.slice_shift:
+            extent = spec.length * axis.row_pitch if axis.transposed else spec.length * axis.lines
+            if (spec.kind != "leaf_c2c" or cfg.io_layout != "contiguous" or cfg.real_boundary != "none"
+                    or not spec.volume_strips or spec.volume_rotation or extent != axis.plane_pitch
+                    or (not axis.transposed and spec.length != axis.row_pitch)):
+                raise ValueError("shifted slices require dense complex volume strips")
         if not axis or not axis.real_pair_stride:
             continue
         if (spec.kind != "leaf_c2c" or spec.dtype != "complex64" or cfg.real_boundary != "none"
