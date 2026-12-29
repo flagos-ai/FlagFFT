@@ -12112,6 +12112,12 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   const bool small_grid = !mixed_axes && !forced && supports_table_exchange(caps) &&
       elem_bytes == sizeof(uint64_t) && longest <= wave &&
       std::min(n0, n1) >= wave / 2 && n2 >= wave / 2;
+  // A compact strip needs space for its own column groups, independent
+  // of the number of slices traversed by the complete transform.
+  const bool streamed_spectrum = real && column_grid && !forced && !signal && !mixed_axes &&
+      supports_table_exchange(caps) && elem_bytes == sizeof(uint64_t) &&
+      smem > 0 && volume_units > 0 && vol_bytes / smem > 8 * volume_units && n2 / 2 <= 4 * wave &&
+      std::max(n0, n1) <= smem / (4 * elem_bytes);
   const bool strip_grid = !resident_inverse && !rotate_columns && !shared_mixed &&
       mode == "off" && (!signal || short_columns || small_grid) && wave >= 16 && volume_units > 0 &&
       caps.value("supports_packed_u64_io", false) && smem > 0 &&
@@ -12119,7 +12125,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       (vol_bytes / smem >= wave / 8 || (small_grid && vol_bytes / smem >= wave / 16)) &&
       ((!caps.value("supports_wave_gather", false) &&
         (mixed_axes || (!caps.value("supports_tle_smem", false) && (register_strip || tall_pencil)))) ||
-       (caps.value("supports_wave_gather", false) && (mixed_axes || wide_spectrum || banked_columns || short_columns || compact_inverse || small_grid))) &&
+       (caps.value("supports_wave_gather", false) && (mixed_axes || wide_spectrum || banked_columns ||
+           short_columns || compact_inverse || small_grid || streamed_spectrum))) &&
       has_single_cta_leaf(n0) && has_single_cta_leaf(n1) &&
       (!real || n2 % 2 == 0) && has_single_cta_leaf(real ? n2 / 2 : n2);
 

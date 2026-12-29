@@ -670,3 +670,20 @@ def test_long_table_convolution_axis_respects_register_banks(kind):
     generate_kernel(spec, cfg, caps)
     wider = replace(caps, register_file_bytes_per_thread=2 * 16 * spec.complex_bytes)
     assert not select_config(wider, spec, mode="slice3").prime_digit_order
+
+
+@pytest.mark.parametrize(("length", "lines", "planes"), [(256, 20513, 1), (512, 97, 117), (2048, 41, 71)])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_streamed_columns_fit_both_grid_and_lds(length, lines, planes, direction):
+    caps = replace(CAPS, multiprocessor_count=64)
+    axis = AxisLayout(lines, lines, lines * length, True)
+    spec = TransformSpec("leaf_c2c", length, input_axis=axis, output_axis=axis,
+                         batch_hint=lines * planes, volume_strips=True, direction=direction)
+    base = select_config(caps, spec, mode="slice4")
+    assert max(base.stage_radices) <= 8 and base.batch_pack > 1
+    assert base.batch_pack * length * spec.complex_bytes <= caps.max_shared_memory_bytes
+    assert base.num_warps * caps.warp_size <= caps.max_threads_per_block
+    assert base.linear_smem == (length * spec.complex_bytes > caps.warp_size * caps.register_file_bytes_per_thread)
+    validate_config(caps, spec, base)
+    generate_kernel(spec, base, caps)
+    assert base in plan_axis_candidates(caps, spec, mode="slice4", max_candidates=8)

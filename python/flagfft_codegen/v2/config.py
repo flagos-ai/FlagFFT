@@ -3861,7 +3861,8 @@ def _can_linear_exchange(caps, spec, cfg):
     if (not supports_table_exchange(caps) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
             or spec.real_boundary != "none" or cfg.real_boundary != "none" or cfg.io_mode != "packed_u64"
             or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.smem_buffers != 1
-            or cfg.pfa_active(spec, caps) or cfg.stripe_output or cfg.leaf_pack < 2 or spec.volume_strips
+            or cfg.pfa_active(spec, caps) or cfg.stripe_output or cfg.leaf_pack < 2
+            or (spec.volume_strips and n * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread)
             or cfg.io_layout != spec.io_layout or spec.coalesced_fourstep
             or not 2 * caps.warp_size <= n <= (32 if spec.io_layout == "contiguous" else 16) * caps.warp_size
             or len(cfg.stage_radices) < 2 or max(cfg.stage_radices) > 8
@@ -4049,8 +4050,13 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     sector = 64
     compact = (spec.direction == "inverse" and src.lines < spec.batch_hint
                and (src.row_pitch * size % sector or dst.row_pitch * size % sector))
+    # A long pencil can revisit many sectors per wave. Use the full
+    # batch footprint here, including all slices of a compact plane.
+    streaming = (caps.multiprocessor_count > 0 and
+                 spec.batch_hint * n * size > 8 * caps.multiprocessor_count * caps.max_shared_memory_bytes
+                 and 4 * n * size <= caps.max_shared_memory_bytes)
     if (n * sector > wave * cooperative_register_budget(caps, spec)
-            and not (compact and 2 * n * sector <= caps.max_shared_memory_bytes)):
+            and not streaming and not (compact and 2 * n * sector <= caps.max_shared_memory_bytes)):
         return
     radix = min(8, cooperative_radix_limit(caps, spec), caps.register_file_bytes_per_thread // (2 * size))
     if radix < 4:
@@ -4070,7 +4076,7 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     balanced = cooperative_radices(n, radix)
     reverse = tuple(reversed(balanced))
     preferred = full if n <= wave else (full // 4 if short and full // 4 >= 128 // size else full // 2)
-    if short and (src.row_pitch * size % 64 or dst.row_pitch * size % 64):
+    if not streaming and short and (src.row_pitch * size % 64 or dst.row_pitch * size % 64):
         # A compact real spectrum may end one column past a sector.
         # Keep the next plane in the same bank and let its lane compute
         # a fresh base address. The last partial block uses row < nbatch.
