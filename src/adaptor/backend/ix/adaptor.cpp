@@ -536,9 +536,11 @@ std::string device_capabilities_json() {
       {"supports_packed_u64_io", true},
       {"supports_fast_trig", true},
       {"supports_smem_swizzle", true},
-      // Multi-stage strided volume stores failed full-batch conformance
-      // at both 32 and 8 columns. Requalify the compiler before enabling.
-      {"supports_grouped_volume_exchange", false},
+      // Successive strided exchanges require the qualified transaction
+      // width. Both the narrower and wider groups failed conformance.
+      {"supports_grouped_volume_exchange", true},
+      {"multistage_volume_group_bytes", 128},
+      {"supports_prebound_leaf_arguments", true},
       {"supports_matrix_unit", false},
       {"preferred_num_stages", 1},
   };

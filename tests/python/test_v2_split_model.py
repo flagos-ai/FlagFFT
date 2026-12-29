@@ -137,6 +137,16 @@ int main() {
   assert(prefer_sparse_table_leaf(2 * half, 8, 1, table, FourStepIO::Complex));
   assert(!prefer_sparse_table_leaf(2 * half, 8, 1, table, FourStepIO::RealInverse));
   assert(!prefer_sparse_table_leaf(4 * half, 8, 1, table, FourStepIO::Complex));
+  {
+    auto compact = table;
+    compact.update(json{{"max_dynamic_shared_memory",131072},{"register_file_bytes_per_thread",256},
+                        {"max_threads_per_block",4096}});
+    assert(prefer_wide_binary_axes(compact, 512, 1024));
+    assert(!prefer_wide_binary_axes(compact, 256, 1024));
+    assert(!prefer_wide_binary_axes(compact, 768, 1024));
+    compact["warp_size"] = 32;
+    assert(!prefer_wide_binary_axes(compact, 512, 1024));
+  }
   profile = caps.dump();
   const auto cost = cooperative_axis_cost(850, 850, 32);
   assert(cost.stages == 3 && cost.lanes == 256 && cost.largest_radix == 17);

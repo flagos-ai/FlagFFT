@@ -125,6 +125,58 @@ def test_prepared_module_dispatch_keeps_debug_and_fallbacks(tmp_path, monkeypatc
     subprocess.run([binary], check=True)
 
 
+def test_raw_leaf_binds_arguments_but_relocates_endpoints(tmp_path):
+    compiler = shutil.which("g++")
+    if not compiler:
+        pytest.skip("requires a C++20 host compiler")
+    header = tmp_path / "triton_jit/triton_jit_function.h"
+    header.parent.mkdir()
+    header.write_text(DRIVER.replace("void **, std::size_t n", "void **args, std::size_t n").replace(
+        "assert(n == 5);", r"""
+    assert(n == 7 || n == 8);
+    assert(*static_cast<uintptr_t *>(args[1]) == *static_cast<uintptr_t *>(args[0]) + 4096);
+    if (n == 8) assert(*static_cast<uintptr_t *>(args[2]) == 55);
+    assert(*static_cast<int32_t *>(args[n-5]) == 2);
+    assert(*static_cast<int64_t *>(args[n-4]) == 128 && *static_cast<int64_t *>(args[n-3]) == 256);
+    assert(!*static_cast<uintptr_t *>(args[n-2]) && !*static_cast<uintptr_t *>(args[n-1]));
+    if (detail::get_launch_hooks_snapshot()) ++native_calls;
+    if (fail) throw std::runtime_error("test launch failed");"""))
+    source = tmp_path / "main.cpp"
+    source.write_text(MAIN.split("int main()")[0] + r"""
+#include "exec/prepared_leaf.hpp"
+int main() {
+  using namespace flagfft;
+  JitKernel kernel;
+  kernel.warp_size = 64;
+  kernel.compile();
+  for (bool roots : {false, true}) {
+    PreparedLeaf leaf;
+    assert(!leaf.bind(kernel, 1, 55, roots, 2, 128, 256));
+    assert(leaf.bind(kernel, 1, 55, roots, 2, 128, 256, true));
+    flagfftResult result{};
+    auto stream = reinterpret_cast<void *>(71);
+    assert(!leaf.submit(nullptr, 128, 4224, result));
+    hook = true;
+    assert(leaf.submit(stream, 128, 4224, result) && result == FLAGFFT_SUCCESS);
+    hook = false;
+    assert(leaf.submit(stream, 128, 4224, result) && result == FLAGFFT_SUCCESS);
+    assert(leaf.submit(stream, 256, 4352, result) && result == FLAGFFT_SUCCESS);
+    fail = true;
+    assert(leaf.submit(stream, 128, 4224, result) && result == FLAGFFT_EXEC_FAILED);
+    fail = false;
+  }
+  assert(generic_calls == 6 && native_calls == 2);
+}
+""")
+    binary = tmp_path / "host"
+    subprocess.run([
+        compiler, "-std=c++20", "-I", str(tmp_path),
+        *("-I" + str(ROOT / inc) for inc in ("src", "src/utils/include", "include")),
+        str(ROOT / "src/codegen/jit_kernel.cpp"), str(source), "-o", str(binary),
+    ], check=True)
+    subprocess.run([binary], check=True, timeout=15)
+
+
 # Keep both the native launch and the ordinary C API fallback observable.
 LEAF_DRIVER = r"""
   if (y == 2) {
