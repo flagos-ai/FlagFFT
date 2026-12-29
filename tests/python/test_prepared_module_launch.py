@@ -127,6 +127,20 @@ def test_prepared_module_dispatch_keeps_debug_and_fallbacks(tmp_path, monkeypatc
 
 # Keep both the native launch and the ordinary C API fallback observable.
 LEAF_DRIVER = r"""
+  if (y == 2) {
+    assert(fn == reinterpret_cast<void *>(47) && stream == reinterpret_cast<void *>(71));
+    assert(x == static_cast<unsigned>(native_calls + 1) && z == 1 && bx == 320 && by == 1 && bz == 1);
+    assert(shared == 1234 && !extra);
+    const uintptr_t chain[] = {origin, 8192, 8192, 12288, origin + 4096};
+    assert(*static_cast<uintptr_t *>(args[0]) == chain[x - 1]);
+    assert(*static_cast<uintptr_t *>(args[1]) == chain[x]);
+    assert(*static_cast<uintptr_t *>(args[2]) == 99);
+    assert(*static_cast<int32_t *>(args[3]) == -5);
+    assert(*static_cast<int64_t *>(args[4]) == (int64_t{1} << 36));
+    assert(!*static_cast<uintptr_t *>(args[5]) && !*static_cast<uintptr_t *>(args[6]));
+    ++native_calls;
+    return fail && x == 2 ? 1 : 0;
+  }
   if (y == 1) {
     assert(fn == reinterpret_cast<void *>(47));
     assert((x == 7 || x == 9) && z == 1 && bx == 320 && by == 1 && bz == 1);
@@ -223,6 +237,43 @@ int main() {
   change.join();
   assert(switched.load() && leaf_calls == 5);
   assert(call(128, 4096) == FLAGFFT_NOT_SUPPORTED);
+
+  using P = PreparedSequence;
+  a.function = nullptr;
+  a.sequence = std::make_shared<P>();
+  auto &seq = *a.sequence;
+  seq.submit = [](P &list, adaptor::StreamHandle s, flagfftResult &rc) {
+    list.buffers[P::Scratch] = 8192;
+    list.buffers[P::Side] = 12288;
+    return list.run(s, rc);
+  };
+  const P::Buffer slots[] = {P::Input, P::Scratch, P::Scratch, P::Side, P::Output};
+  for (unsigned j = 0; j < 4; ++j) {
+    std::array args{JitKernelArg::device(0), JitKernelArg::device(0),
+                    JitKernelArg::device(99), JitKernelArg::i32(-5), JitKernelArg::i64(int64_t{1} << 36)};
+    seq.append(kernel, slots[j], slots[j + 1], args, j + 1, 2, 1);
+    args[2] = JitKernelArg::device(1);
+  }
+  assert(seq.valid && seq.count == 4);
+  assert(call(128, 4096) == FLAGFFT_NOT_SUPPORTED);
+  assert(flagfftSetStream(&h, stream) == FLAGFFT_SUCCESS);
+  for (origin = 128; origin < 512; origin += 128) {
+    native_calls = 0;
+    assert(call(origin, 4096) == FLAGFFT_SUCCESS && native_calls == 4);
+  }
+  native_calls = 0;
+  assert(call(origin, 0) == FLAGFFT_NOT_SUPPORTED);
+  assert(call(origin + 8, 4096) == FLAGFFT_NOT_SUPPORTED);
+  assert(call(origin, 128) == FLAGFFT_INVALID_VALUE);
+  hook = true;
+  assert(call(origin, 4096) == FLAGFFT_NOT_SUPPORTED && !native_calls);
+  hook = false;
+  fail = true;
+  assert(call(origin, 4096) == FLAGFFT_EXEC_FAILED && native_calls == 2);
+  fail = false;
+  std::array ends{JitKernelArg::device(0), JitKernelArg::device(0)};
+  seq.append(kernel, P::Input, P::Output, ends, 5, 2, 1);
+  assert(!seq.valid && call(origin, 4096) == FLAGFFT_NOT_SUPPORTED && native_calls == 2);
 }
 """
 
@@ -237,6 +288,7 @@ def test_static_leaf_uses_local_slots_and_drains_before_stream_replacement(tmp_p
     driver = DRIVER.replace("#include <cassert>", """#include <cassert>
 #include <atomic>
 #include <thread>
+inline uintptr_t origin = 0;
 inline std::atomic<int> leaf_calls{0};
 inline std::atomic<bool> waiting{false}, resume{false};""")
     header.write_text(driver.replace("void **extra) {", "void **extra) {" + LEAF_DRIVER))

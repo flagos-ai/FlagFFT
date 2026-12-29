@@ -19,11 +19,38 @@
 #include <cstdint>
 #include <thread>
 
-#include "adaptor/adaptor.h"
+#include "flagfft/codegen.hpp"
 
 namespace flagfft {
 
-struct JitKernel;
+// A fixed list of launch packets. Bindings point into this object, which
+// stays at a stable address. The plan mutex serializes all updates to the
+// endpoints and protects the complete multi-launch submission.
+struct PreparedSequence {
+  PreparedSequence() = default;
+  PreparedSequence(const PreparedSequence &) = delete;
+  PreparedSequence &operator=(const PreparedSequence &) = delete;
+
+  enum Buffer { Input, Output, Scratch, Side };
+  struct Packet {
+    void *function = nullptr;
+    unsigned x = 0, y = 0, z = 0, block = 0, shared = 0;
+    std::array<JitKernelArg, 9> constants{};
+    std::array<void *, 11> args{};
+  };
+  std::array<Packet, 4> packets{};
+  std::array<adaptor::DevicePtr, 4> buffers{};
+  adaptor::DevicePtr zero = 0;
+  unsigned count = 0;
+  bool valid = true;
+
+  // Record the same ABI used by the ordinary emitter. Only the first
+  // two arguments relocate. A rejected packet invalidates the whole list.
+  void append(const JitKernel &kernel, Buffer from, Buffer to, std::span<const JitKernelArg> args,
+              int64_t x, int64_t y, int64_t z);
+  bool run(adaptor::StreamHandle stream, flagfftResult &result) noexcept;
+  bool (*submit)(PreparedSequence &, adaptor::StreamHandle, flagfftResult &) = nullptr;
+};
 
 // The module and cached table are retained by the compiled node. Constants
 // live at stable plan addresses. Only the two buffer slots are call-local.
@@ -39,6 +66,7 @@ struct PreparedLeaf {
   int32_t count = 0;
   int64_t in_dist = 0, out_dist = 0;
   std::array<void *, 8> parameters{};
+  std::shared_ptr<PreparedSequence> sequence;
 
   bool bind(const JitKernel &kernel, unsigned groups, adaptor::DevicePtr table,
             bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance);

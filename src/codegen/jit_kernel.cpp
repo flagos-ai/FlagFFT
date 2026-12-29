@@ -163,6 +163,63 @@ std::string JitKernel::execution_description() const {
   return out.str();
 }
 
+void PreparedSequence::append(const JitKernel &kernel, Buffer from, Buffer to,
+                              std::span<const JitKernelArg> args, int64_t x, int64_t y, int64_t z) {
+  if (!valid) return;
+  valid = false;
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (!kernel.compiled.load(std::memory_order_acquire) || !kernel.direct_launch || kernel_profiling_enabled() ||
+      count == packets.size() || args.size() < 2 || args.size() > packets.front().constants.size() ||
+      args[0].kind != JitArgKind::DevicePtr || args[1].kind != JitArgKind::DevicePtr ||
+      x < 1 || x > UINT32_MAX || y < 1 || y > UINT32_MAX || z < 1 || z > UINT32_MAX) return;
+  auto &packet = packets[count++];
+  const auto &prepared = *static_cast<triton_jit::DefaultBackend::DirectLaunch *>(kernel.direct_launch.get());
+  packet.function = prepared.function;
+  packet.x = static_cast<unsigned>(x);
+  packet.y = static_cast<unsigned>(y);
+  packet.z = static_cast<unsigned>(z);
+  packet.block = static_cast<unsigned>(kernel.num_warps) * triton_jit::DefaultBackend::WARP_SIZE;
+  packet.shared = prepared.options.shared_memory;
+  packet.args[0] = &buffers[from];
+  packet.args[1] = &buffers[to];
+  for (size_t i = 2; i < args.size(); ++i) {
+    auto &value = packet.constants[i];
+    value = args[i];
+    switch (value.kind) {
+      case JitArgKind::DevicePtr: packet.args[i] = &value.device_ptr; break;
+      case JitArgKind::Int32: packet.args[i] = &value.int32_value; break;
+      case JitArgKind::Int64: packet.args[i] = &value.int64_value; break;
+    }
+  }
+  packet.args[args.size()] = &zero;
+  packet.args[args.size() + 1] = &zero;
+  valid = true;
+#endif
+}
+
+bool PreparedSequence::run(adaptor::StreamHandle stream, flagfftResult &result) noexcept {
+#if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0
+  if (!valid || !count || !stream || triton_jit::detail::get_launch_hooks_snapshot()) return false;
+  using Function = decltype(triton_jit::DefaultBackend::DirectLaunch::function);
+  for (unsigned i = 0; i < count; ++i) {
+    auto &packet = packets[i];
+    const auto status = hipModuleLaunchKernel(static_cast<Function>(packet.function), packet.x, packet.y,
+        packet.z, packet.block, 1, 1, packet.shared, reinterpret_cast<triton_jit::DefaultStreamType>(stream),
+        packet.args.data(), nullptr);
+    if (status != hipSuccess) {
+      // The prefix may already be enqueued. Never retry it in the slow path.
+      std::fprintf(stderr, "[flagfft] static launch %u failed: %s\n", i, hipGetErrorString(status));
+      result = FLAGFFT_EXEC_FAILED;
+      return true;
+    }
+  }
+  result = FLAGFFT_SUCCESS;
+  return true;
+#else
+  return false;
+#endif
+}
+
 bool PreparedLeaf::bind(const JitKernel &kernel, unsigned groups, adaptor::DevicePtr table,
                         bool use_table, int32_t batch, int64_t input_distance, int64_t output_distance) {
 #if defined(BACKEND_HCU) && !defined(FLAGFFT_ENABLE_JIT_WITNESS) && defined(GOOGLE_STRIP_LOG) && GOOGLE_STRIP_LOG > 0

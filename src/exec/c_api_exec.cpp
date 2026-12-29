@@ -33,6 +33,16 @@ flagfftResult execute(flagfft::FlagFFTPlan& plan, const void* input, void* outpu
     plan.submissions.leave();
     if (done) return result;
   }
+  if (auto *sequence = leaf.sequence.get(); sequence && src != dst && ((src | dst) & 31u) == 0) {
+    if (src < dst ? dst - src < leaf.input_span : src - dst < leaf.output_span) return FLAGFFT_INVALID_VALUE;
+    std::lock_guard<std::mutex> lock(plan.mutex);
+    if (plan.state.stream) {
+      sequence->buffers[flagfft::PreparedSequence::Input] = src;
+      sequence->buffers[flagfft::PreparedSequence::Output] = dst;
+      flagfftResult result = FLAGFFT_EXEC_FAILED;
+      if (sequence->submit(*sequence, plan.state.stream, result)) return result;
+    }
+  }
   const auto span = [&](const std::vector<int64_t>& embed, int64_t distance, std::size_t element_bytes) {
     // Distances and batch originate in the public int ABI. Promote before
     // multiplying, and saturate spans outside the addressable range.

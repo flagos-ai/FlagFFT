@@ -1341,6 +1341,61 @@ flagfftResult execute_chunks(adaptor::DevicePtr input, adaptor::DevicePtr output
   return FLAGFFT_SUCCESS;
 }
 
+// Normal and prebound execution share the argument builders below. A
+// prepared packet replaces only the two endpoints with symbolic slots.
+// A null recorder is a compile-time choice. Ordinary plans and offline
+// planners do not link the direct-launch implementation.
+struct RecordEdge {
+  PreparedSequence &list;
+  PreparedSequence::Buffer src, dst;
+};
+
+struct StreamSequence final : PreparedSequence {
+  explicit StreamSequence(std::size_t bytes, std::size_t side = 0)
+      : scratch_bytes(bytes), side_offset(side) {
+    submit = [](PreparedSequence &sequence, adaptor::StreamHandle stream, flagfftResult &result) {
+      return static_cast<StreamSequence &>(sequence).enqueue(stream, result);
+    };
+  }
+
+  bool enqueue(adaptor::StreamHandle stream, flagfftResult &result) noexcept {
+    if (!scratch_bytes) return run(stream, result);
+    const auto id = workspace_stream_id(stream);
+    // A stream handle can be recycled. Captures must not retain an
+    // address from the shared scratch arena after the lease ends.
+    if (!id || !adaptor::can_reuse_stream_scratch(stream)) return false;
+    try {
+      if (slot && stream == last_stream && *id == last_id) {
+        std::lock_guard lock(slot->mutex);
+        return run(stream, result);
+      }
+      auto lease = acquire_scratch(*id, scratch_bytes);
+      if (!lease) return false;
+      // The arena retains older allocations on growth, and holds the
+      // slot mutex for the whole sequence even across different plans.
+      slot = lease.slot;
+      last_stream = stream;
+      last_id = *id;
+      buffers[Scratch] = lease.data();
+      buffers[Side] = buffers[Scratch] + side_offset;
+      return run(stream, result);
+    } catch (const std::exception &) {
+      // Acquiring a lease can fail only before the first enqueue.
+      return false;
+    }
+  }
+
+  std::size_t scratch_bytes, side_offset;
+  std::shared_ptr<ScratchSlot> slot;
+  adaptor::StreamHandle last_stream = nullptr;
+  std::uint64_t last_id = 0;
+};
+
+bool can_prepare_sequence(std::size_t bytes) {
+  return !bytes || (bytes <= kMaxScratchBlockBytes && adaptor::has_native_stream_id() &&
+                    adaptor::supports_ordered_memory());
+}
+
 // The ordinary leaf ABI is [input, output, roots?, count, idist, odist].
 // Prepare only a complete, single-grid submission with cache-owned tables.
 void prepare_leaf_grid(PreparedLeaf &out, const V2CompiledKernel &compiled, const ConstantTable &roots,
@@ -1351,18 +1406,9 @@ void prepare_leaf_grid(PreparedLeaf &out, const V2CompiledKernel &compiled, cons
   if (groups <= 0 || groups > max_grid_blocks()) return;
   if (!out.bind(*compiled.kernel, static_cast<unsigned>(groups), roots.get(), compiled.requires_root_table,
                 static_cast<int32_t>(desc.batch), desc.idist, desc.odist)) return;
-  // For validated rank-one plans embed <= distance, and distance and
-  // batch fit the public int ABI. Saturate only the final byte product.
-  const auto span = [&](int64_t extent, int64_t distance, bool real) {
-    const uint64_t bytes = (desc.precision == FlagFFTPrecision::Float32 ? 4u : 8u) * (real ? 1u : 2u);
-    const uint64_t elements = static_cast<uint64_t>(desc.batch - 1) * distance + extent;
-    constexpr auto max = std::numeric_limits<std::uintptr_t>::max();
-    return elements > max / bytes ? max : elements * bytes;
-  };
-  out.input_span = span(desc.inembed[0], desc.idist, desc.real_input);
-  out.output_span = span(desc.onembed[0], desc.odist, desc.real_output);
 }
 
+template <typename Record = std::nullptr_t>
 void launch_leaf(const V2CompiledKernel &compiled,
                  const ConstantTable &roots,
                  adaptor::StreamHandle stream,
@@ -1374,7 +1420,7 @@ void launch_leaf(const V2CompiledKernel &compiled,
                  int64_t outer_count = 1,
                  adaptor::DevicePtr twiddles = 0,
                  std::optional<adaptor::DevicePtr> completion = std::nullopt,
-                 adaptor::DevicePtr workspace = 0) {
+                 adaptor::DevicePtr workspace = 0, Record edge = nullptr) {
   std::array<JitKernelArg, 8> args;
   std::size_t used = 0;
   args[used++] = JitKernelArg::device(input);
@@ -1389,6 +1435,11 @@ void launch_leaf(const V2CompiledKernel &compiled,
   args[used++] = JitKernelArg::i64(in_dist);
   args[used++] = JitKernelArg::i64(out_dist);
   if (completion) args[used++] = JitKernelArg::device(*completion);
+  if constexpr (!std::is_null_pointer_v<Record>) {
+    edge->list.append(*compiled.kernel, edge->src, edge->dst, std::span(args).first(used),
+                      grid_x, ceil_div(outer_count, compiled.outer_pack), 1);
+    return;
+  }
   compiled.for_buffers(input, output).launch_args_with_workspace(
       stream, std::span(args).first(used), grid_x, ceil_div(outer_count, compiled.outer_pack), 1, workspace);
 }
@@ -2355,33 +2406,36 @@ PrimeTables build_rader_tables(int64_t n, const std::string &direction, adaptor:
   return tables;
 }
 
+template <typename Record = std::nullptr_t>
 void launch_prime_stage(const V2CompiledKernel &compiled, const PrimeTables &tables, bool direct,
                         std::size_t stage, adaptor::StreamHandle stream, adaptor::DevicePtr input,
                         adaptor::DevicePtr output, int64_t gx, int64_t gy, int64_t count,
-                        int64_t in_dist, int64_t out_dist, bool non_aliasing = false) {
+                        int64_t in_dist, int64_t out_dist, bool non_aliasing = false, Record edge = nullptr) {
   auto &kernel = compiled.for_buffers(input, output);
   const auto src = JitKernelArg::device(input);
   const auto dst = JitKernelArg::device(output);
   const auto batch = JitKernelArg::i32(static_cast<int32_t>(count));
   const auto idist = JitKernelArg::i64(in_dist);
   const auto odist = JitKernelArg::i64(out_dist);
+  const auto emit = [&](const auto &args) {
+    if constexpr (!std::is_null_pointer_v<Record>) edge->list.append(kernel, edge->src, edge->dst, args, gx, gy, 1);
+    else kernel.launch_args(stream, args, gx, gy, 1);
+  };
   if (direct) {
     if (compiled.requires_root_table) {
       const std::array args{src, dst, JitKernelArg::device(tables.direct_roots(compiled).get()),
                             batch, idist, odist, JitKernelArg::i32(non_aliasing)};
-      kernel.launch_args(stream, args, gx, gy, 1);
+      emit(args);
     } else {
-      kernel.launch(stream, {src, dst, batch, idist, odist}, gx, gy, 1);
+      emit(std::array{src, dst, batch, idist, odist});
     }
     return;
   }
   const auto roots = stage == 1 && tables.roots_col.size() > 0 ?
                      tables.roots_col.get() : tables.roots_row.get();
-  kernel.launch(stream, {src, dst, JitKernelArg::device(roots),
-                         JitKernelArg::device(tables.boundary.get()),
-                         JitKernelArg::device(tables.spectrum.get()),
-                         JitKernelArg::device(tables.twiddle.get()),
-                         batch, idist, odist}, gx, gy, 1);
+  emit(std::array{src, dst, JitKernelArg::device(roots), JitKernelArg::device(tables.boundary.get()),
+                  JitKernelArg::device(tables.spectrum.get()), JitKernelArg::device(tables.twiddle.get()),
+                  batch, idist, odist});
 }
 
 class V2PrimeNode final : public CompiledRawNode {
@@ -2395,6 +2449,18 @@ class V2PrimeNode final : public CompiledRawNode {
         unpack_(std::move(unpack)), owns_uncached_buffers_(tables_.owns_uncached_buffers()),
         workspace_(!external_scratch && (stages_.size() > 1 || owns_uncached_buffers_),
                    !external_scratch && !owns_uncached_buffers_) {}
+
+  void prepare(PreparedLeaf &out, const FlagFFTPlanDesc &desc) const {
+    if (owns_uncached_buffers_ || batch_ != desc.batch || batch_ > chunk_ ||
+        !stages_.front().kernel->direct_launch || stages_.size() > 3) return;
+    const auto tiles = transform_count(batch_);
+    const auto bytes = static_cast<std::size_t>(tiles * scratch_per_line());
+    if (!can_prepare_sequence(bytes)) return;
+    if (stages_.size() == 1 && (stages_.front().vector_io || stages_.front().prefetched_direct || unpack_)) return;
+    auto seq = std::make_shared<StreamSequence>(bytes, unpack_ ? tiles * m_ * elem_bytes_ : 0);
+    launch_lines(nullptr, 0, 0, 0, batch_, desc.idist, desc.odist, seq.get());
+    if (seq->valid && seq->count == launches()) out.sequence = std::move(seq);
+  }
 
   ~V2PrimeNode() override {
     workspace_.retire([this](auto stream) { tables_.release(stream); });
@@ -2424,27 +2490,44 @@ class V2PrimeNode final : public CompiledRawNode {
   void release_tables(adaptor::StreamHandle stream) { tables_.release(stream); }
   bool owns_uncached_tables() const { return owns_uncached_buffers_; }
 
+  template <typename Record = std::nullptr_t>
   void launch_lines(adaptor::StreamHandle stream, adaptor::DevicePtr src, adaptor::DevicePtr scratch,
-                    adaptor::DevicePtr dst, int64_t lines, int64_t in_dist, int64_t out_dist) const {
+                    adaptor::DevicePtr dst, int64_t lines, int64_t in_dist, int64_t out_dist,
+                    Record record = nullptr) const {
+    using P = PreparedSequence;
+    const auto tiles = transform_count(lines);
+    const auto packed = unpack_ ? P::Side : P::Output;
+    const auto packed_dist = unpack_ ? n_ : out_dist;
+    const adaptor::DevicePtr addresses[] = {src, dst, scratch, unpack_ ? scratch + tiles * m_ * elem_bytes_ : 0};
+    // The same schedule emits either typed descriptors or immediate launches.
+    const auto emit = [&](std::size_t index, P::Buffer from, P::Buffer to, int64_t gx, int64_t gy,
+                          int64_t input_pitch, int64_t output_pitch) {
+      if constexpr (!std::is_null_pointer_v<Record>) {
+        const RecordEdge edge{*record, from, to};
+        launch_prime_stage(stages_[index], tables_, m_ == 0, index, stream, addresses[from], addresses[to],
+                           gx, gy, lines, input_pitch, output_pitch, true, &edge);
+      } else {
+        launch(index, stream, addresses[from], addresses[to], gx, gy, lines, input_pitch, output_pitch);
+      }
+    };
     if (stages_.size() == 1) {
-      launch(0, stream, src, dst, ceil_div(lines, pack(0)), 1, lines, in_dist, out_dist);
+      emit(0, P::Input, P::Output, ceil_div(lines, pack(0)), 1, in_dist, out_dist);
       return;
     }
-    const auto tiles = transform_count(lines);
-    const auto packed = unpack_ ? scratch + tiles * m_ * elem_bytes_ : dst;
-    const auto packed_dist = unpack_ ? n_ : out_dist;
     if (stages_.size() == 2) {
-      launch(0, stream, src, scratch, ceil_div(tiles, pack(0)), 1, lines, in_dist, m_);
-      launch(1, stream, scratch, packed, ceil_div(tiles, pack(1)), 1, lines, m_, packed_dist);
+      emit(0, P::Input, P::Scratch, ceil_div(tiles, pack(0)), 1, in_dist, m_);
+      emit(1, P::Scratch, packed, ceil_div(tiles, pack(1)), 1, m_, packed_dist);
     } else {
-      launch(0, stream, src, scratch, ceil_div(n2_, pack(0)), tiles, lines, in_dist, out_dist);
-      launch(1, stream, scratch, scratch, ceil_div(n1_, pack(1)), tiles, lines, in_dist, out_dist);
-      launch(2, stream, scratch, packed, ceil_div(n2_, pack(2)), tiles, lines, in_dist, packed_dist);
+      emit(0, P::Input, P::Scratch, ceil_div(n2_, pack(0)), tiles, in_dist, out_dist);
+      emit(1, P::Scratch, P::Scratch, ceil_div(n1_, pack(1)), tiles, in_dist, out_dist);
+      emit(2, P::Scratch, packed, ceil_div(n2_, pack(2)), tiles, in_dist, packed_dist);
     }
     if (unpack_) {
-      unpack_->kernel->launch(stream, {JitKernelArg::device(packed), JitKernelArg::device(dst),
-          JitKernelArg::i32(static_cast<int32_t>(lines)), JitKernelArg::i64(n_), JitKernelArg::i64(out_dist)},
-          ceil_div(n_ / 2 + 1, unpack_->block_size), tiles, 1);
+      const std::array args{JitKernelArg::device(addresses[packed]), JitKernelArg::device(dst),
+          JitKernelArg::i32(static_cast<int32_t>(lines)), JitKernelArg::i64(n_), JitKernelArg::i64(out_dist)};
+      const auto blocks = ceil_div(n_ / 2 + 1, unpack_->block_size);
+      if constexpr (!std::is_null_pointer_v<Record>) record->append(*unpack_->kernel, packed, P::Output, args, blocks, tiles, 1);
+      else unpack_->kernel->launch_args(stream, args, blocks, tiles, 1);
     }
   }
 
@@ -3025,25 +3108,75 @@ class V2FusedFourStepNode final : public CompiledRawNode {
       submission_ = std::make_unique<SingleComplexSubmission>();
   }
 
+  void prepare(PreparedLeaf &out, const FlagFFTPlanDesc &desc) const {
+    if (submission_ || !split_column_.empty() || owns_uncached_tables() || !row_.kernel->direct_launch ||
+        batch_ != desc.batch || batch_ > chunk_ || (real_pairs_ && batch_ % 2)) return;
+    const bool inverse = io_ == FourStepIO::RealInverse;
+    const auto n = n1_ * n2_;
+    const auto planes = batch_ / (real_pairs_ ? 2 : 1);
+    const auto bytes = static_cast<std::size_t>(planes * scratch_length() * elem_bytes_);
+    const auto side = needs_auxiliary_buffer() ? (bytes + 255) / 256 * 256 : 0;
+    if (!can_prepare_sequence(bytes + side)) return;
+    // Windowed recovery selects its grid from the output address.
+    if (boundary_ && boundary_->forward_windows) return;
+    using P = PreparedSequence;
+    auto seq = std::make_shared<StreamSequence>(bytes + side, side);
+    auto src = P::Input, dst = P::Output;
+    auto in_dist = fused_forward() ? desc.idist / 2 : desc.idist;
+    auto out_dist = fused_packed_inverse_ ? desc.odist / 2 : desc.odist;
+    if (boundary_) {
+      const auto intermediate = use_output_for_boundary_ ? P::Output : P::Side;
+      in_dist = inverse ? (use_output_for_boundary_ ? desc.odist / 2 : n) : desc.idist / 2;
+      out_dist = inverse ? desc.odist / 2 : (use_output_for_boundary_ ? desc.odist : n);
+      if (inverse) {
+        src = intermediate;
+        const RecordEdge first{*seq, P::Input, src};
+        launch_leaf(boundary_->kernel, boundary_->roots, nullptr, 0, 0, boundary_work(),
+                    desc.idist, in_dist, batch_, 0, {}, 0, &first);
+      } else {
+        dst = intermediate;
+      }
+    }
+    const RecordEdge axes{*seq, src, dst};
+    launch_axes(nullptr, 0, 0, 0, in_dist, out_dist, batch_, 0, &axes);
+    if (boundary_ && !inverse) {
+      const RecordEdge last{*seq, dst, P::Output};
+      launch_leaf(boundary_->kernel, boundary_->roots, nullptr, 0, 0, boundary_work(),
+                  out_dist, desc.odist, batch_, 0, {}, 0, &last);
+    }
+    if (seq->valid && seq->count == 2u + boundary_.has_value()) out.sequence = std::move(seq);
+  }
+
   ~V2FusedFourStepNode() override {
     submission_.reset();
     workspace_.retire([this](auto stream) { release_tables(stream); });
   }
 
+  template <typename Record = std::nullptr_t>
   void launch_axes(adaptor::StreamHandle stream, adaptor::DevicePtr input,
                    adaptor::DevicePtr scratch, adaptor::DevicePtr output,
                    int64_t in_dist, int64_t out_dist, int64_t count,
-                   adaptor::DevicePtr column_scratch = 0) const {
+                   adaptor::DevicePtr column_scratch = 0, Record axes = nullptr) const {
     if (real_pairs_) count /= 2;
     const auto scratch_dist = scratch_length();
     const auto &row = aligned_edge_ && io_ == FourStepIO::RealInverse && input % 16 == 0
                           ? *aligned_edge_ : row_;
     const auto &col = aligned_edge_ && io_ == FourStepIO::RealForward && output % 16 == 0
                           ? *aligned_edge_ : col_;
-    launch_leaf(row, row_roots_, stream, input, scratch, row_count_, in_dist, scratch_dist, count, row_twiddles_.get());
+    const auto emit = [&](const V2CompiledKernel &kernel, const ConstantTable &roots,
+                          adaptor::DevicePtr src, adaptor::DevicePtr dst, int64_t lines,
+                          int64_t idist, int64_t odist, adaptor::DevicePtr phase, bool producer) {
+      if constexpr (std::is_null_pointer_v<Record>) {
+        launch_leaf(kernel, roots, stream, src, dst, lines, idist, odist, count, phase);
+      } else {
+        const RecordEdge edge{axes->list, producer ? axes->src : PreparedSequence::Scratch,
+                              producer ? PreparedSequence::Scratch : axes->dst};
+        launch_leaf(kernel, roots, stream, src, dst, lines, idist, odist, count, phase, {}, 0, &edge);
+      }
+    };
+    emit(row, row_roots_, input, scratch, row_count_, in_dist, scratch_dist, row_twiddles_.get(), true);
     if (split_column_.empty()) {
-      launch_leaf(col, col_roots_, stream, scratch, output, column_count(), scratch_dist, out_dist, count,
-                  recovery_roots_.get());
+      emit(col, col_roots_, scratch, output, column_count(), scratch_dist, out_dist, recovery_roots_.get(), false);
       return;
     }
     auto src = scratch;
@@ -13951,7 +14084,22 @@ void prepare_leaf(PreparedLeaf &out, const CompiledRawNode *node, const FlagFFTP
     leaf->prepare(out, desc);
   } else if (const auto *packed = dynamic_cast<const V2PackedRealLeaf *>(node)) {
     packed->prepare(out, desc);
+  } else if (const auto *four = dynamic_cast<const V2FusedFourStepNode *>(node)) {
+    four->prepare(out, desc);
+  } else if (const auto *prime = dynamic_cast<const V2PrimeNode *>(node)) {
+    prime->prepare(out, desc);
   }
+  if (!out.function && !out.sequence) return;
+  // For validated rank-one plans embed <= distance, and distance and
+  // batch fit the public int ABI. Saturate only the final byte product.
+  const auto span = [&](int64_t extent, int64_t distance, bool real) {
+    const uint64_t bytes = (desc.precision == FlagFFTPrecision::Float32 ? 4u : 8u) * (real ? 1u : 2u);
+    const uint64_t elements = static_cast<uint64_t>(desc.batch - 1) * distance + extent;
+    constexpr auto max = std::numeric_limits<std::uintptr_t>::max();
+    return elements > max / bytes ? max : elements * bytes;
+  };
+  out.input_span = span(desc.inembed[0], desc.idist, desc.real_input);
+  out.output_span = span(desc.onembed[0], desc.odist, desc.real_output);
 }
 
 std::optional<V2CompiledPlan> try_compile_v2_plan(const FlagFFTPlanDesc &desc, V2Mode mode) {
