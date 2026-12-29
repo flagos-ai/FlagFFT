@@ -275,3 +275,19 @@ def test_aligned_column_pairs_and_masked_tail(direction):
         actual = np.array(dest.buf, dtype=np.float32).view(np.complex64).reshape(n, pitch)
         assert np.all(actual[:, active:] == 31 + 31j)
         assert np.linalg.norm(actual[:, :active] - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("bins", [33, 65])
+def test_compact_volume_column_tradeoff(direction, bins):
+    from flagfft_codegen.v2.config import AxisLayout, validate_config
+
+    n = 32 * CAPS.warp_size
+    axis = AxisLayout(bins, bins, n * bins, True)
+    spec = TransformSpec("leaf_c2c", n, direction=direction, volume_strips=True, batch_hint=128 * bins,
+                         input_axis=axis, output_axis=axis)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.linear_smem and cfg.stage_radices[-1] < cfg.stage_radices[0]
+    assert cfg.leaf_pack * n * spec.complex_bytes == CAPS.max_shared_memory_bytes
+    validate_config(CAPS, spec, cfg)
+    generate_kernel(spec, cfg, CAPS)

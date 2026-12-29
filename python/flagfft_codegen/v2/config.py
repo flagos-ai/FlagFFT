@@ -4066,7 +4066,13 @@ def _linear_exchange(caps, spec, cfg):
     # the narrow terminal digit for the aligned scratch writes.
     narrow_store = (not spec.volume_strips and n * size > wave * caps.register_file_bytes_per_thread
                     and spec.input_axis.row_pitch % 2 and spec.output_axis.row_pitch % 2 == 0)
-    if not narrow_store and len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
+    # Across slices of a compact volume, both endpoints have the
+    # same odd pitch. Use more lanes for the terminal stores when
+    # they would otherwise be split over several shorter strips.
+    if (spec.volume_strips and spec.input_axis == spec.output_axis and spec.input_axis.row_pitch % 2
+            and spec.input_axis.lines < n and len(order) > 2 and order[0] < order[-1]):
+        order = (*order[1:], order[0])
+    elif not narrow_store and len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
         # Place the widest codelet on both global edges.
         order = (*order[:1], *order[2:], order[1])
     pack = cfg.batch_pack
