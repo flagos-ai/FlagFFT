@@ -292,3 +292,30 @@ def test_compact_volume_column_tradeoff(direction, bins):
     assert cfg.leaf_pack * n * spec.complex_bytes == CAPS.max_shared_memory_bytes
     validate_config(CAPS, spec, cfg)
     generate_kernel(spec, cfg, CAPS)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("half_spectrum", [True, False])
+def test_plane_columns_can_replace_their_own_input(direction, half_spectrum):
+    from flagfft_codegen.v2.config import AxisLayout
+
+    n = CAPS.warp_size // 2
+    width = n // 2 + 1 if half_spectrum else n
+    lines = n * width
+    axis = AxisLayout(lines, lines, n * lines, True)
+    spec = TransformSpec("leaf_c2c", n, direction=direction, input_axis=axis, output_axis=axis,
+                         batch_hint=2 * lines)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, CAPS)
+    # Cross a batch boundary and leave the tail of the last CTA untouched.
+    count = lines + 1
+    data = np.random.default_rng(913).normal(size=(2, n, lines, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    buf = _SimPointer(data.ravel().view(np.float32).tolist())
+    grid = ((count + cfg.leaf_pack - 1) // cfg.leaf_pack, 1, 1)
+    _run_simulated_kernel(art.source, art.kernel_name, grid, buf, buf,
+                          _SimPointer(_build_roots_flat(n, direction)), count, lines, lines)
+    actual = np.array(buf.buf, dtype=np.float32).view(np.complex64).reshape(data.shape)
+    expected = np.fft.fft(data, axis=1) if direction == "forward" else n * np.fft.ifft(data, axis=1)
+    expected[1, :, 1:] = data[1, :, 1:]
+    np.testing.assert_array_equal(actual[1, :, 1:], data[1, :, 1:])
+    assert np.linalg.norm(actual - expected) < 2e-6 * np.linalg.norm(expected)

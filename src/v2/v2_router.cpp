@@ -9661,6 +9661,13 @@ class Slice4TwoDimNode final : public CompiledRawNode {
       const auto launch = [&](adaptor::DevicePtr intermediate) {
         launch_slice4(plan, batch_, ctx.stream, input, intermediate, output);
       };
+      // The final CTA owns every bin it overwrites. With no auxiliary
+      // scratch or plan-owned tables there is no workspace to retire.
+      if (plan.stage_in_output && input != output && plan.bytes_per_batch == plan.intermediate_bytes &&
+          storage_->tables.empty() && storage_->submission == Slice4Submission::Direct) {
+        launch(output);
+        return FLAGFFT_SUCCESS;
+      }
       const auto replayable = ctx.stream && input != output && batch_ == plan.chunk;
       const Slice4Replay::Key key{this, input, output};
       const auto blocks = plan.passes[1].second.completion_blocks;
@@ -12959,9 +12966,11 @@ std::optional<V2CompiledPlan> compile_fused_planes(const FlagFFTPlanDesc &desc, 
                                      desc, *storage, init, false, false,
                                      interleaved ? PlaneSide::checked_product(plane, desc.batch) : 0, false,
                                      sliced && wide_square && is_pow2(n0), false, false, interleaved);
-    return std::make_shared<Slice4TwoDimNode>(
-        Slice4Passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget),
-        std::nullopt, desc.batch, storage, true);
+    Slice4Passes passes(layout, {n0, std::move(inner)}, {plane, std::move(outer)}, bytes, desc.batch, budget);
+    passes.stage_in_output = !interleaved && prefers_local_volume(caps) && dtype == "complex64" &&
+        layout.output.batch_pitch == length && is_pow2(n0) && n0 <= caps.value("warp_size", 1) &&
+        passes.passes[1].second.launches == 1 && passes.passes[1].second.scratch_per_line == 0;
+    return std::make_shared<Slice4TwoDimNode>(std::move(passes), std::nullopt, desc.batch, storage, true);
   };
   V2CompiledPlan result;
   result.forward = node("forward");
@@ -13162,7 +13171,9 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
                       inverse ? spectrum : distance, inverse ? distance : spectrum);
         }, max_lines, 0, 1, "FusedPlane(" + kernel.describe() + ")"};
     if (inverse) return Slice4Passes(sides, {spectrum, outer}, {n0, std::move(inner)}, bytes, desc.batch, budget);
-    return Slice4Passes(sides, {n0, std::move(inner)}, {spectrum, outer}, bytes, desc.batch, budget);
+    Slice4Passes passes(sides, {n0, std::move(inner)}, {spectrum, outer}, bytes, desc.batch, budget);
+    passes.stage_in_output = local_pair && !across && outer.launches == 1 && !outer.scratch_per_line;
+    return passes;
   };
   std::optional<Slice4Passes> inplace;
   if (local_pair) {
