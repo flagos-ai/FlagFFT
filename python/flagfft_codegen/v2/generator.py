@@ -67,6 +67,7 @@ from .config import (
     real_band_factors,
     short_pitched_real_axis,
     supports_sector_stockham,
+    paired_volume_rows,
     prefers_axis_exchange,
     _wide_plane_columns,
     tensor_axes,
@@ -618,6 +619,7 @@ class _LeafIO:
         self, index: str, mask: str, r: str, i: str, tmp: str,
         *, row: str = "row", peer: tuple[str, str] | None = None, may_store_dc: bool = True,
         phase_prepared: bool = False, reflected_pair: bool = False,
+        packed_result: str | None = None,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         linear_row = cfg.io_layout == "contiguous" and index == "idx" and (
@@ -735,6 +737,15 @@ class _LeafIO:
                         nyquist = self.output_index(f"({index}) + {spec.length}")
                     store_pair(nyquist, f"({mask}) & (({index}) == 0)", "_nyquist", "_zero")
             r, i = "_xr", "_xi"
+            if packed_result is not None:
+                # The wave emitter joins even and odd bins before the store.
+                # DC and Nyquist still use the same real recovery as above.
+                lines.extend([
+                    "    _lo = tl.cast(tl.cast(_xr, tl.uint32, bitcast=True), tl.uint64)",
+                    "    _hi = tl.cast(tl.cast(_xi, tl.uint32, bitcast=True), tl.uint64)",
+                    f"    {packed_result} = _lo | (_hi << 32)",
+                ])
+                return
         if cfg.real_boundary == "packed_r2c_direct":
             mask = f"({mask}) & (({index}) < {spec.length // 2 + 1})"
             edge = f"(({index}) == 0)"
@@ -1025,6 +1036,7 @@ def _emit_wave_dif_leaf(
     io = _LeafIO(spec, cfg, lines)
     lines.extend(io.bases())
 
+    paired_rows = paired_volume_rows(caps, spec, cfg) and bands == 1
     if grouped_band:
         # Project the contiguous samples onto one frequency residue. Split
         # position = lane * groups + group only after the coalesced loads.
@@ -1080,6 +1092,22 @@ def _emit_wave_dif_leaf(
             ])
             _split_register_bank(lines, "_ct", [f"{component}{q}" for q in range(radix)])
         lines.append(f"    group = tl.arange(0, {groups})[:, None]")
+    elif paired_rows:
+        # A dense real row consists of n even/odd pairs. Load neighbors
+        # before splitting the two halves needed by the first butterfly.
+        lines.extend([
+            f"    _pr = tl.cast(in_ptr, tl.pointer_type(tl.uint64)) + in_base // 2 + tl.arange(0, {n})[None, :]",
+            "    if (in_ptr.to(tl.uint64) & 15) == 0:",
+            "        _bank = tl.load(tl.max_contiguous(tl.multiple_of(_pr, (1, 16)), (1, 2)), mask=valid, other=0)",
+            "    else:",
+            "        _bank = tl.load(_pr, mask=valid, other=0)",
+            f"    _s0, _s1 = tl.split(tl.permute(tl.reshape(_bank, ({pack}, 2, {w})), (0, 2, 1)))",
+        ])
+        for q in range(2):
+            lines.extend([
+                f"    r{q} = tl.cast(tl.cast(_s{q}, tl.uint32), tl.float32, bitcast=True)",
+                f"    i{q} = tl.cast(tl.cast(_s{q} >> 32, tl.uint32), tl.float32, bitcast=True)",
+            ])
     else:
         for q in range(radix):
             if bands == 1:
@@ -1358,7 +1386,13 @@ def _emit_wave_dif_leaf(
                 and n <= 2 * caps.warp_size and cfg.num_warps == pack and cfg.twiddle_mode == "fast_trig"):
             io.store_pitched(index, "valid", f"r{q}", f"i{q}", w)
         else:
-            io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0))
+            io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0),
+                     packed_result=f"_z{q}" if paired_rows else None)
+    if paired_rows:
+        lines.extend([
+            f"    _z = tl.reshape(tl.join(_z0, _z1), ({pack}, {n}))",
+            f"    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + out_base + tl.arange(0, {n})[None, :], _z, mask=valid)",
+        ])
 
     used_radices = (*((groups,) if grouped_inverse else ()), *((min(radix, 16),) if radix > 1 else ()))
     return name, "\n".join(lines) + "\n", params, used_radices

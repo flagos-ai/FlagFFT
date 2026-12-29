@@ -319,3 +319,40 @@ def test_plane_columns_can_replace_their_own_input(direction, half_spectrum):
     expected[1, :, 1:] = data[1, :, 1:]
     np.testing.assert_array_equal(actual[1, :, 1:], data[1, :, 1:])
     assert np.linalg.norm(actual - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("scale", [1, 4])
+def test_volume_row_pairs_cover_tail_and_offset_input(scale):
+    from flagfft_codegen.v2.config import AxisLayout, paired_volume_rows
+
+    caps = replace(CAPS, multiprocessor_count=64)
+    n = scale * caps.warp_size // 2
+    rows = caps.warp_size ** 2
+    src = AxisLayout(rows, 2 * n, rows * 2 * n)
+    dst = AxisLayout(rows, n + 1, rows * (n + 1))
+    spec = TransformSpec("leaf_c2c", n, real_boundary="packed_r2c", batch_hint=rows,
+                         input_axis=src, output_axis=dst, volume_strips=True)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert paired_volume_rows(caps, spec, cfg)
+    assert cfg.num_warps == (4 if n < caps.warp_size else 2)
+    kernel = generate_kernel(spec, cfg, caps)
+    assert "tl.max_contiguous" in kernel.source
+    padded = replace(src, row_pitch=2 * n + 2, plane_pitch=rows * (2 * n + 2))
+    assert not paired_volume_rows(caps, replace(spec, input_axis=padded), cfg)
+    assert not paired_volume_rows(caps, replace(spec, volume_strips=False), cfg)
+    assert not paired_volume_rows(replace(caps, warp_size=32), spec, cfg)
+    count = cfg.leaf_pack + 1
+    data = np.random.default_rng(612).normal(size=(count, 2 * n)).astype(np.float32)
+    expected = np.fft.rfft(data.astype(np.float64), axis=-1)
+
+    class Offset(_SimPointer):
+        def to(self, dtype):
+            return super().to(dtype) + 8
+
+    for ptr in (_SimPointer, Offset):
+        output = _SimPointer([31.] * (2 * (n + 1) * (count + 1)))
+        _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), ptr(data.ravel().tolist()), output,
+                              _SimPointer(_build_roots_flat(2 * n, "forward")), count, 2 * n, n + 1)
+        result = np.array(output.buf, dtype=np.float32).view(np.complex64).reshape(-1, n + 1)
+        assert np.all(result[-1] == 31 + 31j)
+        assert np.linalg.norm(result[:-1] - expected) < 2e-6 * np.linalg.norm(expected)

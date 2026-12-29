@@ -4031,6 +4031,22 @@ def _can_linear_exchange(caps, spec, cfg):
                 and (cfg.swizzle_smem if is_power_of_two(n) else spec.resident_stockham_pack))
 
 
+def paired_volume_rows(caps, spec, cfg):
+    """A radix-two wave produces adjacent bins in two register banks."""
+    src, dst = spec.input_axis, spec.output_axis
+    return (spec.volume_strips and not spec.volume_rotation and not spec.completion_signal
+            and spec.kind == "leaf_c2c" and cfg.io_layout == "contiguous"
+            and cfg.algorithm == "wave_dif" and cfg.real_boundary == "packed_r2c"
+            and cfg.io_mode == "packed_u64" and spec.dtype == "complex64"
+            and cfg.wave_radix == 2 and cfg.reorder_output_in_wave and cfg.leaf_pack > 1
+            and caps.warp_size > 32 and prefers_axis_exchange(caps, spec)
+            and caps.supports_grouped_volume_exchange and caps.supports_wave_gather
+            and caps.register_file_bytes_per_thread < 32 * spec.complex_bytes
+            and src is not None and dst is not None and not src.transposed and not dst.transposed
+            and not (src.inner_lines or dst.inner_lines or src.real_pair_stride or dst.real_pair_stride)
+            and src.row_pitch == 2 * spec.length and src.plane_pitch % 4 == 0)
+
+
 def _subwave_plane_columns(caps, spec, cfg):
     """Keep short, strided complex butterflies inside a single wave."""
     src, dst, wave = spec.input_axis, spec.output_axis, caps.warp_size
@@ -6804,6 +6820,14 @@ def select_config(
         if mode != "fallback":
             cfg = _pack_short_plane_rows(caps, spec, cfg)
             cfg = _subwave_plane_columns(caps, spec, cfg)
+            # When a row occupies a fraction of a wave, group one sector
+            # of half spectra while there are enough independent rows.
+            if (paired_volume_rows(caps, spec, cfg) and spec.length < caps.warp_size
+                    and cfg.leaf_pack * spec.complex_bytes < 128
+                    and 2 * cfg.num_warps in caps.legal_num_warps()
+                    and spec.batch_hint >= 2 * cfg.leaf_pack * caps.multiprocessor_count):
+                cfg = replace(cfg, batch_pack=2 * cfg.batch_pack, num_warps=2 * cfg.num_warps,
+                              block_size=2 * cfg.block_size)
             # Give each lane a pair of adjacent packed real stores
             # when a full row can occupy the reduced wave grid.
             if (cfg.algorithm == "stockham_reg" and cfg.packed_register_exchange
