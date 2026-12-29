@@ -156,3 +156,24 @@ def test_register_bank_paired_loads(direction):
         result = np.array(dest.buf).view(complex).reshape(rows, pitch)
         assert np.all(result[:, n:] == 31 + 31j)
         assert np.linalg.norm(result[:, :n] - expected) < 1e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("batches", [1, 4])
+def test_irregular_column_reads_keep_narrow_store(batches):
+    from flagfft_codegen.v2.config import AxisLayout, validate_config
+
+    n = 32 * CAPS.warp_size
+    bins = n // 2 + 1
+    spectrum = AxisLayout(bins, bins, bins * n, True)
+    scratch = AxisLayout(bins, bins + 3, (bins + 3) * n, True)
+    spec = TransformSpec("leaf_c2c", n, input_axis=spectrum, output_axis=scratch,
+                         direction="inverse", batch_hint=batches * bins)
+    inv = select_config(CAPS, spec, mode="slice4")
+    fwd = select_config(CAPS, replace(spec, input_axis=scratch, output_axis=spectrum,
+                                      direction="forward"), mode="slice4")
+    assert inv.linear_smem and inv.stage_radices[-1] < inv.stage_radices[0]
+    assert sorted(inv.stage_radices) == sorted(fwd.stage_radices)
+    assert fwd.stage_radices[-1] == max(fwd.stage_radices)
+    assert inv.leaf_pack * n * spec.complex_bytes == CAPS.max_shared_memory_bytes
+    validate_config(CAPS, spec, inv)
+    generate_kernel(spec, inv, CAPS)

@@ -4006,7 +4006,12 @@ def _linear_exchange(caps, spec, cfg):
     n, wave, size = spec.length, caps.warp_size, spec.complex_bytes
     if n <= 4 * wave:
         return cfg
-    if len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
+    # A compact spectrum can start each row on a different pair of
+    # lanes. Spend the wide codelet on the irregular reads and keep
+    # the narrow terminal digit for the aligned scratch writes.
+    narrow_store = (not spec.volume_strips and n * size > wave * caps.register_file_bytes_per_thread
+                    and spec.input_axis.row_pitch % 2 and spec.output_axis.row_pitch % 2 == 0)
+    if not narrow_store and len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
         # Place the widest codelet on both global edges.
         order = (*order[:1], *order[2:], order[1])
     pack = cfg.batch_pack
