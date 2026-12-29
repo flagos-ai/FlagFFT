@@ -507,7 +507,7 @@ def _packed_stockham_bank(caps, spec, cfg):
             or cfg.leaf_pack * next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes):
         return False
     return is_power_of_two(n) or (
-        len(cfg.stage_radices) > 1 and cfg.stage_radices[-1] in (3, 5, 7)
+        len(cfg.stage_radices) > 1 and cfg.stage_radices[-1] in (3, 5, 6, 7, 9, 15)
         and math.prod(cfg.stage_radices) == n and is_power_of_two(n // cfg.stage_radices[-1])
     )
 
@@ -523,7 +523,8 @@ def _validate_stockham_register(caps, spec, cfg):
                            (spec.volume_strips and spec.real_boundary in ("none", "packed_c2r", "packed_r2c_direct")
                             and cfg.io_layout == "contiguous" and spec.input_axis and spec.output_axis)
                            or (_packed_stockham_bank(caps, spec, cfg) and cfg.packed_register_exchange))
-                       and stage > 0 and stage == len(cfg.stage_radices) - 1 and radix in (3, 5, 7)
+                       and stage > 0 and stage == len(cfg.stage_radices) - 1
+                       and (radix in (3, 5, 7) or (cfg.packed_register_exchange and radix in (6, 9, 15)))
                    ) or radix * spec.complex_bytes > cooperative_register_budget(caps, spec)
                    for stage, radix in enumerate(cfg.stage_radices))
             or math.prod(cfg.stage_radices) != axis
@@ -3891,8 +3892,47 @@ def _linear_exchange(caps, spec, cfg):
     return replace(cfg, linear_smem=True, stage_radices=order)
 
 
+def _table_terminal_tile(caps, spec):
+    """Move a low binary digit into the last padded codelet on sparse mixed rows."""
+    n, size, wave = spec.length, spec.complex_bytes, caps.warp_size
+    if (not supports_table_exchange(caps) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
+            or spec.io_layout != "contiguous" or spec.real_boundary != "none" or spec.input_axis
+            or spec.output_axis or not spec.resident_stockham_pack or spec.completion_signal
+            or 2 * next_power_of_two(n) * size > caps.max_shared_memory_bytes):
+        return None
+    binary = n & -n
+    odd = n // binary
+    limit = min(8, cooperative_register_budget(caps, spec) // (2 * size))
+    tail = 2 * odd if 2 * odd <= limit else odd
+    if tail not in (6, 9, 15) or tail * size > cooperative_register_budget(caps, spec):
+        return None
+    prefix = n // tail
+    if prefix < wave or not is_power_of_two(prefix) or limit < 4:
+        return None
+    # Fusing a binary bit halves the parallelism of the terminal stage.
+    # On short rows the separate digit already keeps two waves busy.
+    if tail == 2 * odd and prefix <= 2 * wave:
+        return None
+    order = (*cooperative_radices(prefix, limit), tail)
+    if min(order) < 4:
+        return None
+    threads = next_power_of_two(n // max(order[:-1]))
+    waves = _clamp_warps(caps, math.ceil(threads / wave))
+    if threads > waves * wave:
+        return None
+    return OptimizationConfig(
+        algorithm="stockham_reg", exchange="register_permute", io_mode="packed_u64",
+        twiddle_mode="table_recurrence", stage_radices=order, packed_register_exchange=True,
+        batch_pack=1, block_size=next_power_of_two(n // min(order)), num_warps=waves,
+        smem_buffers=1, num_stages=caps.preferred_num_stages,
+    )
+
+
 def _table_resident_tile(caps, spec):
-    """A regular binary prefix can carry one padded odd register digit."""
+    """A regular binary prefix can carry one padded terminal digit."""
+    fused = _table_terminal_tile(caps, spec)
+    if fused:
+        return fused
     src, dst = spec.input_axis, spec.output_axis
     n, wave = spec.length, caps.warp_size
     binary = n & -n

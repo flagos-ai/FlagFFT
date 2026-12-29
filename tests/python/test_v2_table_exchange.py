@@ -449,12 +449,16 @@ def test_large_fourstep_local_budget(a, b, row):
     assert any(c.inner_pack > cfg.inner_pack for c in plan_axis_candidates(CAPS, spec, "slice2"))
 
 
-@pytest.mark.parametrize("n", [384, 640, 768, 1280, 1536, 3072])
+@pytest.mark.parametrize("n", [384, 640, 768, 960, 1152, 1280, 1536, 1920, 2304, 3072])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_resident_mixed_register_row(n, direction):
     spec = TransformSpec("leaf_c2c", n, direction=direction, batch_hint=2, resident_stockham_pack=1)
     cfg = select_config(CAPS, spec, mode="slice4")
-    assert cfg.packed_register_exchange and cfg.stage_radices[-1] == n // (n & -n)
+    tail = n // (n & -n)
+    if tail == 3 and n // (2 * tail) > 2 * CAPS.warp_size:
+        tail *= 2
+    assert cfg.packed_register_exchange and cfg.stage_radices[-1] == tail
+    assert all(not (r & (r - 1)) for r in cfg.stage_radices[:-1])
     assert cfg.batch_pack == 1 and cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
     x = np.random.default_rng(n).standard_normal((2, n * 2)).astype(np.float32)
     data = x.ravel().tolist() + [92., -59.]
