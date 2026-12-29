@@ -342,7 +342,7 @@ def test_plane_columns_can_replace_their_own_input(direction, half_spectrum):
 
 
 @pytest.mark.parametrize("scale", [1, 4])
-def test_volume_row_pairs_cover_tail_and_offset_input(scale):
+def test_volume_row_pairs_cover_tail_and_offset_views(scale):
     from flagfft_codegen.v2.config import AxisLayout, paired_volume_rows
 
     caps = replace(CAPS, multiprocessor_count=64)
@@ -369,8 +369,9 @@ def test_volume_row_pairs_cover_tail_and_offset_input(scale):
         def to(self, dtype):
             return super().to(dtype) + 8
 
+    assert ("tl.store(tl.max_contiguous" in kernel.source) == (n < caps.warp_size)
     for ptr in (_SimPointer, Offset):
-        output = _SimPointer([31.] * (2 * (n + 1) * (count + 1)))
+        output = ptr([31.] * (2 * (n + 1) * (count + 1)))
         _run_simulated_kernel(kernel.source, kernel.kernel_name, (2, 1, 1), ptr(data.ravel().tolist()), output,
                               _SimPointer(_build_roots_flat(2 * n, "forward")), count, 2 * n, n + 1)
         result = np.array(output.buf, dtype=np.float32).view(np.complex64).reshape(-1, n + 1)

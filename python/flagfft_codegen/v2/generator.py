@@ -622,7 +622,7 @@ class _LeafIO:
         self, index: str, mask: str, r: str, i: str, tmp: str,
         *, row: str = "row", peer: tuple[str, str] | None = None, may_store_dc: bool = True,
         phase_prepared: bool = False, reflected_pair: bool = False,
-        packed_result: str | None = None,
+        packed_result: str | None = None, align_pairs: bool = False,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
         linear_row = cfg.io_layout == "contiguous" and index == "idx" and (
@@ -701,7 +701,10 @@ class _LeafIO:
         if cfg.real_boundary == "packed_r2c":
             assert peer is not None
             pr, pi = peer
-            if not phase_prepared:
+            if align_pairs and may_store_dc and cfg.twiddle_mode == "table" and cfg.uses_real_roots(spec):
+                # Bin 2*lane uses the same root as the radix-two split.
+                lines.append("    _wr, _wi = _twr_1, _twi_1")
+            elif not phase_prepared:
                 self._real_phase(index)
             lines.extend([
                 f"    _dr = {r} - {pr}",
@@ -738,7 +741,15 @@ class _LeafIO:
                     nyquist = f"out_base + ({index}) + {spec.length}"
                     if spec.output_axis:
                         nyquist = self.output_index(f"({index}) + {spec.length}")
-                    store_pair(nyquist, f"({mask}) & (({index}) == 0)", "_nyquist", "_zero")
+                    if align_pairs:
+                        # Each odd row starts its paired store at bin 1.
+                        # Emit DC separately and put Nyquist in its slot.
+                        end = f"out_base + ({index}) + tl.where(_odd, 0, {spec.length})"
+                        lines.append("    _edge = tl.where(_odd, _xr, _nyquist)")
+                        store_pair(end, f"({mask}) & (({index}) == 0)", "_edge", "_zero")
+                        lines.append(f"    _xr = tl.where(_odd & (({index}) == 0), _nyquist, _xr)")
+                    else:
+                        store_pair(nyquist, f"({mask}) & (({index}) == 0)", "_nyquist", "_zero")
             r, i = "_xr", "_xi"
             if packed_result is not None:
                 # The wave emitter joins even and odd bins before the store.
@@ -1262,6 +1273,14 @@ def _emit_wave_dif_leaf(
                 lines.append(f"    i{q} = _si")
 
     # Step 5: Reorder in wave registers (optional) and store frequency outputs
+    # A short half spectrum leaves one bin outside the aligned strip.
+    # Rotate the even bank in its own wave on odd-pitch rows.
+    align_pairs = paired_rows and n < caps.warp_size and spec.output_axis.row_pitch % 2 == 1
+    if align_pairs:
+        lines.extend([
+            "    _shift = out_base.to(tl.int32) & 1",
+            "    _odd = _shift != 0",
+        ])
     rev_expr = _bit_reverse_expr("lane", w_bits)
     if cfg.reorder_output_in_wave:
         lines.append(f"    _rev_lane = tl.broadcast_to({rev_expr}, {shape})")
@@ -1390,8 +1409,21 @@ def _emit_wave_dif_leaf(
             io.store_pitched(index, "valid", f"r{q}", f"i{q}", w)
         else:
             io.store(index, "valid", f"r{q}", f"i{q}", f"_out_{q}", peer=peer, may_store_dc=(q == 0),
-                     packed_result=f"_z{q}" if paired_rows else None)
-    if paired_rows:
+                     packed_result=f"_z{q}" if paired_rows else None, align_pairs=align_pairs)
+    if align_pairs:
+        lines.extend([
+            f"    _even = tl.gather(_z0, tl.broadcast_to((lane + 1) % {w}, {shape}), axis={axis})",
+            "    _z0 = tl.where(_odd, _even, _z0)",
+            "    _lo = tl.where(_odd, _z1, _z0)",
+            "    _hi = tl.where(_odd, _z0, _z1)",
+            f"    _z = tl.reshape(tl.join(_lo, _hi), ({pack}, {n}))",
+            f"    _pw = tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + out_base + _shift + tl.arange(0, {n})[None, :]",
+            "    if (out_ptr.to(tl.uint64) & 15) == 0:",
+            "        tl.store(tl.max_contiguous(tl.multiple_of(_pw, (1, 16)), (1, 2)), _z, mask=valid)",
+            "    else:",
+            "        tl.store(_pw, _z, mask=valid)",
+        ])
+    elif paired_rows:
         lines.extend([
             f"    _z = tl.reshape(tl.join(_z0, _z1), ({pack}, {n}))",
             f"    tl.store(tl.cast(out_ptr, tl.pointer_type(tl.uint64)) + out_base + tl.arange(0, {n})[None, :], _z, mask=valid)",
