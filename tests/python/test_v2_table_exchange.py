@@ -597,6 +597,10 @@ def test_short_volume_inverse_packs_complete_rows_and_masks_tail(half, pad):
     inp = spectrum.view(np.float32).ravel().tolist() + [-111., 12.]
     out = inp if pad else [0.] * (rows * n) + [-111., 12.]
     kernel = generate_kernel(spec, cfg, caps)
+    expect_peer = half <= caps.warp_size * 2
+    assert ("_partner = slot" in kernel.source) == expect_peer
+    fallback = generate_kernel(spec, cfg, replace(caps, supports_wave_gather=False))
+    assert "_partner = slot" not in fallback.source
     sim.TestV2Slice2Numerical._launch(kernel, spec, inp, out, (2, 1, 1), rows, half + 1, n + pad)
     assert out[-2:] == [-111., 12.]
     actual = np.asarray(out[:-2]).reshape(rows, n + pad)[:, :n]

@@ -3686,7 +3686,36 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
             lines.append(f"    k = (k // {bank}) * {tail} + k % {bank}")
         else:
             setup("slot", f" & (k < {lanes})" if block != lanes else "")
-        if not packed_row(True, block, lanes, reals, imags):
+        axis = spec.input_axis
+        if (spec.volume_strips and cfg.real_boundary == "packed_c2r" and cfg.io_layout == "contiguous"
+                and cfg.io_mode == "packed_u64" and spec.dtype == "complex64" and not spec.volume_rotation
+                and caps.warp_size > 32 and caps.supports_wave_gather and caps.supports_grouped_volume_exchange
+                and axis and not axis.transposed and not axis.inner_lines and not axis.valid_inner_lines
+                and not axis.real_pair_stride and is_power_of_two(n) and axis.row_pitch == n + 1
+                and block == lanes and pack * lanes == cfg.num_warps * caps.warp_size
+                and caps.warp_size % lanes == 0 and pack > 1):
+            # Reuse the mirrored lanes of each compact spectrum. A
+            # zero lane keeps its own lane number without a borrow.
+            # DC takes its partner from the extra Nyquist bin.
+            radix = len(reals)
+            src = "tl.cast(in_ptr, tl.pointer_type(tl.uint64)) + in_base"
+            for d in range(radix):
+                lines.append(f"    _raw{d} = tl.load({src} + k + {d * lanes}, mask=valid, other=0)")
+            lines.extend([
+                f"    _ny = tl.load({src} + {n}, mask=valid & (k == 0), other=0)",
+                f"    _partner = slot * {lanes} + ({lanes} - k) % {lanes}",
+            ])
+            for d, (r, i) in enumerate(zip(reals, imags, strict=True)):
+                other = f"_raw{radix - d}" if d else "_ny"
+                lines.extend([
+                    f"    _peer = tl.where(k == 0, {other}, tl.gather(_raw{radix - 1 - d}, _partner, axis=0))",
+                    f"    {r} = tl.cast(tl.cast(_raw{d}, tl.uint32), tl.float32, bitcast=True)",
+                    f"    {i} = tl.cast(tl.cast(_raw{d} >> 32, tl.uint32), tl.float32, bitcast=True)",
+                    "    _peer_r = tl.cast(tl.cast(_peer, tl.uint32), tl.float32, bitcast=True)",
+                    "    _peer_i = tl.cast(tl.cast(_peer >> 32, tl.uint32), tl.float32, bitcast=True)",
+                ])
+                io._unpack_hermitian_pairs(f"k + {d * lanes}", r, i)
+        elif not packed_row(True, block, lanes, reals, imags):
             for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
                 io.load(f"k + {digit * lanes}", "valid", r, i, f"_in_{digit}")
         if cfg.num_warps > 1 and cfg.io_layout == "contiguous":
