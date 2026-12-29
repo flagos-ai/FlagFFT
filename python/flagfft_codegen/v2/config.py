@@ -1083,6 +1083,7 @@ class OptimizationConfig:
     real_pair_exchange: Literal["smem", "wave"] = "smem"
 
     stage_radices: tuple[int, ...] = ()
+    linear_smem: bool = False
     packed_smem: bool = False
     stripe_output: bool = False
     packed_register_exchange: bool = False
@@ -1121,7 +1122,7 @@ class OptimizationConfig:
 
     def to_dict(self) -> dict[str, Any]:
         result = asdict(self)
-        for field in ("packed_smem", "stripe_output", "packed_register_exchange"):
+        for field in ("linear_smem", "packed_smem", "stripe_output", "packed_register_exchange"):
             if not result[field]:
                 del result[field]
         if self.stage_radices:
@@ -1392,6 +1393,8 @@ def validate_config(
         or (next_power_of_two(spec.n2 // cfg.stage_radices[-1]) * cfg.inner_pack) % caps.warp_size
     ):
         raise ValueError("packed forward recovery requires paired FourStep columns within a wave")
+    if cfg.linear_smem and not _can_linear_exchange(caps, spec, cfg):
+        raise ValueError("linear exchange requires a complete binary producer bank")
     if spec.fused_packed_inverse_row and (
         cfg.io_layout != "fourstep_row" or not spec.packed_fourstep_axis or spec.direction != "inverse"
         or spec.input_axis or spec.output_axis or cfg.io_mode != "packed_u64"
@@ -3841,6 +3844,50 @@ def _can_pack_mixed_columns(caps, spec, cfg):
             and cfg.stage_radices and max(cfg.stage_radices) <= 8 and cfg.batch_pack > 1)
 
 
+def _can_linear_exchange(caps, spec, cfg):
+    """A producer writes all its digits in lane order, including padding."""
+    n = spec.length
+    if (not supports_table_exchange(caps) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
+            or spec.real_boundary != "none" or cfg.real_boundary != "none" or cfg.io_mode != "packed_u64"
+            or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.smem_buffers != 1
+            or cfg.pfa_active(spec, caps) or cfg.stripe_output or cfg.leaf_pack < 2 or spec.volume_strips
+            or cfg.io_layout != spec.io_layout or spec.coalesced_fourstep
+            or not 2 * caps.warp_size <= n <= 16 * caps.warp_size
+            or len(cfg.stage_radices) < 2 or max(cfg.stage_radices) > 8
+            or not all(is_power_of_two(d) for d in cfg.stage_radices[:-1])
+            or cfg.leaf_pack * next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes):
+        return False
+    if cfg.io_layout in ("fourstep_col", "fourstep_row"):
+        return is_power_of_two(n) and cfg.swizzle_smem
+    a, b = spec.input_axis, spec.output_axis
+    return bool(cfg.io_layout == "contiguous" and a and b and a.transposed and b.transposed
+                and a.lines == b.lines and not (a.inner_lines or b.inner_lines)
+                and (cfg.swizzle_smem if is_power_of_two(n) else spec.resident_stockham_pack))
+
+
+def _linear_exchange(caps, spec, cfg):
+    if not _can_linear_exchange(caps, spec, cfg):
+        return cfg
+    order = cfg.stage_radices
+    if spec.io_layout != "contiguous" or not is_power_of_two(spec.length):
+        return replace(cfg, linear_smem=True, packed_smem=False)
+    n, wave, size = spec.length, caps.warp_size, spec.complex_bytes
+    if n <= 4 * wave:
+        return cfg
+    if len(order) > 2 and order[0] == max(order) and order[-1] < order[0]:
+        # Place the widest codelet on both global edges.
+        order = (*order[:1], *order[2:], order[1])
+    pack = cfg.batch_pack
+    # Grow a sub-sector tile only for a short grid of independent lines.
+    # Wider planes already amortize a second resident tile.
+    if (pack * size < 64 and spec.input_axis.lines < n
+            and 2 * pack * n * size <= caps.max_shared_memory_bytes
+            and 2 * cfg.num_warps in caps.legal_num_warps()):
+        return replace(cfg, linear_smem=True, stage_radices=order,
+                       batch_pack=pack * 2, num_warps=cfg.num_warps * 2, block_size=cfg.block_size * 2)
+    return replace(cfg, linear_smem=True, stage_radices=order)
+
+
 def _table_resident_tile(caps, spec):
     """A regular binary prefix can carry one padded odd register digit."""
     src, dst = spec.input_axis, spec.output_axis
@@ -5758,6 +5805,8 @@ def select_config(
             return cfg
     if spec.resident_stockham_pack:
         cfg = _table_resident_tile(caps, spec) or _resident_stockham_config(caps, spec)
+        if not overrides:
+            cfg = _linear_exchange(caps, spec, cfg)
         if overrides and overrides.get("io_mode") == "scalar":
             cfg = replace(cfg, io_mode="scalar")
         validate_config(caps, spec, cfg)
@@ -6389,6 +6438,8 @@ def select_config(
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
         cfg = replace(cfg, **filtered)
 
+    if not overrides:
+        cfg = _linear_exchange(caps, spec, cfg)
     validate_config(caps, spec, cfg)
     if not _fourstep_register_tile_fits(caps, spec, cfg):
         raise ValueError("FourStep register tile exceeds the launch register budget")
@@ -7440,10 +7491,20 @@ def plan_axis_candidates(
                 if wave.algorithm == "wave_dif":
                     yield wave
                     yield replace(wave, reorder_output_in_wave=not wave.reorder_output_in_wave)
+        if base.linear_smem and spec.io_layout == "contiguous":
+            # The wider terminal digit can remove the old striped write.
+            # Keep that measured alternative with its original tile shape.
+            original = next(_table_exchange_tiles(caps, spec), None)
+            if original and _can_tile_plane_access(caps, spec, original):
+                yield original
+                if original.stage_radices[-1] < max(original.stage_radices):
+                    yield replace(original, stripe_output=True)
         if _can_tile_plane_access(caps, spec, base) or _can_pack_mixed_columns(caps, spec, base):
             yield replace(base, packed_smem=not base.packed_smem)
             if spec.output_axis.transposed and base.stage_radices[-1] < max(base.stage_radices):
                 yield replace(base, stripe_output=not base.stripe_output)
+        if _can_linear_exchange(caps, spec, base):
+            yield replace(base, linear_smem=not base.linear_smem)
         # Spend the first few trials on distinct sources of resource pressure.
         tiles = [*_table_sparse_tiles(caps, spec, base), *_table_real_tiles(caps, spec),
                  *_table_inverse_rows(caps, spec), *_table_volume_tiles(caps, spec), *_table_mixed_tiles(caps, spec),

@@ -28,7 +28,12 @@ def plane(n, lines, col, direction="forward"):
 def test_short_butterflies(n, column, direction):
     spec = plane(n, 768, column, direction)
     cfg = select_config(CAPS, spec, mode="slice4")
-    assert replace(cfg, packed_smem=False, stripe_output=False) == next(_table_exchange_tiles(CAPS, spec))
+    original = next(_table_exchange_tiles(CAPS, spec))
+    if cfg.linear_smem:
+        assert column and sorted(cfg.stage_radices) == sorted(original.stage_radices)
+        assert cfg.batch_pack in (original.batch_pack, 2 * original.batch_pack)
+    else:
+        assert replace(cfg, packed_smem=False, stripe_output=False) == original
     assert max(cfg.stage_radices) <= 8
     assert (cfg.batch_pack > 1) == column
     assert cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
@@ -543,6 +548,32 @@ def test_short_volume_inverse_packs_complete_rows_and_masks_tail(half, pad):
     assert out[-2:] == [-111., 12.]
     actual = np.asarray(out[:-2]).reshape(rows, n + pad)[:, :n]
     assert np.linalg.norm(actual - n * x) < 3e-6 * n * np.linalg.norm(x)
+
+
+@pytest.mark.parametrize("n,lines", [(320, 19), (384, 31), (512, 519), (768, 17), (1024, 513)])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_lane_major_exchange_preserves_padding_and_tail(n, lines, direction):
+    caps = CAPS
+    pitch = lines + 3
+    axis = AxisLayout(lines, pitch, n * pitch, True)
+    mixed = not (n & (n - 1) == 0)
+    spec = TransformSpec("leaf_c2c", n, direction=direction, input_axis=axis, output_axis=axis,
+                         batch_hint=lines, resident_stockham_pack=1 if mixed else 0)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.linear_smem
+    assert cfg.fingerprint != replace(cfg, linear_smem=False).fingerprint
+    with pytest.raises(ValueError, match="linear exchange"):
+        validate_config(replace(caps, supports_fast_trig=True), spec, cfg)
+    kernel = generate_kernel(spec, cfg, caps)
+    active = min(lines, cfg.leaf_pack + 1)
+    x = np.random.default_rng(n).normal(size=(n, pitch, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    x[:, active:] = 33
+    data = x.copy().view(np.float32).ravel().tolist() + [19., 43.]
+    sim.TestV2Slice2Numerical._launch(kernel, spec, data, data, (2, 1, 1), active, pitch, pitch)
+    y = np.array(data[:-2], dtype=np.float32).view(np.complex64).reshape(n, pitch)
+    assert data[-2:] == [19., 43.] and np.all(y[:, active:] == 33)
+    expected = np.fft.fft(x, axis=0) if direction == "forward" else n * np.fft.ifft(x, axis=0)
+    assert np.linalg.norm(y[:, :active] - expected[:, :active]) < 2e-6 * np.linalg.norm(expected[:, :active])
 
 
 @pytest.mark.parametrize("units", [17, 53, 80])

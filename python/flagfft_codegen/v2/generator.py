@@ -3687,6 +3687,30 @@ def _emit_packed_forward_column(io: _LeafIO, wave: int, lanes: int, radix: int) 
             ))
 
 
+def _linear_read_index(src, span, radix, pack, lanes, interleaved):
+    """Undo Stockham digit insertion and address the original producing lane."""
+    step = span // radix
+    butterfly = f"((({src}) // {span}) * {step} + ({src}) % {step})"
+    lane = f"({butterfly} * {pack} + slot)" if interleaved else f"(slot * {lanes} + {butterfly})"
+    return f"({lane} * {radix} + (({src}) // {step}) % {radix})"
+
+
+def _emit_linear_bank(lines, radix, extent, packed):
+    # The padded bank has one writer per word. Invalid butterflies own
+    # only padding and no later valid butterfly consumes those values.
+    if packed:
+        for q in range(radix):
+            lines.extend([
+                f"    _lo = tl.cast(tl.cast(r{q}, tl.uint32, bitcast=True), tl.uint64)",
+                f"    _hi = tl.cast(tl.cast(i{q}, tl.uint32, bitcast=True), tl.uint64)",
+                f"    v{q} = _lo | (_hi << 32)",
+            ])
+    for c in ("v" if packed else "ri"):
+        ptr = smem_ptr("smem_0" if packed else f"smem_0_{c}", f"tl.arange(0, {extent})")
+        bank = _join_register_bank([f"{c}{q}" for q in range(radix)])
+        lines.append(f"    tl.store({ptr}, tl.reshape({bank}, ({extent},)))")
+
+
 def _emit_coop_smem_leaf(
     spec: TransformSpec,
     cfg: OptimizationConfig,
@@ -3723,6 +3747,8 @@ def _emit_coop_smem_leaf(
         layout += "_swizzle"
     if cfg.packed_smem:
         layout += "_packed_local"
+    if cfg.linear_smem:
+        layout += "_linear"
     if cfg.stripe_output:
         layout += "_striped"
     fold_banks = (
@@ -4094,6 +4120,8 @@ def _emit_coop_smem_leaf(
         # the padded lanes must be masked independently of the digits.
         joint_bank = uniform_bank or (mixed_columns and not table_mixed and not _wide_plane_columns(caps, spec)
                                       and is_power_of_two(radix))
+        if cfg.linear_smem:
+            joint_bank = False
         if joint_bank and not first:
             prev = factors[stage - 1]
             lines.append(f"    _offset = k[:, None] + tl.arange(0, {radix})[None, :] * {m}")
@@ -4122,6 +4150,9 @@ def _emit_coop_smem_leaf(
                 prev_radix = factors[stage - 1]
                 src_index = (transposed_index("k", str(d)) if transpose_row else
                              shared_index(src, span // prev_radix, prev_radix))
+                if cfg.linear_smem:
+                    src_index = _linear_read_index(src, span, prev_radix, pack,
+                                                   next_power_of_two(n // prev_radix), previous_interleaved)
                 if cfg.packed_smem:
                     ptr = smem_ptr("smem_0", src_index)
                     lines.extend([
@@ -4236,7 +4267,7 @@ def _emit_coop_smem_leaf(
                 else:
                     io.store(index, "mask", f"r{d}", f"i{d}", f"_out_{d}", row="batch",
                              peer=peer, may_store_dc=(d == 0), phase_prepared=phase_prepared)
-            elif not indexed and not joint_bank:
+            elif not indexed and not joint_bank and not cfg.linear_smem:
                 dst_index = transposed_index(str(d), "k") if transpose_row else shared_index(index, span, radix)
                 if cfg.packed_smem:
                     ptr = smem_ptr("smem_0", dst_index)
@@ -4249,6 +4280,8 @@ def _emit_coop_smem_leaf(
                     for component in ("r", "i"):
                         ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                         lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
+        if cfg.linear_smem and not last:
+            _emit_linear_bank(lines, radix, pack * lanes * radix, cfg.packed_smem)
         if joint_bank and not last:
             lines.append(f"    _offset = dst[:, None] + tl.arange(0, {radix})[None, :] * {span}")
             addr = shared_index("_offset", span, radix, "slot[:, None]")
