@@ -296,7 +296,19 @@ def test_compact_volume_column_tradeoff(direction, bins):
     assert cfg.stage_radices[1] == min(cfg.stage_radices)
     assert cfg.leaf_pack * n * spec.complex_bytes == CAPS.max_shared_memory_bytes
     validate_config(CAPS, spec, cfg)
-    generate_kernel(spec, cfg, CAPS)
+    art = generate_kernel(spec, cfg, CAPS)
+    # The first digit occupies a short strip. Later digits grow to a
+    # half wave. Exercise both exchanges and a masked final block.
+    active = cfg.leaf_pack + 1
+    data = np.random.default_rng(bins).normal(size=(n, bins, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    buf = _SimPointer(data.ravel().view(np.float32).tolist())
+    _run_simulated_kernel(art.source, art.kernel_name, (2, 1, 1), buf, buf,
+                          _SimPointer(_build_roots_flat(n, direction)), active, bins, bins)
+    actual = np.array(buf.buf, dtype=np.float32).view(np.complex64).reshape(n, bins)
+    np.testing.assert_array_equal(actual[:, active:], data[:, active:])
+    x = data[:, :active]
+    expected = np.fft.fft(x, axis=0) if direction == "forward" else n * np.fft.ifft(x, axis=0)
+    assert np.linalg.norm(actual[:, :active] - expected) < 2e-6 * np.linalg.norm(expected)
 
 
 @pytest.mark.parametrize("direction", ["forward", "inverse"])

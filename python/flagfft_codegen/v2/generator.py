@@ -4355,6 +4355,7 @@ def _emit_coop_smem_leaf(
     span = 1
     # One lane group fits two waves. Short banks use all their lanes.
     group = 1
+    span_groups = False
     if cfg.linear_smem:
         capacity = pack * next_power_of_two(n) // max(factors)
         if cfg.packed_smem:
@@ -4366,7 +4367,10 @@ def _emit_coop_smem_leaf(
             # column. A half wave addresses a bank of scalar components.
             columns = True
             group = min(caps.warp_size // 2, capacity)
+            span_groups = (caps.warp_size > 32 and caps.supports_grouped_volume_exchange
+                           and is_power_of_two(n) and is_power_of_two(pack))
         group = 1 << (group.bit_length() - 1)
+    group_limit = group
     previous_interleaved = False
     # CRT coefficients reconstruct natural frequency order after the
     # two independent, coprime DFTs.
@@ -4678,6 +4682,11 @@ def _emit_coop_smem_leaf(
                         ptr = smem_ptr(f"smem_{stage % buffer_count}_{component}", dst_index)
                         lines.append(f"    tl.store({ptr}, {component}{d}, mask=mask)")
         if cfg.linear_smem and not last:
+            if span_groups:
+                # A short Stockham span places just one strip of columns
+                # between two digits. Keep those producers adjacent until
+                # the strip fills half a wave. The next read uses this group.
+                group = min(group_limit, pack * span)
             _emit_linear_bank(lines, radix, pack * lanes * radix, cfg.packed_smem, group)
         if joint_bank and not last:
             lines.append(f"    _offset = dst[:, None] + tl.arange(0, {radix})[None, :] * {span}")
