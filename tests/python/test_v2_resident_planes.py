@@ -53,3 +53,44 @@ def test_compact_tensor_pair(direction, padded, h, w, paired):
     for norm in (2, np.inf):
         error = np.linalg.norm((actual - reference).ravel(), ord=norm)
         assert error <= 1e-6 * np.linalg.norm(reference.ravel(), ord=norm)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+@pytest.mark.parametrize("padded", [False, True])
+@pytest.mark.parametrize("h,w", [(16, 32), (16, 64)])
+def test_interleaved_tensor_pair(direction, padded, h, w):
+    inverse = direction == "inverse"
+    count = 9
+    pitch = w + 2 * padded
+    bins = h * (w // 2 + 1)
+    spec = TransformSpec("fused_tensor", h * w, n0=1, n1=h, n2=w, batch_hint=count, tensor_plane_columns=3,
+                         direction=direction, tensor_real_forward=not inverse, tensor_real_inverse=inverse,
+                         tight_real_plane=True)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.batch_pack == 2
+    with pytest.raises(ValueError, match="does not fit a SIMT fused tile"):
+        select_config(replace(CAPS, supports_tle_smem=False), spec, mode="slice4")
+    art = generate_kernel(spec, cfg, CAPS)
+    assert art.batch_per_block == 2 and art.blocks_per_transform == 1
+    x = np.random.default_rng(812).normal(size=(count, h, pitch))
+    x[:, :, w:] = -13
+    x[0, :, :w] += 1
+    x[1, :, 1:w:2] += 2
+    y = np.fft.rfft2(x[:, :, :w])
+    def layout(a):
+        return a.reshape(3, 3, h, -1).transpose(0, 2, 1, 3).ravel()
+    inp = layout(y).view(np.float64) if inverse else layout(x)
+    src = _SimPointer(inp.tolist())
+    out = _SimPointer([35.] * ((count * h * pitch if inverse else count * bins * 2) + 2))
+    dist = (bins, h * pitch) if inverse else (h * pitch, bins)
+    _run_simulated_kernel(art.source, art.kernel_name, (5, 1, 1), src, out, _SimPointer(_build_roots_flat(h * w, direction)), count, *dist)
+    assert src.buf == inp.tolist() and out.buf[-2:] == [35., 35.]
+    if inverse:
+        samples = np.asarray(out.buf[:-2]).reshape(3, h, 3, pitch).transpose(0, 2, 1, 3).reshape(x.shape)
+        assert np.all(samples[:, :, w:] == 35.)
+        actual, reference = samples[:, :, :w], h * w * x[:, :, :w]
+    else:
+        actual, reference = np.asarray(out.buf[:-2]).view(np.complex128), layout(y)
+    for norm in (2, np.inf):
+        error = np.linalg.norm((actual - reference).ravel(), ord=norm)
+        assert error <= 1e-6 * np.linalg.norm(reference.ravel(), ord=norm)

@@ -2508,6 +2508,8 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
     n, half = h * w, spec.n2 // 2 + 1
     edge = "fold" if folded else "pair"
     name = f"v2_plane_{spec.direction}_{h}x{w}_{edge}"
+    if spec.tensor_plane_columns:
+        name += f"_columns{spec.tensor_plane_columns}"
     distance = "in_dist" if forward else "out_dist"
     params = _leaf_parameters(spec, cfg, True)
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):",
@@ -2515,6 +2517,16 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
              "    if row >= nbatch:", "        return",
              f"    pitch = {distance} // {h}",
              emit_smem_alloc("sr", n, "tl.float32"), emit_smem_alloc("si", n, "tl.float32")]
+
+    # Within each group, plane p starts at row p and subsequent rows
+    # are separated by the middle dimension. Pairs can cross groups.
+    stride = spec.tensor_plane_columns or 1
+    if stride > 1:
+        for label, plane in (("a", "row"), ("b", "(row + 1)")):
+            lines.append(f"    z{label} = ({plane} // {stride}) * {h * stride} + {plane} % {stride}")
+        lines.extend([f"    sample_step = {stride} * pitch", f"    bin_step = {stride * half}"])
+    elif not folded:
+        lines.extend([f"    za = row * {h}", f"    zb = za + {h}", "    sample_step = pitch", f"    bin_step = {half}"])
 
     def load(index, r, i, mask=None, ptr="in_ptr"):
         lines.extend(emit_complex_load(
@@ -2542,19 +2554,19 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
             lines.append(f"    {i} = tl.load(in_ptr + {sample} + 1)")
             return
         if forward:
-            sample = f"({y}) * pitch + {x}"
-            lines.append(f"    {r} = tl.load(in_ptr + row * in_dist + {sample})")
-            lines.append(f"    {i} = tl.load(in_ptr + (row + 1) * in_dist + {sample}, row + 1 < nbatch, 0.0)")
+            sample = f"({y}) * sample_step + {x}"
+            lines.append(f"    {r} = tl.load(in_ptr + za * pitch + {sample})")
+            lines.append(f"    {i} = tl.load(in_ptr + zb * pitch + {sample}, row + 1 < nbatch, 0.0)")
             return
         # Reconstruct both negative frequencies before forming A + i B.
         lines.extend([
             f"    mirror = {x} >= {half}",
             f"    sy = tl.where(mirror, ({h} - ({y})) % {h}, {y})",
             f"    sx = tl.where(mirror, {w} - {x}, {x})",
-            f"    src = row * in_dist + sy * {half} + sx",
+            f"    src = za * {half} + sy * bin_step + sx",
         ])
         load("src", "ar", "ai")
-        load("src + in_dist", "br", "bi", "row + 1 < nbatch")
+        load(f"zb * {half} + sy * bin_step + sx", "br", "bi", "row + 1 < nbatch")
         lines.append(f"    {r} = ar - tl.where(mirror, -bi, bi)")
         lines.append(f"    {i} = tl.where(mirror, -ai, ai) + br")
 
@@ -2590,9 +2602,9 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
                     lines.append(f"    tl.store(out_ptr + {dest}, r{j})")
                     lines.append(f"    tl.store(out_ptr + {dest} + 1, i{j})")
                     continue
-                dest = f"y * pitch + x + {j * c}"
-                lines.append(f"    tl.store(out_ptr + row * out_dist + {dest}, r{j})")
-                lines.append(f"    tl.store(out_ptr + (row + 1) * out_dist + {dest}, i{j}, row + 1 < nbatch)")
+                dest = f"y * sample_step + x + {j * c}"
+                lines.append(f"    tl.store(out_ptr + za * pitch + {dest}, r{j})")
+                lines.append(f"    tl.store(out_ptr + zb * pitch + {dest}, i{j}, row + 1 < nbatch)")
             break
         if stage:
             lines.append(emit_smem_barrier())
@@ -2620,8 +2632,8 @@ def _emit_resident_real_planes(spec: TransformSpec, cfg: OptimizationConfig):
             store(f"row * out_dist + y * {half} + x", "er + qr", "ei + qi")
             store(f"row * out_dist + y * {half} + {w}", "er - qr", "ei - qi", "x == 0")
         else:
-            store(f"row * out_dist + y * {half} + x", "(r + mr) * 0.5", "(i - mi) * 0.5", f"x < {half}")
-            store(f"(row + 1) * out_dist + y * {half} + x", "(i + mi) * 0.5", "(mr - r) * 0.5",
+            store(f"za * {half} + y * bin_step + x", "(r + mr) * 0.5", "(i - mi) * 0.5", f"x < {half}")
+            store(f"zb * {half} + y * bin_step + x", "(i + mi) * 0.5", "(mr - r) * 0.5",
                   f"(x < {half}) & (row + 1 < nbatch)")
     return name, "\n".join(lines) + "\n", params, tuple(sorted({a, b, c, d}))
 

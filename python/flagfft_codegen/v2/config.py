@@ -256,12 +256,14 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
             and caps.supports_grouped_volume_exchange and caps.warp_size > 32
             and 16 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
         size = spec.length * spec.complex_bytes
-        paired = (spec.batch_hint % 2 == 0 and spec.n2 <= 8**2
+        paired = ((spec.batch_hint % 2 == 0 or spec.tensor_plane_columns) and spec.n2 <= 8**2
                   and size <= caps.warp_size * caps.register_file_bytes_per_thread)
         width = spec.n2 if paired else spec.n2 // 2
-        if (4**2 <= min(spec.n1, width) and max(spec.n1, width) <= 8**2
+        if ((paired or not spec.tensor_plane_columns) and 4**2 <= min(spec.n1, width) and max(spec.n1, width) <= 8**2
                 and size <= caps.max_shared_memory_bytes):
-            digit = min(8, min(spec.n1, width) // 4)
+            # For interleaved planes let each lane hold two short
+            # butterflies instead of idling half the block on long digits.
+            digit = 8 if spec.tensor_plane_columns else min(8, min(spec.n1, width) // 4)
             waves = max(1, spec.n1 * width // (digit * caps.warp_size))
             if waves in caps.legal_num_warps():
                 yield OptimizationConfig(
@@ -269,6 +271,8 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
                     twiddle_mode="table", block_size=spec.length, tile_size=min(8, spec.n1 // 4),
                     batch_pack=2 if paired else 1, num_warps=waves, smem_buffers=1,
                 )
+    if spec.tensor_plane_columns and spec.tight_real_plane:
+        return
     leading = spec.n0 or 1
     useful_blocks = max(1, caps.multiprocessor_count // max(1, spec.batch_hint))
     partitions = [1]
@@ -1013,9 +1017,11 @@ class TransformSpec:
         if self.tensor_real_inverse and (self.kind != "fused_tensor" or self.direction != "inverse"
                                          or self.n0 < 1 or self.n1 < 1 or self.n2 < 2):
             raise ValueError("compact Hermitian input requires an inverse volume tensor")
-        if self.tensor_plane_columns and (self.kind != "fused_tensor" or self.n0
-                                          or self.tensor_plane_columns < 2
-                                          or self.tensor_real_forward or self.tensor_real_inverse):
+        interleaved = (self.n0 == 1 and self.tight_real_plane
+                       and (self.tensor_real_inverse or self.tensor_real_forward))
+        if self.tensor_plane_columns and (self.kind != "fused_tensor" or self.tensor_plane_columns < 2
+                                          or not interleaved and (self.n0 or self.tensor_real_forward
+                                                                  or self.tensor_real_inverse)):
             raise ValueError("pitched tensor planes require a complex matrix and multiple columns")
         if self.direction not in ("forward", "inverse"):
             raise ValueError(f"invalid direction: {self.direction}")

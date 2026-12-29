@@ -13036,9 +13036,15 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
   const auto wave = caps.value("warp_size", int64_t{32});
   const bool vector = wave == 1 && !caps.value("supports_packed_u64_io", true);
   const bool local_pair = wave > 32 && prefers_local_volume(caps);
-  if (desc.rank != 3 || dtype != "complex64" || !(vector || local_pair) || !adaptor::supports_ordered_memory() ||
-      !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
-  const auto [n0, n1, n2] = std::array{desc.n[0], desc.n[1], desc.n[2]};
+  if (desc.rank != 3 || dtype != "complex64" || !(vector || local_pair) ||
+      !adaptor::supports_ordered_memory()) return std::nullopt;
+  // Leave the chirp on its natural axis. One CTA can instead combine
+  // the outer and real axes, with the middle index selecting a plane.
+  const bool across = local_pair && !is_pow2(desc.n[1]) && desc.n[1] > kPrimeDirectLimit &&
+      desc.n[1] <= kMaxPower2LeafLength / 2 && factorize_v2(desc.n[1]).empty();
+  if (!across && !std::all_of(desc.n.begin(), desc.n.end(), is_pow2)) return std::nullopt;
+  const auto n0 = desc.n[across ? 1 : 0], n1 = desc.n[across ? 0 : 1], n2 = desc.n[2];
+  if (across && (!is_pow2(n1) || !is_pow2(n2))) return std::nullopt;
   if (n0 < 2 || n1 < 2 || n2 < 2) return std::nullopt;
   const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
   const auto elem_bytes = complex_bytes_for(dtype);
@@ -13049,7 +13055,9 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
   if (local_pair) {
     const auto regs = caps.value("register_file_bytes_per_thread", int64_t{128});
     const auto threads = caps.value("max_threads_per_block", int64_t{1024});
-    if (n0 <= wave / 4 || !has_single_cta_leaf(n0) || std::min(n1, n2) < 4 * 4 ||
+    const bool one_pass = across ? ceil_power_of_two(2 * n0 - 1) <= local / (2 * elem_bytes)
+                                 : has_single_cta_leaf(n0);
+    if (n0 <= wave / 4 || !one_pass || std::min(n1, n2) < 4 * 4 ||
         std::max(n1, n2) > 8 * 8 || regs < 16 * elem_bytes ||
         plane > std::min(local, wave * regs) / elem_bytes || plane / 4 > threads) return std::nullopt;
   }
@@ -13057,8 +13065,8 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
   const auto dense = volume_layout(desc, dtype);
   if (dense.input.batch_pitch != dense.input.volume_pitch ||
       dense.output.batch_pitch != dense.output.volume_pitch ||
-      dense.input.slice_pitch != (desc.real_output ? spectrum : plane) ||
-      dense.output.slice_pitch != (desc.real_output ? plane : spectrum)) return std::nullopt;
+      dense.input.slice_pitch != desc.n[1] * (desc.real_output ? n2 / 2 + 1 : n2) ||
+      dense.output.slice_pitch != desc.n[1] * (desc.real_output ? n2 : n2 / 2 + 1)) return std::nullopt;
   const auto side = [](const VolumeSide &volume) {
     return PlaneSide{volume.row_pitch, volume.volume_pitch, volume.batch_pitch, volume.element_bytes};
   };
@@ -13075,17 +13083,22 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
       {{"kind", "fused_tensor"}, {"length", plane}, {"dtype", dtype}, {"direction", direction},
        {"n0", 1}, {"n1", n1}, {"n2", n2}, {"batch_hint", PlaneSide::checked_product(desc.batch, n0)},
        {"tensor_real_forward", !inverse}, {"tensor_real_inverse", inverse},
-       {"tight_real_plane", local_pair}, {"vector_structured_axis", vector}, {"preflight_launch", true}},
+       {"tensor_plane_columns", across ? n0 : 0}, {"tight_real_plane", local_pair},
+       {"vector_structured_axis", vector}, {"preflight_launch", true}},
       desc.device_arch, V2Mode::Slice4);
   auto roots = std::make_shared<ConstantTable>(build_leaf_roots(kernel, plane, direction, dtype, &init));
   if (roots->owns_uncached_buffer()) {
     storage->tables.emplace_back([roots](auto stream) { roots->release_ordered(stream); });
   }
   const auto max_lines = std::min<int64_t>(max_grid_blocks(), std::numeric_limits<int32_t>::max());
-  const AxisPitch columns{spectrum, spectrum, PlaneSide::checked_product(n0, spectrum), true};
+  const auto bins = across ? n2 / 2 + 1 : spectrum;
+  const AxisPitch columns{bins, bins, PlaneSide::checked_product(n0, bins), true};
   auto outer = compile_slice4_axis(n0, {columns, columns}, FourStepIO::Complex, direction, dtype,
-                                   desc, *storage, init, false, false, 0, false,
-                                   vector && n1 == n2 && n2 / 4 * sizeof(float) >= 32 && spectrum % 4 == 0);
+                                   desc, *storage, init, false, false,
+                                   across ? PlaneSide::checked_product(spectrum, desc.batch) : 0, false,
+                                   vector && n1 == n2 && n2 / 4 * sizeof(float) >= 32 && spectrum % 4 == 0,
+                                   false, false, across);
+  if (across && (outer.launches != 1 || kernel.kernel->batch_per_block != 2)) return std::nullopt;
   const auto make_passes = [&](PlaneLayout sides, int64_t distance) {
     Slice4Axis inner{
         [kernel, roots, inverse, distance, spectrum](auto stream, auto input, auto, auto output, auto count, auto) {
@@ -13098,7 +13111,7 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
   std::optional<Slice4Passes> inplace;
   if (local_pair) {
     auto padded = layout;
-    const auto count = PlaneSide::checked_product(2, columns.plane_pitch);
+    const auto count = PlaneSide::checked_product(2, PlaneSide::checked_product(n0, spectrum));
     (inverse ? padded.output : padded.input) = PlaneSide{2 * (n2 / 2 + 1), count, count, elem_bytes / 2};
     inplace.emplace(make_passes(padded, 2 * spectrum));
   }
