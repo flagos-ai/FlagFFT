@@ -1397,11 +1397,27 @@ def read_plan(log_path: Path) -> str | None:
     return text[begin:end].strip("\n") or None
 
 
+def _has_fourstep_execution(plan: str, direction: str | None) -> bool:
+    # Slice4 can lower FourStep to a matrix or a multi-stage vector DIF.
+    # Check the execution root, since other plans can contain a nested FFT.
+    if not re.search(r"^V2Router\(mode=slice4\)$", plan, re.MULTILINE):
+        return "FourStep(n=" in plan
+    if direction in ("forward", "inverse") and " execution --" in plan:
+        _, _, plan = plan.partition(f"-- {direction.title()} execution --")
+        plan = plan.strip().split("\n", 1)[0]
+    return bool(re.search(
+        r"^V2(?:(?:Fused|DirectReal|PackedReal|ResidentReal)?FourStep\(n=\d+"
+        r"|MatrixFourStep\(\d+x\d+,|VectorDIF\(n=\d+, stages=(?:[2-9]|[1-9]\d+),"
+        r"|PackedVectorDIF\(half=\d+,)",
+        plan, re.MULTILINE,
+    ))
+
+
 def fourstep_path_error(case: dict, plan: str | None) -> str | None:
     if (
         case.get("require_fourstep_plan", True)
         and case.get("algorithm") == "fourstep"
-        and (not plan or "FourStep(n=" not in plan)
+        and not _has_fourstep_execution(plan or "", case.get("direction"))
     ):
         return "four-step operator selected a plan without a FourStep node"
     return None

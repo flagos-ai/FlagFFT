@@ -19,6 +19,7 @@ using namespace flagfft_test;
 class D2Z_Z2DCTBatch_Test : public ::testing::TestWithParam<Test1DParam> {
  protected:
   void SetUp() override {
+    if (!device_supports_fp64()) GTEST_SKIP() << "device lacks FP64";
     auto p = GetParam();
     N = p.N;
     batch = p.batch;

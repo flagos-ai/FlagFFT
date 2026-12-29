@@ -12,7 +12,7 @@ ENV DEBIAN_FRONTEND=noninteractive
 
 # Debian packaging tools and the system build dependencies declared in
 # debian/control. Ubuntu 22.04 provides libfmt-dev 8.1.1, nlohmann-json3-dev
-# 3.10.5, sqlite3 and ninja; python3.12 comes from the deadsnakes PPA and
+# 3.10.5, and ninja; python3.12 comes from the deadsnakes PPA and
 # becomes the default python3 (debian/rules and the codegen package use it).
 RUN apt-get update && apt-get install -y --no-install-recommends \
     software-properties-common curl ca-certificates git \
@@ -23,7 +23,6 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     dpkg-dev \
     fakeroot \
     libfmt-dev \
-    libsqlite3-dev \
     ninja-build \
     nlohmann-json3-dev \
     && add-apt-repository -y ppa:deadsnakes/ppa && apt-get update \

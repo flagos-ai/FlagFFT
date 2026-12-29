@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 // Analytic real-transform checks that do not require a device-pointer vendor
-// reference API. Run with FLAGFFT_PACKED_REAL=1 to also cover batched fallback.
+// reference API. Batched cases exercise the pure V2 real boundaries.
 #include "adaptor/adaptor.h"
 #include "flagfft.h"
 

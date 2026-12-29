@@ -32,13 +32,6 @@ if(NOT (BACKEND STREQUAL "CUDA" OR BACKEND STREQUAL "MUSA" OR BACKEND STREQUAL "
 endif()
 
 find_package(Python 3.10 REQUIRED COMPONENTS Interpreter)
-find_package(SQLite3 REQUIRED)
-
-# CMake >= 3.31 FindSQLite3 creates SQLite::SQLite3 instead of SQLite3::SQLite3
-if(TARGET SQLite::SQLite3 AND NOT TARGET SQLite3::SQLite3)
-    add_library(SQLite3::SQLite3 ALIAS SQLite::SQLite3)
-endif()
-
 execute_process(
     COMMAND ${Python_EXECUTABLE} -c
             "import torch; print(1 if torch._C._GLIBCXX_USE_CXX11_ABI else 0)"
@@ -129,33 +122,26 @@ endif()
 set(FLAGFFT_CORE_SOURCES
     src/utils/base.cpp
     src/utils/problem_key.cpp
-    src/utils/plan_key.cpp
-    src/utils/kernel_key.cpp
-    src/utils/sqlite_wrapper.cpp
-    src/utils/plan_json.cpp
-    src/plan/nodes.cpp
-    src/plan/builder_context.cpp
-    src/plan/plan_deserialize.cpp
-    src/plan/factorization.cpp
-    src/plan/rader_utils.cpp
-    src/plan/cost_model.cpp
-    src/plan/auto_candidates.cpp
-    src/plan/tune_candidates.cpp
     src/codegen/jit_kernel.cpp
-    src/codegen/jit_cache.cpp
-    src/codegen/plan_kernel_keys.cpp
-    src/codegen/tables.cpp
-    src/codegen/request_policy.cpp
-    src/codegen/compiler.cpp
-    src/exec/tuned_plan.cpp
-    src/exec/raw_nodes.cpp
     src/exec/c_api_internal.cpp
     src/exec/c_api_plan.cpp
     src/exec/c_api_exec.cpp
+    src/v2/v2_router.cpp
+    src/v2/constant_table_cache.cpp
 )
 
 add_library(flagfft SHARED ${FLAGFFT_CORE_SOURCES})
+target_link_options(flagfft PRIVATE -Wl,--no-undefined)
 add_subdirectory(src/adaptor)
+
+if(BACKEND STREQUAL "IX")
+    # The bundled IX Torch import exposes libtorch alone. Its inline headers
+    # reference c10 directly in the JIT and its consumers.
+    get_filename_component(FLAGFFT_IX_TORCH_LIBDIR "${TORCH_LIB}" DIRECTORY)
+    find_library(FLAGFFT_IX_C10_LIBRARY NAMES c10
+        PATHS "${FLAGFFT_IX_TORCH_LIBDIR}" NO_DEFAULT_PATH REQUIRED)
+    target_link_libraries(triton_jit PUBLIC "${FLAGFFT_IX_C10_LIBRARY}")
+endif()
 
 if(BACKEND STREQUAL "HCU")
     # The header-defined HCU launcher is instantiated in FlagFFT as well as
@@ -179,7 +165,6 @@ target_include_directories(flagfft
 )
 target_link_libraries(flagfft PRIVATE
     TritonJIT::triton_jit
-    SQLite3::SQLite3
     nlohmann_json::nlohmann_json
     ${CMAKE_DL_LIBS}
 )
@@ -370,7 +355,6 @@ if(FLAGFFT_BUILD_CLI)
             flagfft_cli_common
             flagfft_test_adaptor
             nlohmann_json::nlohmann_json
-            SQLite3::SQLite3
     )
     if(BACKEND STREQUAL "CUDA" OR BACKEND STREQUAL "IX")
         target_link_libraries(flagfft-cli PRIVATE CUDA::cufft)

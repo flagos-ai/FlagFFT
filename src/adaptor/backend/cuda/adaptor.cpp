@@ -21,8 +21,11 @@
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
+
+bool supports_graph_replay() { return true; }
 namespace {
 
   void check(CUresult result, const std::string &context) {
@@ -88,6 +91,108 @@ namespace {
   }
 
 }  // namespace
+
+ContextKey current_context_key() {
+  ensure_cuda_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  unsigned long long id = 0;
+  check(cuCtxGetId(context, &id), "cuCtxGetId");
+  return {reinterpret_cast<std::uintptr_t>(context), id};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<CUcontext>(context.handle);
+  unsigned long long id = 0;
+  if (cuCtxGetId(handle, &id) != CUDA_SUCCESS || id != context.generation) return false;
+  return cuCtxSetCurrent(handle) == CUDA_SUCCESS;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (cuStreamGetId(as_stream(stream), &native) != CUDA_SUCCESS) return false;
+  id = native;
+  return true;
+}
+
+bool can_reuse_stream_scratch(StreamHandle stream) noexcept {
+  CUstreamCaptureStatus status;
+  return cuStreamIsCapturing(as_stream(stream), &status) == CUDA_SUCCESS &&
+         status == CU_STREAM_CAPTURE_STATUS_NONE;
+}
+
+bool has_native_ordered_memory_pool() noexcept { return true; }
+
+bool supports_ordered_memory() {
+  ensure_cuda_context();
+  CUdevice device = 0;
+  int supported = 0;
+  return cuCtxGetDevice(&device) == CUDA_SUCCESS &&
+         cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, device) ==
+             CUDA_SUCCESS && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  CUdeviceptr ptr = 0;
+  check(cuMemAllocAsync(&ptr, bytes, as_stream(stream)), "cuMemAllocAsync");
+  ptr_ = static_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(cuMemFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "cuMemFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  check(cuMemsetD8Async(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "cuMemsetD8Async");
+}
+
+StreamHandle retirement_stream() {
+  ensure_cuda_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent(retirement)");
+  unsigned long long context_id = 0;
+  check(cuCtxGetId(context, &context_id), "cuCtxGetId(retirement)");
+
+  // Keep one queue per context so destroying a plan need only enqueue frees.
+  static std::mutex mutex;
+  static std::unordered_map<unsigned long long, CUstream> streams;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = streams.find(context_id); it != streams.end()) {
+    return reinterpret_cast<StreamHandle>(it->second);
+  }
+  CUstream stream = nullptr;
+  check(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate(retirement)");
+  streams.emplace(context_id, stream);
+  return reinterpret_cast<StreamHandle>(stream);
+}
+
+CompletionEvent::CompletionEvent() {
+  CUevent event = nullptr;
+  check(cuEventCreate(&event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) cuEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(cuEventRecord(as_event(event_), as_stream(stream)), "cuEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(cuStreamWaitEvent(as_stream(stream), as_event(event_), 0), "cuStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -223,20 +328,46 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept { return true; }
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_cuda_context();
   check(cuStreamBeginCapture(as_stream(stream), CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture");
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(cuStreamGetId(as_stream(stream), &id), "cuStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_cuda_context();
   CUgraph graph = nullptr;
   check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
+  graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(cuGraphGetNodes(graph, nullptr, &count), "cuGraphGetNodes");
+    std::vector<CUgraphNode> dependencies(count);
+    check(cuGraphGetNodes(graph, dependencies.data(), &count), "cuGraphGetNodes");
+    CUgraphNode marker = nullptr;
+    check(cuGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "cuGraphAddEventRecordNode");
+  }
   CUgraphExec exec = nullptr;
   check(cuGraphInstantiate(&exec, graph, 0), "cuGraphInstantiate");
+  exec_ = reinterpret_cast<void *>(exec);
   check(cuGraphDestroy(graph), "cuGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -245,6 +376,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(cuGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "cuGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {
@@ -352,25 +488,34 @@ std::string device_capabilities_json() {
   if (ensure_device(index, arch) != FLAGFFT_SUCCESS) throw std::runtime_error("cannot query current device");
   CUdevice device = 0;
   check(cuDeviceGet(&device, index), "device capabilities");
-  auto attribute = [&](CUdevice_attribute key) -> nlohmann::json {
+  const auto attribute = [&](CUdevice_attribute key, int fallback) {
     int value = 0;
-    if (cuDeviceGetAttribute(&value, key, device) != CUDA_SUCCESS) return nullptr;
-    return value;
+    return cuDeviceGetAttribute(&value, key, device) == CUDA_SUCCESS && value > 0 ? value : fallback;
   };
   char name[256] = {};
   check(cuDeviceGetName(name, sizeof(name), device), "device name");
+  const int shared_memory = attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, 98304);
   nlohmann::json result = {
-      {           "schema_version",                                                                1},
-      {                   "source",                                                   "driver_query"},
-      {                  "backend",                                                   backend_name()},
-      {             "device_index",                                                            index},
-      {              "device_name",                                                             name},
-      {              "device_arch",                                                             arch},
-      {                "warp_size",                         attribute(CU_DEVICE_ATTRIBUTE_WARP_SIZE)},
-      {    "max_threads_per_block",             attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)},
-      {  "shared_memory_per_block",       attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)},
-      {"max_dynamic_shared_memory", attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)},
-      {     "multiprocessor_count",              attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)}
+      {"schema_version", 1},
+      {"source", "driver_query"},
+      {"backend", backend_name()},
+      {"device_index", index},
+      {"device_name", name},
+      {"device_arch", arch},
+      {"warp_size", attribute(CU_DEVICE_ATTRIBUTE_WARP_SIZE, 32)},
+      {"max_threads_per_block", attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 1024)},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, shared_memory)},
+      {"multiprocessor_count", attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 108)},
+      {"supports_wave_gather", true},
+      {"supports_tle_smem", true},
+      {"register_file_bytes_per_thread", 256},
+      {"supports_fp64", true},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", true},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 2},
   };
   return result.dump();
 }

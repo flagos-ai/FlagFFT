@@ -17,11 +17,15 @@
 #include <hip/hip_runtime_api.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
+
+bool supports_graph_replay() { return true; }
 namespace {
 
 void check(hipError_t result, const std::string &context) {
@@ -84,6 +88,100 @@ std::string architecture_from_properties(const hipDeviceProp_t &properties) {
 
 }  // namespace
 
+ContextKey current_context_key() {
+  return {static_cast<std::uintptr_t>(ensure_current_device())};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  return hipSetDevice(static_cast<int>(context.handle)) == hipSuccess;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (hipStreamGetId(as_stream(stream), &native) != hipSuccess) return false;
+  id = native;
+  return true;
+}
+
+bool can_reuse_stream_scratch(StreamHandle stream) noexcept {
+  hipStreamCaptureStatus status;
+  return hipStreamIsCapturing(as_stream(stream), &status) == hipSuccess &&
+         status == hipStreamCaptureStatusNone;
+}
+
+bool has_native_ordered_memory_pool() noexcept { return true; }
+
+bool supports_ordered_memory() {
+  ensure_current_device();
+  int device = 0;
+  int supported = 0;
+  return hipGetDevice(&device) == hipSuccess &&
+         hipDeviceGetAttribute(&supported, hipDeviceAttributeMemoryPoolsSupported, device) ==
+             hipSuccess && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  void *ptr = nullptr;
+  check(hipMallocAsync(&ptr, bytes, as_stream(stream)), "hipMallocAsync");
+  ptr_ = reinterpret_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(hipFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "hipFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  check(hipMemsetAsync(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "hipMemsetAsync");
+}
+
+StreamHandle retirement_stream() {
+  ensure_current_device();
+  int device = 0;
+  check(hipGetDevice(&device), "hipGetDevice(retirement)");
+
+  // The device queue outlives any plan using it. Stream destruction may wait
+  // for submitted frees, so it is deliberately outside plan destruction.
+  static std::mutex mutex;
+  static std::unordered_map<int, hipStream_t> streams;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = streams.find(device); it != streams.end()) {
+    return reinterpret_cast<StreamHandle>(it->second);
+  }
+  hipStream_t stream = nullptr;
+  check(hipStreamCreateWithFlags(&stream, hipStreamNonBlocking), "hipStreamCreate(retirement)");
+  streams.emplace(device, stream);
+  return reinterpret_cast<StreamHandle>(stream);
+}
+
+CompletionEvent::CompletionEvent() {
+  hipEvent_t event = nullptr;
+  check(hipEventCreateWithFlags(&event, hipEventDisableTiming | hipEventReleaseToDevice),
+        "hipEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) (void)hipEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(hipEventRecord(as_event(event_), as_stream(stream)), "hipEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(hipStreamWaitEvent(as_stream(stream), as_event(event_), 0), "hipStreamWaitEvent(completion)");
+  }
+}
+
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
 }
@@ -122,7 +220,7 @@ void Memory::allocate(std::size_t bytes) {
 
 void Memory::reset() {
   if (ptr_ != 0) {
-    hipFree(as_device_ptr(ptr_));
+    (void)hipFree(as_device_ptr(ptr_));
     ptr_ = 0;
     bytes_ = 0;
   }
@@ -204,7 +302,7 @@ Stream::Stream() {
 
 Stream::~Stream() {
   if (stream_ != nullptr) {
-    hipStreamDestroy(as_stream(stream_));
+    (void)hipStreamDestroy(as_stream(stream_));
   }
 }
 
@@ -218,12 +316,14 @@ void Stream::sync() {
 
 CudaGraph::~CudaGraph() {
   if (exec_ != nullptr) {
-    hipGraphExecDestroy(as_graph_exec(exec_));
+    (void)hipGraphExecDestroy(as_graph_exec(exec_));
   }
   if (graph_ != nullptr) {
-    hipGraphDestroy(as_graph(graph_));
+    (void)hipGraphDestroy(as_graph(graph_));
   }
 }
+
+bool CudaGraph::can_probe_ordered_replay() noexcept { return true; }
 
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_device();
@@ -232,15 +332,38 @@ void CudaGraph::begin_capture(StreamHandle stream) {
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(hipStreamGetId(as_stream(stream), &id), "hipStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_device();
   hipGraph_t graph = nullptr;
   check(hipStreamEndCapture(as_stream(stream), &graph), "hipStreamEndCapture");
   graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(hipGraphGetNodes(graph, nullptr, &count), "hipGraphGetNodes");
+    std::vector<hipGraphNode_t> dependencies(count);
+    check(hipGraphGetNodes(graph, dependencies.data(), &count), "hipGraphGetNodes");
+    hipGraphNode_t marker = nullptr;
+    check(hipGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "hipGraphAddEventRecordNode");
+  }
   hipGraphExec_t exec = nullptr;
   check(hipGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "hipGraphInstantiate");
+  exec_ = reinterpret_cast<void *>(exec);
   check(hipGraphDestroy(graph), "hipGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -249,6 +372,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(hipGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "hipGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {
@@ -263,7 +391,7 @@ EventTimer::EventTimer() {
   try {
     check(hipEventCreate(&stop), "hipEventCreate(stop)");
   } catch (...) {
-    hipEventDestroy(start);
+    (void)hipEventDestroy(start);
     throw;
   }
   start_ = reinterpret_cast<void *>(start);
@@ -272,10 +400,10 @@ EventTimer::EventTimer() {
 
 EventTimer::~EventTimer() {
   if (start_ != nullptr) {
-    hipEventDestroy(as_event(start_));
+    (void)hipEventDestroy(as_event(start_));
   }
   if (stop_ != nullptr) {
-    hipEventDestroy(as_event(stop_));
+    (void)hipEventDestroy(as_event(stop_));
   }
 }
 
@@ -355,6 +483,8 @@ std::string device_capabilities_json() {
     throw std::runtime_error("cannot query current device");
   }
   const hipDeviceProp_t properties = device_properties(index);
+  const auto shared_memory = properties.sharedMemPerBlock > 0
+      ? static_cast<int64_t>(properties.sharedMemPerBlock) : 65536;
   nlohmann::json result = {
       {"schema_version", 1},
       {"source", "driver_query"},
@@ -362,11 +492,20 @@ std::string device_capabilities_json() {
       {"device_index", index},
       {"device_name", properties.name},
       {"device_arch", arch},
-      {"warp_size", properties.warpSize},
-      {"max_threads_per_block", properties.maxThreadsPerBlock},
-      {"shared_memory_per_block", static_cast<int64_t>(properties.sharedMemPerBlock)},
-      {"max_dynamic_shared_memory", max_dynamic_smem_bytes(index)},
-      {"multiprocessor_count", properties.multiProcessorCount},
+      {"warp_size", properties.warpSize > 0 ? properties.warpSize : 64},
+      {"max_threads_per_block", properties.maxThreadsPerBlock > 0 ? properties.maxThreadsPerBlock : 1024},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", shared_memory},
+      {"multiprocessor_count", properties.multiProcessorCount > 0 ? properties.multiProcessorCount : 60},
+      {"supports_wave_gather", true},
+      {"supports_tle_smem", true},
+      {"register_file_bytes_per_thread", 128},
+      {"supports_fp64", true},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", false},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 1},
   };
   return result.dump();
 }

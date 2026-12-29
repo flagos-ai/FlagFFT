@@ -17,11 +17,18 @@
 #include <cuda.h>
 
 #include <algorithm>
+#include <atomic>
+#include <deque>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
+
+// Executable destruction waits for in-flight graphs on CoreX 4.4.
+bool supports_graph_replay() { return false; }
 namespace {
 
   void check(CUresult result, const std::string &context) {
@@ -78,7 +85,134 @@ namespace {
     return device;
   }
 
+  // CoreX can block in cuEventDestroy while a recorded event is in flight.
+  // Keep a bounded set per context, and reuse a slot only after its GPU
+  // record has completed. The event remains valid for queued stream waits.
+  struct CompletionSlot {
+    CUevent event = nullptr;
+    std::atomic<bool> in_use{true};
+  };
+
+  CompletionSlot *acquire_completion_slot() {
+    constexpr std::size_t kMaxCompletionEvents = 4096;
+    ensure_current_context();
+    CUcontext context = nullptr;
+    check(cuCtxGetCurrent(&context), "cuCtxGetCurrent(completion)");
+    static std::mutex mutex;
+    static std::unordered_map<CUcontext, std::deque<CompletionSlot>> pools;
+    std::lock_guard lock(mutex);
+    auto &slots = pools[context];
+    for (auto &slot : slots) {
+      if (slot.in_use.load(std::memory_order_acquire)) continue;
+      const auto status = cuEventQuery(slot.event);
+      if (status == CUDA_ERROR_NOT_READY) continue;
+      // A destroyed context may have released the old native event already.
+      if (status == CUDA_ERROR_INVALID_HANDLE) {
+        check(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
+      } else {
+        check(status, "cuEventQuery(completion)");
+      }
+      slot.in_use.store(true, std::memory_order_relaxed);
+      return &slot;
+    }
+    if (slots.size() == kMaxCompletionEvents) throw std::bad_alloc();
+    auto &slot = slots.emplace_back();
+    try {
+      check(cuEventCreate(&slot.event, CU_EVENT_DISABLE_TIMING), "cuEventCreate(completion)");
+    } catch (...) {
+      slots.pop_back();
+      throw;
+    }
+    return &slot;
+  }
+
+  CUevent completion_event(void *slot) {
+    return static_cast<CompletionSlot *>(slot)->event;
+  }
+
 }  // namespace
+
+ContextKey current_context_key() {
+  ensure_current_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent");
+  return {reinterpret_cast<std::uintptr_t>(context)};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<CUcontext>(context.handle);
+  return cuCtxSetCurrent(handle) == CUDA_SUCCESS;
+}
+
+bool has_native_stream_id() noexcept { return false; }
+
+bool try_stream_id(StreamHandle, std::uint64_t &) noexcept { return false; }
+
+bool can_reuse_stream_scratch(StreamHandle) noexcept { return false; }
+
+bool has_native_ordered_memory_pool() noexcept { return true; }
+
+bool supports_ordered_memory() {
+  const auto device = ensure_current_context();
+  // CoreX exposes and implements these APIs even though CUDA_VERSION is 10020.
+  int supported = 0;
+  return cuDeviceGetAttribute(&supported, CU_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, device) ==
+             CUDA_SUCCESS && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  if (bytes == 0) return;
+  CUdeviceptr ptr = 0;
+  check(cuMemAllocAsync(&ptr, bytes, as_stream(stream)), "cuMemAllocAsync");
+  ptr_ = static_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(cuMemFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "cuMemFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  if (ptr_ != 0) check(cuMemsetD8Async(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "cuMemsetD8Async");
+}
+
+StreamHandle retirement_stream() {
+  ensure_current_context();
+  CUcontext context = nullptr;
+  check(cuCtxGetCurrent(&context), "cuCtxGetCurrent(retirement)");
+  static std::mutex mutex;
+  static std::unordered_map<CUcontext, CUstream> streams;
+  std::lock_guard lock(mutex);
+  auto &stream = streams[context];
+  CUcontext owner = nullptr;
+  // CoreX has no context generation ID. Validate a cached stream before
+  // reusing it after a caller destroys and recreates a context.
+  if (stream == nullptr || cuStreamGetCtx(stream, &owner) != CUDA_SUCCESS || owner != context) {
+    check(cuStreamCreate(&stream, CU_STREAM_NON_BLOCKING), "cuStreamCreate(retirement)");
+  }
+  return reinterpret_cast<StreamHandle>(stream);
+}
+
+CompletionEvent::CompletionEvent() : event_(acquire_completion_slot()) {}
+
+CompletionEvent::~CompletionEvent() {
+  static_cast<CompletionSlot *>(event_)->in_use.store(false, std::memory_order_release);
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(cuEventRecord(completion_event(event_), as_stream(stream)), "cuEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(cuStreamWaitEvent(as_stream(stream), completion_event(event_), 0), "cuStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -214,6 +348,12 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept {
+  // On CoreX 4.4, cuGraphExecDestroy waits for in-flight graphs. The
+  // presence of graph and event APIs does not qualify this lifecycle.
+  return false;
+}
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_context();
   check(cuStreamBeginCapture(as_stream(stream), CU_STREAM_CAPTURE_MODE_RELAXED), "cuStreamBeginCapture");
@@ -223,17 +363,32 @@ void CudaGraph::end_capture(StreamHandle stream) {
   ensure_current_context();
   CUgraph graph = nullptr;
   check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
+  graph_ = reinterpret_cast<void *>(graph);
   CUgraphExec exec = nullptr;
 #if CUDA_VERSION >= 11000
   check(cuGraphInstantiate(&exec, graph, 0), "cuGraphInstantiate");
 #else
-  // CoreX 4.4 advertises CUDA 10.2 and retains the legacy five-argument
-  // driver entry point. CUDA 11+ uses the three-argument form.
   check(cuGraphInstantiate(&exec, graph, nullptr, nullptr, 0), "cuGraphInstantiate");
 #endif
+  if (exec_ != nullptr) cuGraphExecDestroy(as_graph_exec(exec_));
+  exec_ = reinterpret_cast<void *>(exec);
   check(cuGraphDestroy(graph), "cuGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &) {
+  // End the caller's capture without instantiating a graph executable.
+  ensure_current_context();
+  CUgraph graph = nullptr;
+  check(cuStreamEndCapture(as_stream(stream), &graph), "cuStreamEndCapture");
+  if (graph != nullptr) check(cuGraphDestroy(graph), "cuGraphDestroy");
+  throw std::logic_error("ordered graph replay is unavailable");
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle) {
+  // CoreX 4.4 has no lifetime-stable stream ID. The ordered workspace
+  // must take the event dependency even when a recycled handle compares equal.
+  throw std::logic_error("native stream identity is unavailable");
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -242,6 +397,10 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(cuGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "cuGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle, CompletionEvent &) {
+  throw std::logic_error("ordered graph replay is unavailable");
 }
 
 bool CudaGraph::valid() const noexcept {
@@ -350,25 +509,35 @@ std::string device_capabilities_json() {
   if (ensure_device(index, arch) != FLAGFFT_SUCCESS) throw std::runtime_error("cannot query current device");
   CUdevice device = 0;
   check(cuDeviceGet(&device, index), "device capabilities");
-  auto attribute = [&](CUdevice_attribute key) -> nlohmann::json {
+  const auto attribute = [&](CUdevice_attribute key, int fallback) {
     int value = 0;
-    if (cuDeviceGetAttribute(&value, key, device) != CUDA_SUCCESS) return nullptr;
-    return value;
+    return cuDeviceGetAttribute(&value, key, device) == CUDA_SUCCESS && value > 0 ? value : fallback;
   };
   char name[256] = {};
   check(cuDeviceGetName(name, sizeof(name), device), "device name");
+  const int shared_memory = attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, 65536);
   nlohmann::json result = {
-      {           "schema_version",                                                                1},
-      {                   "source",                                                   "driver_query"},
-      {                  "backend",                                                   backend_name()},
-      {             "device_index",                                                            index},
-      {              "device_name",                                                             name},
-      {              "device_arch",                                                             arch},
-      {                "warp_size",                         attribute(CU_DEVICE_ATTRIBUTE_WARP_SIZE)},
-      {    "max_threads_per_block",             attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)},
-      {  "shared_memory_per_block",       attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)},
-      {"max_dynamic_shared_memory", attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)},
-      {     "multiprocessor_count",              attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)}
+      {"schema_version", 1},
+      {"source", "driver_query"},
+      {"backend", backend_name()},
+      {"device_index", index},
+      {"device_name", name},
+      {"device_arch", arch},
+      {"warp_size", attribute(CU_DEVICE_ATTRIBUTE_WARP_SIZE, 64)},
+      {"max_threads_per_block", attribute(CU_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 4096)},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", attribute(CU_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, shared_memory)},
+      // CoreX Triton also fails FP64 arithmetic with integer loads.
+      {"supports_fp64", false},
+      {"multiprocessor_count", attribute(CU_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 64)},
+      {"supports_wave_gather", true},
+      {"supports_tle_smem", true},
+      {"register_file_bytes_per_thread", 256},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", true},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 1},
   };
   return result.dump();
 }

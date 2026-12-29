@@ -13,28 +13,3 @@
 // limitations under the License.
 
 #pragma once
-
-#include "flagfft/hcu_defaults.hpp"
-#include "flagfft/npu_defaults.hpp"
-
-namespace flagfft {
-
-class BackendPerformanceScope {
- public:
-  BackendPerformanceScope(std::string_view backend, std::string_view architecture,
-                          std::string_view dtype)
-      : npu_(backend, architecture, dtype), hcu_(backend, architecture, dtype) {}
-  BackendPerformanceScope(std::string_view target, std::string_view dtype)
-      : npu_(target, dtype), hcu_(target, dtype) {}
-
- private:
-  NpuPerformanceScope npu_;
-  HcuPerformanceScope hcu_;
-};
-
-inline const char *performance_env(const char *name) {
-  if (const char *value = hcu_performance_env(name)) return value;
-  return npu_performance_env(name);
-}
-
-}  // namespace flagfft

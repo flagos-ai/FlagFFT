@@ -26,10 +26,6 @@ def test_ascendc_kernel_and_build_are_rejected(tmp_path):
     assert not audit.scan_source(tmp_path)['passed']
 
 
-def test_npu_slice_modules_use_the_installed_language_extension(monkeypatch):
-    from flagfft_codegen import metadata
-    monkeypatch.setattr(metadata, '_npu_backend_active', lambda:True)
-    source=metadata._module_source('x = tle.dsa.insert_slice(v,a,[0],[64],[1])')
-    assert 'import triton.language.extra.cann.extension as al' in source
-    assert 'al.insert_slice(v,a,[0],[64],[1])' in ''.join(source.split())
-    assert 'triton.experimental.tle' not in source
+def test_witness_anchors_pass_triton_only_provenance_audit():
+    report = audit.scan_source(PATH.parents[1])
+    assert report["passed"], report["issues"]

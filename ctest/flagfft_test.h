@@ -15,6 +15,7 @@
 #pragma once
 
 #include <gtest/gtest.h>
+#include <nlohmann/json.hpp>
 
 #include <fstream>
 
@@ -197,6 +198,10 @@ inline const char* type_name(flagfftType type) {
       return "Z2D";
   }
   return "unknown";
+}
+
+inline bool device_supports_fp64() {
+  return nlohmann::json::parse(flagfft::adaptor::device_capabilities_json()).at("supports_fp64").get<bool>();
 }
 
 inline bool is_double_precision(flagfftType type) {

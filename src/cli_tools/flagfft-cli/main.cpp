@@ -40,7 +40,7 @@ struct Args {
 };
 
 void print_usage() {
-  std::cout << "Usage: flagfft-cli bench --rank 1|2|3 --shape <format> [options]\n"
+  std::cout << "Usage: flagfft-cli bench|verify --rank 1|2|3 --shape <format> [options]\n"
                "       flagfft-cli tune [options]\n"
                "       flagfft-cli device-info [--json]\n"
                "\n"
@@ -64,12 +64,12 @@ void print_usage() {
                "  --batch N                 Batch size (default: 1)\n"
                "  --api c2c|z2z             Complex precision (default: c2c)\n"
                "  --max-candidates N        Number of plans to screen (default: 5)\n"
-               "  --finalists N             Candidates receiving the long benchmark (default: 2)\n"
+               "  --finalists N             Legacy finalist count (validated for compatibility)\n"
                "  --screen-warmup N         Screening warmup iterations (default: 10)\n"
                "  --screen-iters N          Screening timed iterations (default: 50)\n"
                "  --final-warmup N          Final warmup iterations (default: 50)\n"
                "  --final-iters N           Final timed iterations (default: 1000)\n"
-               "  --db PATH                 Tuned-plan SQLite database path\n"
+               "  --db PATH                 Use PATH.v2 for the V2 cache\n"
                "  --no-save                 Do not persist trials or the winning plan\n";
 }
 
@@ -80,7 +80,7 @@ Args parse_args(int argc, char** argv) {
   }
   Args args;
   args.command = argv[1];
-  if (args.command != "bench" && args.command != "tune") {
+  if (args.command != "bench" && args.command != "verify" && args.command != "tune") {
     throw AssertionFailure("unknown command: " + args.command);
   }
   if (args.command == "tune") {
@@ -217,6 +217,19 @@ int main(int argc, char** argv) {
     if (args.command == "tune") {
       std::cout << flagfft::cli::tune::run_decomposition_tune(args.tune).dump(2) << "\n";
       return 0;
+    }
+
+    if (args.command == "verify") {
+      json cases = json::array();
+      for (const auto& spec : args.cases) {
+        const auto result = run_benchmark(spec, 0, 1, args.print_path, true);
+        auto report = case_json(spec);
+        report["relative_l2"] = result.relative_l2;
+        if (args.print_path) report["plan"] = result.plan_description;
+        cases.push_back(std::move(report));
+      }
+      std::cout << json{{"status", "passed"}, {"command", "verify"}, {"cases", cases}}.dump(2) << "\n";
+      return kExitPassed;
     }
 
     std::vector<BenchResult> results;

@@ -33,8 +33,10 @@ struct BenchResult {
   double speedup = 0.0;
   std::string plan_description;
   bool reference_available = true;
+  double relative_l2 = 0.0;
 };
 
-BenchResult run_benchmark(const CaseSpec& spec, int warmup, int iters, bool include_path);
+BenchResult run_benchmark(const CaseSpec& spec, int warmup, int iters, bool include_path,
+                          bool verify = false);
 
 }  // namespace flagfft::cli::bench

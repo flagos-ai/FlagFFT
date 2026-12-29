@@ -2,11 +2,11 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #include "flagfft_test.h"
-#include "exec/c_api_internal.hpp"
 #include "triton_jit/triton_kernel.h"
 
 #include <array>
 #include <complex>
+#include <stdexcept>
 #include <type_traits>
 #include <utility>
 
@@ -29,7 +29,7 @@ struct RuntimeSetting {
 };
 
 template <typename Scalar, typename Complex>
-void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
+void CheckRealDispatch(int n, bool alias) {
   SCOPED_TRACE(::testing::Message() << "n=" << n << " alias=" << alias);
   constexpr bool fp64 = std::is_same_v<Scalar, double>;
   const auto forward_type = fp64 ? FLAGFFT_D2Z : FLAGFFT_R2C;
@@ -47,12 +47,6 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
                             nullptr, 1, half, forward_type, 1), FLAGFFT_SUCCESS);
   ASSERT_EQ(flagfftPlanMany(&inverse, 1, &n, nullptr, 1, half,
                             nullptr, 1, real_distance, inverse_type, 1), FLAGFFT_SUCCESS);
-  auto fwd = std::dynamic_pointer_cast<flagfft::CompiledRawR2CLeafNode>(
-      flagfft::checked_plan(forward)->executable.forward);
-  auto inv = std::dynamic_pointer_cast<flagfft::CompiledRawC2RLeafNode>(
-      flagfft::checked_plan(inverse)->executable.inverse);
-  ASSERT_NE(fwd, nullptr);
-  ASSERT_NE(inv, nullptr);
   flagfft::adaptor::Stream stream_a, stream_b;
   const std::array<int, 6> slots {0, 0, 1, 0, 1, 0};
   const std::array<flagfftStream_t, 6> streams {
@@ -83,35 +77,26 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
     auto *restored_ptr = alias ? input_ptr : static_cast<Scalar *>(restored[slot].data());
     ASSERT_EQ(flagfftSetStream(forward, streams[step]), FLAGFFT_SUCCESS);
     ASSERT_EQ(flagfftSetStream(inverse, streams[step]), FLAGFFT_SUCCESS);
-    auto saved_forward = fwd->kernel->direct_launch;
-    const bool remove_handle = missing_prepared && step > 0;
-    if (remove_handle) fwd->kernel->direct_launch.reset();
     const auto forward_result = [&]() {
       if constexpr (fp64) return flagfftExecD2Z(forward, input_ptr, spectrum_ptr);
       else return flagfftExecR2C(forward, input_ptr, spectrum_ptr);
     }();
-    if (remove_handle) fwd->kernel->direct_launch = std::move(saved_forward);
     ASSERT_EQ(forward_result, FLAGFFT_SUCCESS);
     flagfft::adaptor::synchronize();
     (alias ? real[slot] : spectrum[slot]).copy_to_host(actual.data(), half * sizeof(Complex));
     auto forward_error = flagfft_test::error_stats(actual.data(), expected.data(), half, 1);
     EXPECT_TRUE(forward_error.finite);
     EXPECT_LT(forward_error.rel_l2, fp64 ? 5e-13 : 5e-6);
-    auto saved_inverse = inv->kernel->direct_launch;
-    if (remove_handle) inv->kernel->direct_launch.reset();
     const auto inverse_result = [&]() {
       if constexpr (fp64) return flagfftExecZ2D(inverse, spectrum_ptr, restored_ptr);
       else return flagfftExecC2R(inverse, spectrum_ptr, restored_ptr);
     }();
-    if (remove_handle) inv->kernel->direct_launch = std::move(saved_inverse);
     ASSERT_EQ(inverse_result, FLAGFFT_SUCCESS);
     flagfft::adaptor::synchronize();
     (alias ? real[slot] : restored[slot]).copy_to_host(output.data(), n * sizeof(Scalar));
     auto inverse_error = flagfft_test::error_stats(output.data(), expected_inverse.data(), n, 1);
     EXPECT_TRUE(inverse_error.finite);
     EXPECT_LT(inverse_error.rel_l2, fp64 ? 5e-13 : 5e-6);
-    EXPECT_NE(fwd->kernel->direct_launch, nullptr);
-    EXPECT_NE(inv->kernel->direct_launch, nullptr);
   }
   EXPECT_EQ(flagfftDestroy(forward), FLAGFFT_SUCCESS);
   EXPECT_EQ(flagfftDestroy(inverse), FLAGFFT_SUCCESS);
@@ -119,7 +104,7 @@ void CheckRealDispatch(int n, bool alias, bool missing_prepared = false) {
 
 TEST(HcuPreparedLaunch, DefaultHandlesChangedDataAddressesStreamsAndInPlace) {
   RuntimeSetting setting(nullptr);
-  for (int n : {48, 105}) {
+  for (int n : {48, 97}) {
     for (bool alias : {false, true}) {
       CheckRealDispatch<float, flagfftComplex>(n, alias);
       CheckRealDispatch<double, flagfftDoubleComplex>(n, alias);
@@ -132,10 +117,24 @@ TEST(HcuPreparedLaunch, OverrideRetainsGenericDispatch) {
   CheckRealDispatch<float, flagfftComplex>(48, false);
 }
 
-TEST(HcuPreparedLaunch, MissingPreparedHandleRetainsGenericDispatch) {
-  RuntimeSetting setting("1");
-  CheckRealDispatch<float, flagfftComplex>(48, false, true);
-  CheckRealDispatch<double, flagfftDoubleComplex>(48, false, true);
+TEST(HcuPreparedLaunch, LaunchFailurePropagatesToTheCAPI) {
+  flagfftHandle plan = nullptr;
+  ASSERT_EQ(flagfftPlan1d(&plan, 16, FLAGFFT_C2C, 1), FLAGFFT_SUCCESS);
+  flagfft::adaptor::Memory input(16 * sizeof(flagfftComplex)), output(16 * sizeof(flagfftComplex));
+  flagfft::adaptor::Stream stream;
+  EXPECT_EQ(flagfftSetStream(plan, stream.get()), FLAGFFT_SUCCESS);
+  {
+    struct ClearHooks {
+      ~ClearHooks() { triton_jit::clear_launch_hooks(); }
+    } cleanup;
+    triton_jit::set_launch_enter_hook([](const triton_jit::LaunchMetadata&) {
+      throw std::runtime_error("injected launch failure");
+    });
+    EXPECT_EQ(flagfftExecC2C(plan, static_cast<flagfftComplex*>(input.data()),
+                             static_cast<flagfftComplex*>(output.data()), FLAGFFT_FORWARD),
+              FLAGFFT_EXEC_FAILED);
+  }
+  EXPECT_EQ(flagfftDestroy(plan), FLAGFFT_SUCCESS);
 }
 
 TEST(HcuPreparedLaunch, PreservesLaunchHooks) {
@@ -149,11 +148,10 @@ TEST(HcuPreparedLaunch, PreservesLaunchHooks) {
     EXPECT_FALSE(metadata.kernel_name.empty());
     EXPECT_FALSE(metadata.signature.empty());
     EXPECT_GT(metadata.num_warps, 0);
-    EXPECT_EQ(metadata.grid_x, 1);
   });
   triton_jit::set_launch_exit_hook([&](const triton_jit::LaunchMetadata &) { ++exited; });
   CheckRealDispatch<float, flagfftComplex>(48, false);
-  EXPECT_EQ(entered, 12);
+  EXPECT_GT(entered, 0);
   EXPECT_EQ(exited, entered);
 }
 

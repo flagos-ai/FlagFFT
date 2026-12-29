@@ -17,11 +17,15 @@
 #include <hggc.h>
 
 #include <algorithm>
+#include <mutex>
 #include <nlohmann/json.hpp>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace flagfft::adaptor {
+
+bool supports_graph_replay() { return true; }
 namespace {
 
   void check(HGresult result, const std::string &context) {
@@ -74,6 +78,104 @@ namespace {
   }
 
 }  // namespace
+
+ContextKey current_context_key() {
+  ensure_current_context();
+  HGcontext context = nullptr;
+  check(hgCtxGetCurrent(&context), "hgCtxGetCurrent");
+  return {reinterpret_cast<std::uintptr_t>(context)};
+}
+
+bool bind_context(ContextKey context) noexcept {
+  const auto handle = reinterpret_cast<HGcontext>(context.handle);
+  return hgCtxSetCurrent(handle) == HGGC_SUCCESS;
+}
+
+bool has_native_stream_id() noexcept { return true; }
+
+bool try_stream_id(StreamHandle stream, std::uint64_t &id) noexcept {
+  unsigned long long native = 0;
+  if (hgStreamGetId(as_stream(stream), &native) != HGGC_SUCCESS) return false;
+  id = native;
+  return true;
+}
+
+bool can_reuse_stream_scratch(StreamHandle stream) noexcept {
+  HGstreamCaptureStatus status;
+  return hgStreamIsCapturing(as_stream(stream), &status) == HGGC_SUCCESS &&
+         status == HG_STREAM_CAPTURE_STATUS_NONE;
+}
+
+bool has_native_ordered_memory_pool() noexcept { return true; }
+
+bool supports_ordered_memory() {
+  const auto device = ensure_current_context();
+  int supported = 0;
+  return hgDeviceGetAttribute(&supported, HG_DEVICE_ATTRIBUTE_MEMORY_POOLS_SUPPORTED, device) ==
+             HGGC_SUCCESS && supported != 0;
+}
+
+void Memory::allocate_ordered(std::size_t bytes, StreamHandle stream) {
+  if (ptr_ != 0) throw std::logic_error("ordered allocation requires an empty buffer");
+  if (bytes == 0) return;
+  ensure_current_context();
+  HGdeviceptr ptr = 0;
+  check(hgMemAllocAsync(&ptr, bytes, as_stream(stream)), "hgMemAllocAsync");
+  ptr_ = static_cast<DevicePtr>(ptr);
+  bytes_ = bytes;
+}
+
+void Memory::release_ordered(StreamHandle stream) {
+  if (ptr_ == 0) return;
+  check(hgMemFreeAsync(as_device_ptr(ptr_), as_stream(stream)), "hgMemFreeAsync");
+  ptr_ = 0;
+  bytes_ = 0;
+}
+
+void Memory::zero_ordered(StreamHandle stream) {
+  if (bytes_ == 0) return;
+  check(hgMemsetD8Async(as_device_ptr(ptr_), 0, bytes_, as_stream(stream)), "hgMemsetD8Async");
+}
+
+StreamHandle retirement_stream() {
+  ensure_current_context();
+  HGcontext context = nullptr;
+  check(hgCtxGetCurrent(&context), "hgCtxGetCurrent(retirement)");
+
+  // Keep one queue per context so destroying a plan need only enqueue frees.
+  static std::mutex mutex;
+  static std::unordered_map<HGcontext, HGstream> streams;
+  std::lock_guard<std::mutex> lock(mutex);
+  if (const auto it = streams.find(context); it != streams.end()) {
+    return reinterpret_cast<StreamHandle>(it->second);
+  }
+  HGstream stream = nullptr;
+  check(hgStreamCreate(&stream, HG_STREAM_NON_BLOCKING), "hgStreamCreate(retirement)");
+  streams.emplace(context, stream);
+  return reinterpret_cast<StreamHandle>(stream);
+}
+
+CompletionEvent::CompletionEvent() {
+  ensure_current_context();
+  HGevent event = nullptr;
+  check(hgEventCreate(&event, HG_EVENT_DISABLE_TIMING), "hgEventCreate(completion)");
+  event_ = reinterpret_cast<void *>(event);
+}
+
+CompletionEvent::~CompletionEvent() {
+  if (event_) hgEventDestroy(as_event(event_));
+}
+
+void CompletionEvent::record(StreamHandle stream) {
+  check(hgEventRecord(as_event(event_), as_stream(stream)), "hgEventRecord(completion)");
+  recorded_ = true;
+}
+
+void CompletionEvent::wait_on(StreamHandle stream) const {
+  if (recorded_) {
+    check(hgStreamWaitEvent(as_stream(stream), as_event(event_), 0), "hgStreamWaitEvent(completion)");
+  }
+}
 
 Memory::Memory(std::size_t bytes) {
   allocate(bytes);
@@ -209,20 +311,46 @@ CudaGraph::~CudaGraph() {
   }
 }
 
+bool CudaGraph::can_probe_ordered_replay() noexcept { return true; }
+
 void CudaGraph::begin_capture(StreamHandle stream) {
   ensure_current_context();
   check(hgStreamBeginCapture(as_stream(stream), HG_STREAM_CAPTURE_MODE_RELAXED), "hgStreamBeginCapture");
 }
 
 void CudaGraph::end_capture(StreamHandle stream) {
+  finish_capture(stream, nullptr);
+}
+
+void CudaGraph::end_capture(StreamHandle stream, CompletionEvent &completion) {
+  finish_capture(stream, &completion);
+}
+
+std::uint64_t CudaGraph::stream_id(StreamHandle stream) {
+  unsigned long long id = 0;
+  check(hgStreamGetId(as_stream(stream), &id), "hgStreamGetId");
+  return id;
+}
+
+void CudaGraph::finish_capture(StreamHandle stream, CompletionEvent *completion) {
   ensure_current_context();
   HGgraph graph = nullptr;
   check(hgStreamEndCapture(as_stream(stream), &graph), "hgStreamEndCapture");
+  graph_ = reinterpret_cast<void *>(graph);
+  if (completion) {
+    std::size_t count = 0;
+    check(hgGraphGetNodes(graph, nullptr, &count), "hgGraphGetNodes");
+    std::vector<HGgraphNode> dependencies(count);
+    check(hgGraphGetNodes(graph, dependencies.data(), &count), "hgGraphGetNodes");
+    HGgraphNode marker = nullptr;
+    check(hgGraphAddEventRecordNode(&marker, graph, dependencies.data(), count,
+                                    as_event(completion->event_)), "hgGraphAddEventRecordNode");
+  }
   HGgraphExec exec = nullptr;
   check(hgGraphInstantiate(&exec, graph, 0), "hgGraphInstantiate");
+  exec_ = reinterpret_cast<void *>(exec);
   check(hgGraphDestroy(graph), "hgGraphDestroy");
   graph_ = nullptr;
-  exec_ = reinterpret_cast<void *>(exec);
 }
 
 void CudaGraph::launch(StreamHandle stream) {
@@ -231,6 +359,11 @@ void CudaGraph::launch(StreamHandle stream) {
     throw std::runtime_error("CudaGraph::launch called before end_capture");
   }
   check(hgGraphLaunch(as_graph_exec(exec_), as_stream(stream)), "hgGraphLaunch");
+}
+
+void CudaGraph::launch(StreamHandle stream, CompletionEvent &completion) {
+  launch(stream);
+  completion.recorded_ = true;
 }
 
 bool CudaGraph::valid() const noexcept {
@@ -339,25 +472,34 @@ std::string device_capabilities_json() {
   if (ensure_device(index, arch) != FLAGFFT_SUCCESS) throw std::runtime_error("cannot query current device");
   HGdevice device = 0;
   check(hgDeviceGet(&device, index), "device capabilities");
-  auto attribute = [&](HGdevice_attribute key) -> nlohmann::json {
+  const auto attribute = [&](HGdevice_attribute key, int fallback) {
     int value = 0;
-    if (hgDeviceGetAttribute(&value, key, device) != HGGC_SUCCESS) return nullptr;
-    return value;
+    return hgDeviceGetAttribute(&value, key, device) == HGGC_SUCCESS && value > 0 ? value : fallback;
   };
   char name[256] = {};
   check(hgDeviceGetName(name, sizeof(name), device), "device name");
+  const int shared_memory = attribute(HG_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK, 49152);
   nlohmann::json result = {
-      {           "schema_version",                                                                1},
-      {                   "source",                                                   "driver_query"},
-      {                  "backend",                                                   backend_name()},
-      {             "device_index",                                                            index},
-      {              "device_name",                                                             name},
-      {              "device_arch",                                                             arch},
-      {                "warp_size",                         attribute(HG_DEVICE_ATTRIBUTE_WARP_SIZE)},
-      {    "max_threads_per_block",             attribute(HG_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK)},
-      {  "shared_memory_per_block",       attribute(HG_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK)},
-      {"max_dynamic_shared_memory", attribute(HG_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN)},
-      {     "multiprocessor_count",              attribute(HG_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT)}
+      {"schema_version", 1},
+      {"source", "driver_query"},
+      {"backend", backend_name()},
+      {"device_index", index},
+      {"device_name", name},
+      {"device_arch", arch},
+      {"warp_size", attribute(HG_DEVICE_ATTRIBUTE_WARP_SIZE, 32)},
+      {"max_threads_per_block", attribute(HG_DEVICE_ATTRIBUTE_MAX_THREADS_PER_BLOCK, 1024)},
+      {"shared_memory_per_block", shared_memory},
+      {"max_dynamic_shared_memory", attribute(HG_DEVICE_ATTRIBUTE_MAX_SHARED_MEMORY_PER_BLOCK_OPTIN, shared_memory)},
+      {"multiprocessor_count", attribute(HG_DEVICE_ATTRIBUTE_MULTIPROCESSOR_COUNT, 64)},
+      {"supports_wave_gather", false},
+      {"supports_tle_smem", true},
+      {"register_file_bytes_per_thread", 128},
+      {"supports_fp64", true},
+      {"supports_packed_u64_io", true},
+      {"supports_fast_trig", false},
+      {"supports_smem_swizzle", true},
+      {"supports_matrix_unit", false},
+      {"preferred_num_stages", 1},
   };
   return result.dump();
 }

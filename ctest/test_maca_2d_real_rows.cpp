@@ -67,28 +67,10 @@ void AssertRowBoundaryDescription(flagfftHandle forward, flagfftHandle inverse, 
   const char* inverse_description = flagfftGetPlanDescription(inverse);
   ASSERT_NE(forward_description, nullptr) << "missing R2C plan description for " << shape.n0 << "x" << shape.n1;
   ASSERT_NE(inverse_description, nullptr) << "missing C2R plan description for " << shape.n0 << "x" << shape.n1;
-  EXPECT_NE(std::string(forward_description).find("CompiledRaw2DR2CRow("), std::string::npos)
+  EXPECT_NE(std::string(forward_description).find("V2Router("), std::string::npos)
       << forward_description;
-  EXPECT_NE(std::string(inverse_description).find("CompiledRaw2DC2RRow("), std::string::npos)
+  EXPECT_NE(std::string(inverse_description).find("V2Router("), std::string::npos)
       << inverse_description;
-}
-
-void AssertShortRealBoundaryPack4Description(flagfftHandle forward,
-                                             flagfftHandle inverse,
-                                             const Dense2DShape& shape) {
-  const char* forward_description = flagfftGetPlanDescription(forward);
-  const char* inverse_description = flagfftGetPlanDescription(inverse);
-  ASSERT_NE(forward_description, nullptr);
-  ASSERT_NE(inverse_description, nullptr);
-
-  const std::string forward_text(forward_description);
-  const std::string inverse_text(inverse_description);
-  EXPECT_NE(forward_text.find("CompiledRawR2CLeaf(n=" + std::to_string(shape.n1)), std::string::npos)
-      << forward_text;
-  EXPECT_NE(inverse_text.find("CompiledRawC2RLeaf(n=" + std::to_string(shape.n1)), std::string::npos)
-      << inverse_text;
-  EXPECT_NE(forward_text.find("batch_per_block=4"), std::string::npos) << forward_text;
-  EXPECT_NE(inverse_text.find("batch_per_block=4"), std::string::npos) << inverse_text;
 }
 
 void AssertR2CBoundaries(const std::vector<flagfftComplex>& spectrum,
@@ -172,9 +154,6 @@ void RunOutOfPlace(const Dense2DShape& shape) {
   PlanGuard inverse;
   MakeRealPlans(shape, 1, forward, inverse);
   AssertRowBoundaryDescription(forward.plan, inverse.plan, shape);
-  if (shape.n1 >= 16 && shape.n1 <= 128) {
-    AssertShortRealBoundaryPack4Description(forward.plan, inverse.plan, shape);
-  }
 
   flagfft::adaptor::Memory real_mem(static_cast<std::size_t>(total) * sizeof(flagfftReal));
   flagfft::adaptor::Memory spectrum_mem(static_cast<std::size_t>(half) * sizeof(flagfftComplex));
@@ -206,16 +185,23 @@ void RunInPlace(const Dense2DShape& shape) {
   const auto input = BoundaryInput(shape);
   PlanGuard forward;
   PlanGuard inverse;
-  MakeRealPlans(shape, 1, forward, inverse);
+  int n[2] = {shape.n0, shape.n1};
+  const int pitch = 2 * (shape.n1 / 2 + 1);
+  const int padded_size = shape.n0 * pitch;
+  int real_embed[2] = {shape.n0, pitch};
+  ASSERT_EQ(flagfftPlanMany(&forward.plan, 2, n, real_embed, 1, padded_size,
+                            nullptr, 1, half, FLAGFFT_R2C, 1), FLAGFFT_SUCCESS);
+  ASSERT_EQ(flagfftPlanMany(&inverse.plan, 2, n, nullptr, 1, half,
+                            real_embed, 1, padded_size, FLAGFFT_C2R, 1), FLAGFFT_SUCCESS);
   AssertRowBoundaryDescription(forward.plan, inverse.plan, shape);
-  if (shape.n1 >= 16 && shape.n1 <= 128) {
-    AssertShortRealBoundaryPack4Description(forward.plan, inverse.plan, shape);
-  }
 
-  const std::size_t real_bytes = static_cast<std::size_t>(total) * sizeof(flagfftReal);
   const std::size_t compact_bytes = static_cast<std::size_t>(half) * sizeof(flagfftComplex);
-  flagfft::adaptor::Memory in_place(std::max(real_bytes, compact_bytes));
-  in_place.copy_from_host(input.data(), real_bytes);
+  std::vector<flagfftReal> padded(padded_size);
+  for (int row = 0; row < shape.n0; ++row) {
+    std::copy_n(input.data() + row * shape.n1, shape.n1, padded.data() + row * pitch);
+  }
+  flagfft::adaptor::Memory in_place(compact_bytes);
+  in_place.copy_from_host(padded.data(), compact_bytes);
 
   ASSERT_EQ(flagfftExecR2C(forward.plan,
                            static_cast<flagfftReal*>(in_place.data()),
@@ -232,36 +218,11 @@ void RunInPlace(const Dense2DShape& shape) {
             FLAGFFT_SUCCESS);
   flagfft::adaptor::synchronize();
   std::vector<flagfftReal> output(static_cast<std::size_t>(total));
-  in_place.copy_to_host(output.data(), real_bytes);
+  in_place.copy_to_host(padded.data(), compact_bytes);
+  for (int row = 0; row < shape.n0; ++row) {
+    std::copy_n(padded.data() + row * pitch, shape.n1, output.data() + row * shape.n1);
+  }
   AssertRoundtrip(output, input, shape);
-}
-
-void ExpectFallbackDescription(flagfftType type,
-                               const Dense2DShape& shape,
-                               int batch,
-                               const char* node_name,
-                               int idist,
-                               int odist) {
-  int n[2] = {shape.n0, shape.n1};
-  PlanGuard plan;
-  ASSERT_EQ(flagfftPlanMany(&plan.plan,
-                            2,
-                            n,
-                            nullptr,
-                            1,
-                            idist,
-                            nullptr,
-                            1,
-                            odist,
-                            type,
-                            batch),
-            FLAGFFT_SUCCESS);
-  const char* raw_description = flagfftGetPlanDescription(plan.plan);
-  ASSERT_NE(raw_description, nullptr);
-  const std::string description(raw_description);
-  EXPECT_NE(description.find(node_name), std::string::npos) << description;
-  EXPECT_EQ(description.find("CompiledRaw2DR2CRow("), std::string::npos) << description;
-  EXPECT_EQ(description.find("CompiledRaw2DC2RRow("), std::string::npos) << description;
 }
 
 class Maca2DRealRows : public ::testing::TestWithParam<Dense2DShape> {
@@ -290,34 +251,17 @@ INSTANTIATE_TEST_SUITE_P(Dense,
                            return std::to_string(info.param.n0) + "x" + std::to_string(info.param.n1);
                          });
 
-void ExpectUnitAxisDescription(flagfftType type,
-                               const Dense2DShape& shape,
-                               int idist,
-                               int odist,
-                               const char* forbidden_row_node) {
+void ExpectV2Description(flagfftType type, const Dense2DShape& shape, int batch, int idist, int odist) {
   int n[2] = {shape.n0, shape.n1};
   PlanGuard plan;
-  ASSERT_EQ(flagfftPlanMany(&plan.plan,
-                            2,
-                            n,
-                            nullptr,
-                            1,
-                            idist,
-                            nullptr,
-                            1,
-                            odist,
-                            type,
-                            1),
+  ASSERT_EQ(flagfftPlanMany(&plan.plan, 2, n, nullptr, 1, idist, nullptr, 1, odist, type, batch),
             FLAGFFT_SUCCESS);
-  const char* raw_description = flagfftGetPlanDescription(plan.plan);
-  ASSERT_NE(raw_description, nullptr);
-  const std::string description(raw_description);
-  EXPECT_NE(description.find("CompiledRaw1DAs2D("), std::string::npos) << description;
-  EXPECT_EQ(description.find(forbidden_row_node), std::string::npos) << description;
-  EXPECT_EQ(description.find("batch_per_block=4"), std::string::npos) << description;
+  const char* description = flagfftGetPlanDescription(plan.plan);
+  ASSERT_NE(description, nullptr);
+  EXPECT_NE(std::string(description).find("V2Router("), std::string::npos);
 }
 
-TEST(Maca2DRealRowsFallback, FP64AndBatch2KeepTheExistingNodes) {
+TEST(Maca2DRealRowsFallback, FP64AndBatch2UseV2) {
   if (!IsUsableMaca()) {
     GTEST_SKIP() << "MACA-only real-row C API test requires a usable MACA device";
   }
@@ -325,34 +269,30 @@ TEST(Maca2DRealRowsFallback, FP64AndBatch2KeepTheExistingNodes) {
   const int total = shape.n0 * shape.n1;
   const int half = shape.n0 * (shape.n1 / 2 + 1);
 
-  ExpectFallbackDescription(FLAGFFT_D2Z, shape, 1, "CompiledRaw2DR2C(", total, half);
-  ExpectFallbackDescription(FLAGFFT_Z2D, shape, 1, "CompiledRaw2DC2R(", half, total);
-  ExpectFallbackDescription(FLAGFFT_R2C, shape, 2, "CompiledRaw2DR2C(", total, half);
-  ExpectFallbackDescription(FLAGFFT_C2R, shape, 2, "CompiledRaw2DC2R(", half, total);
+  ExpectV2Description(FLAGFFT_D2Z, shape, 1, total, half);
+  ExpectV2Description(FLAGFFT_Z2D, shape, 1, half, total);
+  ExpectV2Description(FLAGFFT_R2C, shape, 2, total, half);
+  ExpectV2Description(FLAGFFT_C2R, shape, 2, half, total);
 }
 
-TEST(Maca2DRealRowsFallback, UnitAxisAndOddWidthDoNotUseRealRows) {
+TEST(Maca2DRealRowsFallback, UnitAxisAndOddWidthUseV2) {
   if (!IsUsableMaca()) {
     GTEST_SKIP() << "MACA-only real-row C API test requires a usable MACA device";
   }
 
   const Dense2DShape unit_axis {1, 64};
-  ExpectUnitAxisDescription(FLAGFFT_R2C,
-                            unit_axis,
+  ExpectV2Description(FLAGFFT_R2C, unit_axis, 1,
                             unit_axis.n0 * unit_axis.n1,
+                            unit_axis.n0 * (unit_axis.n1 / 2 + 1));
+  ExpectV2Description(FLAGFFT_C2R, unit_axis, 1,
                             unit_axis.n0 * (unit_axis.n1 / 2 + 1),
-                            "CompiledRaw2DR2CRow(");
-  ExpectUnitAxisDescription(FLAGFFT_C2R,
-                            unit_axis,
-                            unit_axis.n0 * (unit_axis.n1 / 2 + 1),
-                            unit_axis.n0 * unit_axis.n1,
-                            "CompiledRaw2DC2RRow(");
+                            unit_axis.n0 * unit_axis.n1);
 
   const Dense2DShape odd_width {512, 65};
   const int total = odd_width.n0 * odd_width.n1;
   const int half = odd_width.n0 * (odd_width.n1 / 2 + 1);
-  ExpectFallbackDescription(FLAGFFT_R2C, odd_width, 1, "CompiledRaw2DR2C(", total, half);
-  ExpectFallbackDescription(FLAGFFT_C2R, odd_width, 1, "CompiledRaw2DC2R(", half, total);
+  ExpectV2Description(FLAGFFT_R2C, odd_width, 1, total, half);
+  ExpectV2Description(FLAGFFT_C2R, odd_width, 1, half, total);
 }
 
 }  // namespace

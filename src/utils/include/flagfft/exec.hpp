@@ -14,14 +14,26 @@
 
 #pragma once
 
-#include "flagfft/codegen.hpp"
+#include "adaptor/adaptor.h"
+#include "flagfft/request.hpp"
 
 namespace flagfft {
 
-int64_t four_step_col_inner_pack_for(int64_t n1, int64_t n2, const std::string &dtype);
-int64_t four_step_row_inner_pack_for(int64_t n1, int64_t n2, const std::string &dtype);
-std::string batch_bucket(int64_t batch);
-bool env_flag_enabled(const char *value);
-std::optional<std::filesystem::path> tuned_db_path();
+struct RawExecutionContext {
+  const FFTRequest &request;
+  adaptor::StreamHandle stream = nullptr;
+  int64_t batch = 0;
+  int64_t input_distance = 0;
+  int64_t output_distance = 0;
+};
+
+struct CompiledRawNode {
+  virtual ~CompiledRawNode() = default;
+  virtual flagfftResult execute(adaptor::DevicePtr input,
+                                adaptor::DevicePtr output,
+                                const RawExecutionContext &context) const = 0;
+  virtual std::string describe() const = 0;
+  virtual bool is_single_kernel() const { return false; }
+};
 
 }  // namespace flagfft

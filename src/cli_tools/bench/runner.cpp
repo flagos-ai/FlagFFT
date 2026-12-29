@@ -18,6 +18,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <vector>
@@ -94,41 +95,31 @@ namespace {
     const std::size_t count = layout.allocation_bytes / layout.scalar_bytes;
     const int n = layout.innermost;
 
-    if (layout.scalar_bytes == sizeof(float)) {
-      auto* host = static_cast<float*>(buffer.data());
+    const auto seed = [&]<typename Scalar>() {
+      auto* host = static_cast<Scalar*>(buffer.data());
       for (std::size_t i = 0; i < count; ++i) {
-        host[i] = std::sin(static_cast<float>(i + 1) * 0.173f);
+        host[i] = std::sin(static_cast<Scalar>(i + 1) * static_cast<Scalar>(0.173));
       }
-      if (spec.placement == Placement::InPlace && is_real_forward_api(spec.api) && spec.rank > 1) {
-        const int rows = layout.outer_count;
-        for (int row = rows - 1; row >= 0; --row) {
+      if (spec.placement == Placement::InPlace && is_real_forward_api(spec.api)) {
+        for (int row = 0; row < layout.outer_count; ++row) {
+          auto* start = host + static_cast<std::size_t>(row) * layout.padded;
           for (int col = 0; col < n; ++col) {
-            host[static_cast<std::size_t>(row * layout.padded + col)] =
-                std::sin(static_cast<float>(row * n + col + 1) * 0.173f);
+            start[col] = std::sin(static_cast<Scalar>(static_cast<int64_t>(row) * n + col + 1) *
+                                  static_cast<Scalar>(0.173));
           }
-          std::fill(host + static_cast<std::size_t>(row * layout.padded + n),
-                    host + static_cast<std::size_t>((row + 1) * layout.padded),
-                    0.0f);
+          std::fill(start + n, start + layout.padded, Scalar{0});
         }
       }
       if (is_real_inverse_api(spec.api)) {
         for (int row = 0; row < layout.outer_count; ++row) {
-          host[static_cast<std::size_t>(row * layout.padded + 1)] = 0.0f;
-          if (n % 2 == 0) host[static_cast<std::size_t>(row * layout.padded + n + 1)] = 0.0f;
+          auto* start = host + static_cast<std::size_t>(row) * layout.padded;
+          start[1] = Scalar{0};
+          if (n % 2 == 0) start[n + 1] = Scalar{0};
         }
       }
-    } else {
-      auto* host = static_cast<double*>(buffer.data());
-      for (std::size_t i = 0; i < count; ++i) {
-        host[i] = std::sin(static_cast<double>(i + 1) * 0.173);
-      }
-      if (is_real_inverse_api(spec.api)) {
-        for (int row = 0; row < layout.outer_count; ++row) {
-          host[static_cast<std::size_t>(row * layout.padded + 1)] = 0.0;
-          if (n % 2 == 0) host[static_cast<std::size_t>(row * layout.padded + n + 1)] = 0.0;
-        }
-      }
-    }
+    };
+    if (layout.scalar_bytes == sizeof(float)) seed.operator()<float>();
+    else seed.operator()<double>();
     return buffer;
   }
 
@@ -140,56 +131,28 @@ namespace {
   FlagfftPlanHandle make_flagfft_plan(const CaseSpec& spec, const BufferLayout& layout) {
     flagfftHandle raw = nullptr;
     flagfftResult result = FLAGFFT_NOT_SUPPORTED;
-    if (spec.rank == 1) {
+    const bool real_forward = is_real_forward_api(spec.api);
+    const bool real_inverse = is_real_inverse_api(spec.api);
+    const bool padded = spec.placement == Placement::InPlace && (real_forward || real_inverse);
+    if (spec.rank == 1 && !padded) {
       result = flagfftPlan1d(&raw, layout.innermost, flagfft_type(spec.api), spec.batch);
-    } else if (spec.rank == 2) {
-      int n[2] = {spec.shape[0], spec.shape[1]};
-      const int total = n[0] * n[1];
-      const int half_total = n[0] * (n[1] / 2 + 1);
-      const int input_dist = is_real_inverse_api(spec.api) ? half_total : total;
-      const int output_dist = is_real_forward_api(spec.api) ? half_total : total;
-      const int padded = n[0] * 2 * (n[1] / 2 + 1);
-      const int plan_input_dist = spec.placement == Placement::InPlace && is_real_forward_api(spec.api)
-                                      ? padded
-                                      : input_dist;
-      const int plan_output_dist = spec.placement == Placement::InPlace && is_real_inverse_api(spec.api)
-                                       ? padded
-                                       : output_dist;
-      result = flagfftPlanMany(&raw,
-                               2,
-                               n,
-                               nullptr,
-                               1,
-                               plan_input_dist,
-                               nullptr,
-                               1,
-                               plan_output_dist,
-                               flagfft_type(spec.api),
-                               spec.batch);
-    } else if (spec.rank == 3) {
-      int n[3] = {spec.shape[0], spec.shape[1], spec.shape[2]};
-      const int total = n[0] * n[1] * n[2];
-      const int half_total = n[0] * n[1] * (n[2] / 2 + 1);
-      const int input_dist = is_real_inverse_api(spec.api) ? half_total : total;
-      const int output_dist = is_real_forward_api(spec.api) ? half_total : total;
-      const int padded = n[0] * n[1] * 2 * (n[2] / 2 + 1);
-      const int plan_input_dist = spec.placement == Placement::InPlace && is_real_forward_api(spec.api)
-                                      ? padded
-                                      : input_dist;
-      const int plan_output_dist = spec.placement == Placement::InPlace && is_real_inverse_api(spec.api)
-                                       ? padded
-                                       : output_dist;
-      result = flagfftPlanMany(&raw,
-                               3,
-                               n,
-                               nullptr,
-                               1,
-                               plan_input_dist,
-                               nullptr,
-                               1,
-                               plan_output_dist,
-                               flagfft_type(spec.api),
-                               spec.batch);
+    } else {
+      auto n = spec.shape;
+      auto embed = n;
+      const int width = n.back();
+      int64_t rows = 1;
+      for (std::size_t i = 0; i + 1 < n.size(); ++i) rows *= n[i];
+      if (rows > std::numeric_limits<int>::max() / (padded ? layout.padded : width)) {
+        throw CliException("FFT batch distance exceeds the C API limit", kExitSkipped);
+      }
+      const int distance = static_cast<int>(rows * width);
+      const int compact = static_cast<int>(rows * (width / 2 + 1));
+      embed.back() = layout.padded;
+      const int real = padded ? static_cast<int>(rows * layout.padded) : distance;
+      result = flagfftPlanMany(&raw, spec.rank, n.data(), padded && real_forward ? embed.data() : nullptr,
+                               1, real_inverse ? compact : real,
+                               padded && real_inverse ? embed.data() : nullptr,
+                               1, real_forward ? compact : real, flagfft_type(spec.api), spec.batch);
     }
     check_flagfft(result, "create FlagFFT plan");
     return FlagfftPlanHandle(raw);
@@ -331,7 +294,7 @@ namespace {
 
 }  // namespace
 
-BenchResult run_benchmark(const CaseSpec& spec, int warmup, int iters, bool include_path) {
+BenchResult run_benchmark(const CaseSpec& spec, int warmup, int iters, bool include_path, bool verify) {
   const BufferLayout layout = layout_for(spec);
   const bool has_reference = test_adaptor::reference_available();
   const bool reference_uses_host_memory = has_reference && test_adaptor::reference_uses_host_memory();
@@ -459,6 +422,45 @@ BenchResult run_benchmark(const CaseSpec& spec, int warmup, int iters, bool incl
   }
   stream.sync();
 
+  double relative_l2 = 0.0;
+  if (verify) {
+    if (!has_reference) throw CliException("FFT reference is unavailable", kExitSkipped);
+    HostBuffer actual;
+    actual.resize(layout.allocation_bytes);
+    (spec.placement == Placement::InPlace ? ff_in : ff_out).copy_to_host(actual.data(), actual.bytes);
+    HostBuffer expected;
+    if (reference_uses_host_memory) {
+      expected = spec.placement == Placement::InPlace ? ref_host_in : ref_host_out;
+    } else {
+      expected.resize(layout.allocation_bytes);
+      (spec.placement == Placement::InPlace ? ref_in : ref_out).copy_to_host(expected.data(), expected.bytes);
+    }
+    const bool real_output = is_real_inverse_api(spec.api);
+    const int width = real_output ? layout.innermost
+                     : is_real_forward_api(spec.api) ? layout.padded : 2 * layout.innermost;
+    const int pitch = real_output && spec.placement == Placement::InPlace ? layout.padded : width;
+    auto compare = [&]<typename Scalar>() {
+      const auto* got = static_cast<const Scalar*>(actual.data());
+      const auto* ref = static_cast<const Scalar*>(expected.data());
+      double delta = 0.0, norm = 0.0;
+      for (int row = 0; row < layout.outer_count; ++row) {
+        for (int col = 0; col < width; ++col) {
+          const auto i = static_cast<std::size_t>(row) * pitch + col;
+          const double error = static_cast<double>(got[i]) - ref[i];
+          delta += error * error;
+          norm += static_cast<double>(ref[i]) * ref[i];
+        }
+      }
+      return norm > 0 ? std::sqrt(delta / norm) : std::sqrt(delta);
+    };
+    relative_l2 = layout.scalar_bytes == sizeof(double)
+        ? compare.operator()<double>() : compare.operator()<float>();
+    if (!std::isfinite(relative_l2) || relative_l2 > (is_double_api(spec.api) ? 1e-11 : 1e-4)) {
+      throw CliException("FFT reference comparison failed, relative L2=" + std::to_string(relative_l2),
+                         kExitFailed);
+    }
+  }
+
   TimingStats ff_stats {percentile(ff_times, 0.5), percentile(ff_times, 0.9), ff_times};
   TimingStats ref_stats;
   double speedup = 0.0;
@@ -467,7 +469,7 @@ BenchResult run_benchmark(const CaseSpec& spec, int warmup, int iters, bool incl
     speedup = ff_stats.median_ms > 0.0 ? ref_stats.median_ms / ff_stats.median_ms : 0.0;
   }
 
-  BenchResult result {ff_stats, ref_stats, speedup, "", has_reference};
+  BenchResult result {ff_stats, ref_stats, speedup, "", has_reference, relative_l2};
   if (include_path) {
     const char* desc = flagfftGetPlanDescription(ff_plan.get());
     result.plan_description = desc ? desc : "";
