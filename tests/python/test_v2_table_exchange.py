@@ -827,3 +827,41 @@ def test_interleaved_digit_sweep_matches_independent_chirps(direction):
     out = np.asarray(mem.buf, np.float32).view(np.complex64).reshape(x.shape)
     expected = n * np.fft.ifft(x) if inverse else np.fft.fft(x)
     assert np.linalg.norm(out - expected) < 2e-6 * np.linalg.norm(expected)
+
+@pytest.mark.parametrize("length,other", [(432, 648), (405, 480), (504, 675)])
+@pytest.mark.parametrize("batch", [1, 23])
+@pytest.mark.parametrize("column", [False, True])
+def test_long_mixed_chain_retains_short_digit_alternative(length, other, batch, column):
+    n1, n2 = (other, length) if column else (length, other)
+    spec = TransformSpec("leaf_c2c", length, n1=n1, n2=n2, batch_hint=batch * other,
+                         io_layout="fourstep_col" if column else "fourstep_row")
+    spec = replace(spec, packed_fourstep_axis=True)
+    configs = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=6)
+    fused = configs[0]
+    if batch == 1:
+        assert max(fused.stage_radices) <= 8
+        return
+    assert max(select_config(CAPS, replace(spec, packed_fourstep_axis=False), mode="slice2").stage_radices) <= 8
+    assert len(fused.stage_radices) == 3
+    assert max(fused.stage_radices) * spec.complex_bytes <= CAPS.register_file_bytes_per_thread
+    assert any(len(c.stage_radices) > len(fused.stage_radices) and max(c.stage_radices) <= 8
+               for c in configs)
+    for cfg in configs:
+        validate_config(CAPS, spec, cfg)
+    generate_kernel(spec, fused, CAPS)
+
+
+@pytest.mark.parametrize("waves", [1, 2, 4])
+def test_full_wave_real_fourstep_edges(waves):
+    n1, n2 = CAPS.warp_size, waves * CAPS.warp_size
+    row = TransformSpec("leaf_c2c", n1, n1=n1, n2=n2, direction="inverse", batch_hint=7 * n2,
+                        io_layout="fourstep_row", packed_fourstep_axis=True,
+                        fused_packed_inverse_row=True, preflight_launch=True)
+    col = TransformSpec("leaf_c2c", n2, n1=n1, n2=n2, direction="forward", batch_hint=7 * n1,
+                        io_layout="fourstep_col", packed_fourstep_axis=True, fused_packed_forward_col=True)
+    for spec in (row, col):
+        cfg = select_config(CAPS, spec, mode="slice2")
+        artifact = generate_kernel(spec, cfg, CAPS)
+        assert cfg.inner_pack >= 2 and CAPS.warp_size % cfg.inner_pack == 0
+        assert "twiddle_ptr" in artifact.arg_names
+        assert artifact.requires_root_table

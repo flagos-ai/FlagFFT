@@ -4368,6 +4368,16 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     order = cooperative_radices(n, limit)
     if not order or len(order) < 2:
         return
+    short_order = order
+    if (spec.packed_fourstep_axis and not is_power_of_two(n) and len(order) >= 4
+            and spec.batch_hint >= wave * wave and spec.batch_hint >= 2 * other
+            and next_power_of_two(n) * spec.complex_bytes <= wave * cooperative_register_budget(caps, spec)):
+        # Keep short digits for axes needing two register banks. With one
+        # bank, combining digits can avoid several padded LDS exchanges.
+        fused = cooperative_radices(n, min(2 * limit, caps.register_file_bytes_per_thread // spec.complex_bytes),
+                                    fused=True)
+        if 2 <= len(fused) < len(order):
+            order = fused
     padded = next_power_of_two(n)
     max_width = min(64 // spec.complex_bytes, other,
                     caps.max_shared_memory_bytes // (2 * padded * spec.complex_bytes),
@@ -4394,7 +4404,7 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     for pack in (width, width // 2, 2 * width):
         if pack > other or pack * padded * spec.complex_bytes > caps.max_shared_memory_bytes:
             continue
-        for factors in dict.fromkeys((preferred, order, compact)):
+        for factors in dict.fromkeys((preferred, order, short_order, compact)):
             if not factors or (spec.fused_packed_forward_col and (
                     pack < 2 or (pack * next_power_of_two(n // factors[-1])) % wave)):
                 continue

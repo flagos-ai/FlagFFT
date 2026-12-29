@@ -4824,7 +4824,8 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   bool fused_packed_forward = packed && io == FourStepIO::RealForward &&
       !endpoints && !split_column && !column_prepare && !resident_stockham && !preflight &&
       dtype == "complex64" && supports_table_exchange(caps) && autotune_mode_v2() == "off" &&
-      n1 >= 2 * wave && n2 >= 2 * wave &&
+      ((n1 >= 2 * wave && n2 >= 2 * wave) ||
+       (batch > 1 && is_pow2(n1) && is_pow2(n2) && std::min(n1, n2) >= wave)) &&
       ceil_power_of_two(n2) <= wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
       ceil_power_of_two(n2) <= local_bytes / (4 * elem_bytes) &&
       recovery_radix >= 4 && cooperative_axis_cost(n2, n2, recovery_radix).stages < kMaxPower2LeafLength;
@@ -5576,6 +5577,19 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   }
   if (n % 2 == 0 && real_dist % 2 == 0) {
     const auto packed = packed_fourstep_split(n / 2, elem_bytes, desc.batch);
+    const auto table_wave = device.value("warp_size", int64_t{1});
+    if (is_pow2(n) && desc.batch > 1 && supports_table_exchange(device) && elem_bytes == sizeof(uint64_t) &&
+        autotune_mode_v2() == "off" && packed.row && !packed.split_column &&
+        std::min(packed.row, packed.col) < 2 * table_wave && n / 2 >= table_wave * table_wave) {
+      // The batch supplies enough groups to balance the two axes.
+      // Give the recovery edge a full wave of independent residues.
+      const auto rows = int64_t{1} << ((std::bit_width(static_cast<uint64_t>(n / 2)) - 1) / 2);
+      const auto cols = n / (2 * rows);
+      if (rows >= table_wave && cols <= device.value("max_dynamic_shared_memory", int64_t{0}) / (4 * elem_bytes)
+          && desc.batch >= ceil_div(device.value("multiprocessor_count", int64_t{1}), rows)) {
+        if (auto node = compile({rows, cols, 0, 0}, true, false, inverse)) return node;
+      }
+    }
     if (inverse && supports_table_exchange(device) && elem_bytes == sizeof(uint64_t) &&
         packed.row && !packed.split_column && autotune_mode_v2() == "off" &&
         std::min(packed.row, packed.col) >= 2 * device.value("warp_size", int64_t{1}) &&
