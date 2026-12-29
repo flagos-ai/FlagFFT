@@ -12603,7 +12603,10 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
   // Independent batches can populate the grid with half the footprint
   // per volume, even after the real rows discard the redundant half.
   const bool batched_strips = static_strips && desc.real_input && desc.batch > 1;
-  const bool strip_grid = !resident_inverse && (!rotate_columns || streamed_spectrum) &&
+  const bool prefer_strips = !wide_register_only_exchange(caps) ||
+      prefer_register_volume_strips(n0, n1, wave, wave * (registers / threads), smem,
+                                    sector_bytes, desc.real_output && !mixed_axes);
+  const bool strip_grid = prefer_strips && !resident_inverse && (!rotate_columns || streamed_spectrum) &&
       (!shared_mixed || static_strips) &&
       mode == "off" && (!signal || short_columns || small_grid || static_strips) && wave >= 16 && volume_units > 0 &&
       caps.value("supports_packed_u64_io", false) && smem > 0 &&
