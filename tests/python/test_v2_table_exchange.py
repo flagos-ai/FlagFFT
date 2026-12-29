@@ -590,3 +590,23 @@ def test_short_volume_inverse_distributes_large_grids(units):
         cfg = select_config(caps, spec, mode="slice4")
         assert cfg.num_warps == waves and cfg.batch_pack == 4 * waves
         validate_config(caps, spec, cfg)
+
+
+@pytest.mark.parametrize("is_real", [False, True])
+@pytest.mark.parametrize("wave", [32, 64])
+def test_completion_after_subwave_strip(is_real, wave):
+    caps = replace(CAPS, warp_size=wave)
+    n = 32
+    lines = 8192
+    spec = TransformSpec(
+        "leaf_c2c", n, direction="inverse", real_boundary="packed_c2r" if is_real else "none",
+        batch_hint=lines, completion_signal=True, volume_strips=True,
+        input_axis=AxisLayout(lines, n + 1, lines * (n + 1), False) if is_real else
+                   AxisLayout(lines, lines, n * lines, True),
+        output_axis=AxisLayout(lines, 2 * n, 2 * n * lines, False) if is_real else
+                    AxisLayout(lines, lines, n * lines, True),
+    )
+    cfg = select_config(caps, spec, mode="slice4")
+    if wave > 32:
+        assert cfg.leaf_pack >= wave // 2
+    assert "completion_ptr" in generate_kernel(spec, cfg, caps).arg_names

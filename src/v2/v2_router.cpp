@@ -7953,12 +7953,17 @@ using Slice4Replay = PlanGraphReplay<std::tuple<const void *, adaptor::DevicePtr
 
 enum class Slice4Submission { Direct, EventGraph, CounterGraph };
 
-Slice4Submission table_axis_submission(int64_t blocks, int64_t units, bool waiter, bool stream_id) {
+Slice4Submission table_axis_submission(int64_t blocks, int64_t units, bool waiter, bool stream_id,
+                                       int64_t workspace_bytes = 0, int64_t local_bytes = 0) {
   // Only a completion-signalling last pass can retire a graph slot without
   // paying for an event on every call. A fused single pass submits directly.
   // Completion is signalled per block. Beyond a few blocks per compute
   // unit the last pass can spend more on signalling than on submission.
-  return blocks > 0 && units > 0 && ceil_div(blocks, units) <= 4 && waiter && stream_id
+  // For compact three-pass volumes there is one more launch to save.
+  // Limit the extra notifications to grids using little scratch per CU.
+  const bool compact = units > 0 && workspace_bytes > 0 &&
+      ceil_div(workspace_bytes, units) <= local_bytes / 4;
+  return blocks > 0 && units > 0 && ceil_div(blocks, units) <= (compact ? 8 : 4) && waiter && stream_id
       ? Slice4Submission::CounterGraph : Slice4Submission::Direct;
 }
 
@@ -11574,7 +11579,8 @@ Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, i
 
   if (deterministic) {
     return table_axis_submission(blocks, device.value("multiprocessor_count", int64_t{0}),
-                                 static_cast<bool>(waiter.kernel), adaptor::has_native_stream_id());
+                                 static_cast<bool>(waiter.kernel), adaptor::has_native_stream_id(),
+                                 workspace_bytes, device.value("max_dynamic_shared_memory", int64_t{0}));
   }
 
   Slice4Submission selection = Slice4Submission::Direct;
@@ -12073,14 +12079,19 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
       n2 % 2 == 0 && is_pow2(n2 / 2) && n2 / 2 <= wave &&
       std::max(n0, n1) <= smem / (2 * sector_bytes) && w2 % (sector_bytes / elem_bytes) != 0;
+  // Small binary volumes can also cover a full wave of columns. A
+  // completion counter on the last axis does not change their ownership.
+  const bool small_grid = !mixed_axes && !forced && supports_table_exchange(caps) &&
+      elem_bytes == sizeof(uint64_t) && longest <= wave &&
+      std::min(n0, n1) >= wave / 2 && n2 >= wave / 2;
   const bool strip_grid = !resident_inverse && !rotate_columns && !shared_mixed &&
-      mode == "off" && (!signal || short_columns) && wave >= 16 && volume_units > 0 &&
+      mode == "off" && (!signal || short_columns || small_grid) && wave >= 16 && volume_units > 0 &&
       caps.value("supports_packed_u64_io", false) && smem > 0 &&
       std::min(n0, w2) >= sector_bytes / elem_bytes && std::min(plane_01, plane_20) >= 4 * volume_units &&
-      vol_bytes / smem >= wave / 8 &&
+      (vol_bytes / smem >= wave / 8 || (small_grid && vol_bytes / smem >= wave / 16)) &&
       ((!caps.value("supports_wave_gather", false) &&
         (mixed_axes || (!caps.value("supports_tle_smem", false) && (register_strip || tall_pencil)))) ||
-       (caps.value("supports_wave_gather", false) && (mixed_axes || wide_spectrum || banked_columns || short_columns || compact_inverse))) &&
+       (caps.value("supports_wave_gather", false) && (mixed_axes || wide_spectrum || banked_columns || short_columns || compact_inverse || small_grid))) &&
       has_single_cta_leaf(n0) && has_single_cta_leaf(n1) &&
       (!real || n2 % 2 == 0) && has_single_cta_leaf(real ? n2 / 2 : n2);
 

@@ -64,6 +64,15 @@ int main() {
       assert(table_axis_submission(4 * units, units, true, true) == Slice4Submission::CounterGraph);
       assert(table_axis_submission(4 * units + 1, units, true, true) == Slice4Submission::Direct);
       assert(table_axis_submission(0, units, true, true) == Slice4Submission::Direct);
+      for (int64_t local : {32768, 65536, 98304}) {
+        const auto compact = units * (local / 4);
+        assert(table_axis_submission(8 * units, units, true, true, compact, local) ==
+               Slice4Submission::CounterGraph);
+        assert(table_axis_submission(8 * units, units, true, true, compact + 1, local) ==
+               Slice4Submission::Direct);
+        assert(table_axis_submission(8 * units + 1, units, true, true, compact, local) ==
+               Slice4Submission::Direct);
+      }
       assert(table_axis_submission(1, units, false, true) == Slice4Submission::Direct);
       assert(table_axis_submission(1, units, true, false) == Slice4Submission::Direct);
     }

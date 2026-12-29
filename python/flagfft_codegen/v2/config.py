@@ -3983,8 +3983,8 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     if (not supports_table_exchange(caps) or not spec.volume_strips or spec.dtype != "complex64"
             or spec.kind != "leaf_c2c" or spec.real_boundary != "none" or spec.io_layout != "contiguous"
             or not src or not dst or not src.transposed or not dst.transposed or src.lines != dst.lines
-            or src.inner_lines or dst.inner_lines or spec.completion_signal or not is_power_of_two(n)
-            or n < wave):
+            or src.inner_lines or dst.inner_lines or not is_power_of_two(n)
+            or n < wave // 2):
         return
     # A compact inverse pencil can span several waves. Budget two
     # resident sectors in LDS instead of requiring both in one wave.
@@ -4116,7 +4116,7 @@ def _table_inverse_rows(caps: HardwareCapabilities, spec: TransformSpec):
     n, wave = spec.length, caps.warp_size
     if (not supports_table_exchange(caps) or not spec.volume_strips or spec.dtype != "complex64"
             or spec.kind != "leaf_c2c" or spec.io_layout != "contiguous" or spec.direction != "inverse"
-            or spec.real_boundary != "packed_c2r" or spec.completion_signal or spec.volume_rotation
+            or spec.real_boundary != "packed_c2r" or spec.volume_rotation
             or not src or not dst or src.transposed or dst.transposed or src.inner_lines or dst.inner_lines
             or src.lines != dst.lines or src.row_pitch != n + 1 or dst.row_pitch not in (2 * n, 2 * (n + 1))
             or not is_power_of_two(n) or not wave // 2 <= n <= 4 * wave):
