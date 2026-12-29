@@ -4817,12 +4817,17 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   // at the column stores. Reserve room for two resident column tiles.
   const auto wave = caps.value("warp_size", int64_t{32});
   const auto local_bytes = caps.value("max_dynamic_shared_memory", int64_t{0});
+  // Mirrored lane pairs require explicit short Stockham digits on
+  // the column. A row using coprime residues is independent.
+  const auto recovery_radix = std::min<int64_t>(
+      8, caps.value("register_file_bytes_per_thread", int64_t{128}) / (2 * elem_bytes));
   bool fused_packed_forward = packed && io == FourStepIO::RealForward &&
       !endpoints && !split_column && !column_prepare && !resident_stockham && !preflight &&
       dtype == "complex64" && supports_table_exchange(caps) && autotune_mode_v2() == "off" &&
       n1 >= 2 * wave && n2 >= 2 * wave &&
       ceil_power_of_two(n2) <= wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
-      ceil_power_of_two(n2) <= local_bytes / (4 * elem_bytes);
+      ceil_power_of_two(n2) <= local_bytes / (4 * elem_bytes) &&
+      recovery_radix >= 4 && cooperative_axis_cost(n2, n2, recovery_radix).stages < kMaxPower2LeafLength;
   const bool packed_lines = packed && !split_column && !probe_fourstep_smem &&
       !is_pow2(n1) && !is_pow2(n2) && elem_bytes > int64_t{sizeof(uint64_t)} && wide_register_only_exchange(caps) &&
       batch >= ceil_div(8 * cores, std::min(n1, n2)) && tile_fits(n1) && tile_fits(n2);

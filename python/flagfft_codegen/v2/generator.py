@@ -3875,7 +3875,10 @@ def _emit_coop_smem_leaf(
     )
     recurrence = cfg.twiddle_mode == "table_recurrence"
     use_table = not (pfa or indexed_crt) and cfg.twiddle_mode in ("table", "table_recurrence") and len(factors) > 1
-    params = _leaf_parameters(spec, cfg, use_table)
+    # PFA removes the inter-stage twiddles. A fused inverse still
+    # reads the two recovery factors following the ordinary FFT roots.
+    inverse_table = spec.fused_packed_inverse_row and supports_table_exchange(caps)
+    params = _leaf_parameters(spec, cfg, use_table or inverse_table)
 
     pitch = cooperative_smem_pitch(spec, pack)
     allocation_size = pack * next_power_of_two(n)
@@ -3893,7 +3896,7 @@ def _emit_coop_smem_leaf(
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
     if uniform_batch or paired_forward:
         lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
-    io = _LeafIO(spec, cfg, lines, inverse_table=spec.fused_packed_inverse_row and supports_table_exchange(caps))
+    io = _LeafIO(spec, cfg, lines, inverse_table=inverse_table)
     for buf in range(buffer_count):
         if cfg.packed_smem:
             lines.append(emit_smem_alloc(f"smem_{buf}", allocation_size, "tl.uint64"))

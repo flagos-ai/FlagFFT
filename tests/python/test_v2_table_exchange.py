@@ -355,17 +355,22 @@ def test_fourstep_producer_ends_with_full_lane_bank(n):
     assert row.num_warps * CAPS.warp_size * row.stage_radices[-1] == n * row.inner_pack
     assert any(c.stage_radices != row.stage_radices for c in configs)
 
-@pytest.mark.parametrize("n1", [160, 192, 256, 320, 384])
-def test_inverse_fourstep_recovery_phases(n1):
+@pytest.mark.parametrize(("n1", "pfa"), [
+    (160, False), (192, False), (256, False), (320, False), (384, False), (187, True), (255, True), (510, True),
+])
+def test_inverse_fourstep_recovery_phases(n1, pfa):
     batch = 2
     spec = TransformSpec("leaf_c2c", n1, n1=n1, n2=256, io_layout="fourstep_row",
                          direction="inverse", batch_hint=batch * 256,
                          packed_fourstep_axis=True, fused_packed_inverse_row=True)
     cfg = select_config(CAPS, spec, mode="slice2")
-    assert cfg.algorithm == "coop_smem" and max(cfg.stage_radices) <= 8
+    assert cfg.algorithm == "coop_smem" and cfg.pfa_active(spec, CAPS) == pfa
+    if not pfa:
+        assert max(cfg.stage_radices) <= 8
     n2 = cfg.inner_pack + 1
     spec = replace(spec, n2=n2, batch_hint=batch * n2)
     g = generate_kernel(spec, replace(cfg, fourstep_twiddle="table"), CAPS)
+    assert g.requires_root_table and g.arg_names[2:4] == ("roots_ptr", "twiddle_ptr")
     half = n1 * n2
     rng = np.random.default_rng(n1)
     data = rng.normal(size=(batch, half + 1)) + 1j * rng.normal(size=(batch, half + 1))
@@ -387,6 +392,40 @@ def test_inverse_fourstep_recovery_phases(n1):
     assert out[-2:] == [-37., 18.]
     result = np.asarray(out[:-2], dtype=np.float32).view(np.complex64)
     assert np.linalg.norm(result - expected.ravel()) < 3e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize(("n1", "n2", "paired"), [
+    (255, 364, False), (510, 650, False), (187, 256, True), (221, 256, True),
+])
+def test_coprime_row_distinguishes_fft_and_recovery_roots(n1, n2, paired):
+    row = TransformSpec("leaf_c2c", n1, n1=n1, n2=n2, io_layout="fourstep_row",
+                        batch_hint=3 * n2, direction="inverse", packed_fourstep_axis=True)
+    for recover in (False, True):
+        spec = replace(row, fused_packed_inverse_row=recover, preflight_launch=recover)
+        cfg = select_config(CAPS, spec, mode="slice2")
+        assert cfg.pfa_active(spec, CAPS)
+        artifact = generate_kernel(spec, cfg, CAPS)
+        assert artifact.requires_root_table == recover
+        assert ("roots_ptr" in artifact.source) == recover
+        tables = ("roots_ptr", "twiddle_ptr") if recover else ("twiddle_ptr",)
+        assert artifact.arg_names == ("in_ptr", "out_ptr", *tables, "nbatch", "in_dist", "out_dist")
+        assert len(artifact.signature.split(",")) == len(artifact.arg_names)
+
+    col = replace(row, length=n2, direction="forward", io_layout="fourstep_col",
+                  batch_hint=3 * n1, fused_packed_forward_col=True)
+    if not paired:
+        # A long odd digit has no paired final wave in this layout.
+        with pytest.raises(ValueError, match="paired FourStep"):
+            select_config(CAPS, col, mode="slice2")
+        col = replace(col, fused_packed_forward_col=False)
+    cfg = select_config(CAPS, col, mode="slice2")
+    artifact = generate_kernel(col, cfg, CAPS)
+    assert ("twiddle_ptr" in artifact.arg_names) == col.fused_packed_forward_col
+    assert artifact.requires_root_table == ("roots_ptr" in artifact.arg_names)
+    if col.fused_packed_forward_col:
+        assert not cfg.pfa_active(col, CAPS)
+        with pytest.raises(ValueError, match="paired FourStep"):
+            validate_config(CAPS, col, replace(cfg, use_pfa=True))
 
 
 @pytest.mark.parametrize(("n1", "n2"), [(96, 128), (80, 96), (120, 160)])
