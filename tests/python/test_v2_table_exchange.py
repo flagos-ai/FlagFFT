@@ -852,7 +852,12 @@ def test_long_mixed_chain_retains_short_digit_alternative(length, other, batch, 
     if batch == 1:
         assert max(fused.stage_radices) <= 8
         return
-    assert max(select_config(CAPS, replace(spec, packed_fourstep_axis=False), mode="slice2").stage_radices) <= 8
+    ordinary = select_config(CAPS, replace(spec, packed_fourstep_axis=False), mode="slice2")
+    if column or length % 2:
+        assert max(ordinary.stage_radices) <= 8
+    else:
+        terminal = ordinary.stage_radices[-1]
+        assert len(ordinary.stage_radices) == 3 and terminal & (terminal - 1) == 0
     assert len(fused.stage_radices) == 3
     assert max(fused.stage_radices) * spec.complex_bytes <= CAPS.register_file_bytes_per_thread
     assert any(len(c.stage_radices) > len(fused.stage_radices) and max(c.stage_radices) <= 8
@@ -891,3 +896,45 @@ def test_grouped_volume_needs_independent_qualification():
     assert not (incumbent.algorithm == "coop_smem" and incumbent.leaf_pack > 1
                 and len(incumbent.stage_radices) > 2)
     assert list(_table_exchange_tiles(caps, plane(512, 512, True)))
+
+
+@pytest.mark.parametrize("n", [400, 480, 864])
+def test_mixed_fourstep_preserves_matched_bank(n):
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=n + 3, io_layout="fourstep_row", batch_hint=n + 3)
+    cfg = select_config(CAPS, spec, mode="slice2")
+    assert max(cfg.stage_radices) <= 8
+    assert n // cfg.stage_radices[-1] * cfg.inner_pack <= cfg.num_warps * CAPS.warp_size
+
+
+@pytest.mark.parametrize("n", [432, 504, 648, 720, 800])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_mixed_fourstep_phase_lane_ownership(n, direction):
+    # A different matrix width and a ragged last strip exercise the
+    # mathematical rule independently of the runtime split heuristic.
+    other = n + 3
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=other, io_layout="fourstep_row",
+                         direction=direction, batch_hint=3 * other)
+    phase, short = plan_axis_candidates(CAPS, spec, "slice2", max_candidates=2)
+    assert max(short.stage_radices) <= 8 and len(short.stage_radices) > len(phase.stage_radices)
+    assert n // phase.stage_radices[-1] * phase.inner_pack <= phase.num_warps * CAPS.warp_size
+    assert max(phase.stage_radices) * spec.complex_bytes <= CAPS.register_file_bytes_per_thread
+    assert phase.num_warps <= short.num_warps
+    for cfg in (phase, short):
+        validate_config(CAPS, spec, cfg)
+    # The cross-axis phase is part of the producer, including the
+    # masked tail. Shrink only the number of columns for simulation.
+    width = phase.inner_pack + 1
+    spec = replace(spec, n2=width, batch_hint=width)
+    kernel = generate_kernel(spec, phase, CAPS)
+    src = np.random.default_rng(51).normal(size=(n, 2 * width)).astype(np.float32)
+    x = src.view(np.complex64).astype(np.complex128)
+    inverse = direction == "inverse"
+    y = n * np.fft.ifft(x, axis=0) if inverse else np.fft.fft(x, axis=0)
+    sign = 1 if inverse else -1
+    y *= np.exp((sign * 2j * np.pi / (n * width)) * np.outer(np.arange(n), np.arange(width)))
+    dst = [np.nan] * src.size + [87., -26.]
+    sim.TestV2Slice2Numerical._launch(kernel, spec, src.ravel().tolist(), dst, (2, 1, 1),
+                                     width, n * width, n * width)
+    assert dst[-2:] == [87., -26.]
+    actual = np.asarray(dst[:-2], np.float32).view(np.complex64).reshape(y.shape)
+    assert np.linalg.norm(actual - y) < 2e-6 * np.linalg.norm(y)

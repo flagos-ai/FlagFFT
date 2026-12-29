@@ -4356,6 +4356,33 @@ def _table_bank_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             )
 
 
+def _mixed_phase_order(caps, spec, order, limit):
+    """Keep the final butterfly and the inter-axis rotation in the same lanes."""
+    n = spec.length
+    budget = cooperative_register_budget(caps, spec)
+    if (spec.packed_fourstep_axis or spec.io_layout != "fourstep_row" or is_power_of_two(n)
+            or len(order) < 4 or caps.warp_size <= 32
+            or next_power_of_two(n) * spec.complex_bytes > caps.warp_size * budget):
+        return order
+    # If both terminal layouts already fit the physical lane bank,
+    # a larger butterfly can raise register demand without removing
+    # any layout exchanges.
+    if next_power_of_two(n // order[-1]) <= next_power_of_two(n // max(order)):
+        return order
+    fused = cooperative_radices(n, min(2 * limit, budget // spec.complex_bytes), fused=True)
+    if not 2 <= len(fused) < len(order):
+        return order
+    # Physical lanes follow the largest butterfly. A wider bank at
+    # the phase stores would alternate scalar and vector layouts.
+    lanes = next_power_of_two(n // max(fused))
+    last = min((d for d in fused if is_power_of_two(d) and n // d <= lanes), default=0)
+    if not last or next_power_of_two(n // min(fused)) > 2 * lanes:
+        return order
+    digits = sorted(fused)
+    digits.remove(last)
+    return (*digits, last)
+
+
 def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig):
     """Pack neighboring lines of one smooth plane into a short-radix local exchange."""
     if (not prefers_axis_exchange(caps, spec) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
@@ -4402,6 +4429,7 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
     if not order or len(order) < 2:
         return
     short_order = order
+    order = _mixed_phase_order(caps, spec, order, limit)
     if (spec.packed_fourstep_axis and not is_power_of_two(n) and len(order) >= 4
             and spec.batch_hint >= wave * wave and spec.batch_hint >= 2 * other
             and next_power_of_two(n) * spec.complex_bytes <= wave * cooperative_register_budget(caps, spec)):
@@ -7682,6 +7710,15 @@ def plan_axis_candidates(
             yield replace(base, packed_smem=not base.packed_smem)
             if spec.output_axis.transposed and base.stage_radices[-1] < max(base.stage_radices):
                 yield replace(base, stripe_output=not base.stripe_output)
+        if (base.io_layout == "fourstep_row" and not spec.packed_fourstep_axis
+                and base.stage_radices and not is_power_of_two(spec.length)
+                and max(base.stage_radices) > 8 and is_power_of_two(base.stage_radices[-1])):
+            # Measure the former short chain before spending a small
+            # candidate budget on other phase-generation strategies.
+            short = next((tile for tile in _table_fourstep_tiles(caps, spec, base)
+                          if tile.stage_radices and max(tile.stage_radices) <= 8), None)
+            if short:
+                yield short
         if base.io_layout == "fourstep_row" and base.algorithm in ("coop_smem", "stockham_reg"):
             # Vary the cross-axis phase independently of stage roots.
             phases = ("fast_trig",) if caps.supports_fast_trig else ()
