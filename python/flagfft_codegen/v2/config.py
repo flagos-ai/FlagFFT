@@ -2247,7 +2247,9 @@ def _wide_register_only_exchange(caps: HardwareCapabilities) -> bool:
             and not caps.supports_wave_gather)
 
 
-def _wide_prime_registers(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig | None:
+def _wide_prime_registers(
+    caps: HardwareCapabilities, spec: TransformSpec, *, single_column: bool = False,
+) -> OptimizationConfig | None:
     """Coalesce neighboring strided rows and reuse the DIF layout for the inverse."""
     wave = caps.warp_size
     # Count independent axis transforms across the batch. Two columns
@@ -2260,12 +2262,20 @@ def _wide_prime_registers(caps: HardwareCapabilities, spec: TransformSpec) -> Op
                   and bank <= wave * registers
                   and (4 * bank <= wave * registers or registers < 2 * 16 * spec.complex_bytes)
                   and not (spec.input_axis or spec.output_axis))
-    if (spec.kind not in PRIME_AXES or not (table_grid or _wide_register_only_exchange(caps))
-            or not caps.supports_packed_u64_io or spec.batch_hint < 2 or min(spec.n1, spec.n2) < wave
-            or not is_power_of_two(spec.prime_axis)
-            or spec.batch_hint * min(spec.n1, spec.n2) < 8 * caps.multiprocessor_count):
-        return None
     column = spec.kind == "bluestein_pointwise_col"
+    # A single convolution can provide four independent CTAs per CU.
+    # The register exchange adds layout barriers along the long axis.
+    # Require at least one independent column per element of that axis
+    # to hide the conversion cost across the grid.
+    resident = (single_column and column and table_grid and wave > 32 and spec.batch_hint == 1
+                and spec.n2 > 8 * wave and spec.n1 >= max(spec.n2, 4 * caps.multiprocessor_count)
+                and not spec.volume_prime_axis)
+    full = (spec.batch_hint >= 2
+            and spec.batch_hint * min(spec.n1, spec.n2) >= 8 * caps.multiprocessor_count)
+    if (spec.kind not in PRIME_AXES or not (table_grid or _wide_register_only_exchange(caps))
+            or not caps.supports_packed_u64_io or min(spec.n1, spec.n2) < wave
+            or not is_power_of_two(spec.prime_axis) or not (full or resident)):
+        return None
     axis = spec.prime_axis
     size = axis * spec.complex_bytes
     wave_bytes = wave * caps.register_file_bytes_per_thread
@@ -2341,8 +2351,10 @@ def _stockham_prime_row(caps, spec):
     )
 
 
-def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig:
-    wide_registers = _wide_prime_registers(caps, spec)
+def _select_prime_config(
+    caps: HardwareCapabilities, spec: TransformSpec, *, single_column: bool = False,
+) -> OptimizationConfig:
+    wide_registers = _wide_prime_registers(caps, spec, single_column=single_column)
     if wide_registers:
         return wide_registers
     if spec.prime_phase != "both":
@@ -6730,7 +6742,7 @@ def select_config(
     elif spec.kind in PRIME_KERNELS:
         tile = next(_table_prime_tiles(caps, spec), None) if mode != "fallback" else None
         row = _stockham_prime_row(caps, spec) if mode != "fallback" else None
-        cfg = tile or row or _select_prime_config(caps, spec)
+        cfg = tile or row or _select_prime_config(caps, spec, single_column=mode != "fallback")
     elif mode == "fallback":
         cfg = fallback_config(caps, spec)
     else:
@@ -7906,8 +7918,9 @@ def plan_axis_candidates(
     if (spec.kind in PRIME_AXES and mode != "fallback" and prefers_axis_exchange(caps, spec)
             and (base.prime_digit_order or natural_bluestein_row(spec, base))):
         tiles = [base]
-        if natural_bluestein_row(spec, base) and max_candidates > 1:
-            # Keep the old cooperative/DIF row available with the same ABI.
+        single = spec.kind == "bluestein_pointwise_col" and spec.batch_hint == 1 and base.prime_digit_order
+        if (natural_bluestein_row(spec, base) or single) and max_candidates > 1:
+            # Keep the cooperative/DIF schedule available with the same ABI.
             ordinary = _select_prime_config(caps, spec)
             validate_config(caps, spec, ordinary)
             tiles.append(ordinary)

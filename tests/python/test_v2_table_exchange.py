@@ -744,6 +744,29 @@ def test_long_table_convolution_axis_respects_register_banks(kind):
     assert not select_config(wider, spec, mode="slice3").prime_digit_order
 
 
+@pytest.mark.parametrize("rows", [512, 1024])
+def test_single_convolution_column_coverage_and_replay(rows):
+    caps = replace(CAPS, multiprocessor_count=rows // 4)
+    columns = caps.warp_size * caps.register_file_bytes_per_thread // 8
+    size = rows * columns
+    spec = TransformSpec("bluestein_pointwise_col", size // 2 - 3, n1=rows, n2=columns,
+                         conv_length=size, batch_hint=1)
+    if rows < columns:
+        assert not select_config(caps, spec, mode="slice3").prime_digit_order
+        return
+    chosen, shared = plan_axis_candidates(caps, spec, "slice3", max_candidates=2)
+    assert chosen.prime_digit_order and chosen.batch_pack == 1
+    assert not shared.prime_digit_order and shared.algorithm == "coop_smem"
+    for tile in (chosen, shared):
+        validate_config(caps, spec, tile)
+        generate_kernel(spec, tile, caps)
+    assert select_config(caps, spec, mode="fallback") == shared
+    for other in (replace(caps, multiprocessor_count=caps.multiprocessor_count + 1),
+                  replace(caps, warp_size=32), replace(caps, supports_packed_u64_io=False),
+                  replace(caps, register_file_bytes_per_thread=caps.register_file_bytes_per_thread // 2)):
+        assert not select_config(other, spec, mode="slice3").prime_digit_order
+
+
 @pytest.mark.parametrize(("length", "lines", "planes"), [(256, 20513, 1), (512, 97, 117), (2048, 41, 71)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_streamed_columns_fit_both_grid_and_lds(length, lines, planes, direction):
