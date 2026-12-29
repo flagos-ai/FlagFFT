@@ -3853,7 +3853,7 @@ def _can_linear_exchange(caps, spec, cfg):
             or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.smem_buffers != 1
             or cfg.pfa_active(spec, caps) or cfg.stripe_output or cfg.leaf_pack < 2 or spec.volume_strips
             or cfg.io_layout != spec.io_layout or spec.coalesced_fourstep
-            or not 2 * caps.warp_size <= n <= 16 * caps.warp_size
+            or not 2 * caps.warp_size <= n <= (32 if spec.io_layout == "contiguous" else 16) * caps.warp_size
             or len(cfg.stage_radices) < 2 or max(cfg.stage_radices) > 8
             or not all(is_power_of_two(d) for d in cfg.stage_radices[:-1])
             or cfg.leaf_pack * next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes):
@@ -3872,6 +3872,11 @@ def _linear_exchange(caps, spec, cfg):
     order = cfg.stage_radices
     if spec.io_layout != "contiguous":
         return replace(cfg, linear_smem=True, packed_smem=False)
+    if (spec.length * spec.complex_bytes > caps.warp_size * caps.register_file_bytes_per_thread
+            and spec.input_axis.lines < spec.length and spec.input_axis.lines * spec.complex_bytes % 64 == 0):
+        # A long column over a short aligned row benefits from a
+        # second resident block. Retain the narrow terminal codelet.
+        return replace(cfg, linear_smem=True)
     if not is_power_of_two(spec.length):
         return replace(cfg, linear_smem=True, packed_smem=bool(_can_pack_mixed_columns(caps, spec, cfg)))
     n, wave, size = spec.length, caps.warp_size, spec.complex_bytes
@@ -3884,7 +3889,7 @@ def _linear_exchange(caps, spec, cfg):
     cfg = replace(cfg, packed_smem=bool(_can_tile_plane_access(caps, spec, cfg)))
     # Grow a sub-sector tile only for a short grid of independent lines.
     # Wider planes already amortize a second resident tile.
-    if (pack * size < 64 and spec.input_axis.lines < n
+    if (pack * size < 64 and (spec.input_axis.lines < n or n * size > wave * caps.register_file_bytes_per_thread)
             and 2 * pack * n * size <= caps.max_shared_memory_bytes
             and 2 * cfg.num_warps in caps.legal_num_warps()):
         return replace(cfg, linear_smem=True, stage_radices=order,
@@ -4097,7 +4102,8 @@ def _table_exchange_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     if not balanced:
         return
     if (not column and is_power_of_two(n) and not spec.completion_signal
-            and n * spec.complex_bytes == wave * caps.register_file_bytes_per_thread):
+            and wave * caps.register_file_bytes_per_thread <= n * spec.complex_bytes
+            <= 2 * wave * caps.register_file_bytes_per_thread):
         yield from _table_register_rows(caps, spec)
     small = cooperative_radices(n, 4)
     # Strip adjacent transforms on the strided edges. Leave a full grid

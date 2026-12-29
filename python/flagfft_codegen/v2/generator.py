@@ -4016,9 +4016,18 @@ def _emit_coop_smem_leaf(
     span = 1
     # One lane group fits two waves. Short banks use all their lanes.
     group = 1
-    if cfg.linear_smem and cfg.packed_smem:
-        capacity = min(2 * caps.warp_size, pack * next_power_of_two(n) // max(factors))
-        group = 1 << (capacity.bit_length() - 1)
+    if cfg.linear_smem:
+        capacity = pack * next_power_of_two(n) // max(factors)
+        if cfg.packed_smem:
+            group = min(2 * caps.warp_size, capacity)
+        elif (cfg.io_layout == "contiguous" and n * spec.complex_bytes >
+              caps.warp_size * caps.register_file_bytes_per_thread and
+              spec.input_axis.lines * spec.complex_bytes % 64 == 0):
+            # Keep the interleaved slot on each internal edge of a long
+            # column. A half wave addresses a bank of scalar components.
+            columns = True
+            group = min(caps.warp_size // 2, capacity)
+        group = 1 << (group.bit_length() - 1)
     previous_interleaved = False
     # CRT coefficients reconstruct natural frequency order after the
     # two independent, coprime DFTs.

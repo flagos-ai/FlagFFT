@@ -554,7 +554,7 @@ def test_short_volume_inverse_packs_complete_rows_and_masks_tail(half, pad):
     assert np.linalg.norm(actual - n * x) < 3e-6 * n * np.linalg.norm(x)
 
 
-@pytest.mark.parametrize("n,lines", [(320, 19), (384, 31), (512, 519), (768, 17), (1024, 513)])
+@pytest.mark.parametrize("n,lines", [(320, 19), (384, 31), (512, 519), (768, 17), (1024, 513), (2048, 267), (2048, 512)])
 @pytest.mark.parametrize("direction", ["forward", "inverse"])
 def test_lane_major_exchange_preserves_padding_and_tail(n, lines, direction):
     caps = CAPS
@@ -622,3 +622,13 @@ def test_completion_after_subwave_strip(is_real, wave):
     if wave > 32:
         assert cfg.leaf_pack >= wave // 2
     assert "completion_ptr" in generate_kernel(spec, cfg, caps).arg_names
+
+@pytest.mark.parametrize("lines", [512, 1024, 1025, 2048])
+def test_dual_bank_columns_keep_short_binary_grids(lines):
+    n = 2 * CAPS.warp_size * CAPS.register_file_bytes_per_thread // 8
+    spec = plane(n, lines, True)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.linear_smem
+    full = CAPS.max_shared_memory_bytes // (n * spec.complex_bytes)
+    assert cfg.batch_pack == (full if lines >= n or lines % 2 else full // 2)
+    validate_config(CAPS, spec, cfg)

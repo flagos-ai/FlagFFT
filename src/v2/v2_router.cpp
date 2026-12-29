@@ -9533,6 +9533,8 @@ struct Slice4Passes {
   int64_t bytes_per_batch;
   int64_t chunk;
 
+  bool stage_in_output = false;
+
   Slice4Passes(PlaneLayout layout, Pass first, Pass second, int64_t intermediate, int64_t batch,
                int64_t budget)
       : layout(layout), passes{std::move(first), std::move(second)}, intermediate_bytes(intermediate),
@@ -9563,8 +9565,10 @@ void launch_slice4(const Slice4Passes &plan, int64_t batch, adaptor::StreamHandl
   const auto &[second_lines, second] = plan.passes[1];
   for (int64_t offset = 0; offset < batch; offset += plan.chunk) {
     const auto count = std::min(batch - offset, plan.chunk);
-    first.launch(stream, input + offset * in_pitch, scratch, intermediate, first_lines * count, 0);
-    second.launch(stream, intermediate, scratch, output + offset * out_pitch, second_lines * count, completion);
+    const auto dst = output + offset * out_pitch;
+    const auto temp = plan.stage_in_output && input != output ? dst : intermediate;
+    first.launch(stream, input + offset * in_pitch, scratch, temp, first_lines * count, 0);
+    second.launch(stream, temp, scratch, dst, second_lines * count, completion);
   }
 }
 
@@ -9650,6 +9654,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
         << ", graph_workspace_bytes="
         << (storage_->submission == Slice4Submission::CounterGraph
             ? storage_->max_slots * (storage_->bytes + storage_->counter_blocks * sizeof(uint64_t)) : 0);
+    if (passes_.stage_in_output) out << ", stage_in_output=1";
     if (inplace_) {
       out << ", inplace_input_row_pitch=" << inplace_->layout.input.row_pitch
           << ", inplace_output_row_pitch=" << inplace_->layout.output.row_pitch;
@@ -10719,12 +10724,17 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     // Cover the odd spectrum tail with a masked partial sector.
     const bool wide_columns = wide_tile && width >= 2 * cores && (natural_row || mixed_edge) &&
         (full_sector || (is_pow2(n0) && n0 >= 4 * wave && n0 <= local_bytes / (4 * sector_bytes)));
+    // A second register bank permits a larger row when the corresponding
+    // grouped column still fits at least half a sector in local memory.
+    const bool dual_bank = is_pow2(n0) && is_pow2(n1) && n0 <= n1 &&
+        n0 <= 2 * local_bytes / sector_bytes && n1 <= 2 * wave_registers / elem_bytes &&
+        n1 <= local_bytes / (4 * elem_bytes) && n0 >= cores && width >= cores;
     const bool table_plane = (!real || (binary_row && n1 >= 8 * wave)) &&
         elem_bytes == sizeof(uint64_t) && supports_table_exchange(caps) &&
         (is_pow2(n0) || (!real && natural_row && n0 % wave == 0 &&
          compact_mixed_axis(n0, elem_bytes, caps, 1, MixedAxisAccess::Aligned).pack)) &&
-        n0 >= 4 * wave && n0 <= local_bytes / sector_bytes &&
-        n1 >= 4 * wave && n1 % wave == 0 && n1 <= wave_registers / elem_bytes && has_single_cta_leaf(n1);
+        n0 >= 4 * wave && n1 >= 4 * wave && n1 % wave == 0 && has_single_cta_leaf(n1) &&
+        (dual_bank || (n0 <= local_bytes / sector_bytes && n1 <= wave_registers / elem_bytes));
     const auto *layout_option = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
     const std::string_view order = layout_option ? layout_option : "auto";
     if (order != "auto" && order != "columns" && order != "transpose") {
@@ -10770,7 +10780,14 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto plain_pitch = paired_pitch ? shifted : (shared_skew ? wide_pitch : width);
     const bool aligned_forward = desc.real_input && (table_columns || (indexed && sector_producer && indexed_columns)) &&
         padded_width <= slot_budget / elem_bytes / n0;
-    const auto intermediate_pitch = transposed ? rotation_pitch :
+    // A resident column CTA owns both the input and output of all
+    // its transforms. Keep the scratch path for aliased user buffers.
+    const bool share_plane = dual_bank && table_columns && !outer_first && !transposed && !signal &&
+        n1 > wave_registers / elem_bytes && (desc.real_input || n0 <= wave_registers / elem_bytes) &&
+        !desc.real_output && static_axis_submission(caps, forced, replay_setting) && order == "auto" &&
+        sides.output.row_pitch == width && sides.output.batch_pitch == n0 * width &&
+        is_pow2(n0) && is_pow2(n1) && has_single_cta_leaf(n0);
+    const auto intermediate_pitch = share_plane ? width : transposed ? rotation_pitch :
         ((aligned_inverse || aligned_forward) ? padded_width : plain_pitch);
     const auto intermediate_elements = PlaneSide::checked_product(intermediate_pitch, transposed ? width : n0);
     const auto live_intermediate = PlaneSide::checked_product(intermediate_elements, elem_bytes);
@@ -11132,9 +11149,13 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     }
     Slice4Passes::Pass row {n0, std::move(inner)};
     Slice4Passes::Pass col {width, std::move(outer)};
-    return outer_first
-        ? Slice4Passes(sides, std::move(col), std::move(row), live_intermediate, desc.batch, slot_budget)
-        : Slice4Passes(sides, std::move(row), std::move(col), live_intermediate, desc.batch, slot_budget);
+    if (outer_first) {
+      return Slice4Passes(sides, std::move(col), std::move(row), live_intermediate, desc.batch, slot_budget);
+    }
+    Slice4Passes passes(sides, std::move(row), std::move(col), live_intermediate, desc.batch, slot_budget);
+    passes.stage_in_output = share_plane && passes.passes[1].second.launches == 1 &&
+        passes.bytes_per_batch == passes.intermediate_bytes;
+    return passes;
   };
   const auto build = [&](bool inverse) {
     std::optional<Slice4Passes> inplace;
