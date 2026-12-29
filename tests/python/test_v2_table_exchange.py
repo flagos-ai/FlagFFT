@@ -632,3 +632,41 @@ def test_dual_bank_columns_keep_short_binary_grids(lines):
     full = CAPS.max_shared_memory_bytes // (n * spec.complex_bytes)
     assert cfg.batch_pack == (full if lines >= n or lines % 2 else full // 2)
     validate_config(CAPS, spec, cfg)
+
+@pytest.mark.parametrize("n,rows,cols", [(5003, 128, 128), (12289, 128, 256), (23003, 256, 256)])
+@pytest.mark.parametrize("kind", ["bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row"])
+def test_populated_table_convolution_grid(n, rows, cols, kind):
+    caps = replace(CAPS, multiprocessor_count=96)
+    batch = (8 * caps.multiprocessor_count + min(rows, cols) - 1) // min(rows, cols)
+    spec = TransformSpec(kind, n, conv_length=rows * cols, n1=rows, n2=cols, batch_hint=batch)
+    base = select_config(caps, spec, mode="slice3")
+    assert base.prime_digit_order and base.batch_pack > 1
+    assert base.num_warps in caps.legal_num_warps()
+    assert (rows if kind == "bluestein_pointwise_col" else cols) % base.batch_pack == 0
+    tiles = plan_axis_candidates(caps, spec, "slice3", max_candidates=8)
+    assert tiles[0] == base and 1 < len(tiles) <= 8
+    assert len({tile.batch_pack for tile in tiles}) > 1
+    for tile in tiles:
+        validate_config(caps, spec, tile)
+        generate_kernel(spec, tile, caps)
+    for count in (1, batch - 1):
+        assert not select_config(caps, replace(spec, batch_hint=count), mode="slice3").prime_digit_order
+    for other in (replace(caps, warp_size=32), replace(caps, supports_fast_trig=True),
+                  replace(caps, supports_smem_swizzle=False)):
+        assert not select_config(other, spec, mode="slice3").prime_digit_order
+
+
+@pytest.mark.parametrize("kind", ["bluestein_prepare_row", "bluestein_pointwise_col", "bluestein_finish_row"])
+def test_long_table_convolution_axis_respects_register_banks(kind):
+    caps = replace(CAPS, multiprocessor_count=72)
+    axis = caps.warp_size * caps.register_file_bytes_per_thread // 8
+    spec = TransformSpec(kind, axis * axis // 2 - 3, n1=axis, n2=axis, conv_length=axis * axis,
+                         batch_hint=32, prime_io="real_inverse", direction="inverse", prime_real_pair=True)
+    cfg = select_config(caps, spec, mode="slice3")
+    assert cfg.prime_digit_order
+    assert 2 * cfg.batch_pack * axis * spec.complex_bytes <= (
+        cfg.num_warps * caps.warp_size * caps.register_file_bytes_per_thread
+    )
+    generate_kernel(spec, cfg, caps)
+    wider = replace(caps, register_file_bytes_per_thread=2 * 16 * spec.complex_bytes)
+    assert not select_config(wider, spec, mode="slice3").prime_digit_order

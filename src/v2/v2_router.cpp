@@ -2745,7 +2745,14 @@ std::shared_ptr<V2PrimeNode> compile_prime(
     const auto columns = int64_t{1} << (std::bit_width(static_cast<uint64_t>(m)) / 2);
     const bool indexed_axes = wide_register_only_exchange(caps) && caps.value("supports_packed_u64_io", false) &&
         m >= 4 * wave * wave;
-    paired_axes = ((has_large_exchange_tiles(caps) && m >= 16 * wave * wave) || indexed_axes) &&
+    // The longer axis must fit in one wave's register budget even
+    // when the complete table-driven convolution spans many blocks.
+    const auto lane_bytes = caps.value("register_file_bytes_per_thread", int64_t{0});
+    const bool table_axes = supports_table_exchange(caps) && dtype == "complex64" &&
+        m > caps.value("max_dynamic_shared_memory", int64_t{0}) / elem_bytes &&
+        columns <= wave * lane_bytes / elem_bytes &&
+        (4 * columns * elem_bytes <= wave * lane_bytes || lane_bytes < 2 * 16 * elem_bytes);
+    paired_axes = ((has_large_exchange_tiles(caps) && m >= 16 * wave * wave) || indexed_axes || table_axes) &&
         autotune_mode_v2() == "off" && desc.batch / 2 >= ceil_div(8 * cores, columns);
     real_pair = real_pair || paired_axes;
     if (io == FourStepIO::RealForward && real_pair) {

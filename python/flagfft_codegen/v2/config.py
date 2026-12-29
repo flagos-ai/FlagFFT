@@ -2147,7 +2147,17 @@ def _wide_register_only_exchange(caps: HardwareCapabilities) -> bool:
 def _wide_prime_registers(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig | None:
     """Coalesce neighboring strided rows and reuse the DIF layout for the inverse."""
     wave = caps.warp_size
-    if (spec.kind not in PRIME_AXES or not _wide_register_only_exchange(caps)
+    # Count independent axis transforms across the batch. Two columns
+    # with coefficients fit in a wave on short axes. For longer axes,
+    # keep the shared layout if two radix-16 banks already fit per lane.
+    bank = max(spec.n1, spec.n2) * spec.complex_bytes
+    registers = caps.register_file_bytes_per_thread
+    table_grid = (supports_table_exchange(caps) and spec.dtype == "complex64"
+                  and spec.conv_length * spec.complex_bytes > caps.max_shared_memory_bytes
+                  and bank <= wave * registers
+                  and (4 * bank <= wave * registers or registers < 2 * 16 * spec.complex_bytes)
+                  and not (spec.input_axis or spec.output_axis))
+    if (spec.kind not in PRIME_AXES or not (table_grid or _wide_register_only_exchange(caps))
             or not caps.supports_packed_u64_io or spec.batch_hint < 2 or min(spec.n1, spec.n2) < wave
             or not is_power_of_two(spec.prime_axis)
             or spec.batch_hint * min(spec.n1, spec.n2) < 8 * caps.multiprocessor_count):
@@ -7520,6 +7530,30 @@ def plan_axis_candidates(
 ) -> list[OptimizationConfig]:
     """Legal alternatives for replay in the owning plan, including its fixed endpoints."""
     base = select_config(caps, spec, mode=mode)
+    if (spec.kind in PRIME_AXES and mode != "fallback" and supports_table_exchange(caps)
+            and base.prime_digit_order):
+        tiles = [base]
+        # The consumer reads a full contiguous column. The producer
+        # interleaves adjacent rows instead. Vary each edge independently.
+        packs = (base.batch_pack, base.batch_pack // 2, 1)
+        for pack in dict.fromkeys(packs):
+            if pack < 1:
+                continue
+            for warps in (base.num_warps, 2 * base.num_warps, max(1, base.num_warps // 2)):
+                if warps not in caps.legal_num_warps():
+                    continue
+                for digits in (base.stage_radices, base.stage_radices[::-1]):
+                    if len(tiles) >= max_candidates:
+                        return tiles
+                    cfg = replace(base, stage_radices=digits, num_warps=warps, batch_pack=pack,
+                                  block_size=pack * spec.prime_axis // min(digits))
+                    if cfg not in tiles:
+                        try:
+                            validate_config(caps, spec, cfg)
+                        except ValueError:
+                            continue
+                        tiles.append(cfg)
+        return tiles
     if spec.kind == "prime_leaf" and mode != "fallback":
         tiles = [base]
         for cfg in _table_prime_tiles(caps, spec):
