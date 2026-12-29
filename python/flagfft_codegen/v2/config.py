@@ -833,6 +833,7 @@ class TransformSpec:
     batch_hint: int = 1
     single_outer_batch: bool = False
     packed_fourstep_axis: bool = False
+    paired_real_fourstep: bool = False
     fused_packed_inverse_row: bool = False
     fused_packed_forward_col: bool = False
     resident_real_fourstep: bool = False
@@ -1322,6 +1323,37 @@ def _vector_axis_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opti
                               real_boundary=spec.real_boundary, use_pfa=not bands, num_warps=1, num_stages=1)
 
 
+def _validate_real_pair_axis(caps: HardwareCapabilities, spec: TransformSpec, cfg: OptimizationConfig) -> None:
+    """Each physical Four-Step plane represents two independent odd real sequences."""
+    row = spec.io_layout == "fourstep_row"
+    inner = spec.n2 if row else spec.n1
+    if (not supports_local_exchange(caps) or caps.warp_size <= 32 or spec.dtype != "complex64"
+            or spec.kind != "leaf_c2c" or spec.io_layout not in ("fourstep_row", "fourstep_col")
+            or spec.length != (spec.n1 if row else spec.n2) or min(spec.n1, spec.n2) <= 1
+            or (spec.n1 * spec.n2) % 2 == 0 or spec.batch_hint < inner or spec.batch_hint % inner
+            or spec.input_axis or spec.output_axis or spec.coalesced_fourstep or spec.single_outer_batch
+            or spec.real_boundary != "none" or spec.fold_hermitian_rows or spec.packed_fourstep_axis
+            or spec.fused_packed_forward_col or spec.fused_packed_inverse_row or spec.completion_signal
+            or cfg.io_layout != spec.io_layout or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem"
+            or cfg.io_mode != "packed_u64" or cfg.batch_pack != 1 or cfg.inner_pack < 2
+            or not is_power_of_two(cfg.inner_pack) or cfg.inner_pack > inner or cfg.smem_buffers != 1
+            or cfg.reverse_fourstep_axis != "none" or cfg.stripe_output or cfg.packed_smem):
+        raise ValueError("paired real FourStep requires odd, unsegmented cooperative axes")
+    # Reject nested butterflies and sparse grids. The mirror column keeps
+    # both partners live, so each thread should own at most one strip.
+    digits = cfg.stage_radices or cooperative_radices(
+        spec.length, cooperative_radix_limit(caps, spec), fused=True)
+    if (len(digits) != 2 or any(r not in SUPPORTED_CODELET_RADICES for r in digits)
+            or next_power_of_two(spec.length // min(digits)) * cfg.inner_pack > cfg.num_warps * caps.warp_size
+            or spec.batch_hint < 2 * cfg.inner_pack * caps.multiprocessor_count):
+        raise ValueError("paired real FourStep needs dense single-bank butterfly groups")
+    if not row and spec.direction == "forward":
+        if (cfg.use_pfa or (caps.supports_wave_gather and (
+                not is_power_of_two(caps.warp_size) or caps.warp_size % cfg.inner_pack
+                or next_power_of_two(spec.n2 // digits[-1]) * cfg.inner_pack % caps.warp_size))):
+            raise ValueError("paired real FourStep needs complete mirror groups in the final digit")
+
+
 def validate_config(
     caps: HardwareCapabilities,
     spec: TransformSpec,
@@ -1387,6 +1419,8 @@ def validate_config(
         or cfg.twiddle_mode not in ("table_recurrence", "fast_trig") or not cfg.swizzle_smem
     ):
         raise ValueError("resident real FourStep needs a packed shared row tile and one column codelet")
+    if spec.paired_real_fourstep:
+        _validate_real_pair_axis(caps, spec, cfg)
     if spec.fused_packed_forward_col and (
         not supports_local_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
         or spec.direction != "forward" or not spec.packed_fourstep_axis or spec.n1 <= 0
@@ -6717,6 +6751,10 @@ def select_config(
         filtered = {k: v for k, v in overrides.items() if k in valid_fields and v is not None}
         cfg = replace(cfg, **filtered)
 
+    if (not overrides and spec.paired_real_fourstep and spec.direction == "forward"
+            and spec.io_layout == "fourstep_col"):
+        # The mirror map operates on the last Stockham digit in natural frequency order.
+        cfg = replace(cfg, use_pfa=False)
     if not overrides:
         if mode != "fallback":
             cfg = _balance_mixed_banks(caps, spec, cfg)

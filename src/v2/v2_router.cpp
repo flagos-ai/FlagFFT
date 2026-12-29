@@ -2973,7 +2973,8 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                       bool fold_hermitian_rows, bool external_scratch = false,
                       SplitColumn split_column = {}, bool segmented_column = false,
                       bool use_output_for_boundary = false,
-                      bool fused_packed_inverse = false, ConstantTable recovery_roots = {})
+                      bool fused_packed_inverse = false, ConstantTable recovery_roots = {},
+                      bool real_pairs = false)
       : n1_(n1), n2_(n2), batch_(batch), elem_bytes_(elem_bytes),
         row_(std::move(row)), col_(std::move(col)),
         row_roots_(std::move(row_roots)), col_roots_(std::move(col_roots)),
@@ -2981,11 +2982,13 @@ class V2FusedFourStepNode final : public CompiledRawNode {
         boundary_(std::move(boundary)), aligned_edge_(std::move(aligned_edge)),
         row_count_(fold_hermitian_rows ? n2_ / 2 + 1 : n2_), split_column_(std::move(split_column)),
         segmented_column_(segmented_column), use_output_for_boundary_(use_output_for_boundary),
-        fused_packed_inverse_(fused_packed_inverse),
+        fused_packed_inverse_(fused_packed_inverse), real_pairs_(real_pairs),
         workspace_(!external_scratch, !external_scratch && !owns_uncached_tables()) {
     if (external_scratch) return;
     chunk_ = std::min({batch_, line_limit(),
                        workspace_budget(kFusedFourStepWorkspaceBytes) / bytes_per_batch()});
+    // One plane carries a full pair. Never split a pair across scratch leases.
+    if (real_pairs_) chunk_ -= chunk_ % 2;
     if (chunk_ < 1) throw std::runtime_error("FourStep transform exceeds workspace or grid limit");
   }
 
@@ -3003,6 +3006,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                    adaptor::DevicePtr scratch, adaptor::DevicePtr output,
                    int64_t in_dist, int64_t out_dist, int64_t count,
                    adaptor::DevicePtr column_scratch = 0) const {
+    if (real_pairs_) count /= 2;
     const auto scratch_dist = scratch_length();
     const auto &row = aligned_edge_ && io_ == FourStepIO::RealInverse && input % 16 == 0
                           ? *aligned_edge_ : row_;
@@ -3148,7 +3152,9 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                                  out_dist == half && output % 8 == 0;
       const auto chunk = vector_finish ? chunk_ : std::min(chunk_, line_limit(false));
       if (chunk < 1) return FLAGFFT_NOT_SUPPORTED;
-      const auto bytes = static_cast<std::size_t>(std::min(chunk, ctx.batch) * scratch_length() * elem_bytes_);
+      if (real_pairs_ && (ctx.batch % 2 || chunk % 2)) return FLAGFFT_NOT_SUPPORTED;
+      const auto planes = std::min(chunk, ctx.batch) / (real_pairs_ ? 2 : 1);
+      const auto bytes = static_cast<std::size_t>(planes * scratch_length() * elem_bytes_);
       const auto axis_in_dist = fused_forward() ? in_dist / 2 : in_dist;
       const auto axis_out_dist = fused_packed_inverse_ ? out_dist / 2 : out_dist;
       if (submission_ && ctx.batch == 1 &&
@@ -3212,7 +3218,8 @@ class V2FusedFourStepNode final : public CompiledRawNode {
                           std::max(int64_t{1}, static_cast<int64_t>(split_column_.size()));
     const int64_t n = n1_ * n2_;
     std::ostringstream oss;
-    const char *kind = packed_real() ? "V2PackedRealFourStep" :
+    const char *kind = real_pairs_ ? "V2PairedRealFourStep" :
+                       packed_real() ? "V2PackedRealFourStep" :
                        io_ == FourStepIO::Complex ? "V2FusedFourStep" : "V2DirectRealFourStep";
     oss << kind << "(n=" << (packed_real() ? 2 * n : n)
         << (io_ == FourStepIO::Complex ? "=" : ", factors=") << n1_ << "x" << n2_
@@ -3252,7 +3259,10 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   bool packed_real() const { return boundary_ || fused_packed_inverse_ || fused_forward(); }
 
   // Each self-mirrored residue occupies a pair of columns but only writes once.
-  int64_t column_count() const { return fused_forward() ? 2 * (n1_ / 2 + 1) : n1_; }
+  int64_t column_count() const {
+    const bool mirror = fused_forward() || (real_pairs_ && io_ == FourStepIO::RealForward);
+    return mirror ? 2 * (n1_ / 2 + 1) : n1_;
+  }
 
   int64_t scratch_length() const { return n1_ * row_count_; }
 
@@ -3261,7 +3271,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   }
 
   int64_t bytes_per_batch() const {
-    return (1 + needs_auxiliary_buffer()) * scratch_length() * elem_bytes_;
+    return (1 + needs_auxiliary_buffer()) * scratch_length() * (real_pairs_ ? elem_bytes_ / 2 : elem_bytes_);
   }
 
   int64_t n1_;
@@ -3282,6 +3292,7 @@ class V2FusedFourStepNode final : public CompiledRawNode {
   bool segmented_column_;
   bool use_output_for_boundary_;
   bool fused_packed_inverse_;
+  bool real_pairs_;
   int64_t chunk_ = 0;
   NodeWorkspace<2> workspace_;
   std::unique_ptr<SingleComplexSubmission> submission_;
@@ -4662,6 +4673,7 @@ struct FourStepSplit {
   int64_t column_prepare = 0;
   bool resident_stockham = false;
   bool compact_codelets = false;
+  bool real_pairs = false;
 };
 
 // A radix-count optimum can still leave only one strided line per
@@ -4836,7 +4848,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
     bool probe_fourstep_smem = false, bool preflight_vector = false, bool fused_packed_inverse = false,
     bool coalesced_plane = false, bool full_sector_pack = false, bool planar_scratch = false) {
   const auto [n1, n2, row_budget, col_budget, split_column, column_prepare, resident_stockham,
-              compact_codelets] = split;
+              compact_codelets, real_pairs] = split;
   if (trace_planning()) plan_event("fused.begin row=%ld col=%ld direction=%s dtype=%s batch=%ld packed=%d",
                                    long(n1), long(n2), direction.c_str(), dtype.c_str(), long(batch), int(packed));
   const auto caps = json::parse(adaptor::device_capabilities_json());
@@ -4844,7 +4856,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                          (!caps.value("supports_tle_smem", false) &&
                           caps.value("warp_size", int64_t{32}) > 1);
   const bool single_outer_batch = !endpoints && batch == 1 && dtype == "complex128";
-  const bool direct = io != FourStepIO::Complex && !packed;
+  const bool direct = io != FourStepIO::Complex && !packed && !real_pairs;
   const bool inverse = io == FourStepIO::RealInverse;
   const bool structured = preflight_vector && !packed && !direct && !endpoints &&
       dtype == "complex64" && caps.value("warp_size", int64_t{32}) == 1 &&
@@ -4928,6 +4940,11 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
                               {"packed_fourstep_axis", packed}, {"aligned_complex_edge", aligned},
                               {"fold_hermitian_rows", fold_hermitian_rows},
                               {"cooperative_register_budget", budget}};
+    if (real_pairs) {
+      spec["paired_real_fourstep"] = true;
+      spec["batch_hint"] = (batch / 2) * inner;
+      spec["preflight_launch"] = true;
+    }
     const auto mode = endpoints ? V2Mode::Slice4 : V2Mode::Slice2;
     if (resident_stockham) {
       // Short binary axes can fill wider memory tiles without taking
@@ -5094,7 +5111,7 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
       n1, n2, batch, complex_bytes_for(dtype), std::move(row), std::move(col),
       std::move(row_roots), std::move(col_roots), std::move(row_twiddles), io, std::move(boundary),
       std::move(aligned_edge), fold_hermitian_rows, endpoints != nullptr, std::move(column_stages),
-      column_prepare != 0, reuse_boundary_output, fused_packed_inverse, std::move(recovery_roots));
+      column_prepare != 0, reuse_boundary_output, fused_packed_inverse, std::move(recovery_roots), real_pairs);
 }
 
 // Each program holds a strip of adjacent transforms. The full matrix
@@ -5622,6 +5639,21 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
     }
   };
   const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
+  // Odd real lengths cannot use an even/odd half-length factorization. Pair
+  // adjacent transforms if the half grid can still feed every compute unit.
+  if (desc.rank == 1 && n % 2 && desc.batch % 2 == 0 && dtype == "complex64" &&
+      split.row && split.col && !split.split_column && !split.column_prepare && !split.resident_stockham &&
+      autotune_mode_v2() == "off" && prefers_local_axis(device) && device.value("warp_size", 32) > 32 &&
+      desc.batch / 2 >= ceil_div(8 * device.value("multiprocessor_count", int64_t{1}),
+                                 std::min(split.row, split.col))) {
+    try {
+      auto paired = split;
+      paired.real_pairs = true;
+      return compile_fused_four_step(paired, direction, dtype, desc.device_arch, desc.batch, io);
+    } catch (const std::runtime_error &error) {
+      if (trace_planning()) plan_event("paired real FourStep unavailable: %s", error.what());
+    }
+  }
   if (!inverse && is_pow2(n) && desc.batch == 1 && elem_bytes == sizeof(uint64_t) &&
       device.value("warp_size", int64_t{1}) > 32 && device.value("supports_tle_smem", false) &&
       device.value("supports_fast_trig", false) && device.value("supports_wave_gather", false)) {

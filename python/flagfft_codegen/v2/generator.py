@@ -398,7 +398,35 @@ class _LeafIO:
             f"    tl.store(out_ptr + {base} + _io_lane, _io_raw, mask={mask})",
         ])
 
+    def _load_real_pair(self, index: str, mask: str, r: str, i: str) -> None:
+        # For odd lengths, Z = FFT(x + i y) covers two real sequences.
+        # Only DC is self-conjugate. Preserve the highest bin's imaginary part.
+        lines, spec = self.lines, self.spec
+        sample = f"{self.row} + ({index}) * {spec.n2}"
+        if spec.direction == "forward":
+            lines.extend([
+                f"    {r} = tl.load(in_ptr + 2 * outer * in_dist + {sample}, {mask}, other=0.0)",
+                f"    {i} = tl.load(in_ptr + (2 * outer + 1) * in_dist + {sample}, {mask}, other=0.0)",
+            ])
+            return
+        n = spec.n1 * spec.n2
+        lines.extend([
+            f"    bin_idx = {sample}",
+            f"    low = tl.minimum(bin_idx, {n} - bin_idx)",
+            f"    sign = tl.where(bin_idx <= {n // 2}, 1.0, -1.0)",
+            "    sign = tl.where(low == 0, 0.0, sign)",
+        ])
+        for prefix, plane in (("a", "2 * outer"), ("b", "(2 * outer + 1)")):
+            lines.extend(emit_complex_load(
+                "    ", io_mode=self.cfg.io_mode, dtype=spec.dtype, ptr_expr="in_ptr", mask_expr=mask,
+                idx_expr=f"{plane} * in_dist + low", r_var=prefix + "r", i_var=prefix + "i", pair_var="_pair",
+            ))
+        lines.extend([f"    {r} = ar - bi * sign", f"    {i} = br + ai * sign"])
+
     def load(self, index: str, mask: str, r: str, i: str, tmp: str) -> None:
+        if self.spec.paired_real_fourstep and self.cfg.io_layout == "fourstep_row":
+            self._load_real_pair(index, mask, r, i)
+            return
         spec, cfg, lines = self.spec, self.cfg, self.lines
         axis = spec.input_axis
         if axis and axis.valid_inner_lines:
@@ -614,6 +642,13 @@ class _LeafIO:
         phase_prepared: bool = False, reflected_pair: bool = False,
     ) -> None:
         spec, cfg, lines = self.spec, self.cfg, self.lines
+        if spec.paired_real_fourstep and cfg.io_layout == "fourstep_col" and spec.direction == "inverse":
+            sample = f"{self.row} + ({index}) * {spec.n1}"
+            lines.extend([
+                f"    tl.store(out_ptr + 2 * outer * out_dist + {sample}, {r}, {mask})",
+                f"    tl.store(out_ptr + (2 * outer + 1) * out_dist + {sample}, {i}, {mask})",
+            ])
+            return
         linear_row = cfg.io_layout == "contiguous" and index == "idx" and (
             not spec.output_axis or not spec.output_axis.transposed
         )
@@ -3657,9 +3692,10 @@ def _emit_packed_forward_column(io: _LeafIO, caps: HardwareCapabilities, lanes: 
     ])
     # W_(2M)^(b + n1*(k + d*lanes)) = W_(2M)^b * W_(2*n2)^k * W_(2r)^d.
     # Use one exact anchor per lane and fixed rotations for the register digit.
-    io._load_phase("twiddle_ptr", "batch", None, "_lr", "_li")
-    io._load_phase("twiddle_ptr", f"{n1} + k", None, "_hr", "_hi")
-    lines.append("    _ar, _ai = _cmul(_lr, _li, _hr, _hi)")
+    if not spec.paired_real_fourstep:
+        io._load_phase("twiddle_ptr", "batch", None, "_lr", "_li")
+        io._load_phase("twiddle_ptr", f"{n1} + k", None, "_hr", "_hi")
+        lines.append("    _ar, _ai = _cmul(_lr, _li, _hr, _hi)")
     for d in range(radix):
         for c in ("r", "i"):
             if caps.supports_wave_gather:
@@ -3677,6 +3713,18 @@ def _emit_packed_forward_column(io: _LeafIO, caps: HardwareCapabilities, lanes: 
         for c in ("r", "i"):
             lines.append(f"    b{c} = tl.where(no_borrow, p{c}{(-d) % radix}, p{c}{radix - 1 - d})")
         lines.append(f"    freq = batch + (k + {span * d}) * {n1}")
+        if spec.paired_real_fourstep:
+            # Z = FFT(x + i y). Recover X and Y using Z[k] and conj(Z[-k]).
+            for plane, real, imag in (
+                ("2 * outer", f"(r{d} + br) * 0.5", f"(i{d} - bi) * 0.5"),
+                ("(2 * outer + 1)", f"(i{d} + bi) * 0.5", f"(br - r{d}) * 0.5"),
+            ):
+                lines.extend(emit_complex_store(
+                    "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="out_ptr",
+                    idx_expr=f"{plane} * out_dist + freq", mask_expr=f"write & (freq <= {n1 * spec.n2 // 2})",
+                    r_expr=real, i_expr=imag,
+                ))
+            continue
         if d == 0:
             lines.append("    _wr, _wi = _ar, _ai")
         elif 2 * d == radix:
@@ -3740,6 +3788,9 @@ def _emit_coop_smem_leaf(
 ) -> tuple[str, str, list[str], tuple[int, ...]]:
     """Run each Stockham butterfly on one lane and exchange stages within the CTA."""
     n, pack = spec.length, cfg.leaf_pack
+    mirror_column = spec.fused_packed_forward_col or (
+        spec.paired_real_fourstep and spec.direction == "forward" and cfg.io_layout == "fourstep_col"
+    )
     factors = cfg.stage_radices or cooperative_radices(
         n, cooperative_radix_limit(caps, spec),
         fused=cfg.io_layout != "contiguous" or cfg.real_boundary != "none",
@@ -4084,7 +4135,7 @@ def _emit_coop_smem_leaf(
             *([f"    k += stripe * {lanes}"] if stripes > 1 else []),
             f"    j = k % {span}",
         ])
-        if spec.fused_packed_forward_col:
+        if mirror_column:
             # Each CTA spans two contiguous, oppositely directed strips.
             # Keep dividends nonnegative even for k=0 and the Nyquist pair.
             lines.extend([
@@ -4235,7 +4286,7 @@ def _emit_coop_smem_leaf(
         lines.extend(emit_codelet_call(
             "    ", radix, spec.direction, [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)],
         ))
-        if last and spec.fused_packed_forward_col:
+        if last and mirror_column:
             _emit_packed_forward_column(io, caps, lanes, radix)
             break
         lines.append(f"    dst = {radix} * k - {radix - 1} * j")
@@ -8821,6 +8872,8 @@ def generate_kernel(
             alignment_tag += "_packed_inverse"
         if spec.fused_packed_forward_col:
             alignment_tag += "_packed_forward"
+        if spec.paired_real_fourstep:
+            alignment_tag += "_real_pair"
         if spec.aligned_complex_edge:
             alignment_tag = "_aligned"
         fused_name = f"{kernel_name}_{cfg.io_layout}_{cfg.real_boundary}_{spec.n1}x{spec.n2}{outer_tag}{alignment_tag}"

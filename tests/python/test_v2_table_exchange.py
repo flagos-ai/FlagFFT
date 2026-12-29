@@ -1033,3 +1033,57 @@ def test_inverse_column_over_budget_keeps_composite(length):
     spec = TransformSpec("leaf_c2c", length, n1=255, n2=length, batch_hint=255 * 64,
                          direction="inverse", io_layout="fourstep_col", packed_fourstep_axis=True)
     assert not select_config(CAPS, spec, mode="slice2").stage_radices
+
+
+@pytest.mark.parametrize(("n1", "n2", "gather"), [(35, 45, True), (45, 55, False)])
+@pytest.mark.parametrize("inverse", (False, True))
+def test_paired_real_fourstep_odd_tail(n1, n2, gather, inverse):
+    caps = replace(CAPS, supports_wave_gather=gather, multiprocessor_count=4)
+    n = n1 * n2
+    batch, bins = 4, n // 2 + 1
+    rng = np.random.default_rng(677)
+    x = rng.normal(size=(batch, n)).astype(np.float32)
+    spectrum = np.fft.rfft(x.astype(np.float64)).astype(np.complex64)
+    # DC is real, but the highest positive bin in an odd-length transform is complex.
+    assert np.all(np.abs(spectrum[:, -1].imag) > 0.)
+    if inverse:
+        spectrum[:, 0].imag = 97.
+    source, ref = (spectrum.view(np.float32), n * x) if inverse else (x, spectrum.view(np.float32))
+    src = np.pad(source, ((0, 0), (0, 2)), constant_values=-103.).ravel().tolist()
+    for column in (False, True):
+        length, other = (n2, n1) if column else (n1, n2)
+        spec = TransformSpec("leaf_c2c", length, n1=n1, n2=n2, paired_real_fourstep=True,
+                             io_layout="fourstep_col" if column else "fourstep_row",
+                             direction="inverse" if inverse else "forward", preflight_launch=True,
+                             batch_hint=other * batch // 2)
+        cfg = select_config(caps, spec, mode="slice2")
+        kernel = generate_kernel(spec, cfg, caps)
+        assert "_real_pair" in kernel.kernel_name
+        tile = cfg.inner_pack
+        count = n1 + 1 if column and not inverse else other
+        grid = ((count + tile - 1) // tile, batch // 2, 1)
+        in_dist = n if column else bins + 1 if inverse else n + 2
+        out_dist = (n + 2 if inverse else bins + 1) if column else n
+        out = [-37.] * (batch * (ref.shape[1] + 2) if column else batch * n) + [72., 314.]
+        sim.TestV2Slice2Numerical._launch(kernel, spec, src, out, grid, count, in_dist, out_dist)
+        assert out[-2:] == [72., 314.]
+        src = out[:-2]
+    y = np.asarray(src, dtype=np.float32).reshape(batch, -1)
+    assert np.all(y[:, -2:] == -37.)
+    assert np.linalg.norm(y[:, :-2] - ref) / np.linalg.norm(ref) < 3e-6
+
+
+def test_paired_real_fourstep_rejects_incompatible_tiles():
+    spec = TransformSpec("leaf_c2c", 221, n1=187, n2=221, io_layout="fourstep_col",
+                         batch_hint=187 * 32, paired_real_fourstep=True)
+    cfg = select_config(CAPS, spec, mode="slice2")
+    for changes in (dict(use_pfa=True), dict(inner_pack=1), dict(reverse_fourstep_axis="column")):
+        with pytest.raises(ValueError):
+            validate_config(CAPS, spec, replace(cfg, **changes))
+    for changes in (dict(packed_fourstep_axis=True), dict(n1=188, batch_hint=188 * 32),
+                    dict(input_axis=AxisLayout(187, 187, 187 * 221, True))):
+        with pytest.raises(ValueError):
+            validate_config(CAPS, replace(spec, **changes), cfg)
+    for changes in (dict(warp_size=32), dict(supports_tle_smem=False), dict(supports_packed_u64_io=False)):
+        with pytest.raises(ValueError):
+            validate_config(replace(CAPS, **changes), spec, cfg)
