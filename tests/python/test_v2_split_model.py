@@ -47,6 +47,27 @@ int main() {
     json table{{"warp_size",64},{"max_threads_per_block",1024},{"supports_tle_smem",true},
                {"max_dynamic_shared_memory",65536},{"register_file_bytes_per_thread",128},
                {"supports_wave_gather",true},{"supports_smem_swizzle",true},{"supports_packed_u64_io",true}};
+    setenv("FLAGFFT_V2_AUTOTUNE", "off", 1);
+    assert(static_axis_submission(table, false, nullptr));
+    assert(!static_axis_submission(table, true, nullptr));
+    assert(!static_axis_submission(table, false, "0"));
+    assert(!static_axis_submission(table, false, "1"));
+    auto narrow_wave = table;
+    narrow_wave["warp_size"] = 32;
+    assert(!static_axis_submission(narrow_wave, false, nullptr));
+    for (auto mode : {"cache", "online"}) {
+      setenv("FLAGFFT_V2_AUTOTUNE", mode, 1);
+      assert(!static_axis_submission(table, false, nullptr));
+    }
+    unsetenv("FLAGFFT_V2_AUTOTUNE");
+    for (int64_t units : {17, 53, 96}) {
+      assert(table_axis_submission(4 * units, units, true, true) == Slice4Submission::CounterGraph);
+      assert(table_axis_submission(4 * units + 1, units, true, true) == Slice4Submission::Direct);
+      assert(table_axis_submission(0, units, true, true) == Slice4Submission::Direct);
+      assert(table_axis_submission(1, units, false, true) == Slice4Submission::Direct);
+      assert(table_axis_submission(1, units, true, false) == Slice4Submission::Direct);
+    }
+    assert(table_axis_submission(1, 0, true, true) == Slice4Submission::Direct);
     for (const auto short_axis : {320, 384, 448, 512}) {
       const int64_t size = short_axis * 4096;
       const FourStepSplit prior{4096, short_axis, 0, 0};

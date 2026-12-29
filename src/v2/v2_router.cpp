@@ -537,6 +537,13 @@ std::string_view autotune_mode_v2() {
   return mode;
 }
 
+// On wide waves with table exchange a single timed probe can turn host
+// scheduling noise into a persistent replay choice. Keep explicit replay
+// requests, tuning modes and other capability classes on their own policy.
+bool static_axis_submission(const json &caps, bool forced, const char *override_setting) {
+  return !forced && !override_setting && supports_table_exchange(caps) && autotune_mode_v2() == "off";
+}
+
 using TuneClock = std::chrono::steady_clock;
 using TuneLaunch = std::function<void(const V2CompiledKernel &, adaptor::Stream &,
                                      adaptor::DevicePtr, adaptor::DevicePtr, int64_t, int64_t, int64_t)>;
@@ -7944,6 +7951,15 @@ using Slice4Replay = PlanGraphReplay<std::tuple<const void *, adaptor::DevicePtr
 
 enum class Slice4Submission { Direct, EventGraph, CounterGraph };
 
+Slice4Submission table_axis_submission(int64_t blocks, int64_t units, bool waiter, bool stream_id) {
+  // Only a completion-signalling last pass can retire a graph slot without
+  // paying for an event on every call. A fused single pass submits directly.
+  // Completion is signalled per block. Beyond a few blocks per compute
+  // unit the last pass can spend more on signalling than on submission.
+  return blocks > 0 && units > 0 && ceil_div(blocks, units) <= 4 && waiter && stream_id
+      ? Slice4Submission::CounterGraph : Slice4Submission::Direct;
+}
+
 void launch_completion(const V2CompiledKernel &kernel, adaptor::StreamHandle stream,
                        adaptor::DevicePtr counter, int64_t blocks, std::int64_t generation) {
   kernel.kernel->launch(stream, {JitKernelArg::device(counter),
@@ -9646,7 +9662,7 @@ class Slice4TwoDimNode final : public CompiledRawNode {
 Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batch,
                                           int64_t budget, adaptor::Stream &init,
                                           const V2CompiledKernel &waiter, bool event_free,
-                                          const json &device) {
+                                          const json &device, bool deterministic) {
   const auto &[first_lines, first] = plan.passes[0];
   const auto &[second_lines, second] = plan.passes[1];
   const auto &in = plan.layout.input;
@@ -9660,6 +9676,11 @@ Slice4Submission select_slice4_submission(const Slice4Passes &plan, int64_t batc
       output_bytes > budget - workspace_bytes - input_bytes ||
       counter_bytes > budget - workspace_bytes - input_bytes - output_bytes) {
     return Slice4Submission::Direct;
+  }
+
+  if (deterministic) {
+    return table_axis_submission(blocks, device.value("multiprocessor_count", int64_t{0}),
+                                 static_cast<bool>(waiter.kernel), adaptor::has_native_stream_id());
   }
 
   Slice4Submission selection = Slice4Submission::Direct;
@@ -11144,7 +11165,8 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const auto &plan = (forward ? forward : inverse)->passes();
     storage->submission = select_slice4_submission(plan, desc.batch, slot_budget, init, storage->waiter,
         storage->tables.empty() && adaptor::has_native_stream_id() &&
-        storage->bytes <= static_cast<int64_t>(kMaxScratchBlockBytes), caps);
+        storage->bytes <= static_cast<int64_t>(kMaxScratchBlockBytes), caps,
+        static_axis_submission(caps, forced, replay_setting));
     if (replay_setting && storage->submission == Slice4Submission::Direct) {
       storage->submission = Slice4Submission::EventGraph;
     }
@@ -11535,7 +11557,8 @@ class Slice4ThreeDimNode final : public CompiledRawNode {
 
 Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, int64_t batch,
                                              int64_t budget, adaptor::Stream &init,
-                                             const V2CompiledKernel &waiter, bool event_free) {
+                                             const V2CompiledKernel &waiter, bool event_free,
+                                             const json &device, bool deterministic) {
   const auto input_bytes = plan.layout.input.span_bytes(batch);
   const auto output_bytes = plan.layout.output.span_bytes(batch);
   const auto workspace_bytes = plan.bytes_per_batch * plan.chunk;
@@ -11545,6 +11568,11 @@ Slice4Submission select_slice4_3d_submission(const Slice4ThreeDimPasses &plan, i
       output_bytes > budget - workspace_bytes - input_bytes ||
       counter_bytes > budget - workspace_bytes - input_bytes - output_bytes) {
     return Slice4Submission::Direct;
+  }
+
+  if (deterministic) {
+    return table_axis_submission(blocks, device.value("multiprocessor_count", int64_t{0}),
+                                 static_cast<bool>(waiter.kernel), adaptor::has_native_stream_id());
   }
 
   Slice4Submission selection = Slice4Submission::Direct;
@@ -12588,7 +12616,8 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const auto &plan = (forward ? forward : inverse)->passes();
     storage->submission = select_slice4_3d_submission(plan, desc.batch, slot_budget, init, storage->waiter,
         storage->tables.empty() && adaptor::has_native_stream_id() &&
-        storage->bytes <= static_cast<int64_t>(kMaxScratchBlockBytes));
+        storage->bytes <= static_cast<int64_t>(kMaxScratchBlockBytes), caps,
+        static_axis_submission(caps, forced, replay_setting));
     if (replay_setting && storage->submission == Slice4Submission::Direct) {
       storage->submission = Slice4Submission::EventGraph;
     }
@@ -13093,7 +13122,8 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
   layout.input.span_bytes(desc.batch);
   layout.output.span_bytes(desc.batch);
   const auto dispatch_bound = 64 * warp * caps.value("multiprocessor_count", int64_t{1});
-  const bool probe_replay = !desc.real_output && (!replay || std::string_view(replay) == "1") &&
+  const bool probe_replay = !desc.real_output && !static_axis_submission(caps, forced, replay) &&
+      (!replay || std::string_view(replay) == "1") &&
       (forced || desc.batch <= dispatch_bound / length) && adaptor::supports_graph_replay() &&
       adaptor::CudaGraph::can_probe_ordered_replay();
   if (forced && !probe_replay) return std::nullopt;
