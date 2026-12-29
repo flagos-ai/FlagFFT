@@ -4231,7 +4231,14 @@ def _emit_coop_smem_leaf(
     if skew_columns:
         name += "_skew_slots"
     lines = ["@triton.jit", f"def {name}({', '.join(params)}):"]
-    if uniform_batch or paired_forward:
+    # Complete binary columns write every internal digit, even for a
+    # partial strip. Only global data accesses need a lane mask. During
+    # preflight the roots pointer may be null, so skip the entire CTA.
+    full_bank = (cfg.linear_smem and not cfg.packed_smem and not spec.completion_signal
+                 and cfg.twiddle_mode == "table_recurrence" and interleave_spectrum_columns(caps, spec))
+    if full_bank:
+        lines.extend(["    if nbatch == 0:", "        return"])
+    elif uniform_batch or paired_forward:
         lines.extend(["    if tl.program_id(0) >= nbatch:", "        return"])
     io = _LeafIO(spec, cfg, lines, inverse_table=inverse_table)
     for buf in range(buffer_count):
@@ -4567,7 +4574,8 @@ def _emit_coop_smem_leaf(
                 else:
                     for component in ("r", "i"):
                         ptr = smem_ptr(f"smem_{(stage - 1) % buffer_count}_{component}", src_index)
-                        lines.append(f"    {component}{d} = tl.load({ptr}, mask=mask, other=0.0)")
+                        guard = "" if full_bank else ", mask=mask, other=0.0"
+                        lines.append(f"    {component}{d} = tl.load({ptr}{guard})")
             if resident_real and last and d > 0:
                 # Row FFTs produced scratch[j2, k1]. Each lane owns k1
                 # and finishes the column FFT in registers after rotation.
@@ -4586,7 +4594,8 @@ def _emit_coop_smem_leaf(
                         lines.extend(emit_complex_load(
                             "    ", io_mode=cfg.io_mode, dtype=spec.dtype, ptr_expr="roots_ptr",
                             idx_expr=_root_index(spec, cfg, f"j * {d * (n // (radix * span))}"),
-                            mask_expr="mask", r_var=f"wr{d}", i_var=f"wi{d}", pair_var="_tw",
+                            mask_expr=None if full_bank else "mask",
+                            r_var=f"wr{d}", i_var=f"wi{d}", pair_var="_tw",
                         ))
                     else:
                         a, b = (1, d - 1) if short_recurrence else (d // 2, d - d // 2)

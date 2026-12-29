@@ -446,3 +446,38 @@ def test_sparse_compact_plane_keeps_two_resident_column_tiles():
     assert not select_config(caps, replace(spec, volume_strips=True), mode="slice4").linear_smem
     padded = replace(axis, row_pitch=width + 1, plane_pitch=n * (width + 1))
     assert select_config(caps, replace(spec, input_axis=padded), mode="slice4").leaf_pack == full.leaf_pack
+
+
+def test_interleaved_spectrum_tile_crosses_padded_plane_boundary():
+    from flagfft_codegen.v2.config import AxisLayout, interleave_spectrum_columns
+
+    n, bins = 32 * CAPS.warp_size, CAPS.warp_size // 8 + 1
+    pitch = bins + 3
+    src = AxisLayout(bins, bins, n * bins, True)
+    dst = AxisLayout(bins, pitch, n * pitch + 2, True)
+    rows = bins + 1
+    spec = TransformSpec("leaf_c2c", n, direction="inverse", input_axis=src, output_axis=dst, batch_hint=rows)
+    # Select the long-column schedule on a full grid, then exercise
+    # the same schedule with just enough bins to straddle two planes.
+    width = 4 * CAPS.warp_size + 1
+    wide_in = AxisLayout(width, width, n * width, True)
+    wide_out = AxisLayout(width, width + 3, n * (width + 3), True)
+    full = replace(spec, input_axis=wide_in, output_axis=wide_out, batch_hint=width)
+    cfg = select_config(CAPS, full, mode="slice4")
+    assert cfg.linear_smem and interleave_spectrum_columns(CAPS, spec)
+    art = generate_kernel(spec, cfg, CAPS)
+    empty = _SimPointer([])
+    _run_simulated_kernel(art.source, art.kernel_name, (1, 1, 1), empty, empty, empty, 0, bins, pitch)
+    x = np.random.default_rng(41).normal(size=(2, n, bins, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    buf = _SimPointer(x.ravel().view(np.float32).tolist())
+    out = _SimPointer([-73.] * (4 * dst.plane_pitch))
+    grid = ((rows + cfg.leaf_pack - 1) // cfg.leaf_pack, 1, 1)
+    _run_simulated_kernel(art.source, art.kernel_name, grid, buf, out,
+                          _SimPointer(_build_roots_flat(n, "inverse")), rows, bins, pitch)
+    actual = np.array(out.buf, dtype=np.float32).view(np.complex64).reshape(2, dst.plane_pitch)
+    assert np.all(actual[:, n * pitch:] == -73 - 73j)
+    y = actual[:, :n * pitch].reshape(2, n, pitch)
+    for i, active in enumerate((bins, 1)):
+        np.testing.assert_array_equal(y[i, :, active:], -73 - 73j)
+        ref = n * np.fft.ifft(x[i, :, :active], axis=0)
+        assert np.linalg.norm(y[i, :, :active] - ref) < 2e-6 * np.linalg.norm(ref)
