@@ -265,9 +265,13 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     # Two radix-4/8 digits on each axis. Pair independent real planes
     # while a full complex tile fits one wave's register budget. Larger
     # planes interleave adjacent even and odd samples before both FFTs.
+    # Interleaved inverse planes use separate scalar stores for each
+    # partner. Their contiguous half rows must span a complete wave.
+    inverse_planes = (spec.tensor_real_inverse and spec.tensor_plane_columns and caps.warp_size <= 32
+                      and supports_local_exchange(caps) and spec.n2 // 2 >= caps.warp_size)
     if (spec.n0 == 1 and spec.tight_real_plane and (spec.tensor_real_forward or spec.tensor_real_inverse)
-            and spec.dtype == "complex64" and prefers_local_axis(caps)
-            and caps.supports_grouped_volume_exchange and caps.warp_size > 32
+            and spec.dtype == "complex64" and (inverse_planes or (
+                prefers_local_axis(caps) and caps.supports_grouped_volume_exchange and caps.warp_size > 32))
             and 16 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
         size = spec.length * spec.complex_bytes
         paired = ((spec.batch_hint % 2 == 0 or spec.tensor_plane_columns) and spec.n2 <= 8**2

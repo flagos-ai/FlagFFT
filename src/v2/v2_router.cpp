@@ -13386,9 +13386,13 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
                                                           const std::string &dtype, const json &caps) {
   const auto wave = caps.value("warp_size", int64_t{32});
   const bool vector = wave == 1 && !caps.value("supports_packed_u64_io", true);
-  const bool local_pair = wave > 32 && prefers_local_volume(caps);
-  if (desc.rank != 3 || dtype != "complex64" || !(vector || local_pair) ||
-      !adaptor::supports_ordered_memory()) return std::nullopt;
+  if (desc.rank != 3 || dtype != "complex64") return std::nullopt;
+  // The inverse writes the two real planes separately. Keep a full
+  // wave of contiguous interior bins on each side of the chirp.
+  const bool inverse_planes = wave <= 32 && desc.real_output && supports_local_exchange(caps) &&
+      !is_pow2(desc.n[1]) && desc.n[2] / 2 >= wave;
+  const bool local_pair = (wave > 32 && prefers_local_volume(caps)) || inverse_planes;
+  if (!(vector || local_pair) || !adaptor::supports_ordered_memory()) return std::nullopt;
   // Leave the chirp on its natural axis. One CTA can instead combine
   // the outer and real axes, with the middle index selecting a plane.
   const bool across = local_pair && !is_pow2(desc.n[1]) && desc.n[1] > kPrimeDirectLimit &&
