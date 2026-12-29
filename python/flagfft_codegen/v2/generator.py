@@ -2511,6 +2511,31 @@ def _expanded_vector_plane(spec, cfg, partitions):
             and axes[1] // 4 >= VECTOR_DIF_SECTOR_WORDS)
 
 
+def _emit_complex_pairs(lines, read, offsets, reals, imags):
+    """Adjacent FP32 complex values with a runtime guard for offset suballocations."""
+    ptr = "in_ptr" if read else "out_ptr"
+    lines.append(f"    if ({ptr}.to(tl.uint64) & 15) == 0:")
+    for aligned in (True, False):
+        if not aligned:
+            lines.append("    else:")
+        for offset, r, i in zip(offsets, reals, imags, strict=True):
+            addr = f"tl.cast({ptr}, tl.pointer_type(tl.uint64)) + ({offset})"
+            if aligned:
+                addr = f"tl.max_contiguous(tl.multiple_of({addr}, 16), 2)"
+            if read:
+                lines.extend([
+                    f"        v = tl.load({addr})",
+                    f"        {r} = tl.cast(tl.cast(v, tl.uint32), tl.float32, bitcast=True)",
+                    f"        {i} = tl.cast(tl.cast(v >> 32, tl.uint32), tl.float32, bitcast=True)",
+                ])
+            else:
+                lines.extend([
+                    f"        lo = tl.cast(tl.cast({r}, tl.uint32, bitcast=True), tl.uint64)",
+                    f"        hi = tl.cast(tl.cast({i}, tl.uint32, bitcast=True), tl.uint64)",
+                    f"        tl.store({addr}, lo | (hi << 32))",
+                ])
+
+
 def _emit_resident_planes(spec: TransformSpec, cfg: OptimizationConfig):
     """Two Stockham digits per axis. Store a whole digit bank in lane order."""
     forward = spec.tensor_real_forward
@@ -2553,26 +2578,9 @@ def _emit_resident_planes(spec: TransformSpec, cfg: OptimizationConfig):
             mask_expr=mask, r_expr=r, i_expr=i))
 
     def complex_edge(read, radix):
-        # In a contiguous row, all but the last index terms are even.
-        # A runtime pointer guard covers offset suballocations as well.
-        ptr = "in_ptr" if read else "out_ptr"
-        lines.append(f"    if ({ptr}.to(tl.uint64) & 15) == 0:")
-        for aligned in (True, False):
-            if not aligned:
-                lines.append("    else:")
-            for j in range(radix):
-                offset = j * (b * stride * w if read else c)
-                addr = f"tl.cast({ptr}, tl.pointer_type(tl.uint64)) + base + y * {stride * w} + x + {offset}"
-                if aligned:
-                    addr = f"tl.max_contiguous(tl.multiple_of({addr}, 16), 2)"
-                if read:
-                    lines.append(f"        v = tl.load({addr})")
-                    lines.append(f"        r{j} = tl.cast(tl.cast(v, tl.uint32), tl.float32, bitcast=True)")
-                    lines.append(f"        i{j} = tl.cast(tl.cast(v >> 32, tl.uint32), tl.float32, bitcast=True)")
-                else:
-                    lines.append(f"        lo = tl.cast(tl.cast(r{j}, tl.uint32, bitcast=True), tl.uint64)")
-                    lines.append(f"        hi = tl.cast(tl.cast(i{j}, tl.uint32, bitcast=True), tl.uint64)")
-                    lines.append(f"        tl.store({addr}, lo | (hi << 32))")
+        step = b * stride * w if read else c
+        offsets = [f"base + y * {stride * w} + x + {j * step}" for j in range(radix)]
+        _emit_complex_pairs(lines, read, offsets, [f"r{j}" for j in range(radix)], [f"i{j}" for j in range(radix)])
 
     def start(y, x, r, i):
         if folded and not forward:
@@ -3644,6 +3652,22 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
             *io.bases(),
         ])
 
+    def packed_row(read, block, lanes, reals, imags):
+        # Each active thread needs two adjacent bins in its own bank.
+        # A shorter bank would need a layout permutation for no gain.
+        axis = spec.input_axis if read else spec.output_axis
+        if not (axis and uniform_batch and cfg.packed_register_exchange and spec.dtype == "complex64"
+                and caps.warp_size > 32 and caps.supports_grouped_volume_exchange
+                and cfg.io_mode == "packed_u64" and cfg.real_boundary == "none" and block == lanes
+                and not axis.transposed and is_power_of_two(n) and lanes >= 2 * cfg.num_warps * caps.warp_size
+                and not axis.valid_inner_lines and not axis.real_pair_stride
+                and all(p % 2 == 0 for p in (axis.row_pitch, axis.group_pitch, axis.plane_pitch))):
+            return False
+        index = io.input_index if read else io.output_index
+        offsets = [index(f"k + {d * lanes}") for d in range(len(reals))]
+        _emit_complex_pairs(lines, read, offsets, reals, imags)
+        return True
+
     def load(block, lanes, reals, imags):
         if not is_power_of_two(n):
             # Stockham consumes the high group digits first. Insert the
@@ -3654,14 +3678,17 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
             lines.append(f"    k = (k // {bank}) * {tail} + k % {bank}")
         else:
             setup("slot", f" & (k < {lanes})" if block != lanes else "")
-        for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
-            io.load(f"k + {digit * lanes}", "valid", r, i, f"_in_{digit}")
+        if not packed_row(True, block, lanes, reals, imags):
+            for digit, (r, i) in enumerate(zip(reals, imags, strict=True)):
+                io.load(f"k + {digit * lanes}", "valid", r, i, f"_in_{digit}")
         if cfg.num_warps > 1 and cfg.io_layout == "contiguous":
             lines.extend(["    if in_ptr.to(tl.uint64) == out_ptr.to(tl.uint64):",
                           "        tl.debug_barrier()"])
 
     def store(block, lanes, reals, imags):
         setup("slot", f" & (k < {lanes})" if block != lanes else "")
+        if packed_row(False, block, lanes, reals, imags):
+            return
         if rolling_phase:
             step = _sign(spec.direction) * math.tau / (spec.n1 * spec.n2)
             io._compute_phase(f"row * {lanes}", step, "fast_trig")

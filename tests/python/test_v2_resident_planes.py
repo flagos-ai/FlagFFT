@@ -126,3 +126,33 @@ def test_complex_plane_pair_addresses(shape, columns, direction):
         assert dest.buf[-2:] == [13., 13.]
         out = np.array(dest.buf[:-2]).view(complex)
         assert np.linalg.norm(out - b.ravel()) < 1e-6 * np.linalg.norm(b)
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_register_bank_paired_loads(direction):
+    from flagfft_codegen.v2.config import AxisLayout
+
+    n, rows = 2048, 2
+    pitch = n + 8
+    axis = AxisLayout(n, pitch, n * pitch)
+    spec = TransformSpec("leaf_c2c", n, direction=direction, batch_hint=n,
+                         input_axis=axis, output_axis=axis)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, CAPS)
+    assert "tl.max_contiguous" in art.source
+    rng = np.random.default_rng(4152)
+    x = rng.normal(size=(rows, pitch)) + 1j * rng.normal(size=(rows, pitch))
+    expected = np.fft.fft(x[:, :n]) if direction == "forward" else n * np.fft.ifft(x[:, :n])
+
+    class Offset(_SimPointer):
+        def to(self, dtype):
+            return super().to(dtype) + 8
+
+    for pointer in (_SimPointer, Offset):
+        src = pointer(x.ravel().view(float).tolist())
+        dest = pointer([31.] * (2 * rows * pitch))
+        _run_simulated_kernel(art.source, art.kernel_name, (rows, 1, 1), src, dest,
+                              _SimPointer(_build_roots_flat(n, direction)), rows, pitch, pitch)
+        result = np.array(dest.buf).view(complex).reshape(rows, pitch)
+        assert np.all(result[:, n:] == 31 + 31j)
+        assert np.linalg.norm(result[:, :n] - expected) < 1e-6 * np.linalg.norm(expected)
