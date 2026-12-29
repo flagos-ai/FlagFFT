@@ -12393,7 +12393,13 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
     const bool out_is_compact = out.row_pitch == w2 && out.slice_pitch == plane_12;
     const bool resident_prime_middle = !has_single_cta_leaf(n1) && factorize_v2(n1).empty() &&
         n1 > kPrimeDirectLimit && n1 <= kMaxPower2LeafLength / 2;
-    if ((prime_columns || local_columns || strip_grid) && two_vol <= slot_budget) {
+    // A full chirp pair fits in one block. Pass the plane pitch through
+    // both ends of the middle transform and avoid a separate permutation.
+    const bool chirp_columns = mode == "off" && !forced && !signal && column_grid && resident_prime_middle &&
+        supports_table_exchange(caps) && elem_bytes == sizeof(uint64_t) &&
+        ceil_power_of_two(2 * n1 - 1) <= smem / (2 * elem_bytes) &&
+        has_single_cta_leaf(n0) && has_single_cta_leaf(real ? n2 / 2 : n2);
+    if ((prime_columns || local_columns || strip_grid || chirp_columns) && two_vol <= slot_budget) {
       const auto buffers = !desc.real_output && !for_inplace && out_is_compact && out.batch_pitch == vol ? 1 : 2;
       const auto order = desc.real_output ? Slice4ThreeDimMode::PlaneLocalCyclicCompactOuterFirst
                                           : Slice4ThreeDimMode::PlaneLocalCyclic;

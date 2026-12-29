@@ -687,3 +687,38 @@ def test_streamed_columns_fit_both_grid_and_lds(length, lines, planes, direction
     validate_config(caps, spec, base)
     generate_kernel(spec, base, caps)
     assert base in plan_axis_candidates(caps, spec, mode="slice4", max_candidates=8)
+
+
+@pytest.mark.parametrize(("n", "m", "direction"), [(601, 2048, "forward"), (1013, 2048, "inverse"),
+                                                  (1217, 4096, "forward")])
+def test_stacked_chirp_column_preserves_guard_bins(n, m, direction):
+    caps = replace(CAPS, multiprocessor_count=80)
+    lines, pitch = 21, 23
+    axis = AxisLayout(lines, pitch, n * pitch, True)
+    spec = TransformSpec("prime_leaf", n, conv_length=m, direction=direction,
+                         input_axis=axis, output_axis=axis, batch_hint=lines * 16)
+    cfg = select_config(caps, spec, mode="slice4")
+    assert cfg.packed_register_exchange and cfg.smem_buffers == 1
+    assert not select_config(caps, replace(spec, batch_hint=lines), mode="slice4").packed_register_exchange
+    assert not select_config(replace(caps, supports_fast_trig=True), spec, mode="slice4").packed_register_exchange
+    ker = generate_kernel(spec, cfg, caps)
+    rng = np.random.default_rng(m + n)
+    x = rng.normal(size=n) + 1j * rng.normal(size=n)
+    inverse = direction == "inverse"
+    h = np.exp((1 if inverse else -1) * 1j * np.pi * (np.arange(n)**2 % (2 * n)) / n)
+    padded = np.zeros(m, dtype=np.complex128)
+    padded[:n], padded[1-n:] = h.conj(), h[:0:-1].conj()
+    buf = np.full((n, pitch), 43 + 9j, dtype=np.complex64)
+    buf[:, 0] = x
+
+    def ptr(a):
+        return sim._SimPointer(np.asarray(a, np.complex64).view(np.float32).ravel().tolist())
+
+    mem = ptr(buf)
+    sim._run_simulated_kernel(ker.source, ker.kernel_name, (1, 1, 1), mem, mem,
+                              ptr(np.exp(-2j * np.pi * np.arange(m) / m)), ptr(h),
+                              ptr(np.fft.fft(padded) / m), ptr([]), 1, pitch, pitch)
+    out = np.asarray(mem.buf, np.float32).view(np.complex64).reshape(buf.shape)
+    expected = n * np.fft.ifft(x) if inverse else np.fft.fft(x)
+    assert np.array_equal(out[:, 1:], buf[:, 1:])
+    assert np.linalg.norm(out[:, 0] - expected) < 2e-6 * np.linalg.norm(expected)

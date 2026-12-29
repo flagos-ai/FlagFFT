@@ -1853,9 +1853,17 @@ def has_large_exchange_tiles(caps: HardwareCapabilities) -> bool:
 
 def _table_prime_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     """Mirror the two convolution sweeps and retain the product in registers."""
+    # The middle dimension of stacked planes can read and write the
+    # same strided bins. Keep each convolution local to its own line.
+    src, dst = spec.input_axis, spec.output_axis
+    pitched = (src and dst and src.transposed and dst.transposed
+               and src.lines == dst.lines < spec.batch_hint and not (src.inner_lines or dst.inner_lines)
+               and spec.prime_io == "complex" and caps.multiprocessor_count > 0
+               and spec.batch_hint >= 4 * caps.multiprocessor_count)
     if (not supports_table_exchange(caps) or spec.kind != "prime_leaf" or spec.prime_phase != "both"
-            or spec.input_axis or spec.output_axis or spec.dtype != "complex64" or spec.prime_real_pair
-            or spec.batch_hint >= caps.multiprocessor_count or spec.io_layout != "contiguous"):
+            or spec.dtype != "complex64" or spec.prime_real_pair or spec.io_layout != "contiguous"
+            or (not pitched and (spec.input_axis or spec.output_axis
+                                 or spec.batch_hint >= caps.multiprocessor_count))):
         return
     n, wave = spec.prime_axis, caps.warp_size
     size = n * spec.complex_bytes
