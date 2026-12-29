@@ -1077,10 +1077,11 @@ def test_inverse_column_over_budget_keeps_composite(length):
     assert not select_config(CAPS, spec, mode="slice2").stage_radices
 
 
-@pytest.mark.parametrize(("n1", "n2", "gather"), [(35, 45, True), (45, 55, False)])
+@pytest.mark.parametrize(("n1", "n2", "gather", "wave"), [(35, 45, True, 64), (45, 55, False, 64),
+                                                        (45, 55, False, 32), (81, 81, False, 32)])
 @pytest.mark.parametrize("inverse", (False, True))
-def test_paired_real_fourstep_odd_tail(n1, n2, gather, inverse):
-    caps = replace(CAPS, supports_wave_gather=gather, multiprocessor_count=4)
+def test_paired_real_fourstep_odd_tail(n1, n2, gather, wave, inverse):
+    caps = replace(CAPS, warp_size=wave, supports_wave_gather=gather, multiprocessor_count=4)
     n = n1 * n2
     batch, bins = 4, n // 2 + 1
     rng = np.random.default_rng(677)
@@ -1101,6 +1102,8 @@ def test_paired_real_fourstep_odd_tail(n1, n2, gather, inverse):
         cfg = select_config(caps, spec, mode="slice2")
         kernel = generate_kernel(spec, cfg, caps)
         assert "_real_pair" in kernel.kernel_name
+        if not gather:
+            assert "tl.gather" not in kernel.source
         tile = cfg.inner_pack
         count = n1 + 1 if column and not inverse else other
         grid = ((count + tile - 1) // tile, batch // 2, 1)

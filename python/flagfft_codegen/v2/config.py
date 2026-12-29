@@ -265,9 +265,14 @@ def _simt_tensor_configs(caps: HardwareCapabilities, spec: TransformSpec):
     # Two radix-4/8 digits on each axis. Pair independent real planes
     # while a full complex tile fits one wave's register budget. Larger
     # planes interleave adjacent even and odd samples before both FFTs.
+    # A forward fold also recovers the mirrored edge. Limit a short
+    # wave's folded tile to four register banks before that exchange.
+    short_plane = (not spec.tensor_plane_columns and
+                   (spec.tensor_real_inverse or spec.length * spec.complex_bytes
+                    <= 8 * caps.warp_size * caps.register_file_bytes_per_thread))
     if (spec.n0 == 1 and spec.tight_real_plane and (spec.tensor_real_forward or spec.tensor_real_inverse)
             and spec.dtype == "complex64" and prefers_local_axis(caps)
-            and caps.supports_grouped_volume_exchange and caps.warp_size > 32
+            and caps.supports_grouped_volume_exchange and (caps.warp_size > 32 or short_plane)
             and 16 * spec.complex_bytes <= caps.register_file_bytes_per_thread):
         size = spec.length * spec.complex_bytes
         paired = ((spec.batch_hint % 2 == 0 or spec.tensor_plane_columns) and spec.n2 <= 8**2
@@ -1418,7 +1423,7 @@ def _validate_real_pair_axis(caps: HardwareCapabilities, spec: TransformSpec, cf
     """Each physical Four-Step plane represents two independent odd real sequences."""
     row = spec.io_layout == "fourstep_row"
     inner = spec.n2 if row else spec.n1
-    if (not supports_local_exchange(caps) or caps.warp_size <= 32 or spec.dtype != "complex64"
+    if (not prefers_local_axis(caps) or spec.dtype != "complex64"
             or spec.kind != "leaf_c2c" or spec.io_layout not in ("fourstep_row", "fourstep_col")
             or spec.length != (spec.n1 if row else spec.n2) or min(spec.n1, spec.n2) <= 1
             or (spec.n1 * spec.n2) % 2 == 0 or spec.batch_hint < inner or spec.batch_hint % inner
@@ -1766,6 +1771,9 @@ def validate_config(
                 cfg.twiddle_mode in ("table", "table_recurrence") or cfg.fourstep_twiddle != "compute"
             ):
                 raise ValueError("power-of-two vector blocks require computed twiddles")
+        if (short_static_exchange(caps) and spec.real_boundary == "packed_r2c"
+                and cfg.algorithm in ("dit_register", "ct2d_register")):
+            raise ValueError("this register layout requires indexed Hermitian exchange")
         if ((cfg.io_mode == "vector_interleaved" or cfg.algorithm in VECTOR_LEAVES)
                 and cfg.leaf_pack * spec.length > vector_local_elements(caps, spec)):
             raise ValueError("vector pack exceeds the local-memory resource budget")
@@ -2854,6 +2862,12 @@ def _select_fused_cooperative(
     if not caps.is_simt or not caps.supports_tle_smem:
         return cfg
     factors = cooperative_radices(spec.length, cooperative_radix_limit(caps, spec), fused=True)
+    # Split a single composite butterfly if its Hermitian mirror would
+    # otherwise require an indexed register permutation.
+    split_mirror = (len(factors) == 1 and short_static_exchange(caps)
+                    and spec.real_boundary == "packed_r2c" and spec.length > 2)
+    if split_mirror:
+        factors = cooperative_radices(spec.length, spec.length - 1, fused=True)
     if len(factors) < 2:
         return cfg
 
@@ -2923,6 +2937,7 @@ def _select_fused_cooperative(
         wanted_warps = max(wanted_warps, target_threads // caps.warp_size)
     return replace(
         cfg, algorithm="coop_smem", exchange="tle_smem", twiddle_mode="table_recurrence",
+        stage_radices=factors if split_mirror else cfg.stage_radices,
         batch_pack=1 if fourstep else pack, inner_pack=pack if fourstep else 1,
         block_size=work, smem_buffers=1, num_warps=_clamp_warps(caps, wanted_warps),
         swizzle_smem=caps.supports_smem_swizzle and (
@@ -4028,6 +4043,11 @@ def prefers_local_axis(caps: HardwareCapabilities) -> bool:
     return supports_local_exchange(caps) and (caps.warp_size > 32 or not caps.supports_wave_gather)
 
 
+def short_static_exchange(caps: HardwareCapabilities) -> bool:
+    """Exchange packed digits in local tiles without an indexed lane shuffle."""
+    return supports_local_exchange(caps) and caps.warp_size <= 32 and not caps.supports_wave_gather
+
+
 def supports_axis_exchange(caps: HardwareCapabilities, spec: TransformSpec) -> bool:
     """Grouped volumes have their own conformance requirement, even for replay."""
     return supports_local_exchange(caps) and (not _volume_endpoint(spec) or caps.supports_grouped_volume_exchange)
@@ -4155,6 +4175,11 @@ def compact_pencil_exchange(caps, spec, cfg):
 def _can_linear_exchange(caps, spec, cfg):
     """A producer writes all its digits in lane order, including padding."""
     n = spec.length
+    # A strided consumer can reuse both resident banks when the input
+    # came from a local exchange and does not need a lane permutation.
+    long_column = (spec.io_layout == "fourstep_col" and short_static_exchange(caps)
+                   and n * spec.complex_bytes <= 2 * caps.warp_size * caps.register_file_bytes_per_thread)
+    max_waves = 32 if spec.io_layout == "contiguous" or long_column else 16
     if (not supports_axis_exchange(caps, spec) or spec.kind != "leaf_c2c" or spec.dtype != "complex64"
             or spec.real_boundary != "none" or cfg.real_boundary != "none" or cfg.io_mode != "packed_u64"
             or cfg.algorithm != "coop_smem" or cfg.exchange != "tle_smem" or cfg.smem_buffers != 1
@@ -4162,7 +4187,7 @@ def _can_linear_exchange(caps, spec, cfg):
             or (spec.volume_strips and n * spec.complex_bytes <= caps.warp_size * caps.register_file_bytes_per_thread
                 and not compact_pencil_exchange(caps, spec, cfg))
             or cfg.io_layout != spec.io_layout or spec.coalesced_fourstep
-            or not 2 * caps.warp_size <= n <= (32 if spec.io_layout == "contiguous" else 16) * caps.warp_size
+            or not 2 * caps.warp_size <= n <= max_waves * caps.warp_size
             or len(cfg.stage_radices) < 2 or max(cfg.stage_radices) > 8
             or not all(is_power_of_two(d) for d in cfg.stage_radices[:-1])
             or cfg.leaf_pack * next_power_of_two(n) * spec.complex_bytes > caps.max_shared_memory_bytes):
@@ -4277,7 +4302,8 @@ def _linear_exchange(caps, spec, cfg):
         return cfg
     # Linear LDS is an alternative when a second register bank already
     # fits or the subgroup permutation would itself need shared storage.
-    if not caps.supports_wave_gather or caps.register_file_bytes_per_thread >= 32 * spec.complex_bytes:
+    if ((not caps.supports_wave_gather and not short_static_exchange(caps))
+            or caps.register_file_bytes_per_thread >= 32 * spec.complex_bytes):
         return cfg
     order = cfg.stage_radices
     if spec.io_layout != "contiguous":
@@ -4410,12 +4436,17 @@ def _table_mixed_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             or spec.io_layout != "contiguous" or spec.real_boundary != "none"
             or not (spec.volume_strips or spec.resident_stockham_pack)
             or not src or not dst or src.transposed != dst.transposed or src.lines != dst.lines
-            or src.inner_lines or dst.inner_lines
-            or not wave // 2 <= n <= 16 * wave or is_power_of_two(n)):
+            or src.inner_lines or dst.inner_lines or n < wave // 2 or is_power_of_two(n)):
         return
     limit = min(8, cooperative_register_budget(caps, spec) // (2 * size))
     binary = n & -n
     odd = n // binary
+    # Split the padded column over two banks. The tile search below
+    # reduces the line count until each codelet fits its assigned lanes.
+    paired_column = (short_static_exchange(caps) and spec.resident_stockham_pack and src.transposed
+                     and odd <= limit and next_power_of_two(n) * size <= 2 * wave * caps.register_file_bytes_per_thread)
+    if n > (32 if paired_column else 16) * wave:
+        return
     smooth = cooperative_radices(n, limit) if limit >= 4 else ()
     if not smooth or len(smooth) < 2 or binary < wave // 8:
         return
@@ -4488,8 +4519,9 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     streaming = (caps.multiprocessor_count > 0 and
                  spec.batch_hint * n * size > 8 * caps.multiprocessor_count * caps.max_shared_memory_bytes
                  and 4 * n * size <= caps.max_shared_memory_bytes)
+    static = short_static_exchange(caps) and n <= 4 * wave
     if (n * sector > wave * cooperative_register_budget(caps, spec)
-            and not streaming and not (compact and 2 * n * sector <= caps.max_shared_memory_bytes)):
+            and not streaming and not ((compact or static) and 2 * n * sector <= caps.max_shared_memory_bytes)):
         return
     radix = min(8, cooperative_radix_limit(caps, spec), caps.register_file_bytes_per_thread // (2 * size))
     if radix < 4:
@@ -4509,7 +4541,7 @@ def _table_volume_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     balanced = cooperative_radices(n, radix)
     reverse = tuple(reversed(balanced))
     preferred = full if n <= wave else (full // 4 if short and full // 4 >= 128 // size else full // 2)
-    if not streaming and short and (src.row_pitch * size % 64 or dst.row_pitch * size % 64):
+    if not streaming and (short or static) and (src.row_pitch * size % sector or dst.row_pitch * size % sector):
         # A compact real spectrum may end one column past a sector.
         # Keep the next plane in the same bank and let its lane compute
         # a fresh base address. The last partial block uses row < nbatch.
@@ -4928,6 +4960,13 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         return
     width = 1 << (max_width.bit_length() - 1)
     compact = cooperative_radices(n, 4)
+    # A single packed grid may leave processors idle on the terminal
+    # pass. Halve the line count for register-sized binary columns to
+    # expose more blocks while retaining contiguous adjacent loads.
+    if (short_static_exchange(caps) and spec.io_layout == "fourstep_col" and spec.packed_fourstep_axis
+            and is_power_of_two(n) and n * spec.complex_bytes >= wave * caps.register_file_bytes_per_thread
+            and width >= 4 and spec.batch_hint == other and other < width * caps.multiprocessor_count):
+        width //= 2
     preferred = order
     if not is_power_of_two(n):
         # Place the odd digit on an edge with a full binary bank.
@@ -4936,7 +4975,13 @@ def _table_fourstep_tiles(caps: HardwareCapabilities, spec: TransformSpec, cfg: 
         # Emit the rotation when the last digit occupies exactly the
         # physical lane bank. A padded tail otherwise forces the phase
         # and the codelet to exchange twice. Preserve contiguous edges.
-        if n <= 4 * wave:
+        if (n <= 4 * wave and short_static_exchange(caps) and not spec.fused_packed_inverse_row
+                and spec.batch_hint > other and spec.batch_hint >= width * caps.multiprocessor_count
+                and len(order) < len(compact)):
+            # Finish a populated row with the largest digit, unless the
+            # producer is already carrying a reflected input pair.
+            preferred = tuple(reversed(order))
+        elif n <= 4 * wave:
             preferred = compact
         else:
             high = max(order)
@@ -7059,6 +7104,12 @@ def select_config(
                     cfg = replace(cfg, reorder_output_in_wave=True)
             else:
                 cfg = _select_sector_stockham(caps, spec, cfg)
+            # Register DIT and co-prime register rows use dynamic indexing
+            # for the Hermitian partner. The cooperative tail can instead
+            # read the reflected bin directly out of the last local tile.
+            if (short_static_exchange(caps) and spec.real_boundary == "packed_r2c"
+                    and cfg.algorithm in ("dit_register", "ct2d_register")):
+                cfg = _select_fused_cooperative(caps, spec, cfg)
     if (spec.kind == "leaf_c2c" and spec.io_layout == "contiguous"
             and not (_compact_volume_store(spec) and cfg.algorithm in ("stockham_reg", "coop_smem"))
             and not _independent_volume_columns(spec, cfg)
@@ -7129,7 +7180,9 @@ def select_config(
             incumbent = (not spec.packed_fourstep_axis
                          and caps.register_file_bytes_per_thread >= 32 * spec.complex_bytes
                          and (cfg.algorithm == "stockham_reg" or cfg.fourstep_twiddle == "fast_trig"))
-            if not incumbent:
+            # Paired mirrors need exactly two cooperative digits. A short
+            # radix expansion may add a third bank at the recovery edge.
+            if not incumbent and not (spec.paired_real_fourstep and short_static_exchange(caps)):
                 cfg = next(_table_fourstep_tiles(caps, spec, cfg), cfg)
     if (not prefer_paired_io and cfg.io_mode == "interleaved_pair"
             and (has_large_exchange_tiles(caps) or spec.kind in PRIME_AXES)):
@@ -7770,6 +7823,10 @@ def enumerate_configs(
     candidates = [base]
     if mode == "fallback" or max_candidates == 1 or spec.coalesced_fourstep or spec.vector_axis_fft:
         return candidates
+    if base.linear_smem and short_static_exchange(caps):
+        # Retain the analytic tile above. Register and double-buffered
+        # alternatives cannot inherit its single-bank linear exchange.
+        base = replace(base, linear_smem=False)
     if spec.tiled_transpose:
         # Cover each traversal and tile before filling in the warp sweep.
         tiles = ((4, 16), (4, 32), (2, 16), (8, 16), (2, 32), (8, 32))
@@ -8071,7 +8128,7 @@ def enumerate_configs(
 
     # Interleave families so the default limit covers more than occupancy alone.
 
-    seen = {base}
+    seen = set(candidates)
     # Reserve early slots for distinct shared-memory tilings on packed axes
     # and for both phase forms on a contiguous cooperative leaf.
     reserved = 4 if spec.kind == "leaf_c2c" and packed_axis else 2

@@ -220,6 +220,13 @@ bool prefers_local_axis(const json &caps) {
       (caps.value("warp_size", 0) > 32 || !caps.value("supports_wave_gather", false));
 }
 
+// A short wave can exchange complete packed tiles through shared memory,
+// but a reflected pair needs a second live bank without an indexed shuffle.
+bool short_static_exchange(const json &caps) {
+  return supports_local_exchange(caps) && caps.value("warp_size", 0) <= 32 &&
+      !caps.value("supports_wave_gather", false);
+}
+
 bool prefers_local_volume(const json &caps) {
   return prefers_local_axis(caps) && caps.value("supports_grouped_volume_exchange", false);
 }
@@ -2797,6 +2804,9 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       const auto limit = std::min<int64_t>(8, registers / (2 * elem_bytes));
       for (int64_t digit = 2; digit <= limit; ++digit) {
         while (residue > 1 && residue % digit == 0) residue /= digit;
+        // After stripping the binary digits, more than one odd butterfly
+        // needs another indexed exchange in the Rader permutation.
+        if (digit == 2 && residue > limit && short_static_exchange(caps)) break;
       }
       if (residue > 1) {
         spec["conv_length"] = m;
@@ -5066,7 +5076,13 @@ std::shared_ptr<V2FusedFourStepNode> compile_fused_four_step(
   const bool dense_strips = strip > 1 && batch >= ceil_div(2 * cores * strip, n1);
   const auto column_limit = (recovery == "fused" || (wave > 32 && dense_strips))
                               ? 2 * recovery_radix : recovery_radix;
+  // On a single grid, keep the two mirrored banks within one wave's
+  // register budget. Otherwise a separate recovery pass lets the column
+  // FFT exchange ordinary digits instead of reflecting every store.
+  const bool split_recovery = recovery == "auto" && batch == 1 && short_static_exchange(caps) &&
+      ceil_power_of_two(n2) > wave * caps.value("register_file_bytes_per_thread", int64_t{0}) / (2 * elem_bytes);
   bool fused_packed_forward = recovery != "separate" && local_recovery && io == FourStepIO::RealForward &&
+      !split_recovery &&
       (recovery == "fused" || (n1 >= 2 * wave && n2 >= 2 * wave) ||
        (batch > 1 && is_pow2(n1) && is_pow2(n2) && std::min(n1, n2) >= wave)) &&
       ceil_power_of_two(n2) <= register_waves * wave * caps.value("register_file_bytes_per_thread", int64_t{128}) / elem_bytes &&
@@ -5583,6 +5599,19 @@ FourStepSplit packed_fourstep_split(int64_t n, int64_t elem_bytes, int64_t batch
 
   const auto wave_width = device.value("warp_size", int64_t{32});
   const auto register_bytes = device.value("register_file_bytes_per_thread", int64_t{128});
+  // Move an odd factor to the producer if it turns the padded column
+  // into a full binary tile without growing either live footprint.
+  if (sparse && !binary && elem_bytes == sizeof(uint64_t) && short_static_exchange(device) &&
+      autotune_mode_v2() == "off" && !split.split_column && !split.column_prepare &&
+      !split.resident_stockham && !is_pow2(split.col)) {
+    const auto cols = ceil_power_of_two(split.col);
+    const auto rows = n / cols;
+    const auto capacity = std::min(wave_width * register_bytes / elem_bytes,
+        device.value("max_dynamic_shared_memory", int64_t{0}) / (4 * elem_bytes));
+    if (n % cols == 0 && rows >= 2 * wave_width && rows % (64 / elem_bytes) == 0 &&
+        std::max(cols, ceil_power_of_two(rows)) <= capacity && !factorize_v2(rows).empty())
+      return {rows, cols, 0, 0};
+  }
   if (elem_bytes != 16 || split.row_register_budget != 0 ||
       register_bytes <= 0 || !sparse) return split;
 
@@ -5809,9 +5838,14 @@ std::shared_ptr<CompiledRawNode> compile_large_real_fourstep(
   const auto split = fused_fourstep_split(n, elem_bytes, desc.batch);
   // Odd real lengths cannot use an even/odd half-length factorization. Pair
   // adjacent transforms if the half grid can still feed every compute unit.
+  // Short axes that already fit four independent lines in a wave's
+  // register budget save little by carrying both reflected spectra.
+  const auto line_budget = device.value("warp_size", int64_t{32}) *
+      device.value("register_file_bytes_per_thread", int64_t{128}) / (4 * elem_bytes);
   if (desc.rank == 1 && n % 2 && desc.batch % 2 == 0 && dtype == "complex64" &&
       split.row && split.col && !split.split_column && !split.column_prepare && !split.resident_stockham &&
-      autotune_mode_v2() == "off" && prefers_local_axis(device) && device.value("warp_size", 32) > 32 &&
+      autotune_mode_v2() == "off" && prefers_local_axis(device) &&
+      (!short_static_exchange(device) || std::min(split.row, split.col) > line_budget) &&
       desc.batch / 2 >= ceil_div(8 * device.value("multiprocessor_count", int64_t{1}),
                                  std::min(split.row, split.col))) {
     try {
@@ -11108,12 +11142,23 @@ V2CompiledPlan compile_slice4_2d(const FlagFFTPlanDesc &desc, const std::string 
     const bool dual_bank = is_pow2(n0) && is_pow2(n1) && n0 <= n1 &&
         n0 <= 2 * local_bytes / sector_bytes && n1 <= 2 * wave_registers / elem_bytes &&
         n1 <= local_bytes / (4 * elem_bytes) && n0 >= cores && width >= cores;
-    const bool table_plane = (!real || (binary_row && n1 >= 8 * wave)) &&
+    // A padded mixed row can finish its odd digit in a second register
+    // bank. Keep the column pitch natural for the packed row producer.
+    const bool paired_row = !binary_row && short_static_exchange(caps) &&
+        ceil_power_of_two(n1) <= 2 * wave_registers / elem_bytes &&
+        ceil_power_of_two(n1) <= local_bytes / (2 * elem_bytes);
+    // A padded spectrum can use both banks when a single short odd
+    // butterfly finishes the column after its binary prefix.
+    const bool local_spectrum = desc.real_input && paired_row && mixed_edge && !is_pow2(n0) &&
+        ceil_power_of_two(n0) <= 2 * wave_registers / elem_bytes &&
+        n0 / (n0 & -n0) <= std::min<int64_t>(8, register_digit);
+    const bool aligned_column = (!real && natural_row) || local_spectrum;
+    const bool table_plane = (!real || local_spectrum || (binary_row && n1 >= 8 * wave)) &&
         elem_bytes == sizeof(uint64_t) && prefers_local_axis(caps) &&
-        (is_pow2(n0) || (!real && natural_row && n0 % wave == 0 &&
+        (is_pow2(n0) || (aligned_column && n0 % wave == 0 &&
          compact_mixed_axis(n0, elem_bytes, caps, 1, MixedAxisAccess::Aligned).pack)) &&
         n0 >= 4 * wave && n1 >= 4 * wave && n1 % wave == 0 && has_single_cta_leaf(n1) &&
-        (dual_bank || (n0 <= local_bytes / sector_bytes && n1 <= wave_registers / elem_bytes));
+        (dual_bank || (n0 <= local_bytes / sector_bytes && (paired_row || n1 <= wave_registers / elem_bytes)));
     const auto *layout_option = std::getenv("FLAGFFT_V2_OPT_PLANE_LAYOUT");
     const std::string_view order = layout_option ? layout_option : "auto";
     if (order != "auto" && order != "columns" && order != "transpose") {
@@ -12505,12 +12550,18 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       prefers_local_volume(caps) && elem_bytes == sizeof(uint64_t) &&
       smem > 0 && volume_units > 0 && vol_bytes / smem > 8 * volume_units && n2 / 2 <= 4 * wave &&
       std::max(n0, n1) <= smem / (4 * elem_bytes);
-  const bool strip_grid = !resident_inverse && (!rotate_columns || streamed_spectrum) && !shared_mixed &&
-      mode == "off" && (!signal || short_columns || small_grid) && wave >= 16 && volume_units > 0 &&
+  const bool static_strips = static_columns && short_static_exchange(caps) && !forced &&
+      elem_bytes == sizeof(uint64_t) && longest <= smem / (2 * sector_bytes);
+  // Independent batches can populate the grid with half the footprint
+  // per volume, even after the real rows discard the redundant half.
+  const bool batched_strips = static_strips && desc.real_input && desc.batch > 1;
+  const bool strip_grid = !resident_inverse && (!rotate_columns || streamed_spectrum) &&
+      (!shared_mixed || static_strips) &&
+      mode == "off" && (!signal || short_columns || small_grid || static_strips) && wave >= 16 && volume_units > 0 &&
       caps.value("supports_packed_u64_io", false) && smem > 0 &&
       std::min(n0, w2) >= sector_bytes / elem_bytes && std::min(plane_01, plane_20) >= 4 * volume_units &&
-      (vol_bytes / smem >= wave / 8 || (small_grid && vol_bytes / smem >= wave / 16)) &&
-      ((!caps.value("supports_wave_gather", false) &&
+      (vol_bytes / smem >= wave / 8 || ((small_grid || batched_strips) && vol_bytes / smem >= wave / 16)) &&
+      (static_strips || (!caps.value("supports_wave_gather", false) &&
         (mixed_axes || (!caps.value("supports_tle_smem", false) && (register_strip || tall_pencil)))) ||
        ((caps.value("supports_wave_gather", false) || static_columns) && (mixed_axes || wide_spectrum || banked_columns ||
            short_columns || compact_inverse || small_grid || streamed_spectrum))) &&
@@ -12538,13 +12589,17 @@ V2CompiledPlan compile_slice4_3d(const FlagFFTPlanDesc &desc, const std::string 
       const bool long_columns = ends.input.transposed && ends.output.transposed && length > wave;
       const bool packed_inverse = io == FourStepIO::RealInverse && !caps.value("supports_fast_trig", false);
       const bool dense_strip = !strip_grid && columns && local_columns && (long_columns || packed_inverse);
-      // Keep the last mixed digit out of the packed Hermitian exchange:
-      // a direct real row consumes one extra bank but never gathers peers.
-      const bool direct_row = columns && strip_grid && io == FourStepIO::RealForward &&
-          !is_pow2(length) && has_single_cta_leaf(length) &&
+      // A direct real row consumes one extra bank but never gathers peers.
+      // On short waves a full binary row can still fit a register bank,
+      // leaving space for its Stockham permutation and compact stores.
+      const bool register_row = static_strips && is_pow2(length) &&
+          length * elem_bytes <= wave * (registers / threads) / 2;
+      const bool mixed_row = !is_pow2(length) &&
           ((!caps.value("supports_tle_smem", false) && length <= smem / (4 * wave * elem_bytes)) ||
            (caps.value("supports_wave_gather", false) &&
             length * elem_bytes <= registers / threads * wave / 4));
+      const bool direct_row = columns && strip_grid && io == FourStepIO::RealForward &&
+          (register_row || mixed_row) && has_single_cta_leaf(length);
       return compile_slice4_axis(length, ends, io, direction, dtype, desc, *storage, init,
                                  signal_leaf, direct_row, PlaneSide::checked_product(lines, chunk),
                                  false, false, false, probe_axes || dense_strip,
@@ -13466,8 +13521,11 @@ std::optional<V2CompiledPlan> compile_fused_tensor(const FlagFFTPlanDesc &desc, 
     // A dense real matrix needs only half as many complex slots. Leave
     // one bank free for permutations and the final Hermitian exchange.
     const auto cols = n1 / 2;
+    const auto register_budget = caps.value("register_file_bytes_per_thread", int64_t{0});
     const bool folded = (desc.real_input || desc.real_output) && prefers_local_volume(caps) &&
-        wave > 32 && desc.batch < cores / 4 && std::min(n0, cols) >= 4 * 4 && std::max(n0, cols) <= 8 * 8 &&
+        desc.batch < cores / 4 && std::min(n0, cols) >= 4 * 4 && std::max(n0, cols) <= 8 * 8 &&
+        (wave > 32 || (register_budget >= 16 * elem_bytes &&
+         (desc.real_output || n0 * cols <= 4 * wave * register_budget / elem_bytes))) &&
         n0 <= local / (2 * elem_bytes) / cols &&
         n0 * cols / std::min({int64_t{8}, n0 / 4, cols / 4}) <=
             std::min(16 * wave, caps.value("max_threads_per_block", int64_t{1024}));
