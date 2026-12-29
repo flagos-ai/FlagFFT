@@ -4427,6 +4427,29 @@ def _emit_coop_smem_leaf(
         # butterflies. Exact table entries bound the short dependency chains.
         short_recurrence = (spec.dtype == "complex128" and caps.warp_size >= 64
                             and cfg.io_layout != "contiguous" and radix >= 16)
+        # When each physical thread owns at least two neighboring
+        # columns, read them as one vector before the first butterfly.
+        # A partial grid or offset view must retain the masked loads.
+        axis = spec.input_axis
+        paired_load = (first and cfg.linear_smem and columns and cfg.io_layout == "contiguous"
+                       and cfg.io_mode == "packed_u64" and spec.dtype == "complex64"
+                       and caps.warp_size > 32 and caps.supports_grouped_volume_exchange
+                       and axis and axis.transposed and not axis.inner_lines and not axis.valid_inner_lines
+                       and not axis.real_pair_stride and not spec.completion_signal
+                       and is_power_of_two(n) and pack >= 2 and pack * lanes >= 2 * caps.warp_size * cfg.num_warps
+                       and all(value % 2 == 0 for value in (axis.lines, axis.plane_pitch, axis.row_pitch)))
+        if paired_load:
+            lines.append(f"    if (tl.program_id(0).to(tl.int64) + 1) * {pack} <= nbatch:")
+            bank = []
+            offsets = [io.input_index(f"k + {d * m}") for d in range(radix)]
+            _emit_complex_pairs(bank, True, offsets, [f"r{d}" for d in range(radix)],
+                                [f"i{d}" for d in range(radix)])
+            lines.extend("    " + line for line in bank)
+            lines.append("    else:")
+            start = len(lines)
+            for d in range(radix):
+                io.load(f"k + {d * m}", "mask", f"r{d}", f"i{d}", f"_in_{d}")
+            lines[start:] = ["    " + line for line in lines[start:]]
         for d in range(radix):
             src = f"k + {d * m}"
             if indexed_crt and first:
@@ -4436,7 +4459,8 @@ def _emit_coop_smem_leaf(
                 residue = f"k * {radix} + {d * m}"
                 src = f"tl.where(({residue}) < {n}, {residue}, ({residue}) - {n})"
             if first:
-                io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
+                if not paired_load:
+                    io.load(src, "mask", f"r{d}", f"i{d}", f"_in_{d}")
             elif not indexed and not joint_bank:
                 prev_radix = factors[stage - 1]
                 src_index = (transposed_index("k", str(d)) if transpose_row else

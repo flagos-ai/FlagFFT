@@ -240,3 +240,38 @@ def test_resident_plane_stage_storage(forward):
     assert select_config(tight, spec, mode="slice4").smem_buffers == 1
     strided = replace(spec, tensor_plane_columns=3, batch_hint=6)
     assert select_config(CAPS, strided, mode="slice4").smem_buffers == 1
+
+
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_aligned_column_pairs_and_masked_tail(direction):
+    from flagfft_codegen.v2.config import AxisLayout
+
+    caps = replace(CAPS, multiprocessor_count=64)
+    n = caps.warp_size * 32
+    pitch = caps.warp_size
+    axis = AxisLayout(pitch, pitch, pitch * n, True)
+    spec = TransformSpec("leaf_c2c", n, direction=direction, input_axis=axis, output_axis=axis,
+                         batch_hint=pitch * 128, volume_strips=True)
+    cfg = select_config(caps, spec, mode="slice4")
+    art = generate_kernel(spec, cfg, caps)
+    assert "tl.max_contiguous" in art.source
+    odd = AxisLayout(pitch - 1, pitch - 1, (pitch - 1) * n, True)
+    skinny = replace(spec, input_axis=odd, output_axis=odd)
+    assert "tl.max_contiguous" not in generate_kernel(skinny, select_config(caps, skinny, mode="slice4"), caps).source
+    active = cfg.leaf_pack + 1
+    x = np.random.default_rng(2418).normal(size=(n, pitch, 2)).astype(np.float32).view(np.complex64)[..., 0]
+    expected = (np.fft.fft(x[:, :active], axis=0) if direction == "forward"
+                else n * np.fft.ifft(x[:, :active], axis=0))
+
+    class Offset(_SimPointer):
+        def to(self, dtype):
+            return super().to(dtype) + 8
+
+    for ptr in (_SimPointer, Offset):
+        src = ptr(x.ravel().view(np.float32).tolist())
+        dest = _SimPointer([31.] * (n * pitch * 2))
+        _run_simulated_kernel(art.source, art.kernel_name, (2, 1, 1), src, dest,
+                              _SimPointer(_build_roots_flat(n, direction)), active, pitch, pitch)
+        actual = np.array(dest.buf, dtype=np.float32).view(np.complex64).reshape(n, pitch)
+        assert np.all(actual[:, active:] == 31 + 31j)
+        assert np.linalg.norm(actual[:, :active] - expected) < 2e-6 * np.linalg.norm(expected)
