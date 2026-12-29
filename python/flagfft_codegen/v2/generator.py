@@ -3251,10 +3251,10 @@ def _emit_stockham_register_stages(
     padded = next_power_of_two(n)
 
     def lane_block(radix, stage):
-        if cfg.packed_register_exchange:
-            return n // radix
         if n != padded:
             return padded // next_power_of_two(radix)
+        if cfg.packed_register_exchange:
+            return n // radix
         if compact_tail and stage + 1 == len(factors):
             return n // radix
         if caps.warp_size > 32:
@@ -3384,7 +3384,7 @@ def _emit_stockham_register_leaf(spec, cfg, caps):
         and spec.batch_hint >= caps.multiprocessor_count
     )
     if cfg.packed_register_exchange:
-        uniform_batch = True
+        uniform_batch = pack == 1 and cfg.io_layout == "contiguous"
         name += "_packed_exchange"
     if uniform_batch:
         name += "_uniform_batch"

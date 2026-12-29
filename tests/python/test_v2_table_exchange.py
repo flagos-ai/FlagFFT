@@ -87,7 +87,7 @@ def test_packed_fourstep_short_digits(direction, side):
         }
     assert select_config(CAPS, replace(spec, batch_hint=1024), mode="slice2") == cfg
     assert select_config(CAPS, replace(spec, batch_hint=513), mode="slice2") != cfg
-    assert select_config(CAPS, replace(spec, batch_hint=1024, packed_fourstep_axis=False), mode="slice2") != cfg
+    assert select_config(CAPS, replace(spec, batch_hint=1024, packed_fourstep_axis=False), mode="slice2") == cfg
 
 
 @pytest.mark.parametrize("column", [True, False])
@@ -380,3 +380,63 @@ def test_inverse_fourstep_recovery_phases(n1):
     assert out[-2:] == [-37., 18.]
     result = np.asarray(out[:-2], dtype=np.float32).view(np.complex64)
     assert np.linalg.norm(result - expected.ravel()) < 3e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize(("n1", "n2"), [(96, 128), (80, 96), (120, 160)])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_batched_fourstep_short_and_register_candidates(n1, n2, direction):
+    batch = 2
+    size = n1 * n2
+    raw = np.random.default_rng(80).normal(size=(batch, size * 2)).astype(np.float32)
+    x = raw.view(np.complex64).astype(np.complex128)
+    expected = np.fft.fft(x) if direction == "forward" else size * np.fft.ifft(x)
+    for register in (False, True):
+        src = raw.ravel().tolist() + [87., 65.]
+        for n, count, side in ((n1, n2, "fourstep_row"), (n2, n1, "fourstep_col")):
+            spec = TransformSpec("leaf_c2c", n, direction=direction, n1=n1, n2=n2,
+                                 io_layout=side, batch_hint=count * batch)
+            choices = plan_axis_candidates(CAPS, spec, mode="slice2")
+            assert choices[0].inner_pack > 1 and max(choices[0].stage_radices) <= 8
+            cfg = choices[0]
+            if register and n // (n & -n) in (1, 3, 5):
+                cfg = next(c for c in choices if c.packed_register_exchange)
+            kernel = generate_kernel(spec, cfg, CAPS)
+            blocks = (count + cfg.inner_pack - 1) // cfg.inner_pack
+            dst = [np.nan] * (2 * batch * size) + [87., 65.]
+            sim.TestV2Slice2Numerical._launch(kernel, spec, src, dst, (blocks, batch, 1), count, size, size)
+            assert dst[-2:] == [87., 65.]
+            src = dst
+        y = np.asarray(src[:-2], dtype=np.float32).view(np.complex64).reshape(batch, size)
+        assert np.linalg.norm(y - expected) < 2e-6 * np.linalg.norm(expected)
+
+
+@pytest.mark.parametrize("multiplier", [10, 12, 14])
+def test_partial_large_plane_needs_whole_plan_verification(multiplier):
+    short = multiplier * CAPS.warp_size
+    long = CAPS.max_shared_memory_bytes // (2 * 8)
+    spec = TransformSpec("leaf_c2c", short, n1=short, n2=long, batch_hint=long, io_layout="fourstep_row")
+    candidates = plan_axis_candidates(CAPS, spec, mode="slice2")
+    assert candidates[0].algorithm == "coop_smem" and not candidates[0].stage_radices
+    assert any(c.stage_radices and max(c.stage_radices) <= 8 for c in candidates[1:])
+
+
+def test_sparse_plane_preserves_wave_local_axes():
+    n = 2 * CAPS.warp_size
+    for side in ("fourstep_row", "fourstep_col"):
+        spec = TransformSpec("leaf_c2c", n, n1=n, n2=n, io_layout=side, batch_hint=n)
+        assert select_config(CAPS, spec, mode="slice2").algorithm == "wave_dif"
+
+
+@pytest.mark.parametrize("row", [True, False])
+@pytest.mark.parametrize(("a", "b"), [(1024, 1024), (1024, 2048), (1536, 1024)])
+def test_large_fourstep_local_budget(a, b, row):
+    n, count = (a, b) if row else (b, a)
+    spec = TransformSpec("leaf_c2c", n, n1=a, n2=b, batch_hint=count,
+                         io_layout="fourstep_row" if row else "fourstep_col")
+    cfg = select_config(CAPS, spec, mode="slice2")
+    assert max(cfg.stage_radices) <= 8 and cfg.inner_pack >= 2
+    rounded = 1 << (n - 1).bit_length()
+    assert cfg.inner_pack * rounded * spec.complex_bytes <= CAPS.max_shared_memory_bytes // 2
+    assert cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
+    generate_kernel(spec, cfg, CAPS)
+    assert any(c.inner_pack > cfg.inner_pack for c in plan_axis_candidates(CAPS, spec, "slice2"))
