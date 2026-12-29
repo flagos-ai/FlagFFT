@@ -927,7 +927,9 @@ def _emit_cooperative(spec, cfg, caps, name, split_bank, join_bank):
         "    if nbatch == 0:",
         "        return",
     ]
-    if not cfg.packed_register_exchange:
+    if rader and cfg.packed_smem:
+        lines.append(emit_smem_alloc("bank", shared_size, "tl.uint64"))
+    elif not cfg.packed_register_exchange:
         lines.extend([
             emit_smem_alloc("tile_r", shared_size, spec.real_dtype_str),
             emit_smem_alloc("tile_i", shared_size, spec.real_dtype_str),
@@ -971,6 +973,9 @@ def _emit_cooperative(spec, cfg, caps, name, split_bank, join_bank):
         lines.append("    valid = batch < nbatch")
         _load_input(lines, spec, cfg, "0", "valid")
         lines.append("    original_r, original_i = real, imag")
+        if cfg.packed_smem:
+            _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps)
+            return name, "\n".join(lines) + "\n", params, radices
 
     directions = ("forward", "inverse") if leaf or pointwise else ("forward",) if prepare else ("inverse",)
 
@@ -1096,6 +1101,18 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_
     """Undo the forward Stockham stages in reverse order around the spectrum."""
     axis = spec.prime_axis
     leaf = spec.kind == "prime_leaf"
+    rader = spec.kind == "prime_rader"
+
+    def coordinates(rows, span, radix):
+        # Rader convolutions need ragged lane groups. Even masked local
+        # pointers must stay inside the backing tile.
+        lines.append(f"    k = tl.arange(0, {next_power_of_two(rows)})")
+        if rader:
+            lines.append(f"    valid = (k < {rows}) & (batch < nbatch)")
+        lines.extend([
+            f"    j = k % {span}",
+            f"    start = {radix} * k - {radix - 1} * j",
+        ])
 
     def phase(d, step):
         if d == 1 or cfg.twiddle_mode != "table_recurrence":
@@ -1136,6 +1153,8 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_
             ])
 
     def exchange(index, span, radix):
+        if rader:
+            return f"tl.where(valid,{index},0)"
         if paired:
             # The producer inserts a digit above the contiguous low
             # bits. Fold high bits into just those vacant banks. Both
@@ -1149,12 +1168,26 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_
         return f"(({index}) ^ ((({index}) // {span * radix}) % {radix}))"
 
     def load_shared(index, r, i):
+        if rader:
+            lines.extend([
+                f"    pair = tl.load({smem_ptr('bank', index)}, valid, other=0)",
+                f"    {r} = tl.cast(tl.cast(pair,tl.uint32),tl.float32,bitcast=True)",
+                f"    {i} = tl.cast(tl.cast(pair>>32,tl.uint32),tl.float32,bitcast=True)",
+            ])
+            return
         lines.extend([
             f"    {r} = tl.load({smem_ptr('tile_r', index)})",
             f"    {i} = tl.load({smem_ptr('tile_i', index)})",
         ])
 
     def store_shared(index, r, i):
+        if rader:
+            lines.extend([
+                f"    pair = tl.cast(tl.cast({r},tl.uint32,bitcast=True),tl.uint64)"
+                f" | (tl.cast(tl.cast({i},tl.uint32,bitcast=True),tl.uint64) << 32)",
+                f"    tl.store({smem_ptr('bank', index)},pair,valid)",
+            ])
+            return
         lines.extend([
             f"    tl.store({smem_ptr('tile_r', index)}, {r})",
             f"    tl.store({smem_ptr('tile_i', index)}, {i})",
@@ -1162,15 +1195,15 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_
 
     for stage, (span, radix) in enumerate(zip(spans, radices)):
         rows = axis // radix
-        lines.extend([
-            f"    k = tl.arange(0, {rows})",
-            f"    j = k % {span}",
-            f"    start = {radix} * k - {radix - 1} * j",
-        ])
+        coordinates(rows, span, radix)
         real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"k + {rows * d}"
-            if stage == 0 and paired and d * rows >= spec.length:
+            if stage == 0 and rader:
+                lines.append(f"    pos = tl.load(permutation_ptr + ({index})*2,valid,other=0).to(tl.int32)")
+                _load_input(lines, spec, cfg, "pos", "valid")
+                lines.append(f"    {r}, {i} = real, imag")
+            elif stage == 0 and paired and d * rows >= spec.length:
                 # A complete digit lies in the implicit zero padding.
                 lines.append(f"    {r} = tl.full(({rows},), 0., tl.float32)")
                 lines.append(f"    {i} = {r}")
@@ -1197,7 +1230,12 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_
         for d, (r, i) in enumerate(zip(real, imag)):
             index = f"start + {span * d}"
             if last:
-                _load(lines, spec, cfg, "b_ptr", index if leaf else f"base + {index}", None, "br", "bi")
+                if rader and d == 0:
+                    # DC is the unscaled forward sum before multiplication.
+                    lines.append(f"    real, imag = {r} + original_r, {i} + original_i")
+                    _store_output(lines, spec, cfg, "k", "valid & (k==0)")
+                _load(lines, spec, cfg, "b_ptr", index if leaf or rader else f"base + {index}",
+                      "valid" if rader else None, "br", "bi")
                 lines.append(f"    {r}, {i} = _cmul({r}, {i}, br, bi)")
             elif not register_banks:
                 store_shared(exchange(index, span, radix), r, i)
@@ -1213,11 +1251,7 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_
         real, imag = [f"r{d}" for d in range(radix)], [f"i{d}" for d in range(radix)]
         last = stage == len(radices) - 1
         if not last:
-            lines.extend([
-                f"    k = tl.arange(0, {rows})",
-                f"    j = k % {span}",
-                f"    start = {radix} * k - {radix - 1} * j",
-            ])
+            coordinates(rows, span, radix)
             if not register_banks:
                 for d, (r, i) in enumerate(zip(real, imag)):
                     load_shared(exchange(f"start + {span * d}", span, radix), r, i)
@@ -1234,6 +1268,12 @@ def _emit_reversed_cooperative_column(lines, spec, cfg, radices, caps, register_
             if stage:
                 if not register_banks:
                     store_shared(exchange(index, spans[stage - 1], radices[stage - 1]), r, i)
+            elif rader:
+                lines.extend([
+                    f"    pos = tl.load(permutation_ptr + ({index})*2+1,valid,other=0).to(tl.int32)",
+                    f"    real, imag = {r} + original_r, {i} + original_i",
+                ])
+                _store_output(lines, spec, cfg, "pos", "valid")
             elif leaf:
                 if paired and d * rows >= spec.length:
                     continue

@@ -2695,6 +2695,29 @@ std::shared_ptr<V2PrimeNode> compile_prime(
       }
     }
   }
+  // A large prime can still fit a single CTA when its multiplicative
+  // group is smooth. Ask the generator to check the mixed digit layout
+  // only if the padded permutation can reside in local storage.
+  if (stages.empty() && !endpoints && desc.rank == 1 && io == FourStepIO::Complex &&
+      dtype == "complex64" && m > kMaxPower2LeafLength && desc.batch > 1 &&
+      autotune_mode_v2() == "off" && is_prime_length(n)) {
+    const auto caps = json::parse(adaptor::device_capabilities_json());
+    const auto tile = ceil_power_of_two(n - 1) * elem_bytes;
+    const auto local = caps.value("max_dynamic_shared_memory", int64_t{0});
+    if (prefers_local_axis(caps) && caps.value("warp_size", 32) > 32 &&
+        tile <= local && local < 2 * tile && 2 * desc.batch >= caps.value("multiprocessor_count", 1)) {
+      spec["conv_length"] = n - 1;
+      spec["preflight_launch"] = true;
+      try {
+        stages.push_back(compile("prime_rader"));
+        m = n1 = n - 1;
+        rader = true;
+      } catch (const std::runtime_error &error) {
+        if (trace_planning()) plan_event("resident Rader unavailable: %s", error.what());
+      }
+      spec.erase("preflight_launch");
+    }
+  }
   if (stages.empty() && m <= kMaxPower2LeafLength && is_prime_length(n)) {
     // Rader halves the convolution extent when N-1 fits the cooperative
     // codelets. Bluestein remains the general leaf for the other lengths.

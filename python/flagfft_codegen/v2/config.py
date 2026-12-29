@@ -1334,7 +1334,10 @@ def validate_config(
                     and cfg.twiddle_mode == "table_recurrence")
     if cfg.packed_register_exchange and not paired_prime and not _packed_stockham_bank(caps, spec, cfg):
         raise ValueError("packed register exchange needs a compatible binary bank or one odd tail")
-    if cfg.packed_smem or cfg.stripe_output:
+    if cfg.packed_smem and spec.kind == "prime_rader":
+        if cfg != _resident_rader(caps, spec):
+            raise ValueError("packed Rader exchange requires a resident complex convolution")
+    elif cfg.packed_smem or cfg.stripe_output:
         if not (_can_tile_plane_access(caps, spec, cfg)
                 or (not cfg.stripe_output and _can_pack_mixed_columns(caps, spec, cfg))):
             raise ValueError("packed or striped exchange requires an aligned binary plane tile")
@@ -1986,6 +1989,35 @@ def _volume_register_convolution(caps: HardwareCapabilities, spec: TransformSpec
     return None
 
 
+def _resident_rader(caps: HardwareCapabilities, spec: TransformSpec) -> OptimizationConfig | None:
+    """Fit a dense mixed convolution in one local tile, including lane padding."""
+    if (spec.kind != "prime_rader" or spec.prime_io != "complex" or spec.dtype != "complex64"
+            or spec.input_axis or spec.output_axis or spec.volume_prime_axis
+            or not supports_local_exchange(caps) or caps.warp_size <= 32
+            or spec.batch_hint < 2 or 2 * spec.batch_hint < caps.multiprocessor_count):
+        return None
+    axis = spec.prime_axis
+    padded = next_power_of_two(axis)
+    tile_bytes = padded * spec.complex_bytes
+    if (padded <= MAX_POWER2_LEAF_LENGTH or not tile_bytes <= caps.max_shared_memory_bytes < 2 * tile_bytes):
+        return None
+    digits = prime_cooperative_radices(caps, spec)
+    # Bound the unused part of the permutation by the shortest butterfly
+    # strip. No lane should own more than two strips in either sweep.
+    if not digits or padded - axis > axis // max(digits):
+        return None
+    warps = max(caps.legal_num_warps())
+    threads = warps * caps.warp_size
+    if (next_power_of_two(axis // min(digits)) > 2 * threads
+            or 2 * tile_bytes > threads * caps.register_file_bytes_per_thread
+            or max(digits) * spec.complex_bytes > caps.register_file_bytes_per_thread):
+        return None
+    return OptimizationConfig(
+        algorithm="coop_smem", exchange="tle_smem", io_mode="packed_u64", twiddle_mode="table",
+        num_warps=warps, batch_pack=1, smem_buffers=1, packed_smem=True,
+    )
+
+
 def _volume_rader_pack(caps: HardwareCapabilities, spec: TransformSpec) -> int:
     """Bound a strip of adjacent volume lines by residency and grid parallelism."""
     if not (spec.volume_prime_axis and spec.kind == "prime_rader" and spec.prime_io == "complex"
@@ -2345,6 +2377,11 @@ def _select_prime_config(caps: HardwareCapabilities, spec: TransformSpec) -> Opt
     )
     rader = spec.kind == "prime_rader"
     if rader:
+        if spec.preflight_launch and spec.prime_axis > MAX_POWER2_LEAF_LENGTH:
+            tile = _resident_rader(caps, spec)
+            if tile is None:
+                raise PrimeCapacityError("prime permutation does not fit the resident exchange")
+            return tile
         tile = _volume_register_convolution(caps, spec)
         if tile is not None:
             return tile
@@ -7715,6 +7752,12 @@ def plan_axis_candidates(
 ) -> list[OptimizationConfig]:
     """Legal alternatives for replay in the owning plan, including its fixed endpoints."""
     base = select_config(caps, spec, mode=mode)
+    if spec.kind == "prime_rader" and base.packed_smem and max_candidates > 1:
+        # Keep the natural-order two-sweep implementation available to
+        # whole-plan measurement. Its table layout and grid are identical.
+        ordinary = replace(base, packed_smem=False)
+        validate_config(caps, spec, ordinary)
+        return [base, ordinary]
     if (spec.kind in PRIME_AXES and mode != "fallback" and prefers_axis_exchange(caps, spec)
             and base.prime_digit_order):
         tiles = [base]
