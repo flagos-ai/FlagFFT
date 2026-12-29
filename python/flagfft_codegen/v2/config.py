@@ -1307,7 +1307,8 @@ def validate_config(
     if cfg.packed_register_exchange and not paired_prime and not _packed_stockham_bank(caps, spec, cfg):
         raise ValueError("packed register exchange needs a compatible binary bank or one odd tail")
     if cfg.packed_smem or cfg.stripe_output:
-        if not _can_tile_plane_access(caps, spec, cfg):
+        if not (_can_tile_plane_access(caps, spec, cfg)
+                or (not cfg.stripe_output and _can_pack_mixed_columns(caps, spec, cfg))):
             raise ValueError("packed or striped exchange requires an aligned binary plane tile")
         if cfg.stripe_output and (not spec.output_axis.transposed or not cfg.swizzle_smem
                                   or cfg.stage_radices[-1] >= max(cfg.stage_radices)):
@@ -3808,12 +3809,45 @@ def _table_real_tiles(caps: HardwareCapabilities, spec: TransformSpec):
             )
 
 
+def _can_pack_mixed_columns(caps, spec, cfg):
+    src, dst = spec.input_axis, spec.output_axis
+    return (supports_table_exchange(caps) and spec.dtype == "complex64" and spec.kind == "leaf_c2c"
+            and spec.resident_stockham_pack and not spec.volume_strips and not is_power_of_two(spec.length)
+            and spec.real_boundary == "none" and spec.io_layout == "contiguous"
+            and src and dst and src.transposed and dst.transposed and src.lines == dst.lines
+            and not (src.inner_lines or dst.inner_lines) and cfg.algorithm == "coop_smem"
+            and cfg.exchange == "tle_smem" and cfg.io_mode == "packed_u64" and cfg.smem_buffers == 1
+            and cfg.stage_radices and max(cfg.stage_radices) <= 8 and cfg.batch_pack > 1)
+
+
+def _table_resident_tile(caps, spec):
+    """A regular binary prefix can carry one padded odd register digit."""
+    src, dst = spec.input_axis, spec.output_axis
+    n, wave = spec.length, caps.warp_size
+    binary = n & -n
+    odd = n // binary
+    rows = (not (src or dst) or
+            (src and dst and not src.transposed and not dst.transposed and not spec.completion_signal))
+    if (rows and binary >= 2 * wave and odd in (3, 5, 7)
+            and 2 * next_power_of_two(n) * spec.complex_bytes <= caps.max_shared_memory_bytes):
+        # Match the radix budget of the regular prefix to the terminal
+        # padded bank. Keep each row independent of its batch neighbors.
+        digit = next_power_of_two(odd)
+        for tile in _table_bank_tiles(caps, spec):
+            if tile.batch_pack == 1 and max(tile.stage_radices[:-1]) == digit:
+                return tile
+    tile = next(_table_mixed_tiles(caps, spec), None)
+    if tile and _can_pack_mixed_columns(caps, spec, tile):
+        return replace(tile, packed_smem=True)
+    return tile
+
+
 def _table_mixed_tiles(caps: HardwareCapabilities, spec: TransformSpec):
     """Keep the odd codelet at the edge of a padded binary exchange."""
     src, dst = spec.input_axis, spec.output_axis
     n, size, wave = spec.length, spec.complex_bytes, caps.warp_size
     if (not supports_table_exchange(caps) or spec.dtype != "complex64" or spec.kind != "leaf_c2c"
-            or spec.io_layout != "contiguous" or spec.real_boundary != "none" or spec.completion_signal
+            or spec.io_layout != "contiguous" or spec.real_boundary != "none"
             or not (spec.volume_strips or spec.resident_stockham_pack)
             or not src or not dst or src.transposed != dst.transposed or src.lines != dst.lines
             or src.inner_lines or dst.inner_lines
@@ -5590,7 +5624,7 @@ def select_config(
             validate_config(caps, spec, cfg)
             return cfg
     if spec.resident_stockham_pack:
-        cfg = next(_table_mixed_tiles(caps, spec), None) or _resident_stockham_config(caps, spec)
+        cfg = _table_resident_tile(caps, spec) or _resident_stockham_config(caps, spec)
         if overrides and overrides.get("io_mode") == "scalar":
             cfg = replace(cfg, io_mode="scalar")
         validate_config(caps, spec, cfg)
@@ -7266,7 +7300,7 @@ def plan_axis_candidates(
     def proposals():
         if base.packed_register_exchange:
             yield replace(base, packed_register_exchange=False)
-        if _can_tile_plane_access(caps, spec, base):
+        if _can_tile_plane_access(caps, spec, base) or _can_pack_mixed_columns(caps, spec, base):
             yield replace(base, packed_smem=not base.packed_smem)
             if spec.output_axis.transposed and base.stage_radices[-1] < max(base.stage_radices):
                 yield replace(base, stripe_output=not base.stripe_output)

@@ -53,7 +53,9 @@ def test_no_tile_for_rotation_or_missing_capability():
 
 def test_wave_sized_mixed_row():
     spec = replace(plane(384, 256, False), resident_stockham_pack=1, factors=(8, 8, 6))
-    assert select_config(CAPS, spec).num_warps == 1
+    cfg = select_config(CAPS, spec)
+    assert cfg.packed_register_exchange and cfg.num_warps == 2
+    assert cfg.stage_radices[-1] == 3
     assert select_config(replace(CAPS, supports_fast_trig=True), spec).num_warps >= 2
 
 
@@ -297,7 +299,7 @@ def test_fourstep_recovery_pairs(n1, n2, batch):
     assert np.all(actual[:, (0, -1)].imag == 0.)
 
 
-@pytest.mark.parametrize(("n", "factors"), [(384, (8, 6, 8)), (768, (4, 4, 4, 4, 3)),
+@pytest.mark.parametrize(("n", "factors"), [(384, (4, 4, 4, 2, 3)), (768, (4, 4, 4, 4, 3)),
                                            (512, (8, 4, 4, 4))])
 @pytest.mark.parametrize("inverse", [False, True])
 def test_plane_row_order_and_tail(n, factors, inverse):
@@ -440,3 +442,21 @@ def test_large_fourstep_local_budget(a, b, row):
     assert cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
     generate_kernel(spec, cfg, CAPS)
     assert any(c.inner_pack > cfg.inner_pack for c in plan_axis_candidates(CAPS, spec, "slice2"))
+
+
+@pytest.mark.parametrize("n", [384, 640, 768, 1280, 1536, 3072])
+@pytest.mark.parametrize("direction", ["forward", "inverse"])
+def test_resident_mixed_register_row(n, direction):
+    spec = TransformSpec("leaf_c2c", n, direction=direction, batch_hint=2, resident_stockham_pack=1)
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.packed_register_exchange and cfg.stage_radices[-1] == n // (n & -n)
+    assert cfg.batch_pack == 1 and cfg.num_warps * CAPS.warp_size <= CAPS.max_threads_per_block
+    x = np.random.default_rng(n).standard_normal((2, n * 2)).astype(np.float32)
+    data = x.ravel().tolist() + [92., -59.]
+    kernel = generate_kernel(spec, cfg, CAPS)
+    sim.TestV2Slice2Numerical._launch(kernel, spec, data, data, (3, 1, 1), 2, n, n)
+    assert data[-2:] == [92., -59.]
+    y = np.asarray(data[:-2], np.float32).view(np.complex64).reshape(2, n)
+    values = x.view(np.complex64).astype(np.complex128)
+    expected = np.fft.fft(values) if direction == "forward" else n * np.fft.ifft(values)
+    assert np.linalg.norm(y - expected) < 2e-6 * np.linalg.norm(expected)
