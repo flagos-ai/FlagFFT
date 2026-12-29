@@ -192,7 +192,8 @@ def test_mixed_plane_row_pack(n, boundary):
     spec = TransformSpec("leaf_c2c", n, direction="inverse" if inverse else "forward", batch_hint=lines,
                          input_axis=src, output_axis=dst, real_boundary=boundary)
     cfg = select_config(CAPS, spec, mode="slice4")
-    assert cfg.batch_pack * spec.complex_bytes == 128 and cfg.num_warps == 2
+    assert cfg.batch_pack * spec.complex_bytes == 128
+    assert cfg.num_warps == (1 if boundary == "packed_r2c" else 2)
     validate_config(CAPS, spec, cfg)
     generate_kernel(spec, cfg, CAPS)
     override = select_config(CAPS, spec, mode="slice4", overrides={"num_warps": 1})

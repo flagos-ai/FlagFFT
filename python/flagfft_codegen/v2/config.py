@@ -4011,7 +4011,7 @@ def _subwave_plane_columns(caps, spec, cfg):
 
 
 def _pack_short_plane_rows(caps, spec, cfg):
-    """Share two waves across a strip of short, mixed-radix plane rows."""
+    """Pack a strip of short, mixed-radix plane rows into one or two waves."""
     src, dst = spec.input_axis, spec.output_axis
     wave, size = caps.warp_size, spec.complex_bytes
     if (not prefers_axis_exchange(caps, spec) or wave <= 32 or spec.kind != "leaf_c2c"
@@ -4026,7 +4026,12 @@ def _pack_short_plane_rows(caps, spec, cfg):
     # A row spans at most a wave. Pack a cache line of adjacent
     # columns at the rotated edge and bound both live register banks.
     pack = 128 // size
-    waves = 2
+    # The forward real split exchanges mirrored bins. Keep their
+    # partner lanes in one wave if both banks fit the wave budget.
+    waves = 1 if (cfg.algorithm == "ct2d_register" and cfg.real_boundary == "packed_r2c"
+                  and caps.supports_wave_gather
+                  and 2 * pack * next_power_of_two(spec.length) * size <=
+                  wave * caps.register_file_bytes_per_thread) else 2
     if (cfg.batch_pack >= pack or waves not in caps.legal_num_warps()
             or 2 * pack * next_power_of_two(spec.length) * size >
             waves * wave * caps.register_file_bytes_per_thread):
