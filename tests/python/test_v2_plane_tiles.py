@@ -32,6 +32,11 @@ def schedule(tmp_path_factory):
 
 int main(int argc, char **argv) {
   using namespace flagfft::v2;
+  if (argc == 3) {
+    const auto request = nlohmann::json::parse(argv[2]);
+    std::cout << scalar_axis_warps(request.at("spec"), request.at("config"), request.at("caps"));
+    return 0;
+  }
   if (argc == 2) {
     try {
       auto request = nlohmann::json::parse(argv[1]);
@@ -321,3 +326,28 @@ def test_bluestein_middle_stage_abi(schedule, rows, root_count):
         assert schedule(json.dumps(invalid)) == ["rejected"]
     request["spec"]["bluestein_middle"] = False
     assert schedule(json.dumps(request)) == ["rejected"]
+
+@pytest.mark.parametrize(("kind", "algorithm", "waves"), [
+    ("prime_leaf", "coop_smem", 4), ("leaf_c2c", "stockham_reg", 8),
+])
+def test_scalar_plane_register_budget(schedule, kind, algorithm, waves):
+    import json
+
+    caps = dict(warp_size=32, supports_fp64=True, supports_wave_gather=True, supports_fast_trig=True,
+                supports_tle_smem=True, supports_smem_swizzle=True, supports_packed_u64_io=True,
+                register_file_bytes_per_thread=256, max_threads_per_block=1024)
+    spec = dict(kind=kind, length=2048, conv_length=2048, dtype="complex128", input_axis={}, output_axis={})
+    config = dict(algorithm=algorithm, num_warps=waves)
+
+    def budget():
+        request = json.dumps(dict(spec=spec, config=config, caps=caps))
+        return int(schedule("scalar", request)[0])
+
+    assert budget() == 2 * waves
+    caps["max_threads_per_block"] = waves * caps["warp_size"]
+    assert budget() == waves
+    caps["max_threads_per_block"] *= 2
+    spec.update(length=256, conv_length=256)
+    assert budget() == waves
+    spec.update(length=2048, conv_length=2048, dtype="complex64")
+    assert budget() == waves

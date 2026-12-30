@@ -176,3 +176,47 @@ def test_folded_forward_plane_reserves_space_for_recovery():
         cfg = select_config(CAPS, plane, mode="slice4")
         assert cfg.exchange == "tle_smem" and cfg.batch_pack == 1
         assert "tl.gather" not in generate_kernel(plane, cfg, CAPS).source
+
+
+def test_local_preflight_preserves_cooperative_digits_and_indexed_peers():
+    from flagfft_codegen.v2.capabilities import capabilities_from_device
+
+    probe = capabilities_from_device(dict(CAPS.to_dict(), probing_local_exchange=True))
+    assert not short_static_exchange(probe)
+    n = 4 * probe.warp_size
+    spec = TransformSpec("leaf_c2c", n, n1=n, n2=n, io_layout="fourstep_row",
+                         preflight_launch=True, batch_hint=n * 8)
+    row = select_config(probe, spec, mode="slice2")
+    assert row.algorithm == "coop_smem" and len(row.stage_radices) == 2 and not row.linear_smem
+    assert select_config(CAPS, spec, mode="slice2").linear_smem
+
+    lines = (2 * n) ** 2
+    spec = TransformSpec("leaf_c2c", n, factors=(16, 8), real_boundary="packed_r2c",
+                         preflight_launch=True, batch_hint=lines, dense_volume_axis=True,
+                         input_axis=AxisLayout(lines, 2 * n, 2 * n * lines),
+                         output_axis=AxisLayout(lines, n + 8, (n + 8) * lines))
+    cfg = select_config(probe, spec, mode="slice4")
+    assert "tl.gather" in generate_kernel(spec, cfg, probe).source
+
+
+def test_sparse_forward_mirror_uses_one_local_permutation():
+    half = 2 * CAPS.warp_size
+    rows = CAPS.multiprocessor_count
+    spec = TransformSpec("leaf_c2c", half, real_boundary="packed_r2c", batch_hint=rows,
+                         factors=(16, 4), real_plane_edge=True,
+                         input_axis=AxisLayout(rows, 2 * half + 2, rows * (2 * half + 2)),
+                         output_axis=AxisLayout(rows, rows, rows * (half + 1), True))
+    cfg = select_config(CAPS, spec, mode="slice4")
+    assert cfg.algorithm == "dif_register"
+    kernel = generate_kernel(spec, cfg, CAPS)
+    assert "_flip" not in kernel.source and "tl.gather" not in kernel.source
+    assert kernel.source.count("tl.debug_barrier()") == 1
+    x = np.random.default_rng(312).normal(size=(rows, 2 * half + 2)).astype(np.float32)
+    result = [0.] * (rows * (2 * half + 2))
+    sim.TestV2Slice2Numerical._launch(kernel, spec, x.ravel().tolist(), result, (rows, 1, 1),
+                                      rows, 2 * half + 2, half + 1)
+    actual = np.asarray(result, np.float32).view(np.complex64).reshape(half + 1, rows).T
+    np.testing.assert_allclose(actual, np.fft.rfft(x[:, :-2].astype(np.float64)), atol=1e-5, rtol=3e-6)
+    for limited in (replace(CAPS, multiprocessor_count=rows // 2),
+                    replace(CAPS, max_shared_memory_bytes=half * spec.complex_bytes // 2)):
+        assert "_flip" in generate_kernel(spec, cfg, limited).source

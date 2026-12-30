@@ -702,16 +702,37 @@ void warmup_v2_kernel(const V2CompiledKernel &compiled, const json &meta, bool b
   if (trace) plan_event("preflight.end kernel=%s", compiled.kernel->kernel_name.c_str());
 }
 
+// Scalar loads keep separate component addresses live across the butterfly.
+// Reserve a second tile for those temporaries on pitched register passes.
+// A fused convolution also retains the product and the inverse bank.
+int64_t scalar_axis_warps(const json &spec, const json &config, const json &caps) {
+  const auto warps = config.at("num_warps").get<int64_t>();
+  if (!spec.contains("input_axis") || !spec.contains("output_axis") ||
+      spec.value("dtype", "") != "complex128" || !supports_sector_stockham(caps)) return warps;
+  const bool convolution = spec.at("kind") == "prime_leaf" && config.at("algorithm") == "coop_smem";
+  const bool stockham = spec.at("kind") == "leaf_c2c" && config.at("algorithm") == "stockham_reg";
+  if (!convolution && !stockham) return warps;
+  const auto extent = spec.at(convolution ? "conv_length" : "length").get<int64_t>();
+  const auto wave = caps.at("warp_size").get<int64_t>();
+  const auto registers = caps.at("register_file_bytes_per_thread").get<int64_t>();
+  const auto threads = wave * warps;
+  const auto live_bytes = (convolution ? 4 : 2) * extent * static_cast<int64_t>(2 * sizeof(double));
+  if (live_bytes < threads * registers || 2 * threads > caps.value("max_threads_per_block", 0) ||
+      warps >= 16) return warps;
+  return 2 * warps;
+}
+
 void prepare_unaligned_io(V2CompiledKernel &compiled, const json &spec, const json &config, const std::string &command,
                           const json *prepared = nullptr) {
   if (config.at("io_mode") != "interleaved_pair") return;
   // The vector ABI uses sixteen-byte alignment. User pointers and real
-  // batch offsets may only be eight-byte aligned. Keep the same launch
-  // geometry and tables when substituting the scalar IO variant.
+  // batch offsets may only be eight-byte aligned. Keep the same grid
+  // and tables when substituting the scalar IO variant.
   json generated;
   if (!prepared) {
     auto scalar = config;
     scalar["io_mode"] = "scalar";
+    scalar["num_warps"] = scalar_axis_warps(spec, config, json::parse(adaptor::device_capabilities_json()));
     generated = json::parse(run_capture_stdout(command + " --overrides-json " + shell_quote(scalar.dump())));
     prepared = &generated;
   }
@@ -13559,7 +13580,9 @@ std::optional<V2CompiledPlan> compile_compact_real_planes(const FlagFFTPlanDesc 
   }
   auto node = std::make_shared<Slice4TwoDimNode>(
       make_passes(layout, plane), std::move(inplace), desc.batch, storage, true);
-  init.sync();
+  // Vector plans already drain the initialization stream on destruction.
+  // Keep the extra completion check local to the paired exchange.
+  if (local_pair) init.sync();
   V2CompiledPlan result;
   if (inverse) result.inverse = std::move(node);
   else result.forward = std::move(node);
