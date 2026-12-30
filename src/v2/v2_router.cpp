@@ -747,6 +747,8 @@ V2CompiledKernel compile_v2_kernel(const json &spec_json,
       throw std::runtime_error("shared-memory probe requires an eligible FFT axis with launch preflight");
     }
     auto device = json::parse(device_json);
+    // A successful preflight qualifies the requested operation only.
+    device["probing_local_exchange"] = !device.value("supports_tle_smem", false);
     device["supports_tle_smem"] = true;
     device_json = device.dump();
   }

@@ -4129,12 +4129,13 @@ def _volume_endpoint(spec):
 
 def prefers_local_axis(caps: HardwareCapabilities) -> bool:
     """Native short-wave permutations remain the default on capable targets."""
-    return supports_local_exchange(caps) and (caps.warp_size > 32 or not caps.supports_wave_gather)
+    return (supports_local_exchange(caps) and not caps.probing_local_exchange
+            and (caps.warp_size > 32 or not caps.supports_wave_gather))
 
 
 def short_static_exchange(caps: HardwareCapabilities) -> bool:
     """Exchange packed digits in local tiles without an indexed lane shuffle."""
-    return supports_local_exchange(caps) and caps.warp_size <= 32 and not caps.supports_wave_gather
+    return prefers_local_axis(caps) and caps.warp_size <= 32
 
 
 def supports_axis_exchange(caps: HardwareCapabilities, spec: TransformSpec) -> bool:

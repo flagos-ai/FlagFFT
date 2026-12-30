@@ -46,6 +46,7 @@ class HardwareCapabilities:
     supports_packed_u64_io: bool = True
     supports_fast_trig: bool = False
     supports_tle_smem: bool = False
+    probing_local_exchange: bool = False
     supports_smem_swizzle: bool = True
     supports_matrix_unit: bool = False
 
@@ -110,6 +111,8 @@ class HardwareCapabilities:
 
     def to_dict(self) -> dict[str, Any]:
         facts = asdict(self)
+        if not self.probing_local_exchange:
+            del facts["probing_local_exchange"]
         if not self.multistage_volume_group_bytes:
             del facts["multistage_volume_group_bytes"]
         return facts
@@ -187,6 +190,7 @@ def capabilities_from_device(
         "supports_packed_u64_io",
         "supports_fast_trig",
         "supports_tle_smem",
+        "probing_local_exchange",
         "supports_smem_swizzle",
         "supports_grouped_volume_exchange",
         "multistage_volume_group_bytes",

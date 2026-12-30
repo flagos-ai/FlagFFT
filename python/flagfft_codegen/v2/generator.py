@@ -1777,6 +1777,26 @@ def _gather_register_hermitian(
 ) -> tuple[str, str]:
     n, pack = io.spec.length, io.cfg.leaf_pack
     if short_static_exchange(caps) and is_power_of_two(n):
+        # When even one CTA per core barely fits the grid, a sequence
+        # of cross-lane swaps cannot overlap other rows. Materialize the
+        # peer permutation once, with one private tile per CTA.
+        lanes = caps.warp_size * io.cfg.num_warps
+        size = n * pack
+        if (io.spec.real_boundary == "packed_r2c" and n > caps.warp_size
+                and size <= 2 * lanes and io.spec.batch_hint <= pack * caps.multiprocessor_count
+                and size * io.spec.complex_bytes <= caps.max_shared_memory_bytes):
+            io.lines.extend([
+                emit_smem_alloc("_mirror_r", size, io.spec.real_dtype_str),
+                emit_smem_alloc("_mirror_i", size, io.spec.real_dtype_str),
+                f"    _slot = tl.arange(0, {size})",
+                f"    tl.store({smem_ptr('_mirror_r', '_slot')}, tl.reshape(real, ({size},)))",
+                f"    tl.store({smem_ptr('_mirror_i', '_slot')}, tl.reshape(imag, ({size},)))",
+                emit_smem_barrier(),
+                f"    _peer = tl.arange(0, {pack})[:, None] * {n} + ({peer_index})",
+                f"    _pr = tl.load({smem_ptr('_mirror_r', '_peer')})",
+                f"    _pi = tl.load({smem_ptr('_mirror_i', '_peer')})",
+            ])
+            return "_pr", "_pi"
         # Negating the frequency flips only bits above its lowest set bit.
         # The flip mask is invariant during these exchanges, even after
         # digit reversal. Swap each fixed pair of banks independently.
@@ -9365,6 +9385,8 @@ def generate_kernel(
             "        tl.atomic_add(completion_ptr + tl.program_id(0), 1, sem='release', scope='gpu')\n"
         )
     header = emit_module_header(cfg, radices)
+    if "tle.gpu." in body and cfg.exchange != "tle_smem":
+        header = "import triton.experimental.tle.language as tle\n" + header
     source = ("from triton.experimental.tle.language import dsa\n" if "dsa." in body else "") + header + body
     source_digest = hashlib.sha256(source.encode("utf-8")).hexdigest()[:20]
     unaligned_chunk = (
