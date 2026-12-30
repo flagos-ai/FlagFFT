@@ -17,6 +17,8 @@ bool inverse = false;
 bool middle_rotation_ready = false;
 int injected = 0;
 int compiles_after_fault = 0;
+int explicit_syncs = 0;
+int table_allocations = 0;
 
 bool is_natural_outer_leaf(const json &spec) {
   if (spec.at("kind") != "leaf_c2c" || spec.at("length") != outer_length) {
@@ -102,6 +104,9 @@ JitKernelArg JitKernelArg::i64(int64_t value) { return {JitArgKind::Int64, 0, 0,
 
 namespace flagfft::adaptor {
 std::string device_capabilities_json() {
+  if (failure == "vector") {
+    return R"({"warp_size":1,"max_dynamic_shared_memory":196608,"supports_packed_u64_io":false})";
+  }
   return R"({"warp_size":64,"max_dynamic_shared_memory":65536,"max_threads_per_block":1024,
              "register_file_bytes_per_thread":128,"supports_tle_smem":false})";
 }
@@ -123,14 +128,18 @@ StreamHandle retirement_stream() { return nullptr; }
 Stream::Stream() = default;
 Stream::~Stream() = default;
 StreamHandle Stream::get() const noexcept { return stream_; }
-void Stream::sync() {}
+void Stream::sync() { ++explicit_syncs; }
 
 // These definitions satisfy the linker for execution and online tuning
 // paths kept by the compiled router. The test performs only plan-time JIT.
 Memory::~Memory() = default;
-Memory::Memory(std::size_t) { unexpected_device_operation(); }
-Memory::Memory(Memory &&) noexcept { unexpected_device_operation(); }
-Memory &Memory::operator=(Memory &&) noexcept { unexpected_device_operation(); }
+Memory::Memory(std::size_t bytes) {
+  if (failure != "vector") unexpected_device_operation();
+  ++table_allocations;
+  bytes_ = bytes;
+}
+Memory::Memory(Memory &&) noexcept = default;
+Memory &Memory::operator=(Memory &&) noexcept = default;
 void Memory::allocate(std::size_t) { unexpected_device_operation(); }
 void Memory::reset() { assert(!ptr_); }
 void Memory::allocate_ordered(std::size_t, StreamHandle) { unexpected_device_operation(); }
@@ -138,7 +147,9 @@ void Memory::release_ordered(StreamHandle) { assert(!ptr_); }
 void Memory::zero_ordered(StreamHandle) { unexpected_device_operation(); }
 DevicePtr Memory::get() const noexcept { return ptr_; }
 std::size_t Memory::size() const noexcept { return bytes_; }
-void Memory::copy_from_host(const void *, std::size_t) { unexpected_device_operation(); }
+void Memory::copy_from_host(const void *, std::size_t) {
+  if (failure != "vector") unexpected_device_operation();
+}
 void Memory::copy_to_host(void *, std::size_t) const { unexpected_device_operation(); }
 void copy_device_to_device(DevicePtr, DevicePtr, std::size_t, StreamHandle) { unexpected_device_operation(); }
 
@@ -190,6 +201,18 @@ int main(int argc, char **argv) {
   desc.real_output = inverse;
   desc.type = inverse ? FLAGFFT_C2R : FLAGFFT_R2C;
   desc.kind = inverse ? flagfft::FlagFFTTransformKind::C2R : flagfft::FlagFFTTransformKind::R2C;
+  if (failure == "vector") {
+    desc.n = {32, 32, 32};
+    desc.inembed = {32, 32, 17};
+    desc.onembed = desc.n;
+    desc.idist = 32 * 32 * 17;
+    desc.odist = 32 * 32 * 32;
+    const auto caps = json::parse(flagfft::adaptor::device_capabilities_json());
+    const auto plan = flagfft::v2::compile_compact_real_planes(desc, "complex64", caps);
+    assert(plan && plan->inverse);
+    std::cout << plan->inverse->describe() << '\n' << explicit_syncs << ' ' << table_allocations << '\n';
+    return 0;
+  }
   try {
     const auto plan = flagfft::v2::compile_slice4_3d(desc, "complex64", flagfft::v2::kVolumeWorkspaceBytes);
     std::cout << (inverse ? plan.inverse : plan.forward)->describe() << '\n';

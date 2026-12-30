@@ -57,3 +57,17 @@ def test_volume_optional_hybrid_fallback(volume_fallback_probe, tmp_path, direct
         decomposition = "PlaneLocalCyclicCompactOuterFirst" if direction == "c2r" else "PlaneLocalCyclic"
         assert f"decomposition={decomposition})" in outcome
         assert compiles_after_fault > 0
+
+
+def test_vector_inverse_plane_initialization(volume_fallback_probe, tmp_path):
+    env = {k: v for k, v in os.environ.items() if not k.startswith("FLAGFFT_")}
+    env.update(FLAGFFT_PYTHON=str(volume_fallback_probe), FLAGFFT_V2_AUTOTUNE="off",
+               FLAGFFT_V2_CACHE_DIR=str(tmp_path))
+    plan, syncs = subprocess.check_output([volume_fallback_probe, "c2r", "vector"],
+                                          text=True, env=env).splitlines()
+    assert "workspace_bytes=557056, workspace_slots=2" in plan
+    assert "launches_per_chunk=2, launches=2" in plan
+    # The stub requests only the fused plane roots. Each preflight waits once.
+    waits, tables = map(int, syncs.split())
+    assert tables == 1
+    assert waits == 2
