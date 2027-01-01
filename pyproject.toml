@@ -17,6 +17,7 @@ requires = ["setuptools>=68"]
 build-backend = "setuptools.build_meta"
 
 [project]
+authors = [{ name = "The FlagOS contributors" }]
 name = "flagfft-codegen"
 version = "0.3.0rc1"
 description = "Python Triton/TLE source generation support for FlagFFT"
